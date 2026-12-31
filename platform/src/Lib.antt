@@ -1,0 +1,4 @@
+-- Device registers as calls of Rattle's platform.
+
+pub mod Calls
+pub mod Runs

@@ -1,0 +1,17 @@
+{
+  "name": "BarePlatform",
+  "src": "src",
+  "mounts": {
+    "Bare": "../shared",
+    "RattleDenotation": "../.deps/rattle-semantics/denotation",
+    "RattleIeee": "../.deps/rattle-semantics/ieee",
+    "RattleIntegers": "../.deps/rattle-semantics/integers",
+    "RattleLanguage": "../.deps/rattle-semantics/language",
+    "RattleMachine": "../.deps/rattle-semantics/machine",
+    "RattleMemory": "../.deps/rattle-semantics/memory",
+    "RattleTrees": "../.deps/rattle-semantics/trees",
+    "native": "../.deps/antt-lib/native",
+    "std": "../.deps/antt-lib"
+  },
+  "native-extensions": ["nat", "char", "string"]
+}

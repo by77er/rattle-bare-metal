@@ -1,0 +1,502 @@
+-- Rattle's machine makes these calls as the register programs of `Bare.Registers` say: each access
+-- once, in order, with its value.
+
+from Bare.Registers use
+    Device, Program, Register, Runs, Touch, answered, did_read, did_write, finished, read, write,
+    wrote
+from BarePlatform.Calls use
+    Chip, Width, allowed, at, bytes, limit, read_name, read_row, register_calls, result_fits,
+    same_value, touches, touches-append, write_name, write_row
+from Prim.Native.Nat use ℕ, ◌<◌, ◌^◌
+from Prim.Native.String use String
+from RattleDenotation.Operations use await_reply
+from RattleDenotation.Platform use
+    Buffer, Event, Exchange, OpenCall, SystemRequest, replied, requested
+from RattleIntegers.Integer use negsuc, pos, ℤ
+from RattleLanguage.Syntax use IntTy, i32, i64
+from RattleLanguage.Target use PointerSize, Target, bits32, bits64, signed_word
+from RattleLanguage.Value use fits, from_bits, int, to_bits
+from RattleMachine.World use World, fill_buffers, perform, start_call
+from RattleMemory.Memory use ThreadId
+from RattleMemory.Result use Result, assume, done, undefined, ◌>>=◌, ◌>>◌
+from native.Bool use eqb, ltb
+from native.List use length
+from std.Bool use Bool, false, true, ◌&&◌
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub asks : (name : String) (arguments : List ℕ) → SystemRequest
+asks name arguments = record { name = name; arguments = arguments; sent = [] }
+
+abbrev pub answered_by : SystemRequest → ℤ → Exchange
+answered_by request result = record { request = request; received = []; result = result }
+
+abbrev pub later : World → Event → World
+later world event = record world { trace = world.trace ++ [ event ] }
+
+-- A result that fits an `i32` fits a word of any target.
+fits_a_word : (size : PointerSize) (n : ℤ)
+    → fits i32 n ≡ true
+    → fits (elim size [ bits32 ↦ i32 | bits64 ↦ i64 ]) n ≡ true
+fits_a_word bits32 n small = small
+fits_a_word bits64 (pos n) small = grind only small
+fits_a_word bits64 (negsuc n) small = grind only small
+
+is_below : {a b : ℕ} → a < b → ltb a b ≡ true
+is_below low = grind only low
+
+from_below : {a b : ℕ} → ltb a b ≡ true → a < b
+from_below low = grind only low
+
+both_left : (a b : Bool) → (a && b) ≡ true → a ≡ true
+both_left a b h = grind_qf
+
+both_right : (a b : Bool) → (a && b) ≡ true → b ≡ true
+both_right a b h = grind_qf
+
+-- If a check is passed, it held.
+passes : {A : Type 0} (b : Bool) (rest : Result A) (y : A)
+    → (assume b >> rest) ≡ done y
+    → (b ≡ true) × (rest ≡ done y)
+passes true rest y e = (refl, e)
+passes false rest y e = absurd (cc only e)
+
+passes_with : {A B : Type 0} (b : Bool) (x : A) (next : A → Result B) (y : B)
+    → (assume b >> done x) >>= next ≡ done y
+    → (b ≡ true) × (next x ≡ done y)
+passes_with true x next y e = (refl, e)
+passes_with false x next y e = absurd (cc only e)
+
+module _ (chip : Chip) (target : Target) (me : ThreadId) where
+  abbrev pub open_read : Width → (address : ℕ) → OpenCall
+  open_read w address = record {
+    row = read_row chip w;
+    request = asks (read_name w) [ address ];
+    filled = [];
+  }
+
+  abbrev pub open_write : Width → (address value : ℕ) → OpenCall
+  open_write w address value = record {
+    row = write_row chip w;
+    request = asks (write_name w) [ address, value ];
+    filled = [];
+  }
+
+  pub starts_read : (w : Width) (ty : IntTy) (address : ℕ) (junk : ℕ → ℕ) (world : World)
+      → chip.has (at w address) ≡ true
+      → start_call target me
+          (register_calls chip (read_name w))
+          (read_name w)
+          [ int ty (pos address) ]
+          junk world
+        ≡ done (open_read w address, later world (requested me (asks (read_name w) [ address ])))
+  starts_read Width.byte ty address junk world has = rw has refl
+  starts_read Width.half ty address junk world has = rw has refl
+  starts_read Width.word ty address junk world has = rw has refl
+
+  pub replies_read : (w : Width) (address value : ℕ) (world : World)
+      → value < limit w
+      → chip.answers (touches world.trace) (at w address) value ≡ true
+      → perform target me (await_reply (open_read w address)) ([], from_bits i32 value) world
+        ≡ done (from_bits i32 value,
+            later world
+              (replied me (answered_by (asks (read_name w) [ address ]) (from_bits i32 value))))
+  replies_read w address value world low fine =
+      rw (result_fits w value low,
+          fits_a_word target.pointer_size (from_bits i32 value) (result_fits w value low),
+          allowed chip w world.trace address value low fine)
+        refl
+
+  pub starts_write : (w : Width) (ty ty' : IntTy) (address value : ℕ) (junk : ℕ → ℕ) (world : World)
+      → chip.has (at w address) ≡ true
+      → value < limit w
+      → start_call target me
+          (register_calls chip (write_name w))
+          (write_name w)
+          [ int ty (pos address), int ty' (pos value) ]
+          junk world
+        ≡ done (open_write w address value,
+            later world (requested me (asks (write_name w) [ address, value ])))
+  starts_write Width.byte ty ty' address value junk world has low = rw (has, is_below low) refl
+  starts_write Width.half ty ty' address value junk world has low = rw (has, is_below low) refl
+  starts_write Width.word ty ty' address value junk world has low = rw (has, is_below low) refl
+
+  pub replies_write : (w : Width) (address value : ℕ) (world : World)
+      → perform target me (await_reply (open_write w address value)) ([], pos 0) world
+        ≡ done (pos 0,
+            later world (replied me (answered_by (asks (write_name w) [ address, value ]) (pos 0))))
+  replies_write w address value world = rw (fits_a_word target.pointer_size (pos 0) refl) refl
+
+  -- A register that the chip doesn't have, or a value too wide for one, is undefined behavior.
+  pub refuses_read : (w : Width) (ty : IntTy) (address : ℕ) (junk : ℕ → ℕ) (world : World)
+      → chip.has (at w address) ≡ false
+      → start_call target me
+          (register_calls chip (read_name w))
+          (read_name w)
+          [ int ty (pos address) ]
+          junk world
+        ≡ undefined
+  refuses_read Width.byte ty address junk world hasn't = rw hasn't refl
+  refuses_read Width.half ty address junk world hasn't = rw hasn't refl
+  refuses_read Width.word ty address junk world hasn't = rw hasn't refl
+
+  pub refuses_write :
+      (w : Width) (ty ty' : IntTy) (address value : ℕ) (junk : ℕ → ℕ) (world : World)
+      → (chip.has (at w address) && ltb value (limit w)) ≡ false
+      → start_call target me
+          (register_calls chip (write_name w))
+          (write_name w)
+          [ int ty (pos address), int ty' (pos value) ]
+          junk world
+        ≡ undefined
+  refuses_write Width.byte ty ty' address value junk world hasn't = rw hasn't refl
+  refuses_write Width.half ty ty' address value junk world hasn't = rw hasn't refl
+  refuses_write Width.word ty ty' address value junk world hasn't = rw hasn't refl
+
+  -- ## What each step leaves
+
+  -- Only that call can have been opened.
+  opened_read :
+      (w : Width) (ty : IntTy) (address : ℕ) (junk : ℕ → ℕ) (world : World) (call : OpenCall)
+      (after : World)
+      → start_call target me
+          (register_calls chip (read_name w))
+          (read_name w)
+          [ int ty (pos address) ]
+          junk world
+        ≡ done (call, after)
+      → (open_read w address ≡ call)
+        × (later world (requested me (asks (read_name w) [ address ])) ≡ after)
+  opened_read w ty address junk world call after started = go (chip.has (at w address)) refl
+    where
+      go : (b : Bool)
+          → chip.has (at w address) ≡ b
+          → (open_read w address ≡ call)
+            × (later world (requested me (asks (read_name w) [ address ])) ≡ after)
+      go true has =
+          let both = sym (starts_read w ty address junk world has) ∙ started in
+          (cc only both, cc only both)
+      go false hasn't =
+          let clash = sym (refuses_read w ty address junk world hasn't) ∙ started in
+          absurd (cc only clash)
+
+  opened_write :
+      (w : Width) (ty ty' : IntTy) (address value : ℕ) (junk : ℕ → ℕ) (world : World)
+      (call : OpenCall) (after : World)
+      → start_call target me
+          (register_calls chip (write_name w))
+          (write_name w)
+          [ int ty (pos address), int ty' (pos value) ]
+          junk world
+        ≡ done (call, after)
+      → (open_write w address value ≡ call)
+        × (later world (requested me (asks (write_name w) [ address, value ])) ≡ after)
+  opened_write w ty ty' address value junk world call after started =
+      go (chip.has (at w address)) (ltb value (limit w)) refl refl
+    where
+      go : (b c : Bool)
+          → chip.has (at w address) ≡ b
+          → ltb value (limit w) ≡ c
+          → (open_write w address value ≡ call)
+            × (later world (requested me (asks (write_name w) [ address, value ])) ≡ after)
+      go true true has low =
+          let both =
+            sym (starts_write w ty ty' address value junk world has (grind only low)) ∙ started in
+          (cc only both, cc only both)
+      go true false has low =
+          let clash =
+            sym (refuses_write w ty ty' address value junk world (rw (has, low) refl)) ∙ started in
+          absurd (cc only clash)
+      go false c has low =
+          let clash =
+            sym (refuses_write w ty ty' address value junk world (rw has refl)) ∙ started in
+          absurd (cc only clash)
+
+  -- What any call without buffers leaves.
+  closes : (call : OpenCall)
+      → call.filled ≡ []
+      → (received : List (List ℕ)) (choice : ℤ) (world : World) (result : ℤ) (after : World)
+      → perform target me (await_reply call) (received, choice) world ≡ done (result, after)
+      → let it : Exchange = record {
+        request = call.request;
+        received = received;
+        result = choice;
+      } in
+        (call.row.allows world.trace it ≡ true)
+        × (choice ≡ result)
+        × (later world (replied me it) ≡ after)
+  closes call none_filled received choice world result after ended =
+      let it : Exchange = record { request = call.request; received = received; result = choice } in
+      let finish : World → Result (ℤ × World) = λ filled.
+        assume (fits (signed_word target) choice && call.row.allows world.trace it)
+        >> done (choice, record filled { trace = world.trace ++ [ replied me it ] }) in
+      let ended' : (assume (eqb (length received) 0) >> done world) >>= finish
+          ≡ done (result, after) =
+        ap (λ (l : List Buffer). fill_buffers target me l received world >>= finish)
+          (sym none_filled)
+        ∙ ended in
+      let (_, rest) = passes_with (eqb (length received) 0) world finish (result, after) ended' in
+      let (checked, is) =
+        passes (fits (signed_word target) choice && call.row.allows world.trace it)
+          (done (choice, later world (replied me it))) (result, after) rest in
+      (both_right _ _ checked, cc only is, cc only is)
+
+  shows_read : (w : Width) (address : ℕ) (received : List (List ℕ)) (result : ℤ)
+      → touches
+          [ replied me (record {
+            request = asks (read_name w) [ address ];
+            received = received;
+            result = result;
+          }) ]
+        ≡ [ did_read (at w address) (to_bits i32 result) ]
+  unfolding touches
+  shows_read Width.byte address received result = refl
+  shows_read Width.half address received result = refl
+  shows_read Width.word address received result = refl
+
+  shows_write : (w : Width) (address value : ℕ) (received : List (List ℕ)) (result : ℤ)
+      → touches
+          [ replied me (record {
+            request = asks (write_name w) [ address, value ];
+            received = received;
+            result = result;
+          }) ]
+        ≡ [ did_write (at w address) value ]
+  unfolding touches
+  shows_write Width.byte address value received result = refl
+  shows_write Width.half address value received result = refl
+  shows_write Width.word address value received result = refl
+
+  shows_request : (request : SystemRequest) → touches [ requested me request ] ≡ []
+  unfolding touches
+  shows_request request = refl
+
+  -- And its reply leaves one access in the trace.
+  replied_read :
+      (w : Width) (address : ℕ) (received : List (List ℕ)) (choice : ℤ) (world : World) (result : ℤ)
+      (after : World)
+      → perform target me (await_reply (open_read w address)) (received, choice) world
+        ≡ done (result, after)
+      → (to_bits i32 result < limit w)
+        × (chip.answers (touches world.trace) (at w address) (to_bits i32 result) ≡ true)
+        × (touches after.trace
+            ≡ touches world.trace ++ [ did_read (at w address) (to_bits i32 result) ])
+        × (after.memory ≡ world.memory)
+  replied_read w address received choice world result after ended =
+      let (checked, result_is, after_is) =
+        closes (open_read w address) refl received choice world result after ended in
+      let allowed : (ltb (to_bits i32 choice) (limit w)
+            && chip.answers (touches world.trace) (at w address) (to_bits i32 choice))
+          ≡ true =
+        both_right _ _ checked in
+      let event : Event = replied me (record {
+        request = asks (read_name w) [ address ];
+        received = received;
+        result = choice;
+      }) in
+      subst
+        (λ (r : ℤ).
+          (to_bits i32 r < limit w)
+          × (chip.answers (touches world.trace) (at w address) (to_bits i32 r) ≡ true)
+          × (touches after.trace
+              ≡ touches world.trace ++ [ did_read (at w address) (to_bits i32 r) ])
+          × (after.memory ≡ world.memory))
+        result_is (from_below (both_left _ _ allowed), both_right _ _ allowed,
+          ap (λ (x : World). touches x.trace) (sym after_is)
+            ∙ touches-append world.trace [ event ]
+            ∙ ap (λ l. touches world.trace ++ l) (shows_read w address received choice),
+          ap (λ (x : World). x.memory) (sym after_is))
+
+  replied_write :
+      (w : Width) (address value : ℕ) (received : List (List ℕ)) (choice : ℤ) (world : World)
+      (result : ℤ) (after : World)
+      → perform target me (await_reply (open_write w address value)) (received, choice) world
+        ≡ done (result, after)
+      → (touches after.trace ≡ touches world.trace ++ [ did_write (at w address) value ])
+        × (after.memory ≡ world.memory)
+  replied_write w address value received choice world result after ended =
+      let (_, _, after_is) =
+        closes (open_write w address value) refl received choice world result after ended in
+      let event : Event = replied me (record {
+        request = asks (write_name w) [ address, value ];
+        received = received;
+        result = choice;
+      }) in
+      (ap (λ (x : World). touches x.trace) (sym after_is)
+          ∙ touches-append world.trace [ event ]
+          ∙ ap (λ l. touches world.trace ++ l) (shows_write w address value received choice),
+        ap (λ (x : World). x.memory) (sym after_is))
+
+  -- ## A whole program of accesses
+
+  -- The machine runs a register program: for each access the thread makes that call and gets its
+  -- reply, with no other thread in between.
+  pub data Makes {A : Type 0} : World → Program A → World → A → Type 0 where
+    made : {world : World} (a : A) → Makes world (Program.done a) world a
+    made_read :
+        {world opened closed last : World} {next : ℕ → Program A} {a : A} {result : ℤ} (w : Width)
+        (ty : IntTy) (address : ℕ) (junk : ℕ → ℕ) (call : OpenCall) (choice : List (List ℕ) × ℤ)
+        → start_call target me
+            (register_calls chip (read_name w))
+            (read_name w)
+            [ int ty (pos address) ]
+            junk world
+          ≡ done (call, opened)
+        → perform target me (await_reply call) choice opened ≡ done (result, closed)
+        → Makes closed (next (to_bits i32 result)) last a
+        → Makes world (read (at w address) next) last a
+    made_write :
+        {world opened closed last : World} {next : Program A} {a : A} {result : ℤ} (w : Width)
+        (ty ty' : IntTy) (address value : ℕ) (junk : ℕ → ℕ) (call : OpenCall)
+        (choice : List (List ℕ) × ℤ)
+        → start_call target me
+            (register_calls chip (write_name w))
+            (write_name w)
+            [ int ty (pos address), int ty' (pos value) ]
+            junk world
+          ≡ done (call, opened)
+        → perform target me (await_reply call) choice opened ≡ done (result, closed)
+        → Makes closed next last a
+        → Makes world (write (at w address) value next) last a
+
+  -- What the chip may answer, as a device of `Bare.Registers`.
+  abbrev pub device : Device
+  device before r value = (chip.answers before r value ≡ true) × (value < 256 ^ r.width)
+
+  abbrev pub Shows : {A : Type 0} → World → Program A → World → A → Type 0
+  Shows world p last a =
+      (trace : List Touch) × Runs device (touches world.trace) p trace a
+      × (touches last.trace ≡ touches world.trace ++ trace)
+      × (last.memory ≡ world.memory)
+
+  asking_shows_nothing : (world : World) (request : SystemRequest)
+      → touches (later world (requested me request)).trace ≡ touches world.trace
+  asking_shows_nothing world request =
+      touches-append world.trace [ requested me request ]
+      ∙ ap (λ l. touches world.trace ++ l) (shows_request request)
+      ∙ append-nil (touches world.trace)
+
+  -- Whatever the machine does then is a run of the program: its accesses, once each, in order, and
+  -- with values that the device may answer. Memory stays as it was.
+  pub makes_shows : {A : Type 0} {world last : World} {p : Program A} {a : A}
+      → Makes world p last a
+      → Shows world p last a
+  makes_shows {world} (made a) = ([], finished a, sym (append-nil (touches world.trace)), refl)
+  makes_shows {world} {last} {a}
+        (made_read {opened} {closed} {next} {result} w ty address junk call choice asked got more) =
+      let (call_is, opened_is) = opened_read w ty address junk world call opened asked in
+      let got' = ap (λ c. perform target me (await_reply c) choice opened) call_is ∙ got in
+      let (low, fine, shown, kept) =
+        replied_read w address choice.0 choice.1 opened result closed got' in
+      let same : touches opened.trace ≡ touches world.trace =
+        ap (λ (x : World). touches x.trace) (sym opened_is)
+        ∙ asking_shows_nothing world (asks (read_name w) [ address ]) in
+      let same_memory : opened.memory ≡ world.memory =
+        ap (λ (x : World). x.memory) (sym opened_is) in
+      let value = to_bits i32 result in
+      let step = did_read (at w address) value in
+      let shown' : touches closed.trace ≡ touches world.trace ++ [ step ] =
+        shown ∙ ap (λ l. l ++ [ step ]) same in
+      let (trace, run, whole, kept') = makes_shows more in
+      (step ∷ trace,
+        answered value (ap (λ l. chip.answers l (at w address) value) (sym same) ∙ fine, low)
+          (subst (λ l. Runs device l (next value) trace a) shown' run),
+        whole ∙ ap (λ l. l ++ trace) shown' ∙ append_assoc (touches world.trace) [ step ] trace,
+        kept' ∙ kept ∙ same_memory)
+  makes_shows {world} {last} {a}
+        (made_write {opened} {closed} {next} {result} w ty ty' address value junk call choice asked
+          got more) =
+      let (call_is, opened_is) = opened_write w ty ty' address value junk world call opened asked in
+      let got' = ap (λ c. perform target me (await_reply c) choice opened) call_is ∙ got in
+      let (shown, kept) =
+        replied_write w address value choice.0 choice.1 opened result closed got' in
+      let same : touches opened.trace ≡ touches world.trace =
+        ap (λ (x : World). touches x.trace) (sym opened_is)
+        ∙ asking_shows_nothing world (asks (write_name w) [ address, value ]) in
+      let same_memory : opened.memory ≡ world.memory =
+        ap (λ (x : World). x.memory) (sym opened_is) in
+      let step = did_write (at w address) value in
+      let shown' : touches closed.trace ≡ touches world.trace ++ [ step ] =
+        shown ∙ ap (λ l. l ++ [ step ]) same in
+      let (trace, run, whole, kept') = makes_shows more in
+      (step ∷ trace, wrote (subst (λ l. Runs device l next trace a) shown' run),
+        whole ∙ ap (λ l. l ++ trace) shown' ∙ append_assoc (touches world.trace) [ step ] trace,
+        kept' ∙ kept ∙ same_memory)
+
+  -- The program uses only registers that the chip has, with values that fit them.
+  abbrev pub Suits : {A : Type 0} → Program A → Type 0
+  Suits (Program.done a) = Unit {0}
+  Suits (read r next) =
+      (w : Width) × (r.width ≡ bytes w) × (chip.has r ≡ true) × ((value : ℕ) → Suits (next value))
+  Suits (write r value next) =
+      (w : Width) × (r.width ≡ bytes w) × (chip.has r ≡ true) × (value < limit w) × Suits next
+
+  is_at : (r : Register) (w : Width) → r.width ≡ bytes w → at w r.address ≡ r
+  is_at r w wide = ap (λ n. record { address = r.address; width = n }) (sym wide)
+
+  -- And the machine can do every run that the program has, so none is lost.
+  makes_from :
+      {A : Type 0} (world : World) {start : List Touch} {p : Program A} {trace : List Touch} {a : A}
+      → touches world.trace ≡ start
+      → Runs device start p trace a
+      → Suits p
+      → (last : World) × Makes world p last a
+  makes_from world _ (finished a) _ = (world, made a)
+  makes_from {A} world {start} begins (answered {trace} {r} {next} {a} value (fine, low) run)
+        (w, wide, has, rest) =
+      let same : at w r.address ≡ r = is_at r w wide in
+      let low' : value < limit w = subst (λ n. value < 256 ^ n) wide low in
+      let request = asks (read_name w) [ r.address ] in
+      let opened = later world (requested me request) in
+      let reply = answered_by request (from_bits i32 value) in
+      let closed = later opened (replied me reply) in
+      let before : touches opened.trace ≡ start = asking_shows_nothing world request ∙ begins in
+      let as_read : did_read (at w r.address) (to_bits i32 (from_bits i32 value))
+          ≡ did_read r value =
+        ap (λ x. did_read x (to_bits i32 (from_bits i32 value))) same
+        ∙ ap (did_read r) (same_value w value low') in
+      let shown : touches closed.trace ≡ start ++ [ did_read r value ] =
+        touches-append opened.trace [ replied me reply ]
+        ∙ ap (λ l. touches opened.trace ++ l) (shows_read w r.address [] (from_bits i32 value))
+        ∙ ap (λ l. l ++ [ did_read (at w r.address) (to_bits i32 (from_bits i32 value)) ]) before
+        ∙ ap (λ t. start ++ [ t ]) as_read in
+      let (last, more) = makes_from closed shown run (rest value) in
+      let more' : Makes closed (next (to_bits i32 (from_bits i32 value))) last a =
+        subst (λ v. Makes closed (next v) last a) (sym (same_value w value low')) more in
+      (last,
+        subst (λ x. Makes world (read x next) last a) same
+          (made_read w IntTy.u64 r.address (λ _. 0) (open_read w r.address)
+            ([], from_bits i32 value)
+            (starts_read w IntTy.u64 r.address (λ _. 0) world (ap chip.has same ∙ has))
+            (replies_read w r.address value opened low' (
+              ap (λ l. chip.answers l (at w r.address) value) before
+              ∙ ap (λ x. chip.answers start x value) same
+              ∙ fine))
+            more'))
+  makes_from {A} world {start} begins (wrote {trace} {r} {value} {next} {a} run)
+        (w, wide, has, small, rest) =
+      let same : at w r.address ≡ r = is_at r w wide in
+      let request = asks (write_name w) [ r.address, value ] in
+      let opened = later world (requested me request) in
+      let reply = answered_by request (pos 0) in
+      let closed = later opened (replied me reply) in
+      let before : touches opened.trace ≡ start = asking_shows_nothing world request ∙ begins in
+      let shown : touches closed.trace ≡ start ++ [ did_write r value ] =
+        touches-append opened.trace [ replied me reply ]
+        ∙ ap (λ l. touches opened.trace ++ l) (shows_write w r.address value [] (pos 0))
+        ∙ ap (λ l. l ++ [ did_write (at w r.address) value ]) before
+        ∙ ap (λ x. start ++ [ did_write x value ]) same in
+      let (last, more) = makes_from closed shown run rest in
+      (last,
+        subst (λ x. Makes world (write x value next) last a) same
+          (made_write w IntTy.u64 IntTy.u32 r.address value (λ _. 0) (open_write w r.address value)
+            ([], pos 0)
+            (starts_write w IntTy.u64 IntTy.u32 r.address value (λ _. 0) world
+              (ap chip.has same ∙ has) small)
+            (replies_write w r.address value opened) more))
+
+  pub shows_makes : {A : Type 0} (world : World) {p : Program A} {trace : List Touch} {a : A}
+      → Runs device (touches world.trace) p trace a
+      → Suits p
+      → (last : World) × Makes world p last a
+  shows_makes world run suits = makes_from world refl run suits

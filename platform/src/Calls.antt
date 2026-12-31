@@ -1,0 +1,178 @@
+-- The registers of a chip as calls of Rattle's platform: one call for each width, to read or to
+-- write, with the address as an argument. The value comes back as the call's result, with the same
+-- bits: a program casts it to `u32`.
+
+from Bare.Registers use Register, Touch, did_read, did_write
+from Prim.Native.Nat use Ordering, ℕ, ◌<◌, ◌^◌
+from Prim.Native.String use String, compare
+from RattleDenotation.Intrinsics use null
+from RattleDenotation.Platform use Event, Exchange, Footprint, SystemCall, SystemRequest, replied
+from RattleIntegers.Integer use eqb_ℤ, pos, ℤ
+from RattleLanguage.Options use bind, only_if
+from RattleLanguage.Proofs.Value use fits-from_bits, to_bits-from_bits
+from RattleLanguage.Syntax use i32
+from RattleLanguage.Value use Value, fits, from_bits, int, to_bits
+from native.Bool use ltb
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+pub data Width : Type 0 where
+  byte half word : Width
+
+abbrev pub bytes : Width → ℕ
+bytes byte = 1
+bytes half = 2
+bytes word = 4
+
+-- Values are below this.
+abbrev pub limit : Width → ℕ
+limit w = 256 ^ bytes w
+
+abbrev pub at : Width → (address : ℕ) → Register
+at w address = record { address = address; width = bytes w }
+
+abbrev pub read_name : Width → String
+read_name byte = "read_register_8"
+read_name half = "read_register_16"
+read_name word = "read_register_32"
+
+abbrev pub write_name : Width → String
+write_name byte = "write_register_8"
+write_name half = "write_register_16"
+write_name word = "write_register_32"
+
+-- A chip's registers, and what they may answer after what was done so far.
+pub record Chip : Type 0 where
+  pub has : Register → Bool
+  pub answers : List Touch → Register → (value : ℕ) → Bool
+  -- A read always gets an answer, so no program can wait on one forever.
+  pub can_answer : (before : List Touch) (w : Width) (address : ℕ)
+      → (value : ℕ) × (value < limit w) × (answers before (at w address) value ≡ true)
+
+-- ## What a trace shows
+
+pub data Kind : Type 0 where
+  reads writes : Width → Kind
+
+abbrev same_name : String → String → Bool
+same_name a b = elim (compare a b) [ Ordering.eq ↦ true | _ ↦ false ]
+
+abbrev pub name_of : Kind → String
+name_of (reads w) = read_name w
+name_of (writes w) = write_name w
+
+abbrev kind_among : (name : String) → List Kind → Option Kind
+kind_among name [] = none
+kind_among name (kind ∷ rest) =
+    cond (same_name name (name_of kind)) (some kind) (kind_among name rest)
+
+abbrev pub kind_of : String → Option Kind
+kind_of name =
+    kind_among name [ reads byte, reads half, reads word, writes byte, writes half, writes word ]
+
+abbrev touch_by : Option Kind → (arguments : List ℕ) (result : ℤ) → List Touch
+touch_by (some (reads w)) [ address ] result = [ did_read (at w address) (to_bits i32 result) ]
+touch_by (some (writes w)) [ address, value ] _ = [ did_write (at w address) value ]
+touch_by _ _ _ = []
+
+abbrev pub touch_of : Event → List Touch
+touch_of (replied _ it) = touch_by (kind_of it.request.name) it.request.arguments it.result
+touch_of _ = []
+
+-- The accesses in one of Rattle's traces. Each shows when its call returns.
+unfoldable pub touches : List Event → List Touch
+touches [] = []
+touches (event ∷ rest) = touch_of event ++ touches rest
+
+pub touches-append : (a b : List Event) → touches (a ++ b) ≡ touches a ++ touches b
+unfolding touches
+touches-append [] b = refl
+touches-append (event ∷ a) b =
+    ap (λ l. touch_of event ++ l) (touches-append a b)
+    ∙ sym (append_assoc (touch_of event) (touches a) (touches b))
+
+-- ## The rows of the platform's table
+
+abbrev read_footprint : Chip → Width → List Value → Option Footprint
+read_footprint chip w [ int _ (pos address) ] =
+    only_if (chip.has (at w address)) (record { arguments = [ address ]; sent = []; filled = [] })
+read_footprint _ _ _ = none
+
+abbrev write_footprint : Chip → Width → List Value → Option Footprint
+write_footprint chip w [ int _ (pos address), int _ (pos value) ] =
+    only_if (chip.has (at w address) && ltb value (limit w))
+      (record { arguments = [ address, value ]; sent = []; filled = [] })
+write_footprint _ _ _ = none
+
+abbrev pub read_allows : Chip → Width → List Event → (arguments : List ℕ) (result : ℤ) → Bool
+read_allows chip w trace [ address ] result =
+    ltb (to_bits i32 result) (limit w)
+    && chip.answers (touches trace) (at w address) (to_bits i32 result)
+read_allows _ _ _ _ _ = true
+
+-- A call that uses a register that the chip doesn't have is undefined.
+abbrev row :
+    (List Value → Option Footprint)
+    → (allows : List Event → Exchange → Bool)
+    → ((trace : List Event) (request : SystemRequest)
+        → (result : ℤ) × (fits i32 result ≡ true)
+          × (allows trace (record { request = request; received = []; result = result }) ≡ true))
+    → SystemCall
+row footprint allows can_answer = record {
+  header = λ _. record { start = null; size = 0 };
+  list = λ _ _. record { start = null; size = 0 };
+  footprint = λ _ _. footprint;
+  accepts = λ _. true;
+  exits = false;
+  allows = allows;
+  can_answer = can_answer;
+}
+
+limit-word : (w : Width) (value : ℕ) → value < limit w → value < 2 ^ 32
+limit-word byte value low = omega low
+limit-word half value low = omega low
+limit-word word value low = low
+
+-- A register's value, as the result that has the same bits.
+pub result_fits : (w : Width) (value : ℕ) → value < limit w → fits i32 (from_bits i32 value) ≡ true
+result_fits w value low = fits-from_bits i32 value (limit-word w value low)
+
+pub same_value :
+    (w : Width) (value : ℕ) → value < limit w → to_bits i32 (from_bits i32 value) ≡ value
+same_value w value low = to_bits-from_bits i32 value (limit-word w value low)
+
+pub allowed : (chip : Chip) (w : Width) (trace : List Event) (address value : ℕ)
+    → value < limit w
+    → chip.answers (touches trace) (at w address) value ≡ true
+    → read_allows chip w trace [ address ] (from_bits i32 value) ≡ true
+allowed chip w trace address value low fine = rw (same_value w value low, fine) (grind only low)
+
+abbrev pub read_row : Chip → Width → SystemCall
+read_row chip w =
+    row (read_footprint chip w)
+      (λ trace it. fits i32 it.result && read_allows chip w trace it.request.arguments it.result)
+      λ trace request. answer trace request.arguments
+  where
+    answer : (trace : List Event) (arguments : List ℕ)
+        → (result : ℤ) × (fits i32 result ≡ true)
+          × ((fits i32 result && read_allows chip w trace arguments result) ≡ true)
+    answer trace [ address ] =
+        let (value, low, fine) = chip.can_answer (touches trace) w address in
+        (from_bits i32 value, result_fits w value low,
+          rw (result_fits w value low) (allowed chip w trace address value low fine))
+    answer trace [] = (pos 0, refl, refl)
+    answer trace (_ ∷ _ ∷ _) = (pos 0, refl, refl)
+
+abbrev pub write_row : Chip → Width → SystemCall
+write_row chip w =
+    row (write_footprint chip w) (λ _ it. eqb_ℤ it.result (pos 0)) λ _ _. (pos 0, refl, refl)
+
+abbrev pub row_of : Chip → Kind → SystemCall
+row_of chip (reads w) = read_row chip w
+row_of chip (writes w) = write_row chip w
+
+-- What a program's `system_calls` is on this chip.
+abbrev pub register_calls : Chip → (name : String) → Option SystemCall
+register_calls chip name = bind (kind_of name) λ kind. some (row_of chip kind)

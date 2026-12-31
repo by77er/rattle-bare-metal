@@ -113,7 +113,7 @@ Runs : Program A → (trace : List Touch) → A → Type 0
 - A read may answer anything that the device allows. A program that assumes more has to say so, as a premise about the device.
 - Running one program after another gives one trace after the other.
 
-In Rattle, each access becomes a named call of the platform, as system calls are now, and its trace is Rattle's own. This needs no change to Rattle's semantics. A compiler has to lower each to one load or store.
+In Rattle, each access is a named call of the platform, as system calls are now, and its trace is Rattle's own. There is one name for each width, and the address is an argument. This needs no change to Rattle's semantics, and [`platform`](../platform) proves that the two agree. A compiler has to lower each to one load or store.
 
 ## 6. Startup
 
@@ -194,5 +194,4 @@ Ideas only: no code or text was copied from these.
 
 ## Open questions
 
-- **Rattle's system-call names.** One name for each register is simple, but a chip has thousands. One name for each width, with the address as an argument, is fewer. The second is the plan, since the trace shows the address either way.
 - **32-bit pointers.** Rattle's semantics and much of `core` are proved for 32 and 64 bits, and `core`'s README names only the 64-bit atomics as needing 64. Its logic's README still says that `core` needs 64 bits. Which holds has to be settled by proving a small program for a 32-bit target. In any case the compiler's only target is `x86_64-linux`, so running one on Cortex-M waits for `lowering`. The definitions and proofs here don't depend on it.
