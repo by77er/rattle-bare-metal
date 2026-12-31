@@ -195,4 +195,4 @@ Ideas only: no code or text was copied from these.
 ## Open questions
 
 - **Rattle's system-call names.** One name for each register is simple, but a chip has thousands. One name for each width, with the address as an argument, is fewer. The second is the plan, since the trace shows the address either way.
-- **32-bit pointers.** Rattle's `core` asks for a 64-bit target today, so a Rattle program can't use the Cortex-M instance until that changes. The definitions and proofs here don't depend on it.
+- **32-bit pointers.** Rattle's semantics and much of `core` are proved for 32 and 64 bits, and `core`'s README names only the 64-bit atomics as needing 64. Its logic's README still says that `core` needs 64 bits. Which holds has to be settled by proving a small program for a 32-bit target. In any case the compiler's only target is `x86_64-linux`, so running one on Cortex-M waits for `lowering`. The definitions and proofs here don't depend on it.
