@@ -1,0 +1,224 @@
+-- What holds when a program's own code starts, whoever set it up.
+
+from Bare.Handlers use Dispatch, Installs
+from Bare.Map use Entry, Region, contains, disjoint, one_owner
+from Bare.Table use Apart, HoldsTable, Memory, read, read-agree, read_elsewhere, table_size, write
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌<◌, ◌≤◌
+from native.Bool use leb
+from native.List use get_elem?, length
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Option use some_inj
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- What a region is for. The free ones belong to no one yet.
+pub data Purpose : Type 0 where
+  code constants variables stack table device free : Purpose
+
+-- The `size` addresses from `start` lie in a region.
+abbrev pub Inside : {A : Type 0} → Region A → (start size : ℕ) → Type 0
+Inside region start size = (region.start ≤ start) × (start + size ≤ region.start + region.size)
+
+apart_or_meet : (a n b k : ℕ)
+    → 0 < n
+    → 0 < k
+    → Apart a n b k ⊎ ((x : ℕ) × (a ≤ x) × (x < a + n) × (b ≤ x) × (x < b + k))
+apart_or_meet a n b k some_n some_k = go (leb (a + n) b) (leb (b + k) a) (leb a b) refl refl refl
+  where
+    Answer : Type 0
+    Answer = Apart a n b k ⊎ ((x : ℕ) × (a ≤ x) × (x < a + n) × (b ≤ x) × (x < b + k))
+
+    go : (p q r : Bool) → leb (a + n) b ≡ p → leb (b + k) a ≡ q → leb a b ≡ r → Answer
+    go true _ _ p _ _ = inl (inl grind)
+    go false true _ _ q _ = inl (inr grind)
+    go false false true p q r = inr (b, grind, grind, grind, grind)
+    go false false false p q r = inr (a, grind, grind, grind, grind)
+
+-- Ranges in two regions of a disjoint map have no address in common.
+pub regions_apart : {A : Type 0} (map : List (Region A))
+    → disjoint map ≡ true
+    → (i j : ℕ) (r s : Region A) → Entry map i r
+    → Entry map j s
+    → i ≢ j
+    → (a n b k : ℕ) → Inside r a n
+    → Inside s b k
+    → 0 < n
+    → 0 < k
+    → Apart a n b k
+regions_apart map h i j r s e e' differ a n b k (low, high) (low', high') some_n some_k =
+    go (apart_or_meet a n b k some_n some_k)
+  where
+    go : Apart a n b k ⊎ ((x : ℕ) × (a ≤ x) × (x < a + n) × (b ≤ x) × (x < b + k)) → Apart a n b k
+    go (inl apart) = apart
+    go (inr (x, x0, x1, x2, x3)) =
+        let in_r : contains r x ≡ true = grind only (low, high, x0, x1) in
+        let in_s : contains s x ≡ true = grind only (low', high', x2, x3) in
+        absurd (differ (one_owner map h i j r s e e' x in_r in_s))
+
+-- So a write into one region leaves what another holds.
+pub write_stays_inside : {A : Type 0} (map : List (Region A))
+    → disjoint map ≡ true
+    → (i j : ℕ) (r s : Region A) → Entry map i r
+    → Entry map j s
+    → i ≢ j
+    → (m : Memory) (a n b : ℕ) (bytes : List ℕ) → Inside r a n
+    → Inside s b (length bytes)
+    → read (write m b bytes) a n ≡ read m a n
+unfolding write
+write_stays_inside map h i j r s e e' differ m a zero b bytes _ _ = refl
+write_stays_inside map h i j r s e e' differ m a (suc n) b [] _ _ =
+    read-agree (write m b []) m a (suc n) λ x _ _. grind
+write_stays_inside map h i j r s e e' differ m a (suc n) b (x ∷ xs) inside inside' =
+    read_elsewhere m a (suc n) b (x ∷ xs) (
+      regions_apart map h i j r s e e' differ a (suc n) b (suc (length xs)) inside inside' omega
+        omega)
+
+-- Bytes that belong at an address in region `region`.
+pub record Piece : Type 0 where
+  pub region : ℕ
+  pub start : ℕ
+  pub bytes : List ℕ
+
+-- A program as its author lays it out.
+pub record Layout (E : Type 0) : Type 0 where
+  pub map : List (Region Purpose)
+  -- Where the program starts.
+  pub entry : ℕ
+  -- Its code, constants and first values.
+  pub image : List Piece
+  pub table_region : ℕ
+  pub table_base : ℕ
+  pub entries : List E
+  pub default : E
+  pub stack_region : ℕ
+  -- The stack grows down from here, and calls need it to be a multiple of `stack_align`.
+  pub stack_top : ℕ
+  pub stack_align : ℕ
+
+-- What the processor holds.
+pub record State (Event : Type 0) : Type 0 where
+  pub memory : Memory
+  pub stack_pointer : ℕ
+  pub table_register : ℕ
+  -- Whether the event could start a handler now.
+  pub may_start : Event → Bool
+
+-- Region `i` of the map has this purpose and holds these addresses.
+pub record Holds (map : List (Region Purpose)) (i start size : ℕ) (purposes : Purpose → Type 0)
+    : Type 0 where
+  pub region : Region Purpose
+  pub listed : Entry map i region
+  pub inside : Inside region start size
+  pub meant_for : purposes region.what
+
+abbrev pub IsImage : Purpose → Type 0
+IsImage code = Unit {0}
+IsImage constants = Unit {0}
+IsImage variables = Unit {0}
+IsImage _ = ⊥
+
+pub record Loaded (map : List (Region Purpose)) (m : Memory) (piece : Piece) : Type 0 where
+  pub where_it_is : Holds map piece.region piece.start (length piece.bytes) IsImage
+  pub is_there : read m piece.start (length piece.bytes) ≡ piece.bytes
+
+abbrev pub AllLoaded : List (Region Purpose) → Memory → List Piece → Type 0
+AllLoaded map m [] = Unit {0}
+AllLoaded map m (piece ∷ pieces) = Loaded map m piece × AllLoaded map m pieces
+
+mod _ {Event E : Type 0} (dispatch : Dispatch Event E) (maskable : Event → Bool)
+    (handlers : Event → ℕ) (layout : Layout E) where
+  -- What the setup before a program promises to it.
+  pub record Ready (state : State Event) : Type 0 where
+    pub is_disjoint : disjoint layout.map ≡ true
+    pub entry_is_code : (i : ℕ) × Holds layout.map i layout.entry 1 λ p. p ≡ code
+    pub image_is_loaded : AllLoaded layout.map state.memory layout.image
+    pub stack_is_ours : Holds layout.map layout.stack_region layout.stack_top 0 λ p. p ≡ stack
+    pub stack_is_aligned : layout.stack_top % layout.stack_align ≡ 0
+    pub stack_is_empty : state.stack_pointer ≡ layout.stack_top
+    pub table_is_ours :
+        Holds layout.map layout.table_region layout.table_base
+          (table_size dispatch.codec layout.entries)
+          λ p. p ≡ table
+    pub table_is_there : HoldsTable dispatch.codec state.memory layout.table_base layout.entries
+    pub table_is_in_use : state.table_register ≡ layout.table_base
+    pub table_is_right : Installs dispatch handlers layout.entries layout.default
+    -- Said of what can happen, not of the interrupt flag: Cortex-M starts with interrupts on, and
+    -- with each source of them off.
+    pub nothing_pending : (event : Event) → maskable event ≡ true → state.may_start event ≡ false
+
+  table_not_free : (p : Purpose) → p ≡ table → p ≡ free → ⊥
+  table_not_free p is_table is_free = cc only (is_table, is_free)
+
+  free_is_no_image : {p : Purpose} → p ≡ free → IsImage p → ⊥
+  free_is_no_image {p = code} e _ = cc only e
+  free_is_no_image {p = constants} e _ = cc only e
+  free_is_no_image {p = variables} e _ = cc only e
+  free_is_no_image {p = stack} _ never = never
+  free_is_no_image {p = table} _ never = never
+  free_is_no_image {p = device} _ never = never
+  free_is_no_image {p = free} _ never = never
+
+  other_region : {i j a n b k : ℕ} {P Q : Purpose → Type 0}
+      → ((p : Purpose) → P p → Q p → ⊥)
+      → Holds layout.map i a n P
+      → Holds layout.map j b k Q
+      → i ≢ j
+  other_region {P} clash one two same =
+      let one_region : one.region ≡ two.region =
+        some_inj.0 (sym one.listed ∙ ap (get_elem? layout.map) same ∙ two.listed) in
+      clash two.region.what (subst (λ (r : Region Purpose). P r.what) one_region one.meant_for)
+        two.meant_for
+
+  keeps_read :
+      disjoint layout.map ≡ true
+      → (m : Memory) (i j a n b : ℕ) (bytes : List ℕ) {P Q : Purpose → Type 0}
+      → ((p : Purpose) → P p → Q p → ⊥)
+      → Holds layout.map i a n P
+      → Holds layout.map j b (length bytes) Q
+      → read (write m b bytes) a n ≡ read m a n
+  keeps_read h m i j a n b bytes clash one two =
+      write_stays_inside layout.map h i j one.region two.region one.listed two.listed
+        (other_region clash one two) m a n b bytes one.inside two.inside
+
+  keeps_loaded :
+      disjoint layout.map ≡ true
+      → (m : Memory) (i b : ℕ) (bytes : List ℕ)
+      → Holds layout.map i b (length bytes) (λ p. p ≡ free)
+      → (pieces : List Piece) → AllLoaded layout.map m pieces
+      → AllLoaded layout.map (write m b bytes) pieces
+  keeps_loaded h m i b bytes there [] _ = tt
+  keeps_loaded h m i b bytes there (piece ∷ pieces) (loaded, rest) =
+      (record {
+        where_it_is = loaded.where_it_is;
+        is_there =
+            keeps_read h m piece.region i piece.start (length piece.bytes) b bytes
+              (λ p is_image is_free. free_is_no_image is_free is_image) loaded.where_it_is there
+            ∙ loaded.is_there;
+      },
+        keeps_loaded h m i b bytes there pieces rest)
+
+  -- A program can use a free region as it likes: whatever it writes there, all of this still holds.
+  pub free_memory_is_free : (state : State Event)
+      → Ready state
+      → (i b : ℕ) (bytes : List ℕ) → Holds layout.map i b (length bytes) (λ p. p ≡ free)
+      → Ready (record state { memory = write state.memory b bytes })
+  free_memory_is_free state ready i b bytes there = record {
+    is_disjoint = ready.is_disjoint;
+    entry_is_code = ready.entry_is_code;
+    image_is_loaded =
+        keeps_loaded ready.is_disjoint state.memory i b bytes there layout.image
+          ready.image_is_loaded;
+    stack_is_ours = ready.stack_is_ours;
+    stack_is_aligned = ready.stack_is_aligned;
+    stack_is_empty = ready.stack_is_empty;
+    table_is_ours = ready.table_is_ours;
+    table_is_there =
+        keeps_read ready.is_disjoint state.memory layout.table_region i layout.table_base
+          (table_size dispatch.codec layout.entries) b bytes table_not_free ready.table_is_ours
+          there
+        ∙ ready.table_is_there;
+    table_is_in_use = ready.table_is_in_use;
+    table_is_right = ready.table_is_right;
+    nothing_pending = ready.nothing_pending;
+  }

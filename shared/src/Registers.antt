@@ -1,0 +1,152 @@
+-- A device's registers. A program is a tree of accesses, and a run shows each one, once and in order.
+
+from Bare.Fields use Fit, pack, unpack, unpack-fits, unpack-pack
+from Prim.Native.Nat use suc, zero, ℕ, ◌<◌, ◌^◌
+from native.List use get_or, set
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub record Register : Type 0 where
+  pub address : ℕ
+  -- In bytes.
+  pub width : ℕ
+
+pub data Touch : Type 0 where
+  did_read did_write : (register : Register) (value : ℕ) → Touch
+
+pub data Program (A : Type 0) : Type 0 where
+  done : A → Program A
+  read : Register → (ℕ → Program A) → Program A
+  write : Register → (value : ℕ) → Program A → Program A
+
+-- What a device may answer, after what was done so far.
+abbrev pub Device : Type 1
+Device = (before : List Touch) → Register → (value : ℕ) → Type 0
+
+-- A run from `before`, with its trace and its result.
+pub data Runs {A : Type 0} (device : Device)
+    : (before : List Touch) → Program A → (trace : List Touch) → A → Type 0 where
+  finished : {before : List Touch} (a : A) → Runs device before (done a) [] a
+  answered : {before trace : List Touch} {r : Register} {next : ℕ → Program A} {a : A} (value : ℕ)
+      → device before r value
+      → Runs device (before ++ [ did_read r value ]) (next value) trace a
+      → Runs device before (read r next) (did_read r value ∷ trace) a
+  wrote : {before trace : List Touch} {r : Register} {value : ℕ} {next : Program A} {a : A}
+      → Runs device (before ++ [ did_write r value ]) next trace a
+      → Runs device before (write r value next) (did_write r value ∷ trace) a
+
+unfoldable pub then_do : {A B : Type 0} → Program A → (A → Program B) → Program B
+then_do (done a) f = f a
+then_do (read r next) f = read r λ v. then_do (next v) f
+then_do (write r v next) f = write r v (then_do next f)
+
+-- ## Each access shows once, first things first
+
+pub shows_read :
+    {A : Type 0} {device : Device} {before trace : List Touch} {r : Register} {next : ℕ → Program A}
+    {a : A}
+    → Runs device before (read r next) trace a
+    → (value : ℕ) × (rest : List Touch) × (trace ≡ did_read r value ∷ rest)
+      × device before r value
+      × Runs device (before ++ [ did_read r value ]) (next value) rest a
+shows_read (answered {trace = rest} value fine run) = (value, rest, refl, fine, run)
+
+pub shows_write :
+    {A : Type 0} {device : Device} {before trace : List Touch} {r : Register} {value : ℕ}
+    {next : Program A} {a : A}
+    → Runs device before (write r value next) trace a
+    → (rest : List Touch) × (trace ≡ did_write r value ∷ rest)
+      × Runs device (before ++ [ did_write r value ]) next rest a
+shows_write (wrote {trace = rest} run) = (rest, refl, run)
+
+pub shows_nothing : {A : Type 0} {device : Device} {before trace : List Touch} {a b : A}
+    → Runs device before (done a) trace b
+    → (trace ≡ []) × (a ≡ b)
+shows_nothing (finished a) = (refl, refl)
+
+-- ## One program after another gives one trace after the other
+
+step_over :
+    (before trace : List Touch) (t : Touch) → before ++ [ t ] ++ trace ≡ before ++ (t ∷ trace)
+step_over before trace t = append_assoc before [ t ] trace
+
+pub in_turn :
+    {A B : Type 0} {device : Device} {before trace trace' : List Touch} {p : Program A}
+    {f : A → Program B} {a : A} {b : B}
+    → Runs device before p trace a
+    → Runs device (before ++ trace) (f a) trace' b
+    → Runs device before (then_do p f) (trace ++ trace') b
+unfolding then_do
+in_turn {device} {before} {trace' = more} {f} {b} (finished a) k =
+    subst (λ h. Runs device h (f a) more b) (append-nil before) k
+in_turn {device} {before} {trace' = more} {f} {a} {b} (answered {trace = rest} {r} value fine run)
+      k =
+    answered value fine (
+      in_turn run (
+        subst (λ h. Runs device h (f a) more b) (sym (step_over before rest (did_read r value))) k))
+in_turn {device} {before} {trace' = more} {f} {a} {b} (wrote {trace = rest} {r} {value} run) k =
+    wrote (
+      in_turn run (
+        subst (λ h. Runs device h (f a) more b) (sym (step_over before rest (did_write r value)))
+          k))
+
+-- And every run of the two is made so.
+pub splits :
+    {A B : Type 0} {device : Device} {before trace : List Touch} (p : Program A) {f : A → Program B}
+    {b : B}
+    → Runs device before (then_do p f) trace b
+    → (first second : List Touch) × (a : A) × (trace ≡ first ++ second)
+      × Runs device before p first a
+      × Runs device (before ++ first) (f a) second b
+unfolding then_do
+splits {device} {before} {trace} (done a) {f} {b} run = ([], trace, a, refl, finished a,
+    subst (λ h. Runs device h (f a) trace b) (sym (append-nil before)) run)
+splits {device} {before} (read r next) {f} {b} (answered value fine run) =
+    let (first, second, a, whole, left, right) = splits (next value) run in
+    (did_read r value ∷ first, second, a, ap (λ l. did_read r value ∷ l) whole,
+      answered value fine left,
+      subst (λ h. Runs device h (f a) second b) (step_over before first (did_read r value)) right)
+splits {device} {before} (write r value next) {f} {b} (wrote run) =
+    let (first, second, a, whole, left, right) = splits next run in
+    (did_write r value ∷ first, second, a, ap (λ l. did_write r value ∷ l) whole, wrote left,
+      subst (λ h. Runs device h (f a) second b) (step_over before first (did_write r value)) right)
+
+-- ## Registers made of fields
+
+Fit-set : (ws vs : List ℕ) (i v : ℕ) → Fit ws vs → v < 2 ^ get_or ws i 0 → Fit ws (set vs i v)
+Fit-set [] [] i v fits small = tt
+Fit-set [] (_ ∷ _) i v never small = absurd never
+Fit-set (_ ∷ _) [] i v never small = absurd never
+Fit-set (w ∷ ws) (_ ∷ vs) zero v (_, rest) small = (small, rest)
+Fit-set (w ∷ ws) (_ ∷ vs) (suc i) v (first, rest) small = (first, Fit-set ws vs i v rest small)
+
+-- Change field `i` of a word.
+unfoldable pub with_field : (widths : List ℕ) (word i value : ℕ) → ℕ
+with_field widths word i value = pack widths (set (unpack widths word) i value)
+
+-- It has the new value there, and every other field as it was.
+pub unpack-with_field : (ws : List ℕ) (word i v : ℕ)
+    → v < 2 ^ get_or ws i 0
+    → unpack ws (with_field ws word i v) ≡ set (unpack ws word) i v
+unfolding with_field
+unpack-with_field ws word i v small =
+    unpack-pack ws (set (unpack ws word) i v)
+      (Fit-set ws (unpack ws word) i v (unpack-fits ws word) small)
+
+-- One read, then one write. It isn't one step: a handler or the device can come between.
+unfoldable pub modify : (r : Register) (widths : List ℕ) (i value : ℕ) → Program ℕ
+modify r widths i value = read r λ old. write r (with_field widths old i value) (done old)
+
+pub modifies :
+    {device : Device} {before trace : List Touch} (r : Register) (ws : List ℕ) (i v : ℕ) {old : ℕ}
+    → Runs device before (modify r ws i v) trace old
+    → trace ≡ [ did_read r old, did_write r (with_field ws old i v) ]
+unfolding modify
+modifies r ws i v {old} run =
+    let (value, rest, starts, _, run') = shows_read run in
+    let (rest', then_writes, run'') = shows_write run' in
+    let (ends, same) = shows_nothing run'' in
+    starts
+    ∙ ap (λ l. did_read r value ∷ l)
+        (then_writes ∙ ap (λ l. did_write r (with_field ws value i v) ∷ l) ends)
+    ∙ ap (λ x. [ did_read r x, did_write r (with_field ws x i v) ]) same

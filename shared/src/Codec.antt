@@ -1,0 +1,64 @@
+-- How a value is written as bytes: a codec, and codecs made from the bit fields of a word.
+-- A byte is a number below 256, and the lowest byte of a word comes first.
+
+from Bare.Fields use length-unpack, pack, pack-unpack, total, unpack
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌/◌, ◌<◌, ◌^◌
+from native.Bits use two-pow-pos
+from native.List use length
+from native.Nat use mod-lt, mul_comm, pow-add, pow-suc
+from std.List use List, [], ◌∷◌
+from std.Option use Option, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub AreBytes : List ℕ → Type 0
+AreBytes [] = Unit {0}
+AreBytes (b ∷ bs) = (b < 256) × AreBytes bs
+
+pub record Codec (E : Type 0) : Type 0 where
+  -- The bytes of each value, which are never none.
+  pub size : ℕ
+  pub encode : E → List ℕ
+  -- `none` if no value is written so.
+  pub decode : List ℕ → Option E
+  pub is_positive : 0 < size
+  pub has_size : (e : E) → length (encode e) ≡ size
+  pub has_bytes : (e : E) → AreBytes (encode e)
+  pub round_trip : (e : E) → decode (encode e) ≡ some e
+
+-- `count` fields of 8 bits.
+abbrev pub byte_fields : (count : ℕ) → List ℕ
+byte_fields zero = []
+byte_fields (suc n) = 8 ∷ byte_fields n
+
+unfoldable pub to_bytes : (count word : ℕ) → List ℕ
+to_bytes count word = unpack (byte_fields count) word
+
+unfoldable pub from_bytes : List ℕ → ℕ
+from_bytes bytes = pack (byte_fields (length bytes)) bytes
+
+length-byte_fields : (count : ℕ) → length (byte_fields count) ≡ count
+length-byte_fields zero = refl
+length-byte_fields (suc n) = ap suc (length-byte_fields n)
+
+total-byte_fields : (count : ℕ) → 2 ^ total (byte_fields count) ≡ 256 ^ count
+total-byte_fields zero = refl
+total-byte_fields (suc n) =
+    pow-add 2 8 (total (byte_fields n))
+    ∙ ap (λ x. 256 * x) (total-byte_fields n)
+    ∙ mul_comm 256 (256 ^ n)
+    ∙ sym (pow-suc 256 n)
+
+pub length-to_bytes : (count word : ℕ) → length (to_bytes count word) ≡ count
+unfolding to_bytes
+length-to_bytes count word = length-unpack (byte_fields count) word ∙ length-byte_fields count
+
+pub to_bytes-are_bytes : (count word : ℕ) → AreBytes (to_bytes count word)
+unfolding to_bytes unpack
+to_bytes-are_bytes zero word = tt
+to_bytes-are_bytes (suc n) word = (mod-lt word (two-pow-pos 8), to_bytes-are_bytes n (word / 2 ^ 8))
+
+pub from-to_bytes : (count word : ℕ) → word < 256 ^ count → from_bytes (to_bytes count word) ≡ word
+unfolding to_bytes from_bytes
+from-to_bytes count word h =
+    ap (λ n. pack (byte_fields n) (to_bytes count word)) (length-to_bytes count word)
+    ∙ pack-unpack (byte_fields count) word (subst (λ x. word < x) (sym (total-byte_fields count)) h)

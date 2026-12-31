@@ -1,0 +1,48 @@
+-- Which code runs for an event. The processor looks the event up in a table in memory. What it
+-- saves, which stack it uses and what else it holds back are not shared.
+
+from Bare.Codec use Codec
+from Bare.Table use HoldsTable, Memory, finds, look_up
+from Prim.Native.Nat use ℕ, ◌<◌
+from native.List use get_or, length
+from std.List use List
+from std.Option use Option, none, some
+from std.Path use ap, ◌∙◌, ◌≡◌
+
+-- How a processor finds a handler.
+pub record Dispatch (Event E : Type 0) : Type 0 where
+  pub codec : Codec E
+  -- The entry for each event.
+  pub entry_of : Event → ℕ
+  -- Where the entry sends the processor, if it is one that can be used.
+  pub target : E → Option ℕ
+
+mod _ {Event E : Type 0} (dispatch : Dispatch Event E) where
+  -- The address at which the processor starts for an event, by its table at `base`.
+  unfoldable pub starts_at : Memory → (base : ℕ) → Event → Option ℕ
+  starts_at m base event = elim (look_up dispatch.codec m base (dispatch.entry_of event)) [
+    | none ↦ none
+    | some entry ↦ dispatch.target entry
+  ]
+
+  -- The table has an entry for each event, which leads to its handler.
+  pub record Installs (handlers : Event → ℕ) (entries : List E) (default : E) : Type 0 where
+    pub has_entry : (event : Event) → dispatch.entry_of event < length entries
+    pub leads_to : (event : Event)
+        → dispatch.target (get_or entries (dispatch.entry_of event) default) ≡ some (handlers event)
+
+  -- Then every event starts its handler.
+  pub starts_handler : {handlers : Event → ℕ} {entries : List E} {default : E}
+      → Installs handlers entries default
+      → (m : Memory) (base : ℕ) → HoldsTable dispatch.codec m base entries
+      → (event : Event) → starts_at m base event ≡ some (handlers event)
+  unfolding starts_at
+  starts_handler {entries} {default} installs m base holds event =
+      ap
+        (λ (o : Option E). elim o as (λ _. Option ℕ) [
+          | none ↦ none
+          | some entry ↦ dispatch.target entry
+        ])
+        (finds dispatch.codec m base entries holds (dispatch.entry_of event) default
+          (installs.has_entry event))
+      ∙ installs.leads_to event

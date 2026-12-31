@@ -1,0 +1,116 @@
+-- What an address means to running code: the address that it reaches, or a refusal. An MPU is a view
+-- that only refuses, and a page table is any view.
+
+from Bare.Map use Region, look_up
+from Prim.Native.Nat use ℕ
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List
+from std.Option use Option, none, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+pub data Kind : Type 0 where
+  reading writing executing : Kind
+
+pub record Access : Type 0 where
+  pub kind : Kind
+  pub is_privileged : Bool
+
+abbrev pub View : Type 0
+View = Access → (address : ℕ) → Option ℕ
+
+-- ## Views compose
+
+abbrev pub unchecked : View
+unchecked _ a = some a
+
+-- First `outer`, then `inner` at the address that it gives. So an MPU can stand behind a security
+-- check, and a guest's page table before its host's.
+abbrev pub through : (outer inner : View) → View
+through outer inner access a = elim (outer access a) [ none ↦ none | some b ↦ inner access b ]
+
+pub through-assoc : (u v w : View) (access : Access) (a : ℕ)
+    → through (through u v) w access a ≡ through u (through v w) access a
+through-assoc u v w access a = go (u access a)
+  where
+    go : (o : Option ℕ)
+        → elim (elim o as (λ _. Option ℕ) [ none ↦ none | some b ↦ v access b ])
+            as (λ _. Option ℕ) [ none ↦ none | some c ↦ w access c ]
+          ≡ elim o as (λ _. Option ℕ) [ none ↦ none | some b ↦ through v w access b ]
+    go none = refl
+    go (some b) = refl
+
+pub unchecked-through :
+    (v : View) (access : Access) (a : ℕ) → through unchecked v access a ≡ v access a
+unchecked-through v access a = refl
+
+pub through-unchecked :
+    (v : View) (access : Access) (a : ℕ) → through v unchecked access a ≡ v access a
+through-unchecked v access a = go (v access a)
+  where
+    go : (o : Option ℕ) → elim o as (λ _. Option ℕ) [ none ↦ none | some b ↦ some b ] ≡ o
+    go none = refl
+    go (some b) = refl
+
+-- ## Rights
+
+-- What privileged code may do with a region. Other code may do the same if the region is shared,
+-- and nothing otherwise.
+pub record Rights : Type 0 where
+  pub reads : Bool
+  pub writes : Bool
+  pub executes : Bool
+  pub is_shared : Bool
+
+abbrev pub allows : Rights → Access → Bool
+allows rights access = (access.is_privileged || rights.is_shared) && elim access.kind [
+  | reading ↦ rights.reads
+  | writing ↦ rights.writes
+  | executing ↦ rights.executes
+]
+
+abbrev pub permits : List (Region Rights) → Access → (address : ℕ) → Bool
+permits map access a = elim (look_up map a) [ none ↦ false | some rights ↦ allows rights access ]
+
+-- ## Enforcing a map
+
+-- In scope, the view lets through what the map permits, at the address itself, and refuses all else.
+-- Hardware has exceptions, such as a range that its MPU never checks, so `in_scope` is a premise.
+abbrev pub Enforces : (in_scope : ℕ → Type 0) → View → List (Region Rights) → Type 0
+Enforces in_scope view map =
+    (access : Access) (a : ℕ)
+    → in_scope a
+    → view access a ≡ cond (permits map access a) (some a) none
+
+mod _ {in_scope : ℕ → Type 0} {view : View} {map : List (Region Rights)}
+    (enforces : Enforces in_scope view map) where
+  pub lets_through :
+      (access : Access) (a : ℕ) → in_scope a → permits map access a ≡ true → view access a ≡ some a
+  lets_through access a here ok = enforces access a here ∙ ap (λ b. cond b (some a) none) ok
+
+  pub keeps_out :
+      (access : Access) (a : ℕ) → in_scope a → permits map access a ≡ false → view access a ≡ none
+  keeps_out access a here no_right =
+      enforces access a here ∙ ap (λ b. cond b (some a) none) no_right
+
+  -- So whatever reaches memory was permitted, and reached its own address.
+  pub only_permitted : (access : Access) (a b : ℕ)
+      → in_scope a
+      → view access a ≡ some b
+      → (permits map access a ≡ true) × (b ≡ a)
+  only_permitted access a b here reached = go (permits map access a) refl
+    where
+      go : (p : Bool) → permits map access a ≡ p → (permits map access a ≡ true) × (b ≡ a)
+      go true ok =
+          let same : some b ≡ some a = sym reached ∙ lets_through access a here ok in
+          (ok, cc only same)
+      go false no_right =
+          let clash : some b ≡ none = sym reached ∙ keeps_out access a here no_right in
+          absurd (cc only clash)
+
+-- Two processors that enforce one map look alike to a program, whatever tables they use.
+pub enforcing_views_agree : {in_scope : ℕ → Type 0} (v w : View) (map : List (Region Rights))
+    → Enforces in_scope v map
+    → Enforces in_scope w map
+    → (access : Access) (a : ℕ) → in_scope a
+    → v access a ≡ w access a
+enforcing_views_agree v w map h k access a here = h access a here ∙ sym (k access a here)

@@ -1,0 +1,11 @@
+-- The shared definitions for bare metal, in reading order. See `docs/DESIGN.md`.
+
+pub mod Fields
+pub mod Codec
+pub mod Table
+pub mod Map
+pub mod View
+pub mod Handlers
+pub mod Startup
+pub mod Masking
+pub mod Registers

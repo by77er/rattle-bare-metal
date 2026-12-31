@@ -2,7 +2,7 @@
 
 What a kernel or a firmware has to set up before ordinary code can run, defined once for every processor. Each processor then proves that its own bits and bytes mean what the shared definition says.
 
-This is the first version. The code below shows the intended definitions; AnTT hasn't checked it yet.
+The code below is abridged. [`shared`](../shared) has the definitions that AnTT checks.
 
 ## The rule for what is shared
 

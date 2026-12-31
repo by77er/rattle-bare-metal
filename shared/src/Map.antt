@@ -1,0 +1,196 @@
+-- A memory map: regions of addresses, and what each says of itself, such as its owner or its rights.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌≤◌
+from native.Bool use leb, ltb
+from native.List use get_elem?
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some, some_inj
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub record Region (A : Type 0) : Type 0 where
+  pub start : ℕ
+  pub size : ℕ
+  pub what : A
+
+both : {a b : Bool} → a ≡ true → b ≡ true → (a && b) ≡ true
+both p q = rw (p, q) refl
+
+both_left : (a b : Bool) → (a && b) ≡ true → a ≡ true
+both_left a b h = grind_qf
+
+both_right : (a b : Bool) → (a && b) ≡ true → b ≡ true
+both_right a b h = grind_qf
+
+either : {B : Type 0} (a b : Bool) (x y : B) → cond a x (cond b x y) ≡ cond (a || b) x y
+either true b x y = refl
+either false b x y = refl
+
+mod _ {A : Type 0} where
+  abbrev pub contains : Region A → (address : ℕ) → Bool
+  contains r a = leb r.start a && ltb a (r.start + r.size)
+
+  abbrev pub apart : (r s : Region A) → Bool
+  apart r s = leb (r.start + r.size) s.start || leb (s.start + s.size) r.start
+
+  abbrev pub apart_from_all : Region A → List (Region A) → Bool
+  apart_from_all r [] = true
+  apart_from_all r (s ∷ map) = apart r s && apart_from_all r map
+
+  -- No address is in two regions. A test, so that a board's map is checked by computing.
+  abbrev pub disjoint : List (Region A) → Bool
+  disjoint [] = true
+  disjoint (r ∷ map) = apart_from_all r map && disjoint map
+
+  -- What the first region with this address says.
+  abbrev pub look_up : List (Region A) → (address : ℕ) → Option A
+  look_up [] a = none
+  look_up (r ∷ map) a = cond (contains r a) (some r.what) (look_up map a)
+
+  -- The part of a region below `at`, and the rest.
+  abbrev pub before : Region A → (at : ℕ) → Region A
+  before r at = record r { size = at }
+
+  abbrev pub after : Region A → (at : ℕ) → Region A
+  after r at = record r { start = r.start + at; size = r.size - at }
+
+  -- Region `r` is entry `i` of the map.
+  abbrev pub Entry : List (Region A) → (i : ℕ) → Region A → Type 0
+  Entry map i r = get_elem? map i ≡ some r
+
+  excludes :
+      (r s : Region A) (a : ℕ) → apart r s ≡ true → contains r a ≡ true → contains s a ≡ true → ⊥
+  excludes r s a h in_r in_s = grind
+
+  apart_from : (r : Region A) (map : List (Region A))
+      → apart_from_all r map ≡ true
+      → (i : ℕ) (s : Region A) → Entry map i s
+      → apart r s ≡ true
+  apart_from r [] h i s e = absurd (cc only e)
+  apart_from r (s' ∷ map) h zero s e =
+      let same : s' ≡ s = cc only e in rw (← same) (both_left _ _ h)
+  apart_from r (s' ∷ map) h (suc i) s e = apart_from r map (both_right _ _ h) i s e
+
+  -- An address has at most one region, and so at most one owner.
+  pub one_owner : (map : List (Region A))
+      → disjoint map ≡ true
+      → (i j : ℕ) (r s : Region A) → Entry map i r
+      → Entry map j s
+      → (a : ℕ) → contains r a ≡ true
+      → contains s a ≡ true
+      → i ≡ j
+  one_owner [] h i j r s e _ a _ _ = absurd (cc only e)
+  one_owner (t ∷ map) h zero zero r s e e' a in_r in_s = refl
+  one_owner (t ∷ map) h zero (suc j) r s e e' a in_r in_s =
+      let same : t ≡ r = cc only e in
+      absurd (
+        excludes r s a
+          (subst (λ x. apart x s ≡ true) same (apart_from t map (both_left _ _ h) j s e')) in_r
+          in_s)
+  one_owner (t ∷ map) h (suc i) zero r s e e' a in_r in_s =
+      let same : t ≡ s = cc only e' in
+      absurd (
+        excludes s r a
+          (subst (λ x. apart x r ≡ true) same (apart_from t map (both_left _ _ h) i r e)) in_s in_r)
+  one_owner (t ∷ map) h (suc i) (suc j) r s e e' a in_r in_s =
+      ap suc (one_owner map (both_right _ _ h) i j r s e e' a in_r in_s)
+
+  -- Whatever the lookup finds, some region with that address says.
+  pub found : (map : List (Region A)) (a : ℕ) (x : A)
+      → look_up map a ≡ some x
+      → (i : ℕ) × (r : Region A) × Entry map i r × (contains r a ≡ true) × (r.what ≡ x)
+  found [] a x e = absurd (cc only e)
+  found (r ∷ map) a x e = go (found map a x) (contains r a) refl e
+    where
+      Finding : List (Region A) → Type 0
+      Finding regions =
+          (i : ℕ) × (s : Region A) × Entry regions i s × (contains s a ≡ true) × (s.what ≡ x)
+
+      go :
+          (look_up map a ≡ some x → Finding map)
+          → (b : Bool) → contains r a ≡ b
+          → cond b (some r.what) (look_up map a) ≡ some x
+          → Finding (r ∷ map)
+      go _ true here e = (0, r, refl, here, cc only e)
+      go rest false _ e = let (i, s, at, inside, says) = rest e in (suc i, s, at, inside, says)
+
+  -- And if a region has the address, the lookup finds one.
+  finds_some : (map : List (Region A)) (i : ℕ) (r : Region A)
+      → Entry map i r
+      → (a : ℕ) → contains r a ≡ true
+      → (x : A) × (look_up map a ≡ some x)
+  finds_some [] i r e a inside = absurd (cc only e)
+  finds_some (t ∷ map) i r e a inside =
+      go (λ i e. finds_some map i r e a inside) i e (contains t a) refl
+    where
+      go :
+          ((i : ℕ) → Entry map i r → (x : A) × (look_up map a ≡ some x))
+          → (i : ℕ) → Entry (t ∷ map) i r
+          → (b : Bool) → contains t a ≡ b
+          → (x : A) × (cond b (some t.what) (look_up map a) ≡ some x)
+      go _ i e true _ = (t.what, refl)
+      go _ zero e false out =
+          let same : t ≡ r = cc only e in
+          let clash : true ≡ false = sym inside ∙ ap (λ x. contains x a) (sym same) ∙ out in
+          absurd (cc only clash)
+      go rest (suc i) e false _ = rest i e
+
+  -- In a disjoint map it finds that one, whatever the order of the regions.
+  pub finds : (map : List (Region A))
+      → disjoint map ≡ true
+      → (i : ℕ) (r : Region A) → Entry map i r
+      → (a : ℕ) → contains r a ≡ true
+      → look_up map a ≡ some r.what
+  finds map h i r e a inside =
+      let (x, there) = finds_some map i r e a inside in
+      let (j, s, e', inside', says) = found map a x there in
+      let same : i ≡ j = one_owner map h i j r s e e' a inside inside' in
+      let one : r ≡ s = some_inj.0 (sym e ∙ ap (get_elem? map) same ∙ e') in
+      there ∙ ap some (sym says ∙ ap (λ t. t.what) (sym one))
+
+  -- ## Cutting a region in two
+
+  cut_inside : (r : Region A) (at a : ℕ)
+      → at ≤ r.size
+      → contains r a ≡ (contains (before r at) a || contains (after r at) a)
+  cut_inside r at a h = grind
+
+  -- It changes no lookup.
+  pub cut-look_up : (r : Region A) (at : ℕ) (map : List (Region A))
+      → at ≤ r.size
+      → (a : ℕ) → look_up (before r at ∷ after r at ∷ map) a ≡ look_up (r ∷ map) a
+  cut-look_up r at map h a =
+      either (contains (before r at) a) (contains (after r at) a) (some r.what) (look_up map a)
+      ∙ ap (λ b. cond b (some r.what) (look_up map a)) (sym (cut_inside r at a h))
+
+  parts_apart : (r s : Region A) (at : ℕ)
+      → at ≤ r.size
+      → apart r s ≡ true
+      → (apart (before r at) s ≡ true) × (apart (after r at) s ≡ true)
+  parts_apart r s at h e = (grind, grind)
+
+  parts_apart_from_all : (r : Region A) (at : ℕ) (map : List (Region A))
+      → at ≤ r.size
+      → apart_from_all r map ≡ true
+      → (apart_from_all (before r at) map ≡ true) × (apart_from_all (after r at) map ≡ true)
+  parts_apart_from_all r at [] h _ = (refl, refl)
+  parts_apart_from_all r at (s ∷ map) h e =
+      let (first, second) = parts_apart r s at h (both_left _ _ e) in
+      let (first', second') = parts_apart_from_all r at map h (both_right _ _ e) in
+      (both first first', both second second')
+
+  -- And the map stays disjoint. So a boot allocator can hand out a part of a region.
+  pub cut-disjoint : (r : Region A) (at : ℕ) (map : List (Region A))
+      → at ≤ r.size
+      → disjoint (r ∷ map) ≡ true
+      → disjoint (before r at ∷ after r at ∷ map) ≡ true
+  cut-disjoint r at map h e =
+      let (first, second) = parts_apart_from_all r at map h (both_left _ _ e) in
+      let halves : apart (before r at) (after r at) ≡ true = grind only h in
+      both (both halves first) (both second (both_right _ _ e))
+
+  -- Whoever gets a region, no other address changes.
+  pub given-look_up : (r : Region A) (new : A) (map : List (Region A)) (a : ℕ)
+      → contains r a ≡ false
+      → look_up (record r { what = new } ∷ map) a ≡ look_up (r ∷ map) a
+  given-look_up r new map a out = rw out refl

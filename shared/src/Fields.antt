@@ -1,0 +1,74 @@
+-- A word as a list of bit fields, lowest first and with no gaps: `widths` gives the bits of each.
+-- Reserved bits are fields too, so an encoding has to say what it puts there.
+
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from native.Bits use two-pow-pos
+from native.List use length
+from native.Nat use
+    add-mul-div_left, add-mul-mod_self_left, div-eq_of_lt, div-lt_iff_lt-mul, mod-add-div,
+    mod-eq_of_lt, mod-lt, mul-le-mul_left, mul-suc, mul_comm, pow-add, zero-add
+from std.List use List, [], ◌∷◌
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+-- Each value fits its field, and there are as many of both.
+abbrev pub Fit : (widths values : List ℕ) → Type 0
+Fit [] [] = Unit {0}
+Fit (w ∷ ws) (v ∷ vs) = (v < 2 ^ w) × Fit ws vs
+Fit _ _ = ⊥
+
+unfoldable pub pack : (widths values : List ℕ) → ℕ
+pack (w ∷ ws) (v ∷ vs) = v + 2 ^ w * pack ws vs
+pack _ _ = 0
+
+unfoldable pub unpack : (widths : List ℕ) (word : ℕ) → List ℕ
+unpack [] n = []
+unpack (w ∷ ws) n = n % 2 ^ w ∷ unpack ws (n / 2 ^ w)
+
+abbrev pub total : List ℕ → ℕ
+total [] = 0
+total (w ∷ ws) = w + total ws
+
+-- Every field reads back as it was written.
+pub unpack-pack : (ws vs : List ℕ) → Fit ws vs → unpack ws (pack ws vs) ≡ vs
+unfolding pack unpack
+unpack-pack [] [] _ = refl
+unpack-pack [] (_ ∷ _) never = absurd never
+unpack-pack (_ ∷ _) [] never = absurd never
+unpack-pack (w ∷ ws) (v ∷ vs) (h, rest) =
+    let P : ℕ = pack ws vs in
+    let low : (v + 2 ^ w * P) % 2 ^ w ≡ v = add-mul-mod_self_left v (2 ^ w) P ∙ mod-eq_of_lt h in
+    let high : (v + 2 ^ w * P) / 2 ^ w ≡ P =
+      add-mul-div_left v P (two-pow-pos w) ∙ ap (λ x. x + P) (div-eq_of_lt h) ∙ zero-add P in
+    rw (low, high, unpack-pack ws vs rest) refl
+
+-- A packed word has no bits past its fields.
+pub pack-lt : (ws vs : List ℕ) → Fit ws vs → pack ws vs < 2 ^ total ws
+unfolding pack
+pack-lt [] [] _ = omega
+pack-lt [] (_ ∷ _) never = absurd never
+pack-lt (_ ∷ _) [] never = absurd never
+pack-lt (w ∷ ws) (v ∷ vs) (h, rest) =
+    let room : 2 ^ w * suc (pack ws vs) ≤ 2 ^ w * 2 ^ total ws =
+      mul-le-mul_left (2 ^ w) (pack-lt ws vs rest) in
+    rw (pow-add 2 w (total ws)) (omega (h, room, mul-suc (2 ^ w) (pack ws vs)))
+
+-- What is unpacked always fits.
+pub unpack-fits : (ws : List ℕ) (n : ℕ) → Fit ws (unpack ws n)
+unfolding unpack
+unpack-fits [] n = tt
+unpack-fits (w ∷ ws) n = (mod-lt n (two-pow-pos w), unpack-fits ws (n / 2 ^ w))
+
+pub length-unpack : (ws : List ℕ) (n : ℕ) → length (unpack ws n) ≡ length ws
+unfolding unpack
+length-unpack [] n = refl
+length-unpack (w ∷ ws) n = ap suc (length-unpack ws (n / 2 ^ w))
+
+-- Packing what was unpacked gives the word back, if it has no bits past the fields.
+pub pack-unpack : (ws : List ℕ) (n : ℕ) → n < 2 ^ total ws → pack ws (unpack ws n) ≡ n
+unfolding pack unpack
+pack-unpack [] n h = omega h
+pack-unpack (w ∷ ws) n h =
+    let room : n < 2 ^ total ws * 2 ^ w =
+      rw (mul_comm (2 ^ total ws) (2 ^ w), ← pow-add 2 w (total ws)) h in
+    let small : n / 2 ^ w < 2 ^ total ws = (div-lt_iff_lt-mul (two-pow-pos w)).1 room in
+    rw (pack-unpack ws (n / 2 ^ w) small) (mod-add-div n (2 ^ w))

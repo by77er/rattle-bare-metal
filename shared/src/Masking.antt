@@ -1,0 +1,111 @@
+-- Code that handlers can't interrupt, on one core. Not every event can be held back: a non-maskable
+-- interrupt can still come, and so can a fault of the code itself.
+
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use refl, ◌≡◌
+
+-- How a processor holds events back.
+pub record Masking (Event : Type 0) : Type 1 where
+  -- What decides which events may start a handler.
+  pub Mask : Type 0
+  pub lets : Mask → Event → Bool
+  pub maskable : Event → Bool
+  -- What entering a section does. Leaving it puts back the old mask.
+  pub raised : Mask → Mask
+  pub holds_back :
+      (mask : Mask) (event : Event) → maskable event ≡ true → lets (raised mask) event ≡ false
+  -- So an inner section lets nothing in that the outer one holds back.
+  pub never_opens :
+      (mask : Mask) (event : Event) → lets mask event ≡ false → lets (raised mask) event ≡ false
+
+-- Code, as far as masking sees it.
+pub data Code (Action : Type 0) : Type 0 where
+  act : Action → Code Action
+  masked : Code Action → Code Action
+  both : (first second : Code Action) → Code Action
+
+pub data Happening (Action Event : Type 0) : Type 0 where
+  did : Action → Happening Action Event
+  handled : Event → Happening Action Event
+
+mod _ {Action Event : Type 0} (masking : Masking Event) where
+  -- Before each action, any events that the mask lets in are handled.
+  pub data Handles (mask : masking.Mask) : List (Happening Action Event) → Type 0 where
+    none_more : Handles mask []
+    one_more : {rest : List (Happening Action Event)} (event : Event)
+        → masking.lets mask event ≡ true
+        → Handles mask rest
+        → Handles mask (handled event ∷ rest)
+
+  -- What can happen while code runs.
+  pub data Runs : masking.Mask → Code Action → List (Happening Action Event) → Type 0 where
+    acts : {mask : masking.Mask} {before : List (Happening Action Event)} (action : Action)
+        → Handles mask before
+        → Runs mask (act action) (before ++ [ did action ])
+    in_section :
+        {mask : masking.Mask} {code : Code Action} {before within : List (Happening Action Event)}
+        → Handles mask before
+        → Runs (masking.raised mask) code within
+        → Runs mask (masked code) (before ++ within)
+    in_turn :
+        {mask : masking.Mask} {first second : Code Action}
+        {before after : List (Happening Action Event)}
+        → Runs mask first before
+        → Runs mask second after
+        → Runs mask (both first second) (before ++ after)
+
+  -- No maskable event is handled.
+  abbrev pub Undisturbed : List (Happening Action Event) → Type 0
+  Undisturbed [] = Unit {0}
+  Undisturbed (did _ ∷ rest) = Undisturbed rest
+  Undisturbed (handled event ∷ rest) = (masking.maskable event ≡ false) × Undisturbed rest
+
+  abbrev pub HoldsBack : masking.Mask → Type 0
+  HoldsBack mask = (event : Event) → masking.maskable event ≡ true → masking.lets mask event ≡ false
+
+  undisturbed-append : (xs ys : List (Happening Action Event))
+      → Undisturbed xs
+      → Undisturbed ys
+      → Undisturbed (xs ++ ys)
+  undisturbed-append [] ys _ k = k
+  undisturbed-append (did _ ∷ xs) ys h k = undisturbed-append xs ys h k
+  undisturbed-append (handled _ ∷ xs) ys (first, h) k = (first, undisturbed-append xs ys h k)
+
+  not_maskable : (mask : masking.Mask)
+      → HoldsBack mask
+      → (event : Event) → masking.lets mask event ≡ true
+      → masking.maskable event ≡ false
+  not_maskable mask holds event let_in = go (masking.maskable event) refl
+    where
+      go : (b : Bool) → masking.maskable event ≡ b → masking.maskable event ≡ false
+      go false e = e
+      go true e = absurd (cc only (let_in, holds event e))
+
+  handles_undisturbed : {mask : masking.Mask}
+      → HoldsBack mask
+      → {trace : List (Happening Action Event)} → Handles mask trace
+      → Undisturbed trace
+  handles_undisturbed holds none_more = tt
+  handles_undisturbed {mask} holds (one_more event let_in rest) =
+      (not_maskable mask holds event let_in, handles_undisturbed holds rest)
+
+  runs_undisturbed : {mask : masking.Mask}
+      → HoldsBack mask
+      → {code : Code Action} {trace : List (Happening Action Event)} → Runs mask code trace
+      → Undisturbed trace
+  runs_undisturbed holds (acts {before} action early) =
+      undisturbed-append before [ did action ] (handles_undisturbed holds early) tt
+  runs_undisturbed {mask} holds (in_section {before} {within} early run) =
+      undisturbed-append before within (handles_undisturbed holds early)
+        (runs_undisturbed (λ event can. masking.holds_back mask event can) run)
+  runs_undisturbed holds (in_turn {before} {after} first second) =
+      undisturbed-append before after (runs_undisturbed holds first) (runs_undisturbed holds second)
+
+  -- Inside a section, sections within it included, only events that can't be masked are handled.
+  pub section_undisturbed :
+      (mask : masking.Mask) (code : Code Action) (trace : List (Happening Action Event))
+      → Runs (masking.raised mask) code trace
+      → Undisturbed trace
+  section_undisturbed mask code trace run =
+      runs_undisturbed (λ event can. masking.holds_back mask event can) run

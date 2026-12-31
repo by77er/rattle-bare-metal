@@ -1,0 +1,199 @@
+-- A table in memory: encoded entries, one after another. The processor finds entry `i` by adding
+-- `size * i` to the base. The laws hold for any codec, so an interrupt table, a page table and a
+-- vector table share them.
+
+from Bare.Codec use Codec
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from native.Bool use leb, ltb
+from native.List use get_or, length, length-append, set
+from native.Nat use
+    add-sub_cancel_left, add-suc, add-zero, le_of_suc-le-suc, le_refl, mul-suc, mul-zero,
+    not-suc-le-zero, suc-add, suc_inj, zero-add
+from std.Bool use cond, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- The byte at each address.
+abbrev pub Memory : Type 0
+Memory = ℕ → ℕ
+
+abbrev pub read : Memory → (start size : ℕ) → List ℕ
+read m start zero = []
+read m start (suc n) = m start ∷ read m (suc start) n
+
+unfoldable pub write : Memory → (start : ℕ) → List ℕ → Memory
+write m start bytes a =
+    cond (leb start a && ltb a (start + length bytes)) (get_or bytes (a - start) 0) (m a)
+
+-- Two ranges with no address in common.
+abbrev pub Apart : (start size start' size' : ℕ) → Type 0
+Apart a n b k = (a + n ≤ b) ⊎ (b + k ≤ a)
+
+-- ## Reading and writing
+
+read-append : (m : Memory) (a n k : ℕ) → read m a (n + k) ≡ read m a n ++ read m (a + n) k
+read-append m a zero k = rw (zero-add k, add-zero a) refl
+read-append m a (suc n) k =
+    rw (suc-add n k, add-suc a n, ← suc-add a n) (ap (λ l. m a ∷ l) (read-append m (suc a) n k))
+
+length-read : (m : Memory) (a n : ℕ) → length (read m a n) ≡ n
+length-read m a zero = refl
+length-read m a (suc n) = ap suc (length-read m (suc a) n)
+
+-- Two memories that agree on a range read alike there.
+pub read-agree : (m m' : Memory) (a n : ℕ)
+    → ((x : ℕ) → a ≤ x → x < a + n → m x ≡ m' x)
+    → read m a n ≡ read m' a n
+read-agree m m' a zero same = refl
+read-agree m m' a (suc n) same =
+    rw (same a (le_refl a) omega,
+        read-agree m m' (suc a) n λ x low high. same x (omega low) (omega high))
+      refl
+
+pub read_elsewhere : (m : Memory) (a n start : ℕ) (bytes : List ℕ)
+    → Apart a n start (length bytes)
+    → read (write m start bytes) a n ≡ read m a n
+unfolding write
+read_elsewhere m a n start bytes apart =
+    read-agree (write m start bytes) m a n λ x low high. outside x low high apart
+  where
+    outside :
+        (x : ℕ) → a ≤ x → x < a + n → Apart a n start (length bytes) → write m start bytes x ≡ m x
+    outside x low high (inl h) = grind
+    outside x low high (inr h) = grind
+
+read-as_listed : (m : Memory) (a : ℕ) (bytes : List ℕ)
+    → ((i : ℕ) → i < length bytes → m (a + i) ≡ get_or bytes i 0)
+    → read m a (length bytes) ≡ bytes
+read-as_listed m a [] same = refl
+read-as_listed m a (b ∷ bs) same =
+    rw (sym (ap m (add-zero a)) ∙ same 0 omega,
+        read-as_listed m (suc a) bs
+          λ i h. ap m (suc-add a i ∙ sym (add-suc a i)) ∙ same (suc i) (omega h))
+      refl
+
+pub read_written :
+    (m : Memory) (a : ℕ) (bytes : List ℕ) → read (write m a bytes) a (length bytes) ≡ bytes
+unfolding write
+read_written m a bytes =
+    read-as_listed (write m a bytes) a bytes λ i h. grind (h, add-sub_cancel_left a i)
+
+append_apart :
+    (xs ys zs ws : List ℕ) → length xs ≡ length ys → xs ++ zs ≡ ys ++ ws → (xs ≡ ys) × (zs ≡ ws)
+append_apart [] [] zs ws _ e = (refl, e)
+append_apart [] (_ ∷ _) zs ws n _ = absurd omega
+append_apart (_ ∷ _) [] zs ws n _ = absurd omega
+append_apart (x ∷ xs) (y ∷ ys) zs ws n e =
+    let heads : x ≡ y = cc in
+    let tails : xs ++ zs ≡ ys ++ ws = cc in
+    let (same, rest) = append_apart xs ys zs ws (suc_inj n) tails in (rw (heads, same) refl, rest)
+
+-- ## Tables
+
+mod _ {E : Type 0} (codec : Codec E) where
+  unfoldable pub table_bytes : List E → List ℕ
+  table_bytes [] = []
+  table_bytes (e ∷ es) = codec.encode e ++ table_bytes es
+
+  unfoldable pub table_size : List E → ℕ
+  table_size es = codec.size * length es
+
+  abbrev pub HoldsTable : Memory → (base : ℕ) → List E → Type 0
+  HoldsTable m base es = read m base (table_size es) ≡ table_bytes es
+
+  length-table_bytes : (es : List E) → length (table_bytes es) ≡ table_size es
+  unfolding table_bytes table_size
+  length-table_bytes [] = sym (mul-zero codec.size)
+  length-table_bytes (e ∷ es) =
+      length-append (codec.encode e) (table_bytes es)
+      ∙ omega (codec.has_size e, length-table_bytes es, mul-suc codec.size (length es))
+
+  table_size-cons : (e : E) (es : List E) → table_size (e ∷ es) ≡ codec.size + table_size es
+  unfolding table_size
+  table_size-cons e es = omega (mul-suc codec.size (length es))
+
+  -- A table is its first entry, and a table after that.
+  pub to_parts : (m : Memory) (base : ℕ) (e : E) (es : List E)
+      → HoldsTable m base (e ∷ es)
+      → (read m base codec.size ≡ codec.encode e) × HoldsTable m (base + codec.size) es
+  unfolding table_bytes
+  to_parts m base e es h =
+      append_apart (read m base codec.size) (codec.encode e) _ _
+        (length-read m base codec.size ∙ sym (codec.has_size e))
+        (sym (read-append m base codec.size (table_size es))
+          ∙ ap (read m base) (sym (table_size-cons e es))
+          ∙ h)
+
+  pub from_parts : (m : Memory) (base : ℕ) (e : E) (es : List E)
+      → read m base codec.size ≡ codec.encode e
+      → HoldsTable m (base + codec.size) es
+      → HoldsTable m base (e ∷ es)
+  unfolding table_bytes
+  from_parts m base e es first rest =
+      ap (read m base) (table_size-cons e es)
+      ∙ read-append m base codec.size (table_size es)
+      ∙ rw (first, rest) refl
+
+  -- What a processor does to look up entry `i`.
+  unfoldable pub look_up : Memory → (base i : ℕ) → Option E
+  look_up m base i = codec.decode (read m (base + codec.size * i) codec.size)
+
+  next_place : (base i : ℕ) → base + codec.size * suc i ≡ base + codec.size + codec.size * i
+  next_place base i = omega (mul-suc codec.size i)
+
+  -- It finds the entry that was put there.
+  pub finds : (m : Memory) (base : ℕ) (es : List E)
+      → HoldsTable m base es
+      → (i : ℕ) (d : E) → i < length es
+      → look_up m base i ≡ some (get_or es i d)
+  unfolding look_up
+  finds m base [] h i d never = absurd (not-suc-le-zero never)
+  finds m base (e ∷ es) h zero d _ =
+      ap (λ a. codec.decode (read m a codec.size)) (omega (mul-zero codec.size))
+      ∙ ap codec.decode (to_parts m base e es h).0
+      ∙ codec.round_trip e
+  finds m base (e ∷ es) h (suc i) d less =
+      ap (λ a. codec.decode (read m a codec.size)) (next_place base i)
+      ∙ finds m (base + codec.size) es (to_parts m base e es h).1 i d (le_of_suc-le-suc less)
+
+  -- Writing the table's bytes puts it there.
+  pub written :
+      (m : Memory) (base : ℕ) (es : List E) → HoldsTable (write m base (table_bytes es)) base es
+  written m base es =
+      ap (read (write m base (table_bytes es)) base) (sym (length-table_bytes es))
+      ∙ read_written m base (table_bytes es)
+
+  -- A write elsewhere keeps the table.
+  pub untouched : (m : Memory) (base : ℕ) (es : List E)
+      → HoldsTable m base es
+      → (start : ℕ) (bytes : List ℕ) → Apart base (table_size es) start (length bytes)
+      → HoldsTable (write m start bytes) base es
+  untouched m base es h start bytes apart =
+      read_elsewhere m base (table_size es) start bytes apart ∙ h
+
+  -- Writing one entry replaces that one and keeps the rest.
+  pub replaced : (m : Memory) (base : ℕ) (es : List E)
+      → HoldsTable m base es
+      → (i : ℕ) (e : E) → i < length es
+      → HoldsTable (write m (base + codec.size * i) (codec.encode e)) base (set es i e)
+  replaced m base [] h i e never = absurd (not-suc-le-zero never)
+  replaced m base (old ∷ es) h zero e _ =
+      let parts = to_parts m base old es h in
+      let place : base + codec.size * 0 ≡ base = omega (mul-zero codec.size) in
+      rw place (
+        from_parts (write m base (codec.encode e)) base e es
+          (ap (read (write m base (codec.encode e)) base) (sym (codec.has_size e))
+            ∙ read_written m base (codec.encode e))
+          (untouched m (base + codec.size) es parts.1 base (codec.encode e)
+            (inr (omega (codec.has_size e)))))
+  replaced m base (old ∷ es) h (suc i) e less =
+      let parts = to_parts m base old es h in
+      let there : ℕ = base + codec.size * suc i in
+      from_parts (write m there (codec.encode e)) base old (set es i e)
+        (read_elsewhere m base codec.size there (codec.encode e) (inl (omega (next_place base i)))
+          ∙ parts.0)
+        (subst (λ a. HoldsTable (write m a (codec.encode e)) (base + codec.size) (set es i e))
+          (sym (next_place base i))
+          (replaced m (base + codec.size) es parts.1 i e (le_of_suc-le-suc less)))

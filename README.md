@@ -4,12 +4,12 @@ Definitions and proofs for running [Rattle](https://github.com/anthropics/rattle
 
 This is a research project. It is unofficial, isn't affiliated with Anthropic, and isn't meant for production.
 
-**Status:** the design is written. No definition has been checked yet, and nothing here is proved.
+**Status:** the shared definitions and their laws are proved. No processor has been shown to meet them yet, so they don't say anything about real hardware so far.
 
 | Folder | Holds | State |
 |---|---|---|
-| [`docs`](docs) | [The design](docs/DESIGN.md) of the shared definitions | first version |
-| [`shared`](shared) | Memory maps, tables in memory, handlers, device registers, startup and masking, for any processor | not started |
+| [`docs`](docs) | [The design](docs/DESIGN.md) of the shared definitions | being kept up to date |
+| [`shared`](shared) | Memory maps, tables in memory, handlers, device registers, startup and masking, for any processor | first version, proved |
 | [`instances/x86-64`](instances/x86-64) | The same for x86-64, proved against Rattle's own x86 model | not started |
 | [`instances/cortex-m`](instances/cortex-m) | The same for Cortex-M, proved against `arm-model` | not started |
 | [`arm-model`](arm-model) | A formal model of Cortex-M processors and the RP2350 | being written |
@@ -22,3 +22,13 @@ This is a research project. It is unofficial, isn't affiliated with Anthropic, a
 - **Proved:** AnTT checks it, with no axiom. The statement is about a model of the processor.
 - **Tested:** compared with another tool or a chip, on the cases that were run.
 - **Assumed:** neither. Every assumption is listed where it is used.
+
+## Checking it
+
+It needs AnTT and a checkout of Rattle, at commit `3237c1496`:
+
+```sh
+ANTT_HOME=/path/to/rattle/antt ./check.sh
+```
+
+`antt` has to be on the `PATH`, or named by `ANTT`. AnTT trusts its cache, so add `--no-cache` for a final verdict.
