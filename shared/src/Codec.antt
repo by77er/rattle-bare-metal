@@ -6,13 +6,17 @@ from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌/◌, ◌<◌, ◌^◌
 from native.Bits use two-pow-pos
 from native.List use length
 from native.Nat use mod-lt, mul_comm, pow-add, pow-suc
-from std.List use List, [], ◌∷◌
+from std.List use List, [], ◌++◌, ◌∷◌
 from std.Option use Option, some
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
 abbrev pub AreBytes : List ℕ → Type 0
 AreBytes [] = Unit {0}
 AreBytes (b ∷ bs) = (b < 256) × AreBytes bs
+
+pub are_bytes-append : (xs ys : List ℕ) → AreBytes xs → AreBytes ys → AreBytes (xs ++ ys)
+are_bytes-append [] ys _ k = k
+are_bytes-append (x ∷ xs) ys (first, h) k = (first, are_bytes-append xs ys h k)
 
 pub record Codec (E : Type 0) : Type 0 where
   -- The bytes of each value, which are never none.

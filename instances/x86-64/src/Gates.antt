@@ -1,0 +1,329 @@
+-- An interrupt table's entries: 16 bytes for each vector. Reading one back is the model's own
+-- `Gate.ofEntry`, so the round trip says that the processor sees the gate that was meant.
+
+from Bare.Codec use
+    Codec, are_bytes-append, from-to_bytes, from_bytes, length-to_bytes, to_bytes,
+    to_bytes-are_bytes
+from Bare.Fields use Fit, field-pack, offset, pack, pack-lt
+from Bare.Table use HoldsTable, Memory, append_apart, entry_bytes, length-read, read, read-append
+from BareX86.Words use append_of, bit_of, bound, number_of, same_bits, slice_of, widened
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Delivery.Gate
+use X86.Delivery.Gate.{Gate}
+use X86.Init.{eqBits, eqNat, !◌, if◌then◌else◌, ◌#◌, ◌==◌, ◌|||◌}
+use X86.State.Descriptor
+use X86.State.Descriptor.{Descriptor}
+use X86.State.Regs.{Regs}
+use X86.State.Segment.{Selector, Selector-ofBits, Selector-toBits}
+use X86.Std.BitVec
+from native.List use drop, drop_left, get_or, length, length-append, take, take_left
+from native.Nat use div-lt_iff_lt-mul, mod-lt
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- A handler's gate, and the least privileged level that may call it by INT n.
+pub record Entry : Type 0 where
+  pub gate : Gate
+  pub level : Bits 2
+
+-- ## What is written
+
+abbrev low_widths : List ℕ
+low_widths = [ 16, 16, 3, 5, 5, 2, 1, 16 ]
+
+abbrev low_values : Entry → List ℕ
+low_values e = [ Bits.toNat e.gate.target % 2 ^ 16, Bits.toNat (Selector-toBits e.gate.selector),
+    Bits.toNat e.gate.stack, 0, cond e.gate.isTrap 15 14, Bits.toNat e.level, 1,
+    Bits.toNat e.gate.target / 2 ^ 16 % 2 ^ 16 ]
+
+unfoldable pub low_word : Entry → ℕ
+low_word e = pack low_widths (low_values e)
+
+unfoldable pub high_word : Entry → ℕ
+high_word e = Bits.toNat e.gate.target / 2 ^ 32
+
+unfoldable pub encode : Entry → List ℕ
+encode e = to_bytes 8 (low_word e) ++ to_bytes 8 (high_word e)
+
+kind_fits : (is_trap : Bool) → cond is_trap 15 14 < 2 ^ 5
+kind_fits true = omega
+kind_fits false = omega
+
+low_fits : (e : Entry) → Fit low_widths (low_values e)
+low_fits e = (mod-lt _ omega, (bound (Selector-toBits e.gate.selector), (bound e.gate.stack, (omega,
+    (kind_fits e.gate.isTrap, (bound e.level, (omega, (mod-lt _ omega, tt))))))))
+
+low_word-lt : (e : Entry) → low_word e < 2 ^ 64
+unfolding low_word
+low_word-lt e = pack-lt low_widths (low_values e) (low_fits e)
+
+high_word-lt : (e : Entry) → high_word e < 2 ^ 32
+unfolding high_word
+high_word-lt e = (div-lt_iff_lt-mul {k = 2 ^ 32} omega).1 (bound e.gate.target)
+
+-- ## What the model reads
+
+abbrev half : ℕ → Descriptor
+half word = record { bits = Bits.ofNat 64 word }
+
+low_value : (e : Entry) (i : ℕ)
+    → i < 8
+    → Bits.toNat (half (low_word e)).bits / 2 ^ offset low_widths i % 2 ^ get_or low_widths i 0
+      ≡ get_or (low_values e) i 0
+unfolding low_word
+low_value e i less =
+    ap (λ x. x / 2 ^ offset low_widths i % 2 ^ get_or low_widths i 0)
+      (number_of 64 (low_word e) (low_word-lt e))
+    ∙ field-pack low_widths (low_values e) i (low_fits e) less
+
+-- Field `i` of the first half.
+low_field : (e : Entry) (i : ℕ)
+    → i < 8
+    → offset low_widths i ≤ 64
+    → Bits.toNat (Bits.slice (half (low_word e)).bits (offset low_widths i) (get_or low_widths i 0))
+      ≡ get_or (low_values e) i 0
+low_field e i less inside =
+    slice_of (half (low_word e)).bits (offset low_widths i) (get_or low_widths i 0) inside
+    ∙ low_value e i less
+
+selector_number : (s : Selector)
+    → Bits.toNat (Selector-toBits s)
+      ≡ (Bits.toNat s.index * 2 + cond s.isLocal 1 0) * 4 + Bits.toNat s.rpl
+unfolding Selector-toBits Bits.ofBool BitVec.toNat BitVec.ofNat
+selector_number s =
+    append_of (BitVec.append s.index (Bits.ofBool 1 s.isLocal)) s.rpl
+    ∙ ap (λ x. x * 4 + Bits.toNat s.rpl)
+        (append_of s.index (Bits.ofBool 1 s.isLocal)
+          ∙ ap (λ x. Bits.toNat s.index * 2 + x) (one_bit s.isLocal))
+  where
+    one_bit : (b : Bool) → Bits.toNat (Bits.ofBool 1 b) ≡ cond b 1 0
+    one_bit true = refl
+    one_bit false = refl
+
+selector_again : (s : Selector) → Selector-ofBits (Selector-toBits s) ≡ s
+unfolding Selector-ofBits
+selector_again s = λ i. record { index = index i; isLocal = local s.isLocal refl i; rpl = rpl i }
+  where
+    x : Bits 16
+    x = Selector-toBits s
+
+    index : Bits.slice x 3 13 ≡ s.index
+    index =
+        same_bits (Bits.slice x 3 13) s.index
+          (slice_of x 3 13 omega ∙ grind only (selector_number s, bound s.index, bound s.rpl))
+
+    odd : s.isLocal ≡ true → Bits.toNat x / 2 ^ 2 % 2 ≡ 1
+    odd e = grind only (selector_number s, ap {B = ℕ} (λ b. cond b 1 0) e, bound s.rpl)
+
+    even : s.isLocal ≡ false → Bits.toNat x / 2 ^ 2 % 2 ≡ 0
+    even e = grind only (selector_number s, ap {B = ℕ} (λ b. cond b 1 0) e, bound s.rpl)
+
+    local : (b : Bool) → s.isLocal ≡ b → Bits.bit x 2 ≡ s.isLocal
+    local true e = bit_of x 2 omega ∙ ap (λ v. v == 1) (odd e) ∙ sym e
+    local false e = bit_of x 2 omega ∙ ap (λ v. v == 1) (even e) ∙ sym e
+
+    rpl : Bits.slice x 0 2 ≡ s.rpl
+    rpl =
+        same_bits (Bits.slice x 0 2) s.rpl
+          (slice_of x 0 2 omega ∙ grind only (selector_number s, bound s.index, bound s.rpl))
+
+selector_read : (e : Entry) → Descriptor.gateSelector (half (low_word e)) ≡ e.gate.selector
+unfolding Descriptor.gateSelector
+selector_read e =
+    ap Selector-ofBits (same_bits _ (Selector-toBits e.gate.selector) (low_field e 1 omega omega))
+    ∙ selector_again e.gate.selector
+
+stack_read : (e : Entry) → Bits.slice (half (low_word e)).bits 32 3 ≡ e.gate.stack
+stack_read e = same_bits _ e.gate.stack (low_field e 2 omega omega)
+
+level_read : (e : Entry) → Descriptor.dpl (half (low_word e)) ≡ e.level
+unfolding Descriptor.dpl
+level_read e = same_bits _ e.level (low_field e 5 omega omega)
+
+top_read : (e : Entry)
+    → Bits.toNat (Bits.slice (half (high_word e)).bits 0 32) ≡ Bits.toNat e.gate.target / 2 ^ 32
+unfolding high_word
+top_read e =
+    let small : high_word e < 2 ^ 64 = omega only (high_word-lt e) in
+    slice_of (half (high_word e)).bits 0 32 omega
+    ∙ omega only (number_of 64 (high_word e) small, high_word-lt e)
+
+target_read : (r : Regs)
+    → r.efer.lma ≡ true
+    → (e : Entry) → Descriptor.gateTarget (half (low_word e)) r (half (high_word e)) ≡ e.gate.target
+unfolding Descriptor.gateTarget Descriptor.gateSize
+target_read r long e =
+    let T : ℕ = Bits.toNat e.gate.target in
+    let top : Bits 32 = Bits.slice (half (high_word e)).bits 0 32 in
+    let middle : Bits 16 = Bits.slice (half (low_word e)).bits 48 16 in
+    let bottom : Bits 16 = Bits.slice (half (low_word e)).bits 0 16 in
+    let whole : Bits 64 = BitVec.append (BitVec.append top middle) bottom in
+    let top_is : Bits.toNat top ≡ T / 2 ^ 32 = top_read e in
+    let sum : Bits.toNat whole ≡ T =
+      append_of (BitVec.append top middle) bottom
+      ∙ ap (λ x. x * 2 ^ 16 + Bits.toNat bottom) (append_of top middle)
+      ∙ omega only
+          (top_is, low_field e 7 omega omega, low_field e 0 omega omega, bound e.gate.target) in
+    let once : Bits.toNat (Bits.zext 64 whole) ≡ T = widened 64 whole (bound whole) ∙ sum in
+    rw long (
+      same_bits _ e.gate.target
+        (widened 64 (Bits.zext 64 whole) (bound (Bits.zext 64 whole)) ∙ once))
+
+type_read : (e : Entry)
+    → Descriptor.type (half (low_word e))
+      ≡ cond e.gate.isTrap Descriptor.trapGate Descriptor.interruptGate
+unfolding Descriptor.type Descriptor.interruptGate Descriptor.trapGate BitVec.toNat BitVec.ofNat
+type_read e = go e.gate.isTrap refl
+  where
+    go : (b : Bool)
+        → e.gate.isTrap ≡ b
+        → Bits.slice (half (low_word e)).bits 40 5
+          ≡ cond b Descriptor.trapGate Descriptor.interruptGate
+    go true is =
+        same_bits _ Descriptor.trapGate
+          (low_field e 4 omega omega ∙ ap {B = ℕ} (λ b. cond b 15 14) is)
+    go false is =
+        same_bits _ Descriptor.interruptGate
+          (low_field e 4 omega omega ∙ ap {B = ℕ} (λ b. cond b 15 14) is)
+
+present_read : (e : Entry) → Descriptor.present (half (low_word e)) ≡ true
+unfolding Descriptor.present
+present_read e = bit_of (half (low_word e)).bits 47 omega ∙ ap (λ v. v == 1) (low_value e 6 omega)
+
+-- Whether the type names a gate of kind `wanted`, by the model's test in 64-bit mode.
+long_test : (wanted : Bits 5) (b : Bool) → Bool
+long_test wanted b =
+    let type : Bits 5 = cond b Descriptor.trapGate Descriptor.interruptGate in
+    type == wanted || (! true && type ||| 8 # 5 == wanted)
+
+type_test : (r : Regs)
+    → r.efer.lma ≡ true
+    → (e : Entry) (wanted : Bits 5)
+    → Descriptor.hasType (half (low_word e)) r wanted ≡ long_test wanted e.gate.isTrap
+unfolding Descriptor.hasType long_test
+type_test r long e wanted =
+    ap (λ (t : Bits 5). t == wanted || (! r.efer.lma && t ||| 8 # 5 == wanted)) (type_read e)
+    ∙ ap
+        (λ (l : Bool).
+          cond e.gate.isTrap Descriptor.trapGate Descriptor.interruptGate == wanted
+          || (! l
+              && cond e.gate.isTrap Descriptor.trapGate Descriptor.interruptGate ||| 8 # 5
+                == wanted))
+        long
+
+is_trap : (b : Bool) → long_test Descriptor.trapGate b ≡ b
+unfolding long_test Descriptor.interruptGate Descriptor.trapGate BitVec.toNat BitVec.ofNat
+    BitVec.◌|||◌
+is_trap true = refl
+is_trap false = refl
+
+is_either :
+    (b : Bool) → (long_test Descriptor.interruptGate b || long_test Descriptor.trapGate b) ≡ true
+unfolding long_test Descriptor.interruptGate Descriptor.trapGate BitVec.toNat BitVec.ofNat
+    BitVec.◌|||◌
+is_either true = refl
+is_either false = refl
+
+trap_read : (r : Regs)
+    → r.efer.lma ≡ true
+    → (e : Entry) → Descriptor.hasType (half (low_word e)) r Descriptor.trapGate ≡ e.gate.isTrap
+trap_read r long e = type_test r long e Descriptor.trapGate ∙ is_trap e.gate.isTrap
+
+-- The model reads the gate that was written.
+pub reads_gate : (r : Regs)
+    → r.efer.lma ≡ true
+    → (e : Entry) → Gate.ofEntry r (half (low_word e)) (half (high_word e)) ≡ e.gate
+unfolding Gate.ofEntry
+reads_gate r long e = λ i. record {
+  selector = selector_read e i;
+  target = target_read r long e i;
+  isTrap = trap_read r long e i;
+  stack = stack i;
+}
+  where
+    stack :
+        (if r.efer.lma then Bits.slice (half (low_word e)).bits 32 3 else (0 # 3)) ≡ e.gate.stack
+    stack = rw long (stack_read e)
+
+-- ## The codec
+
+mod _ (r : Regs) (long : r.efer.lma ≡ true) where
+  -- Whether an interrupt may use the entry, as the model asks before it reads the rest.
+  usable : Descriptor → Bool
+  usable g =
+      (Descriptor.hasType g r Descriptor.interruptGate
+        || Descriptor.hasType g r Descriptor.trapGate)
+      && Descriptor.present g
+
+  read_back : (low high : ℕ) → Option Entry
+  read_back low high =
+      cond (usable (half low))
+        (some (record {
+          gate = Gate.ofEntry r (half low) (half high);
+          level = Descriptor.dpl (half low);
+        }))
+        none
+
+  reads_back : (e : Entry) → read_back (low_word e) (high_word e) ≡ some e
+  unfolding read_back usable
+  reads_back e =
+      let fine : usable (half (low_word e)) ≡ true =
+        rw (type_test r long e Descriptor.interruptGate, type_test r long e Descriptor.trapGate,
+            is_either e.gate.isTrap, present_read e)
+          refl in
+      rw fine (ap some λ i. record { gate = reads_gate r long e i; level = level_read e i })
+
+  decode : List ℕ → Option Entry
+  decode bytes = read_back (from_bytes (take 8 bytes)) (from_bytes (drop 8 bytes))
+
+  length-encode : (e : Entry) → length (encode e) ≡ 16
+  unfolding encode
+  length-encode e =
+      length-append (to_bytes 8 (low_word e)) (to_bytes 8 (high_word e))
+      ∙ omega (length-to_bytes 8 (low_word e), length-to_bytes 8 (high_word e))
+
+  first_half : (e : Entry) → take 8 (encode e) ≡ to_bytes 8 (low_word e)
+  unfolding encode
+  first_half e =
+      ap (λ n. take n (encode e)) (sym (length-to_bytes 8 (low_word e)))
+      ∙ take_left (to_bytes 8 (low_word e)) (to_bytes 8 (high_word e))
+
+  second_half : (e : Entry) → drop 8 (encode e) ≡ to_bytes 8 (high_word e)
+  unfolding encode
+  second_half e =
+      ap (λ n. drop n (encode e)) (sym (length-to_bytes 8 (low_word e)))
+      ∙ drop_left (to_bytes 8 (low_word e)) (to_bytes 8 (high_word e))
+
+  pub gate_codec : Codec Entry
+  unfolding decode encode
+  gate_codec = record {
+    size = 16;
+    encode = encode;
+    decode = decode;
+    is_positive = omega;
+    has_size = length-encode;
+    has_bytes = λ e.
+        are_bytes-append (to_bytes 8 (low_word e)) (to_bytes 8 (high_word e))
+          (to_bytes-are_bytes 8 (low_word e)) (to_bytes-are_bytes 8 (high_word e));
+    round_trip = λ e.
+        rw (first_half e, second_half e, from-to_bytes 8 (low_word e) (low_word-lt e),
+            from-to_bytes 8 (high_word e) (omega (high_word-lt e)))
+          (reads_back e);
+  }
+
+  -- The two 8-byte loads by which the model's delivery reads vector `v` get the halves of its gate.
+  pub loads_gate : (m : Memory) (base : ℕ) (entries : List Entry) (default : Entry)
+      → HoldsTable gate_codec m base entries
+      → (v : ℕ) → v < length entries
+      → (read m (base + 16 * v) 8 ≡ to_bytes 8 (low_word (get_or entries v default)))
+        × (read m (base + 16 * v + 8) 8 ≡ to_bytes 8 (high_word (get_or entries v default)))
+  unfolding gate_codec encode
+  loads_gate m base entries default holds v less =
+      let e : Entry = get_or entries v default in
+      append_apart _ _ _ _ (length-read m (base + 16 * v) 8 ∙ sym (length-to_bytes 8 (low_word e)))
+        (sym (read-append m (base + 16 * v) 8 8)
+          ∙ entry_bytes gate_codec m base entries holds v default less)

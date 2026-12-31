@@ -1,0 +1,11 @@
+{
+  "name": "BareX86",
+  "src": "src",
+  "mounts": {
+    "Bare": "../../shared",
+    "X86": "../../.deps/x86-model/x86/antt",
+    "std": "../../.deps/antt-lib",
+    "native": "../../.deps/antt-lib/native"
+  },
+  "native-extensions": ["nat"]
+}

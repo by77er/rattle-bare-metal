@@ -33,12 +33,12 @@ Apart a n b k = (a + n ≤ b) ⊎ (b + k ≤ a)
 
 -- ## Reading and writing
 
-read-append : (m : Memory) (a n k : ℕ) → read m a (n + k) ≡ read m a n ++ read m (a + n) k
+pub read-append : (m : Memory) (a n k : ℕ) → read m a (n + k) ≡ read m a n ++ read m (a + n) k
 read-append m a zero k = rw (zero-add k, add-zero a) refl
 read-append m a (suc n) k =
     rw (suc-add n k, add-suc a n, ← suc-add a n) (ap (λ l. m a ∷ l) (read-append m (suc a) n k))
 
-length-read : (m : Memory) (a n : ℕ) → length (read m a n) ≡ n
+pub length-read : (m : Memory) (a n : ℕ) → length (read m a n) ≡ n
 length-read m a zero = refl
 length-read m a (suc n) = ap suc (length-read m (suc a) n)
 
@@ -80,7 +80,7 @@ unfolding write
 read_written m a bytes =
     read-as_listed (write m a bytes) a bytes λ i h. grind (h, add-sub_cancel_left a i)
 
-append_apart :
+pub append_apart :
     (xs ys zs ws : List ℕ) → length xs ≡ length ys → xs ++ zs ≡ ys ++ ws → (xs ≡ ys) × (zs ≡ ws)
 append_apart [] [] zs ws _ e = (refl, e)
 append_apart [] (_ ∷ _) zs ws n _ = absurd omega
@@ -143,20 +143,26 @@ mod _ {E : Type 0} (codec : Codec E) where
   next_place : (base i : ℕ) → base + codec.size * suc i ≡ base + codec.size + codec.size * i
   next_place base i = omega (mul-suc codec.size i)
 
-  -- It finds the entry that was put there.
+  -- The bytes at entry `i`'s place are its own.
+  pub entry_bytes : (m : Memory) (base : ℕ) (es : List E)
+      → HoldsTable m base es
+      → (i : ℕ) (d : E) → i < length es
+      → read m (base + codec.size * i) codec.size ≡ codec.encode (get_or es i d)
+  entry_bytes m base [] h i d never = absurd (not-suc-le-zero never)
+  entry_bytes m base (e ∷ es) h zero d _ =
+      ap (λ a. read m a codec.size) (omega (mul-zero codec.size)) ∙ (to_parts m base e es h).0
+  entry_bytes m base (e ∷ es) h (suc i) d less =
+      ap (λ a. read m a codec.size) (next_place base i)
+      ∙ entry_bytes m (base + codec.size) es (to_parts m base e es h).1 i d (le_of_suc-le-suc less)
+
+  -- The lookup finds the entry that was put there.
   pub finds : (m : Memory) (base : ℕ) (es : List E)
       → HoldsTable m base es
       → (i : ℕ) (d : E) → i < length es
       → look_up m base i ≡ some (get_or es i d)
   unfolding look_up
-  finds m base [] h i d never = absurd (not-suc-le-zero never)
-  finds m base (e ∷ es) h zero d _ =
-      ap (λ a. codec.decode (read m a codec.size)) (omega (mul-zero codec.size))
-      ∙ ap codec.decode (to_parts m base e es h).0
-      ∙ codec.round_trip e
-  finds m base (e ∷ es) h (suc i) d less =
-      ap (λ a. codec.decode (read m a codec.size)) (next_place base i)
-      ∙ finds m (base + codec.size) es (to_parts m base e es h).1 i d (le_of_suc-le-suc less)
+  finds m base es h i d less =
+      ap codec.decode (entry_bytes m base es h i d less) ∙ codec.round_trip (get_or es i d)
 
   -- Writing the table's bytes puts it there.
   pub written :

@@ -1,0 +1,87 @@
+-- Interrupts on x86-64: which code a vector starts, and what the interrupt flag holds back.
+
+from Bare.Handlers use Dispatch
+from Bare.Masking use Masking
+from BareX86.Gates use Entry, gate_codec
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Config.Profile.{Profile}
+use X86.Machine.Accept.{Accept, Accepted, Regs-takesInterrupts}
+use X86.Machine.Guest.Route.{Regs-interruptFlag}
+use X86.Machine.Guest.SvmRoute.{SvmGuest-interruptFlag}
+use X86.State.Apic.{Apic}
+use X86.State.Interrupt.{Interrupt}
+use X86.State.Regs.{Regs}
+use X86.State.Virt
+use X86.State.Virt.{VirtMode}
+from std.Bool use Bool, false, not, true, ◌||◌
+from std.Option use some
+from std.Path use refl, ◌≡◌
+
+-- The processor looks a vector up at 16 times its number, and starts at the gate's target.
+pub vectors : (r : Regs) → r.efer.lma ≡ true → Dispatch (Bits 8) Entry
+vectors r long = record {
+  codec = gate_codec r long;
+  entry_of = λ vector. Bits.toNat vector;
+  target = λ e. some (Bits.toNat e.gate.target);
+}
+
+-- ## The interrupt flag
+
+is_external : Interrupt → Bool
+is_external (Interrupt.external _) = true
+is_external _ = false
+
+-- CLI holds back external interrupts. Exceptions, INT n and non-maskable interrupts still come.
+pub interrupt_flag : Masking Interrupt
+unfolding is_external
+interrupt_flag = record {
+  Mask = Bool;
+  lets = λ flag event. flag || not (is_external event);
+  maskable = is_external;
+  raised = λ _. false;
+  holds_back = λ _ event can. grind_qf;
+  never_opens = λ flag event closed. grind_qf;
+}
+
+-- The model agrees: outside virtual machines, with the flag clear, it accepts no external
+-- interrupt. The processor's own controller, an older one (ExtINT) and spurious ones are covered.
+pub flag_holds_back : (p : Profile) (r : Regs) (a a' : Apic) (vector : Bits 8)
+    → Virt.isBare r.virt ≡ true
+    → r.systemFlags.ie ≡ false
+    → Accept p r a (Accepted.deliver (Interrupt.external vector)) a'
+    → ⊥
+unfolding Virt.isBare Regs-interruptFlag Regs-takesInterrupts
+flag_holds_back p r a a' vector bare off accepted = go _ _ accepted tt
+  where
+    flag : (mode : VirtMode)
+        → elim mode as (λ _. Bool) [ VirtMode.bare ↦ true | _ ↦ false ] ≡ true
+        → elim mode as (λ _. Bool) [
+          | VirtMode.svmGuest g ↦ SvmGuest-interruptFlag g r
+          | _ ↦ r.systemFlags.ie
+        ]
+          ≡ r.systemFlags.ie
+    flag VirtMode.bare _ = refl
+    flag (VirtMode.vmxRoot _) _ = refl
+    flag (VirtMode.vmxGuest _) _ = refl
+    flag VirtMode.vmxAborted _ = refl
+    flag (VirtMode.svmGuest _) e = absurd (cc only e)
+
+    refused : Regs-takesInterrupts r a ≡ true → ⊥
+    refused ready = grind_qf only (ready, flag r.virt.mode bare, off)
+
+    Asked : Accepted → Type 0
+    Asked (Accepted.deliver (Interrupt.external _)) = Unit {0}
+    Asked _ = ⊥
+
+    go : (x : Accepted) (c : Apic) → Accept p r a x c → Asked x → ⊥
+    go _ _ (Accept.external _ ready _ _) _ = refused ready
+    go _ _ (Accept.earlier _ _ _ ready _ _ _ _) _ = refused ready
+    go _ _ (Accept.spurious ready _ _) _ = refused ready
+    go _ _ (Accept.extInt _ ready _) _ = refused ready
+    go _ _ (Accept.nmi _ _) never = never
+    go _ _ (Accept.user _ _) never = never
+    go _ _ (Accept.init _ _) never = never
+    go _ _ (Accept.ignoredInit _ _ _ _) never = never
+    go _ _ (Accept.sipi _ _ _ _) never = never
+    go _ _ (Accept.diverted _ _) never = never

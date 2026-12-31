@@ -1,14 +1,15 @@
 -- A word as a list of bit fields, lowest first and with no gaps: `widths` gives the bits of each.
 -- Reserved bits are fields too, so an encoding has to say what it puts there.
 
-from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
 from native.Bits use two-pow-pos
-from native.List use length
+from native.List use get_or, length, take
 from native.Nat use
-    add-mul-div_left, add-mul-mod_self_left, div-eq_of_lt, div-lt_iff_lt-mul, mod-add-div,
-    mod-eq_of_lt, mod-lt, mul-le-mul_left, mul-suc, mul_comm, pow-add, zero-add
+    add-mul-div_left, add-mul-mod_self_left, div-div-eq-div-mul, div-eq_of_lt, div-lt_iff_lt-mul,
+    div-one, le_of_suc-le-suc, mod-add-div, mod-eq_of_lt, mod-lt, mul-le-mul_left, mul-suc,
+    mul_comm, not-suc-le-zero, pow-add, zero-add
 from std.List use List, [], ◌∷◌
-from std.Path use ap, refl, ◌∙◌, ◌≡◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
 
 -- Each value fits its field, and there are as many of both.
 abbrev pub Fit : (widths values : List ℕ) → Type 0
@@ -72,3 +73,27 @@ pack-unpack (w ∷ ws) n h =
       rw (mul_comm (2 ^ total ws) (2 ^ w), ← pow-add 2 w (total ws)) h in
     let small : n / 2 ^ w < 2 ^ total ws = (div-lt_iff_lt-mul (two-pow-pos w)).1 room in
     rw (pack-unpack ws (n / 2 ^ w) small) (mod-add-div n (2 ^ w))
+
+-- Where field `i` starts.
+abbrev pub offset : (widths : List ℕ) (i : ℕ) → ℕ
+offset ws i = total (take i ws)
+
+-- Field `i`, read as a processor's manual gives it: by its place and its width.
+pub field_at : (ws : List ℕ) (n i : ℕ)
+    → i < length ws
+    → n / 2 ^ offset ws i % 2 ^ get_or ws i 0 ≡ get_or (unpack ws n) i 0
+unfolding unpack
+field_at [] n i never = absurd (not-suc-le-zero never)
+field_at (w ∷ ws) n zero _ = ap (λ x. x % 2 ^ w) (div-one n)
+field_at (w ∷ ws) n (suc i) less =
+    ap (λ x. x % 2 ^ get_or ws i 0)
+      (ap (λ x. n / x) (pow-add 2 w (offset ws i))
+        ∙ sym (div-div-eq-div-mul n (2 ^ w) (2 ^ offset ws i)))
+    ∙ field_at ws (n / 2 ^ w) i (le_of_suc-le-suc less)
+
+pub field-pack : (ws vs : List ℕ) (i : ℕ)
+    → Fit ws vs
+    → i < length ws
+    → pack ws vs / 2 ^ offset ws i % 2 ^ get_or ws i 0 ≡ get_or vs i 0
+field-pack ws vs i fits less =
+    field_at ws (pack ws vs) i less ∙ ap (λ l. get_or l i 0) (unpack-pack ws vs fits)

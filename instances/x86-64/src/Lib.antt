@@ -1,0 +1,5 @@
+-- The shared definitions for x86-64, proved against Rattle's x86 model.
+
+pub mod Words
+pub mod Gates
+pub mod Interrupts
