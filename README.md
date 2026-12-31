@@ -4,13 +4,13 @@ Definitions and proofs for running [Rattle](https://github.com/anthropics/rattle
 
 This is a research project. It is unofficial, isn't affiliated with Anthropic, and isn't meant for production.
 
-**Status:** the shared definitions and their laws are proved. Interrupt tables and masking are proved to fit x86-64 and Cortex-M, and memory protection to fit Cortex-M. For Cortex-M, what the processor does is still assumed.
+**Status:** the shared definitions and their laws are proved. Interrupt tables, masking and memory protection are proved to fit x86-64 and Cortex-M. For Cortex-M, what the processor does is still assumed.
 
 | Folder | Holds | State |
 |---|---|---|
 | [`docs`](docs) | [The design](docs/DESIGN.md) of the shared definitions | being kept up to date |
 | [`shared`](shared) | Memory maps, tables in memory, handlers, device registers, startup and masking, for any processor | first version, proved |
-| [`instances/x86-64`](instances/x86-64) | The same for x86-64, proved against Rattle's own x86 model | interrupts, not yet page tables |
+| [`instances/x86-64`](instances/x86-64) | The same for x86-64, proved against Rattle's own x86 model | interrupts and page tables |
 | [`instances/cortex-m`](instances/cortex-m) | The same for Cortex-M, to be proved against `arm-model` | vectors, MPU and masking, from assumed hardware rules |
 | [`arm-model`](arm-model) | A formal model of Cortex-M processors and the RP2350 | being written |
 | [`lowering`](lowering) | Compiling Rattle to Thumb, with a proof | later |

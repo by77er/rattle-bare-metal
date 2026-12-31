@@ -4,10 +4,14 @@
 from Bare.Fields use length-unpack, pack, pack-unpack, total, unpack
 from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌/◌, ◌<◌, ◌^◌
 from native.Bits use two-pow-pos
+from native.Bool use ltb, ltb-eq-true_iff
+from native.Bridge use le_prop
 from native.List use length
 from native.Nat use mod-lt, mul_comm, pow-add, pow-suc
+from std.Bool use Bool, false, true
+from std.HLevel use is_prop→PathP
 from std.List use List, [], ◌++◌, ◌∷◌
-from std.Option use Option, some
+from std.Option use Option, none, some
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
 abbrev pub AreBytes : List ℕ → Type 0
@@ -66,3 +70,43 @@ unfolding to_bytes from_bytes
 from-to_bytes count word h =
     ap (λ n. pack (byte_fields n) (to_bytes count word)) (length-to_bytes count word)
     ∙ pack-unpack (byte_fields count) word (subst (λ x. word < x) (sym (total-byte_fields count)) h)
+
+-- ## Words
+
+-- A number that fits `size` bytes.
+pub record Word (size : ℕ) : Type 0 where
+  pub value : ℕ
+  pub fits : value < 256 ^ size
+
+mod _ {size : ℕ} where
+  pub same_word : (v w : Word size) → v.value ≡ w.value → v ≡ w
+  same_word v w e = λ i. record {
+    value = e i;
+    fits = is_prop→PathP (λ j. e j < 256 ^ size) (λ _. le_prop) v.fits w.fits i;
+  }
+
+  unfoldable pub word_if : (n : ℕ) (b : Bool) → ltb n (256 ^ size) ≡ b → Option (Word size)
+  word_if n true h = some (record { value = n; fits = (ltb-eq-true_iff n (256 ^ size)).0 h })
+  word_if n false _ = none
+
+  pub word_again :
+      (w : Word size) (b : Bool) (h : ltb w.value (256 ^ size) ≡ b) → word_if w.value b h ≡ some w
+  unfolding word_if
+  word_again w true h = ap some (same_word _ w refl)
+  word_again w false h = absurd (grind only (h, w.fits))
+
+  pub word-reads : (w : Word size) → from_bytes (to_bytes size w.value) ≡ w.value
+  word-reads w = from-to_bytes size w.value w.fits
+
+unfoldable pub word_codec : (size : ℕ) → 0 < size → Codec (Word size)
+word_codec size positive = record {
+  size = size;
+  encode = λ w. to_bytes size w.value;
+  decode = λ bytes. word_if (from_bytes bytes) (ltb (from_bytes bytes) (256 ^ size)) refl;
+  is_positive = positive;
+  has_size = λ w. length-to_bytes size w.value;
+  has_bytes = λ w. to_bytes-are_bytes size w.value;
+  round_trip = λ w.
+      ap (λ n. word_if n (ltb n (256 ^ size)) refl) (word-reads w)
+      ∙ word_again w (ltb w.value (256 ^ size)) refl;
+}

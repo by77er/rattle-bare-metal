@@ -1,0 +1,259 @@
+-- The entries of the page tables that `Paging` builds, and that the x86 model reads them as meant.
+
+from Bare.View use Rights
+from BareX86.Words use bit_of, number_of, slice_of
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+use X86.Base.Bits
+use X86.Config.Config.{CpuModel, CpuModel-physBits}
+use X86.Init.{eqNat, ◌==◌}
+use X86.Machine.PageEntry
+use X86.Machine.PageEntry.{PageEntry, PageLevel}
+use X86.Machine.PageEntry.PageLevel.{pd, pdpt, pml4}
+use X86.Machine.Walk
+use X86.Machine.Walk.{PhysFrame-typed, WalkResult}
+use X86.State.Paging.{Paging}
+use X86.Std.Nat
+from native.Bits use two-pow-le-two-pow, two-pow-pos
+from native.Nat use
+    add-mul-div_left, div-eq_of_lt, lt_of_lt_of_le, mul-mod_right, mul_assoc, pow-add, zero-add,
+    zero-mul
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+-- 1 if the bit is set.
+abbrev pub flag : Bool → ℕ
+flag b = cond b 1 0
+
+pub flag-lt : (b : Bool) → flag b < 2
+flag-lt true = omega
+flag-lt false = omega
+
+-- An entry that leads to the table at page number `frame`: present, writable, for any privilege,
+-- and marked accessed. What the pages allow is left to their own entries.
+abbrev pub table_word : (frame : ℕ) → ℕ
+table_word frame = 39 + 4096 * frame
+
+-- An entry for the large page number `page`, of 2 MiB: present, and marked accessed and dirty.
+abbrev pub page_word : (rights : Rights) (page : ℕ) → ℕ
+page_word rights page =
+    225
+    + 2 * flag rights.writes
+    + 4 * flag rights.is_shared
+    + 2 ^ 21 * page
+    + 2 ^ 63 * flag (not rights.executes)
+
+-- What the proofs need of the processor's mode: 64-bit paging with four levels, no-execute on, and
+-- write protection for the kernel too. SMEP, SMAP and protection keys are off, since a map's rights
+-- say nothing of them.
+pub record Plain (cpu : CpuModel) (r : Paging) : Type 0 where
+  pub is_on : r.cr0.pg ≡ true
+  pub is_long : r.efer.lma ≡ true
+  pub has_nx : r.efer.nxe ≡ true
+  pub four_levels : r.cr4.la57 ≡ false
+  pub protects : r.cr0.wp ≡ true
+  pub no_smep : r.cr4.smep ≡ false
+  pub no_smap : r.cr4.smap ≡ false
+  pub no_pke : r.cr4.pke ≡ false
+  pub no_pks : r.cr4.pks ≡ false
+  -- Physical addresses have at least 39 bits. Entries have room for 52.
+  pub wide : 39 ≤ CpuModel-physBits cpu
+  pub narrow : CpuModel-physBits cpu ≤ 52
+
+pub field_of : (x lo len : ℕ)
+    → x < 2 ^ 64
+    → lo ≤ 64
+    → Bits.field (Bits.ofNat 64 x) lo len ≡ x / 2 ^ lo % 2 ^ len
+unfolding Bits.field
+field_of x lo len small inside =
+    slice_of (Bits.ofNat 64 x) lo len inside ∙ ap (λ y. y / 2 ^ lo % 2 ^ len) (number_of 64 x small)
+
+pub bit_is : (x i : ℕ)
+    → x < 2 ^ 64
+    → i ≤ 64
+    → (v : ℕ) → x / 2 ^ i % 2 ≡ v
+    → Bits.bit (Bits.ofNat 64 x) i ≡ (v == 1)
+bit_is x i small inside v e =
+    bit_of (Bits.ofNat 64 x) i inside
+    ∙ ap (λ y. y / 2 ^ i % 2 == 1) (number_of 64 x small)
+    ∙ ap (λ y. y == 1) e
+
+and_false : (b : Bool) → (b && false) ≡ false
+and_false true = refl
+and_false false = refl
+
+or_true : (b : Bool) → (b || true) ≡ true
+or_true true = refl
+or_true false = refl
+
+-- ## What the model takes from an entry
+
+-- An entry that leads to the table at `base`.
+pub record Links (cpu : CpuModel) (e : PageEntry) (base : ℕ) : Type 0 where
+  pub is_present : PageEntry.present e ≡ true
+  pub not_large : PageEntry.large e ≡ false
+  pub not_global : PageEntry.global e ≡ false
+  pub not_barred : PageEntry.noExecute e ≡ false
+  pub is_writable : PageEntry.writable e ≡ true
+  pub for_users : PageEntry.user e ≡ true
+  pub is_accessed : PageEntry.accessed e ≡ true
+  pub leads_to : PageEntry.frame e 12 ≡ base
+  pub no_excess : PageEntry.frame e (CpuModel-physBits cpu) ≡ 0
+
+-- An entry that maps the large page at `base` with these rights.
+pub record Maps (cpu : CpuModel) (e : PageEntry) (rights : Rights) (base : ℕ) : Type 0 where
+  pub is_present : PageEntry.present e ≡ true
+  pub is_large : PageEntry.large e ≡ true
+  pub writable_is : PageEntry.writable e ≡ rights.writes
+  pub user_is : PageEntry.user e ≡ rights.is_shared
+  pub barred_is : PageEntry.noExecute e ≡ not rights.executes
+  pub is_accessed : PageEntry.accessed e ≡ true
+  pub starts_at : PageEntry.frame e 21 ≡ base
+  pub no_stray_bits : PageEntry.frame e 13 ≡ base
+  pub no_excess : PageEntry.frame e (CpuModel-physBits cpu) ≡ 0
+
+module _ (cpu : CpuModel) (r : Paging) (plain : Plain cpu r) where
+  pub follows_top : (e : PageEntry) (base : ℕ)
+      → Links cpu e base
+      → Walk.PageEntry-follow e cpu r pml4
+        ≡ (pdpt, WalkResult.table (PhysFrame-typed r base (PageEntry.tableType e)))
+  unfolding Walk.PageEntry-follow Walk.PageEntry-hasReservedBit Walk.PageEntry-isLarge
+      PageEntry.PageLevel-is32 PageEntry.PageLevel-below
+  follows_top e base links =
+      rw (links.is_present, links.no_excess, plain.is_long, links.not_barred, links.not_global,
+          links.not_large, links.leads_to)
+        refl
+
+  pub follows_middle : (e : PageEntry) (base : ℕ)
+      → Links cpu e base
+      → Walk.PageEntry-follow e cpu r pdpt
+        ≡ (pd, WalkResult.table (PhysFrame-typed r base (PageEntry.tableType e)))
+  unfolding Walk.PageEntry-follow Walk.PageEntry-hasReservedBit Walk.PageEntry-isLarge
+      PageEntry.PageLevel-is32 PageEntry.PageLevel-below
+  follows_middle e base links =
+      rw (links.is_present, links.no_excess, plain.is_long, links.not_barred, links.not_large,
+          links.leads_to)
+        refl
+
+  pub follows_page : (e : PageEntry) (rights : Rights) (base : ℕ)
+      → Maps cpu e rights base
+      → Walk.PageEntry-follow e cpu r pd ≡ (pd, WalkResult.page (Walk.PageEntry-page e r pd))
+  unfolding Walk.PageEntry-follow Walk.PageEntry-hasReservedBit Walk.PageEntry-isLarge
+      PageEntry.PageLevel-is32 PageEntry.PageLevel-below PageEntry.PageLevel-shift
+      Walk.PageLevel-allowsLarge
+  follows_page e rights base maps =
+      rw (maps.is_present, maps.no_excess, plain.is_long, plain.has_nx, maps.is_large,
+          maps.no_stray_bits, maps.starts_at)
+        (rw (and_false (PageEntry.noExecute e), Nat.beq_self base, or_true r.cr4.pse) refl)
+
+  -- An entry of zeros maps nothing.
+  pub follows_zero : (level : PageLevel)
+      → Walk.PageEntry-follow (Bits.ofNat 64 0) cpu r level ≡ (level, WalkResult.failed false)
+  unfolding Walk.PageEntry-follow
+  follows_zero level = rw (bit_is 0 0 omega omega 0 omega) refl
+
+-- ## The words that are written
+
+no_excess_of : (cpu : CpuModel)
+    → 39 ≤ CpuModel-physBits cpu
+    → CpuModel-physBits cpu ≤ 52
+    → (low top : ℕ) → low < 2 ^ 39
+    → top < 2
+    → PageEntry.frame (Bits.ofNat 64 (low + 2 ^ 63 * top)) (CpuModel-physBits cpu) ≡ 0
+unfolding PageEntry.frame
+no_excess_of cpu wide narrow low top small one =
+    ap (λ x. x * 2 ^ p) (field_of (low + 2 ^ 63 * top) p (52 - p) omega (omega narrow) ∙ nothing)
+    ∙ zero-mul (2 ^ p)
+  where
+    p : ℕ
+    p = CpuModel-physBits cpu
+
+    parts : 2 ^ 63 * top ≡ 2 ^ p * (2 ^ (52 - p) * (2 ^ 11 * top))
+    parts =
+        ap (λ k. 2 ^ k * top) (let sum : 63 ≡ p + (52 - p + 11) = omega narrow in sum)
+        ∙ ap (λ x. x * top)
+            (pow-add 2 p (52 - p + 11) ∙ ap (λ x. 2 ^ p * x) (pow-add 2 (52 - p) 11))
+        ∙ mul_assoc (2 ^ p) (2 ^ (52 - p) * 2 ^ 11) top
+        ∙ ap (λ x. 2 ^ p * x) (mul_assoc (2 ^ (52 - p)) (2 ^ 11) top)
+
+    below : low < 2 ^ p
+    below = lt_of_lt_of_le small (two-pow-le-two-pow 39 p wide)
+
+    nothing : (low + 2 ^ 63 * top) / 2 ^ p % 2 ^ (52 - p) ≡ 0
+    nothing =
+        ap (λ x. (low + x) / 2 ^ p % 2 ^ (52 - p)) parts
+        ∙ ap (λ x. x % 2 ^ (52 - p))
+            (add-mul-div_left low (2 ^ (52 - p) * (2 ^ 11 * top)) (two-pow-pos p)
+              ∙ ap (λ x. x + 2 ^ (52 - p) * (2 ^ 11 * top)) (div-eq_of_lt below)
+              ∙ zero-add (2 ^ (52 - p) * (2 ^ 11 * top)))
+        ∙ mul-mod_right (2 ^ (52 - p)) (2 ^ 11 * top)
+
+pub table_links : (cpu : CpuModel)
+    → 39 ≤ CpuModel-physBits cpu
+    → CpuModel-physBits cpu ≤ 52
+    → (frame : ℕ) → frame < 2 ^ 27
+    → Links cpu (Bits.ofNat 64 (table_word frame)) (4096 * frame)
+unfolding PageEntry.frame
+table_links cpu wide narrow frame low = record {
+  is_present = bit_is (table_word frame) 0 small omega 1 omega;
+  not_large = bit_is (table_word frame) 7 small omega 0 omega;
+  not_global = bit_is (table_word frame) 8 small omega 0 omega;
+  not_barred = bit_is (table_word frame) 63 small omega 0 (omega low);
+  is_writable = bit_is (table_word frame) 1 small omega 1 omega;
+  for_users = bit_is (table_word frame) 2 small omega 1 omega;
+  is_accessed = bit_is (table_word frame) 5 small omega 1 omega;
+  leads_to = ap (λ x. x * 2 ^ 12) (field_of (table_word frame) 12 40 small omega) ∙ omega low;
+  no_excess =
+      ap (λ x. PageEntry.frame (Bits.ofNat 64 x) (CpuModel-physBits cpu)) omega
+      ∙ no_excess_of cpu wide narrow (table_word frame) 0 omega omega;
+}
+  where
+    small : table_word frame < 2 ^ 64
+    small = omega low
+
+flag_test : (b : Bool) → (flag b == 1) ≡ b
+flag_test true = refl
+flag_test false = refl
+
+pub page_maps : (cpu : CpuModel)
+    → 39 ≤ CpuModel-physBits cpu
+    → CpuModel-physBits cpu ≤ 52
+    → (rights : Rights) (page : ℕ) → page < 2 ^ 18
+    → Maps cpu (Bits.ofNat 64 (page_word rights page)) rights (2 ^ 21 * page)
+unfolding PageEntry.frame
+page_maps cpu wide narrow rights page low = record {
+  is_present = bit_is word 0 small omega 1 omega;
+  is_large = bit_is word 7 small omega 1 (omega (hw, hu));
+  writable_is = bit_is word 1 small omega w (omega (hw, hu)) ∙ flag_test rights.writes;
+  user_is = bit_is word 2 small omega u (omega (hw, hu)) ∙ flag_test rights.is_shared;
+  barred_is =
+      bit_is word 63 small omega x (omega (hw, hu, hx, low)) ∙ flag_test (not rights.executes);
+  is_accessed = bit_is word 5 small omega 1 (omega (hw, hu));
+  starts_at = ap (λ y. y * 2 ^ 21) (field_of word 21 31 small omega) ∙ omega (hw, hu, hx, low);
+  no_stray_bits = ap (λ y. y * 2 ^ 13) (field_of word 13 39 small omega) ∙ omega (hw, hu, hx, low);
+  no_excess =
+      no_excess_of cpu wide narrow (225 + 2 * w + 4 * u + 2 ^ 21 * page) x (omega (hw, hu, low)) hx;
+}
+  where
+    word : ℕ
+    word = page_word rights page
+
+    w : ℕ
+    w = flag rights.writes
+
+    u : ℕ
+    u = flag rights.is_shared
+
+    x : ℕ
+    x = flag (not rights.executes)
+
+    hw : w < 2
+    hw = flag-lt rights.writes
+
+    hu : u < 2
+    hu = flag-lt rights.is_shared
+
+    hx : x < 2
+    hx = flag-lt (not rights.executes)
+
+    small : word < 2 ^ 64
+    small = omega (hw, hu, hx, low)

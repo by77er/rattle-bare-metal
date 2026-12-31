@@ -1,6 +1,6 @@
 -- The x86 model's bit operations as arithmetic on numbers.
 
-from Prim.Native.Nat use min, suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
 use X86.Base.Bits
 use X86.Base.Bits.{Bits}
 use X86.Init.{eqNat, ◌==◌}

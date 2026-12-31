@@ -5,7 +5,7 @@ Definitions for any processor, and their laws. See [the design](../docs/DESIGN.m
 | Module | Defines | Proves |
 |---|---|---|
 | `Fields` | A word as a list of bit fields | A field reads back as it was written, and an encoding loses nothing |
-| `Codec` | How a value is written as bytes | The bytes of a word give the word back |
+| `Codec` | How a value is written as bytes, and words of any size | The bytes of a word give the word back |
 | `Table` | A table of encoded entries in memory | A lookup finds the entry that was put there. Replacing one keeps the rest, and a write elsewhere changes nothing |
 | `Map` | Regions of memory, and a lookup | In a disjoint map an address has one owner. Cutting a region in two keeps the map disjoint, and changes no lookup |
 | `View` | Where an access leads, or that it is refused | Views compose. One that enforces a map lets through what the map permits and nothing else, and two that enforce one map agree |

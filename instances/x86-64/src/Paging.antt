@@ -1,0 +1,720 @@
+-- A memory map as page tables: an identity map in large pages of 2 MiB, for addresses below
+-- 512 GiB. Walking it with the model's own steps enforces the map.
+
+from Bare.Codec use Codec, Word, from_bytes, word_codec
+from Bare.Map use Region, contains, look_up
+from Bare.Table use
+    Apart, HoldsTable, Memory, get_or-tabulate, length-table_bytes, length-tabulate, read,
+    reads_word, table_bytes, table_size, tabulate, untouched, write, written
+from Bare.View use
+    Access, Enforces, Kind, Rights, View, allows, executing, permits, reading, writing
+from BareX86.PageEntries use
+    Links, Maps, Plain, field_of, follows_middle, follows_page, follows_top, follows_zero,
+    page_maps, page_word, table_links, table_word
+from BareX86.Words use same_bits
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Base.Size.{Size32Up}
+use X86.Config.Config.{CpuModel}
+use X86.Machine.PageEntry
+use X86.Machine.PageEntry.{PageEntry, PageLevel}
+use X86.Machine.PageEntry.PageLevel.{pd, pdpt, pml4}
+use X86.Machine.Walk
+use X86.Machine.Walk.{Page, Permissions, PhysFrame, Walk, WalkResult}
+use X86.State.Paging
+use X86.State.Paging.{Paging}
+use X86.State.Translation
+use X86.State.Translation.{AccessKind, Privilege}
+use X86.Std.BitVec
+from native.Bool use eqb, ltb
+from native.List use length
+from native.Nat use mod-lt, mod-mod, zero-add
+from std.Bool use Bool, cond, false, not, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, none, some, some_inj
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## What the processor does, by the model's steps
+
+abbrev pub asked : Access → Translation.Access
+asked access = record {
+  kind = elim access.kind [
+    | reading ↦ AccessKind.read
+    | writing ↦ AccessKind.write
+    | executing ↦ AccessKind.execute
+  ];
+  privilege = cond access.is_privileged (Privilege.supervisor false) Privilege.user;
+  width = Size32Up.b64;
+}
+
+unfoldable pub load : Memory → (address : ℕ) → PageEntry
+load m address = Bits.ofNat 64 (from_bytes (read m address 8))
+
+module _ (cpu : CpuModel) (r : Paging) (m : Memory) where
+  -- One entry further, if the walk has reached a table.
+  unfoldable pub step : (la : Bits 64) → Walk → Walk
+  step la w = elim w.result [
+    | WalkResult.table t ↦ Walk.next w cpu r la (load m (Walk.entryAddress w t la))
+    | _ ↦ w
+  ]
+
+  -- The walk from the root through all four levels, with nothing cached.
+  unfoldable pub walked : (la : Bits 64) → Walk
+  walked la = step la (step la (step la (step la (Walk.root r))))
+
+  unfoldable pub answer : (la : Bits 64) (access : Access) → Walk → Option ℕ
+  answer la access w = elim w.result [
+    | WalkResult.page leaf ↦
+        cond (Walk.permits w r (asked access)) (some (Walk.target w leaf la)) none
+    | _ ↦ none
+  ]
+
+  abbrev pub paging : View
+  paging access a = answer (Bits.ofNat 64 a) access (walked (Bits.ofNat 64 a))
+
+-- ## The tables
+
+-- Page numbers of the tables, and how many GiB they map.
+pub record Tables : Type 0 where
+  pub top : ℕ
+  pub middle : ℕ
+  -- The first of `count` tables in a row.
+  pub pages : ℕ
+  pub count : ℕ
+  pub top_fits : top < 2 ^ 27
+  pub middle_fits : middle < 2 ^ 27
+  pub pages_fit : pages + count ≤ 2 ^ 27
+  pub count_fits : count ≤ 512
+
+-- A word that is known to fit reads as itself.
+abbrev pub cut : (x : ℕ) → Word 8
+cut x = record { value = x % 256 ^ 8; fits = mod-lt x omega }
+
+abbrev pub top_word : Tables → (i : ℕ) → ℕ
+top_word t i = cond (eqb i 0) (table_word t.middle) 0
+
+abbrev pub middle_word : Tables → (i : ℕ) → ℕ
+middle_word t i = cond (ltb i t.count) (table_word (t.pages + i)) 0
+
+abbrev pub leaf_word : List (Region Rights) → (page : ℕ) → ℕ
+leaf_word map page = elim (look_up map (2 ^ 21 * page)) [
+  | none ↦ 0
+  | some rights ↦ page_word rights page
+]
+
+-- They lie in memory, and the processor's root register names the first.
+pub record Built (r : Paging) (m : Memory) (t : Tables) (map : List (Region Rights)) : Type 0 where
+  pub root_is : Bits.toNat r.cr3.frame ≡ t.top
+  pub top_there :
+      HoldsTable (word_codec 8 omega) m (4096 * t.top) (tabulate 0 512 λ i. cut (top_word t i))
+  pub middle_there :
+      HoldsTable
+        (word_codec 8 omega)
+        m
+        (4096 * t.middle)
+        (tabulate 0 512 λ i. cut (middle_word t i))
+  pub pages_there :
+      HoldsTable
+        (word_codec 8 omega)
+        m
+        (4096 * t.pages)
+        (tabulate 0 (512 * t.count) λ p. cut (leaf_word map p))
+
+-- The bytes of each table.
+abbrev table_of : (count : ℕ) (f : ℕ → ℕ) → List (Word 8)
+table_of count f = tabulate 0 count λ i. cut (f i)
+
+size_of : (count : ℕ) (f : ℕ → ℕ) → table_size (word_codec 8 omega) (table_of count f) ≡ 8 * count
+unfolding table_size word_codec
+size_of count f = ap (λ n. 8 * n) (length-tabulate 0 count λ i. cut (f i))
+
+-- Page ranges that are apart, in bytes.
+in_bytes : (p k q l n n' : ℕ)
+    → n ≤ 512 * k
+    → n' ≤ 512 * l
+    → Apart p k q l
+    → Apart (4096 * p) (8 * n) (4096 * q) (8 * n')
+in_bytes p k q l n n' small small' (inl h) = inl (omega (small, h))
+in_bytes p k q l n n' small small' (inr h) = inr (omega (small', h))
+
+-- Writing one table keeps another.
+stays_there : (m : Memory) (base count : ℕ) (f : ℕ → ℕ) (start count' : ℕ) (f' : ℕ → ℕ)
+    → HoldsTable (word_codec 8 omega) m base (table_of count f)
+    → Apart base (8 * count) start (8 * count')
+    → HoldsTable
+        (word_codec 8 omega)
+        (write m start (table_bytes (word_codec 8 omega) (table_of count' f')))
+        base
+        (table_of count f)
+stays_there m base count f start count' f' holds apart =
+    let codec = word_codec 8 omega in
+    untouched codec m base (table_of count f) holds start (table_bytes codec (table_of count' f'))
+      (rw (size_of count f, length-table_bytes codec (table_of count' f'), size_of count' f') apart)
+
+-- Startup code writes them so, each after the last.
+abbrev pub write_tables : Tables → List (Region Rights) → Memory → Memory
+write_tables t map m =
+    let codec = word_codec 8 omega in
+    let pages : Memory =
+      write m (4096 * t.pages) (table_bytes codec (table_of (512 * t.count) (leaf_word map))) in
+    let middle : Memory =
+      write pages (4096 * t.middle) (table_bytes codec (table_of 512 (middle_word t))) in
+    write middle (4096 * t.top) (table_bytes codec (table_of 512 (top_word t)))
+
+-- If no two of them overlap, then all of them are there afterwards.
+pub tables_written : (r : Paging) (m : Memory) (t : Tables) (map : List (Region Rights))
+    → Bits.toNat r.cr3.frame ≡ t.top
+    → Apart t.top 1 t.middle 1
+    → Apart t.top 1 t.pages t.count
+    → Apart t.middle 1 t.pages t.count
+    → Built r (write_tables t map m) t map
+tables_written r m t map root top_middle top_pages middle_pages = record {
+  root_is = root;
+  top_there = written codec middle (4096 * t.top) (table_of 512 (top_word t));
+  middle_there =
+      stays_there middle (4096 * t.middle) 512 (middle_word t) (4096 * t.top) 512 (top_word t)
+        (written codec pages (4096 * t.middle) (table_of 512 (middle_word t)))
+        (in_bytes t.middle 1 t.top 1 512 512 omega omega (turned top_middle));
+  pages_there =
+      stays_there middle (4096 * t.pages) (512 * t.count) (leaf_word map) (4096 * t.top) 512
+        (top_word t)
+        (stays_there pages (4096 * t.pages) (512 * t.count) (leaf_word map) (4096 * t.middle) 512
+          (middle_word t)
+          (written codec m (4096 * t.pages) (table_of (512 * t.count) (leaf_word map)))
+          (in_bytes t.pages t.count t.middle 1 (512 * t.count) 512 omega omega
+            (turned middle_pages)))
+        (in_bytes t.pages t.count t.top 1 (512 * t.count) 512 omega omega (turned top_pages));
+}
+  where
+    codec : Codec (Word 8)
+    codec = word_codec 8 omega
+
+    pages : Memory
+    pages = write m (4096 * t.pages) (table_bytes codec (table_of (512 * t.count) (leaf_word map)))
+
+    middle : Memory
+    middle = write pages (4096 * t.middle) (table_bytes codec (table_of 512 (middle_word t)))
+
+    turned : {a n b k : ℕ} → Apart a n b k → Apart b k a n
+    turned (inl h) = inr h
+    turned (inr h) = inl h
+
+-- What large pages can say: whole pages of 2 MiB, below what the tables map, and that can be read.
+pub record IsPages (count : ℕ) (region : Region Rights) : Type 0 where
+  pub starts_a_page : region.start % 2 ^ 21 ≡ 0
+  pub is_pages : region.size % 2 ^ 21 ≡ 0
+  pub is_mapped : region.start + region.size ≤ 2 ^ 30 * count
+  pub is_readable : region.what.reads ≡ true
+
+abbrev pub ArePages : (count : ℕ) → List (Region Rights) → Type 0
+ArePages count [] = Unit {0}
+ArePages count (region ∷ map) = IsPages count region × ArePages count map
+
+-- ## Loads
+
+-- Entry `i` of a table is the word that was put there.
+loads : (m : Memory) (base count : ℕ) (f : ℕ → ℕ)
+    → HoldsTable (word_codec 8 omega) m base (tabulate 0 count λ i. cut (f i))
+    → (i : ℕ) → i < count
+    → load m (base + 8 * i) ≡ Bits.ofNat 64 (f i)
+unfolding load
+loads m base count f holds i less =
+    let table : List (Word 8) = tabulate 0 count λ i. cut (f i) in
+    let listed : i < length table =
+      subst (λ n. i < n) (sym (length-tabulate 0 count λ i. cut (f i))) less in
+    ap (Bits.ofNat 64) (
+      reads_word 8 omega m base table holds i (cut 0) listed
+      ∙ ap (λ (w : Word 8). w.value) (get_or-tabulate 0 count (λ i. cut (f i)) i (cut 0) less)
+      ∙ ap (λ i. f i % 256 ^ 8) (zero-add i))
+    ∙ same_bits (Bits.ofNat 64 (f i % 256 ^ 8)) (Bits.ofNat 64 (f i)) (
+        BitVec.toNat_ofNat 64 (f i % 256 ^ 8)
+        ∙ mod-mod (f i) (2 ^ 64)
+        ∙ sym (BitVec.toNat_ofNat 64 (f i)))
+
+-- ## The walk
+
+open_wide : Permissions
+open_wide = record {
+  writable = true;
+  user = true;
+  executable = true;
+  accessed = true;
+  writableAbove = true;
+}
+
+-- The walk has reached the table at `base`, and no entry has taken any right away.
+record Reached (w : Walk) (level : PageLevel) (base : ℕ) : Type 0 where
+  at_level : w.level ≡ level
+  frame : PhysFrame
+  at_table : w.result ≡ WalkResult.table frame
+  frame_is : frame.base ≡ base
+  is_open : w.permissions ≡ open_wide
+
+-- A walk that has found a page, as far as rights go.
+at_leaf : Page → (writes executes is_shared : Bool) → Walk
+at_leaf leaf writes executes is_shared = record {
+  pcid = Bits.ofNat 12 0;
+  level = pd;
+  tag = 0;
+  permissions = record {
+    writable = writes;
+    user = is_shared;
+    executable = executes;
+    accessed = true;
+    writableAbove = true;
+  };
+  result = WalkResult.page leaf;
+  dropped = [];
+  stale = false;
+  failures = [];
+}
+
+not_not : (b : Bool) → not (not b) ≡ b
+not_not true = refl
+not_not false = refl
+
+-- The walk met an entry that is not present.
+IsLost : Walk → Type 0
+IsLost w = w.result ≡ WalkResult.failed false
+
+module _ (cpu : CpuModel) (r : Paging) (plain : Plain cpu r) where
+  starts : (t : ℕ) → Bits.toNat r.cr3.frame ≡ t → Reached (Walk.root r) pml4 (4096 * t)
+  unfolding Walk.root Walk.topLevel Walk.topTable Walk.PhysFrame-typed open_wide
+  starts t is = record {
+    at_level = rw (plain.is_long, plain.four_levels) refl;
+    frame = Walk.PhysFrame-typed r (Walk.topTable r) (Paging.rootType r);
+    at_table = refl;
+    frame_is = rw (plain.is_long, plain.four_levels, is) omega;
+    is_open = refl;
+  }
+
+  -- What one entry does to a walk whose level is known.
+  goes_on :
+      (w : Walk) (la : Bits 64) (e : PageEntry) (level lower : PageLevel) (result : WalkResult)
+      → w.level ≡ level
+      → PageEntry.trim e level ≡ e
+      → Walk.PageEntry-follow e cpu r level ≡ (lower, result)
+      → ((Walk.next w cpu r la e).level ≡ lower)
+        × ((Walk.next w cpu r la e).result ≡ result)
+        × ((Walk.next w cpu r la e).permissions ≡ Walk.Permissions-meet w.permissions e level)
+  unfolding Walk.next
+  goes_on w la e level lower result at whole follows =
+      let there : Walk.PageEntry-follow (PageEntry.trim e w.level) cpu r w.level ≡ (lower, result) =
+        ap (λ l. Walk.PageEntry-follow (PageEntry.trim e l) cpu r l) at
+        ∙ ap (λ x. Walk.PageEntry-follow x cpu r level) whole
+        ∙ follows in
+      (ap (λ p. p.0) there, ap (λ p. p.1) there,
+        ap (λ l. Walk.Permissions-meet w.permissions (PageEntry.trim e l) l) at
+          ∙ ap (λ x. Walk.Permissions-meet w.permissions x level) whole)
+
+  goes_down : (w : Walk) (la : Bits 64) (e : PageEntry) (base next : ℕ)
+      → Reached w pml4 base
+      → Links cpu e next
+      → Reached (Walk.next w cpu r la e) pdpt next
+  unfolding PageEntry.trim PageEntry.PageLevel-is32 Walk.Permissions-meet open_wide
+      Walk.PhysFrame-typed
+  goes_down w la e base next at links =
+      let (level, result, rights) =
+        goes_on w la e pml4 pdpt _ at.at_level refl (follows_top cpu r plain e next links) in
+      record {
+        at_level = level;
+        frame = Walk.PhysFrame-typed r next (PageEntry.tableType e);
+        at_table = result;
+        frame_is = refl;
+        is_open =
+            rights
+            ∙ rw (at.is_open, links.is_writable, links.for_users, links.is_accessed,
+                  links.not_barred)
+                refl;
+      }
+
+  goes_down_again : (w : Walk) (la : Bits 64) (e : PageEntry) (base next : ℕ)
+      → Reached w pdpt base
+      → Links cpu e next
+      → Reached (Walk.next w cpu r la e) pd next
+  unfolding PageEntry.trim PageEntry.PageLevel-is32 Walk.Permissions-meet open_wide
+      Walk.PhysFrame-typed
+  goes_down_again w la e base next at links =
+      let (level, result, rights) =
+        goes_on w la e pdpt pd _ at.at_level refl (follows_middle cpu r plain e next links) in
+      record {
+        at_level = level;
+        frame = Walk.PhysFrame-typed r next (PageEntry.tableType e);
+        at_table = result;
+        frame_is = refl;
+        is_open =
+            rights
+            ∙ rw (at.is_open, links.is_writable, links.for_users, links.is_accessed,
+                  links.not_barred)
+                refl;
+      }
+
+  -- The model's checks on a page come to what the map's rights say, for each kind of access.
+  decides : (leaf : Page) (kind : Kind) (is_privileged writes executes is_shared : Bool)
+      → let access : Access = record { kind = kind; is_privileged = is_privileged } in
+        Walk.permits (at_leaf leaf writes executes is_shared) r (asked access)
+        ≡ allows
+            (record { reads = true; writes = writes; executes = executes; is_shared = is_shared })
+            access
+  unfolding at_leaf Walk.permits Walk.faultCause Walk.Permissions-deny Walk.Permissions-keyDenies
+      Walk.checksWrite Walk.guardsUserPages Translation.Access-isUser Translation.Access-isFetch
+      Translation.Access-isShadow Translation.Access-stores
+  decides leaf reading true writes executes true = simp (plain.no_smap, plain.no_pke)
+  decides leaf reading true writes executes false = simp plain.no_pks
+  decides leaf reading false writes executes true = simp plain.no_pke
+  decides leaf reading false writes executes false = simp plain.no_pks
+  decides leaf writing true true executes true = simp (plain.protects, plain.no_smap, plain.no_pke)
+  decides leaf writing true false executes true = simp (plain.protects, plain.no_smap, plain.no_pke)
+  decides leaf writing true true executes false = simp (plain.protects, plain.no_pks)
+  decides leaf writing true false executes false = simp (plain.protects, plain.no_pks)
+  decides leaf writing false true executes true = simp plain.no_pke
+  decides leaf writing false false executes true = simp plain.no_pke
+  decides leaf writing false true executes false = simp plain.no_pks
+  decides leaf writing false false executes false = simp plain.no_pks
+  decides leaf executing true writes true true = simp (plain.no_smep, plain.no_pke)
+  decides leaf executing true writes false true = simp (plain.no_smep, plain.no_pke)
+  decides leaf executing true writes true false = simp plain.no_pks
+  decides leaf executing true writes false false = simp plain.no_pks
+  decides leaf executing false writes true true = simp plain.no_pke
+  decides leaf executing false writes false true = simp plain.no_pke
+  decides leaf executing false writes true false = simp plain.no_pks
+  decides leaf executing false writes false false = simp plain.no_pks
+
+  -- An entry for a page answers at the page's address, if the map's rights allow it.
+  answers_page :
+      (m : Memory) (w : Walk) (la : Bits 64) (e : PageEntry) (base page : ℕ) (rights : Rights)
+      (access : Access)
+      → rights.reads ≡ true
+      → Reached w pd base
+      → Maps cpu e rights page
+      → answer cpu r m la access (Walk.next w cpu r la e)
+        ≡ cond (allows rights access) (some (page + Bits.field la 0 21)) none
+  unfolding answer PageEntry.trim PageEntry.PageLevel-is32 Walk.Permissions-meet open_wide at_leaf
+      Walk.permits Walk.faultCause Walk.target Walk.PageEntry-page PageEntry.pageBase
+      PageEntry.PageLevel-shift Walk.PhysFrame-typed
+  answers_page m w la e base page rights access readable at maps =
+      let (level, result, given) =
+        goes_on w la e pd pd _ at.at_level refl (follows_page cpu r plain e rights page maps) in
+      let is_given = given ∙ ap (λ p. Walk.Permissions-meet p e pd) at.is_open in
+      let same =
+        decides (Walk.PageEntry-page e r pd) access.kind access.is_privileged rights.writes
+          rights.executes rights.is_shared in
+      rw (level, result, is_given, maps.writable_is, maps.user_is, maps.barred_is, maps.is_accessed,
+          maps.starts_at, not_not rights.executes, readable)
+        (ap (λ b. cond b (some (page + Bits.field la 0 21)) none) same)
+
+  -- ## What an entry of zeros does
+
+  finds_nothing : (w : Walk) (la : Bits 64) (e : PageEntry) (level : PageLevel)
+      → w.level ≡ level
+      → PageEntry.trim e level ≡ e
+      → e ≡ Bits.ofNat 64 0
+      → IsLost (Walk.next w cpu r la e)
+  unfolding IsLost
+  finds_nothing w la e level at whole empty =
+      (goes_on w la e level level (WalkResult.failed false) at whole
+        (ap (λ x. Walk.PageEntry-follow x cpu r level) empty ∙ follows_zero cpu r plain level)).1
+
+  module _ (m : Memory) where
+    lost_stays : (w : Walk) (la : Bits 64) → IsLost w → step cpu r m la w ≡ w
+    unfolding IsLost step
+    lost_stays w la lost = rw lost refl
+
+    lost_answers :
+        (w : Walk) (la : Bits 64) (access : Access) → IsLost w → answer cpu r m la access w ≡ none
+    unfolding IsLost answer
+    lost_answers w la access lost = rw lost refl
+
+    -- A walk that has its page is done.
+    page_stays : (w : Walk) (la : Bits 64) (e : PageEntry) (base page : ℕ) (rights : Rights)
+        → Reached w pd base
+        → Maps cpu e rights page
+        → step cpu r m la (Walk.next w cpu r la e) ≡ Walk.next w cpu r la e
+    unfolding step PageEntry.trim PageEntry.PageLevel-is32
+    page_stays w la e base page rights at maps =
+        rw
+          ((goes_on w la e pd pd _ at.at_level refl
+            (follows_page cpu r plain e rights page maps)).1)
+          refl
+
+    -- From a table that is reached, a step reads the entry that the address selects.
+    steps : (w : Walk) (la : Bits 64) (level : PageLevel) (base : ℕ)
+        → Reached w level base
+        → PageEntry.PageLevel-entryBytes level ≡ 8
+        → PageEntry.PageLevel-indexBits level ≡ 9
+        → step cpu r m la w
+          ≡ Walk.next w cpu r la
+              (load m (base + 8 * Bits.field la (PageEntry.PageLevel-shift level) 9))
+    unfolding step Walk.entryAddress
+    steps w la level base at eight nine =
+        rw (at.at_table, at.at_level, at.frame_is, eight, nine) refl
+
+-- ## The map, seen from its pages
+
+-- Whole pages: an address is in a region if its page is.
+same_page : (region : Region Rights) (a : ℕ)
+    → region.start % 2 ^ 21 ≡ 0
+    → region.size % 2 ^ 21 ≡ 0
+    → contains region (2 ^ 21 * (a / 2 ^ 21)) ≡ contains region a
+same_page region a first whole = grind
+
+by_pages : (count : ℕ) (map : List (Region Rights)) (a : ℕ)
+    → ArePages count map
+    → look_up map (2 ^ 21 * (a / 2 ^ 21)) ≡ look_up map a
+by_pages count [] a _ = refl
+by_pages count (region ∷ map) a (is, are) =
+    ap (λ b. cond b (some region.what) (look_up map (2 ^ 21 * (a / 2 ^ 21))))
+      (same_page region a is.starts_a_page is.is_pages)
+    ∙ ap (λ rest. cond (contains region a) (some region.what) rest) (by_pages count map a are)
+
+-- Nothing lies above what the tables map.
+none_above : (count : ℕ) (map : List (Region Rights)) (a : ℕ)
+    → ArePages count map
+    → 2 ^ 30 * count ≤ a
+    → look_up map a ≡ none
+none_above count [] a _ _ = refl
+none_above count (region ∷ map) a (is, are) above =
+    let out : contains region a ≡ false = grind only (is.is_mapped, above) in
+    ap (λ b. cond b (some region.what) (look_up map a)) out ∙ none_above count map a are above
+
+all_readable : (count : ℕ) (map : List (Region Rights)) (a : ℕ) (rights : Rights)
+    → ArePages count map
+    → look_up map a ≡ some rights
+    → rights.reads ≡ true
+all_readable count [] a rights _ e = absurd (cc only e)
+all_readable count (region ∷ map) a rights (is, are) e =
+    go (all_readable count map a rights are) (contains region a) e
+  where
+    go :
+        (look_up map a ≡ some rights → rights.reads ≡ true)
+        → (b : Bool) → cond b (some region.what) (look_up map a) ≡ some rights
+        → rights.reads ≡ true
+    go _ true here = ap (λ (x : Rights). x.reads) (sym (some_inj.0 here)) ∙ is.is_readable
+    go rest false there = rest there
+
+-- ## The theorem
+
+module _ (cpu : CpuModel) (r : Paging) (plain : Plain cpu r) (m : Memory) (t : Tables)
+    (map : List (Region Rights)) (built : Built r m t map) (are : ArePages t.count map) where
+  Answer : (access : Access) (a : ℕ) → Option ℕ → Type 0
+  Answer access a answered = answered ≡ cond (permits map access a) (some a) none
+
+  -- Where the map says nothing, an answer of nothing is right.
+  refused : (access : Access) (a : ℕ) → look_up map a ≡ none → Answer access a none
+  unfolding Answer
+  refused access a empty = rw empty refl
+
+  -- A step reads the entry with the number that the address gives.
+  moves : (w : Walk) (a : ℕ) (level : PageLevel) (reached shift base i count : ℕ) (f : ℕ → ℕ)
+      → a < 2 ^ 47
+      → Reached w level reached
+      → PageEntry.PageLevel-shift level ≡ shift
+      → shift ≤ 64
+      → PageEntry.PageLevel-entryBytes level ≡ 8
+      → PageEntry.PageLevel-indexBits level ≡ 9
+      → HoldsTable (word_codec 8 omega) m base (tabulate 0 count λ i. cut (f i))
+      → reached + 8 * (a / 2 ^ shift % 2 ^ 9) ≡ base + 8 * i
+      → i < count
+      → step cpu r m (Bits.ofNat 64 a) w ≡ Walk.next w cpu r (Bits.ofNat 64 a) (Bits.ofNat 64 (f i))
+  moves w a level reached shift base i count f low at shifts inside eight nine holds same less =
+      steps cpu r plain m w (Bits.ofNat 64 a) level reached at eight nine
+      ∙ ap (λ from. Walk.next w cpu r (Bits.ofNat 64 a) (load m from))
+          (ap (λ n. reached + 8 * Bits.field (Bits.ofNat 64 a) n 9) shifts
+            ∙ ap (λ n. reached + 8 * n) (field_of a shift 9 omega inside)
+            ∙ same)
+      ∙ ap (Walk.next w cpu r (Bits.ofNat 64 a)) (loads m base count f holds i less)
+
+  lost : (access : Access) (a : ℕ)
+      → look_up map a ≡ none
+      → (w : Walk) → IsLost w
+      → Answer access a (answer cpu r m (Bits.ofNat 64 a) access w)
+  lost access a empty w gone =
+      subst (Answer access a) (sym (lost_answers cpu r plain m w (Bits.ofNat 64 a) access gone))
+        (refused access a empty)
+
+  empty_entry : (w : Walk) (a : ℕ) (level : PageLevel) (word : ℕ)
+      → w.level ≡ level
+      → PageEntry.trim (Bits.ofNat 64 word) level ≡ Bits.ofNat 64 word
+      → word ≡ 0
+      → IsLost (Walk.next w cpu r (Bits.ofNat 64 a) (Bits.ofNat 64 word))
+  empty_entry w a level word at whole zeros =
+      finds_nothing cpu r plain w (Bits.ofNat 64 a) (Bits.ofNat 64 word) level at whole
+        (ap (Bits.ofNat 64) zeros)
+
+  -- The last table: its entry is the page's.
+  at_pages : (access : Access) (a : ℕ)
+      → a < 2 ^ 30 * t.count
+      → (w : Walk) → Reached w pd (4096 * (t.pages + a / 2 ^ 30))
+      → Answer access a (
+          answer cpu r m
+            (Bits.ofNat 64 a)
+            access
+            (step cpu r m (Bits.ofNat 64 a) (step cpu r m (Bits.ofNat 64 a) w)))
+  unfolding Answer PageEntry.PageLevel-shift PageEntry.PageLevel-entryBytes
+      PageEntry.PageLevel-indexBits PageEntry.trim PageEntry.PageLevel-is32
+  at_pages access a low w at = go (look_up map (2 ^ 21 * page)) refl
+    where
+      la : Bits 64
+      la = Bits.ofNat 64 a
+
+      page : ℕ
+      page = a / 2 ^ 21
+
+      after : ℕ → Walk
+      after word = Walk.next w cpu r la (Bits.ofNat 64 word)
+
+      moved : step cpu r m la w ≡ after (leaf_word map page)
+      moved =
+          moves w a pd (4096 * (t.pages + a / 2 ^ 30)) 21 (4096 * t.pages) page (512 * t.count)
+            (leaf_word map) (omega (low, t.count_fits)) at refl omega refl refl built.pages_there
+            omega (omega low)
+
+      go : (says : Option Rights)
+          → look_up map (2 ^ 21 * page) ≡ says
+          → Answer access a (answer cpu r m la access (step cpu r m la (step cpu r m la w)))
+      go none empty =
+          let gone : IsLost (step cpu r m la w) = subst IsLost (sym moved) (
+            empty_entry w a pd (leaf_word map page) at.at_level refl (
+              ap
+                (λ (o : Option Rights). elim o as (λ _. ℕ) [
+                  | none ↦ 0
+                  | some rights ↦ page_word rights page
+                ])
+                empty)) in
+          subst (λ x. Answer access a (answer cpu r m la access x))
+            (sym (lost_stays cpu r plain m (step cpu r m la w) la gone))
+            (lost access a (sym (by_pages t.count map a are) ∙ empty) (step cpu r m la w) gone)
+      go (some rights) found =
+          let here : look_up map a ≡ some rights = sym (by_pages t.count map a are) ∙ found in
+          let word : leaf_word map page ≡ page_word rights page =
+            ap
+              (λ (o : Option Rights). elim o as (λ _. ℕ) [
+                | none ↦ 0
+                | some rights ↦ page_word rights page
+              ])
+              found in
+          let maps : Maps cpu (Bits.ofNat 64 (page_word rights page)) rights (2 ^ 21 * page) =
+            page_maps cpu plain.wide plain.narrow rights page (omega (low, t.count_fits)) in
+          let moved' : step cpu r m la w ≡ after (page_word rights page) = moved ∙ ap after word in
+          ap (λ x. answer cpu r m la access (step cpu r m la x)) moved'
+          ∙ ap (answer cpu r m la access) (
+              page_stays cpu r plain m w la (Bits.ofNat 64 (page_word rights page)) _ _ rights at
+                maps)
+          ∙ answers_page cpu r plain m w la (Bits.ofNat 64 (page_word rights page)) _ _ rights
+              access (all_readable t.count map a rights are here) at maps
+          ∙ ap (λ b. cond (allows rights access) (some b) none)
+              (ap (λ x. 2 ^ 21 * page + x) (field_of a 0 21 (omega (low, t.count_fits)) omega)
+                ∙ omega)
+          ∙ ap
+              (λ (o : Option Rights).
+                cond (elim o as (λ _. Bool) [ none ↦ false | some rights ↦ allows rights access ])
+                  (some a) none)
+              (sym here)
+
+  at_middle : (access : Access) (a : ℕ)
+      → a < 2 ^ 39
+      → (w : Walk) → Reached w pdpt (4096 * t.middle)
+      → Answer access a (
+          answer cpu r m (Bits.ofNat 64 a) access (
+            step cpu r m
+              (Bits.ofNat 64 a)
+              (step cpu r m (Bits.ofNat 64 a) (step cpu r m (Bits.ofNat 64 a) w))))
+  unfolding PageEntry.PageLevel-shift PageEntry.PageLevel-entryBytes PageEntry.PageLevel-indexBits
+      PageEntry.trim PageEntry.PageLevel-is32
+  at_middle access a low w at = go (ltb i t.count) refl
+    where
+      la : Bits 64
+      la = Bits.ofNat 64 a
+
+      i : ℕ
+      i = a / 2 ^ 30
+
+      again : Walk → Walk
+      again = step cpu r m la
+
+      after : ℕ → Walk
+      after word = Walk.next w cpu r la (Bits.ofNat 64 word)
+
+      moved : again w ≡ after (middle_word t i)
+      moved =
+          moves w a pdpt (4096 * t.middle) 30 (4096 * t.middle) i 512 (middle_word t) (omega low) at
+            refl omega refl refl built.middle_there (omega low) (omega low)
+
+      go : (b : Bool)
+          → ltb i t.count ≡ b
+          → Answer access a (answer cpu r m la access (again (again (again w))))
+      go true less =
+          let there : i < t.count = grind only less in
+          let word : middle_word t i ≡ table_word (t.pages + i) =
+            ap (λ b. cond b (table_word (t.pages + i)) 0) less in
+          subst (λ x. Answer access a (answer cpu r m la access (again (again x))))
+            (sym (moved ∙ ap after word))
+            (at_pages access a (omega there) (after (table_word (t.pages + i))) (
+              goes_down_again cpu r plain w la _ _ _ at (
+                table_links cpu plain.wide plain.narrow (t.pages + i)
+                  (omega (there, t.pages_fit)))))
+      go false more =
+          let above : t.count ≤ i = grind only more in
+          let gone : IsLost (again w) = subst IsLost (sym moved) (
+            empty_entry w a pdpt (middle_word t i) at.at_level refl
+              (ap (λ b. cond b (table_word (t.pages + i)) 0) more)) in
+          let still : again (again w) ≡ again w = lost_stays cpu r plain m (again w) la gone in
+          subst (λ x. Answer access a (answer cpu r m la access x)) (sym (ap again still ∙ still))
+            (lost access a (none_above t.count map a are (omega above)) (again w) gone)
+
+  at_top : (access : Access) (a : ℕ) → a < 2 ^ 47 → Answer access a (paging cpu r m access a)
+  unfolding PageEntry.PageLevel-shift PageEntry.PageLevel-entryBytes PageEntry.PageLevel-indexBits
+      PageEntry.trim PageEntry.PageLevel-is32 walked
+  at_top access a low = go (eqb i 0) refl
+    where
+      la : Bits 64
+      la = Bits.ofNat 64 a
+
+      i : ℕ
+      i = a / 2 ^ 39
+
+      again : Walk → Walk
+      again = step cpu r m la
+
+      w : Walk
+      w = Walk.root r
+
+      at : Reached w pml4 (4096 * t.top)
+      at = starts cpu r plain t.top built.root_is
+
+      after : ℕ → Walk
+      after word = Walk.next w cpu r la (Bits.ofNat 64 word)
+
+      moved : again w ≡ after (top_word t i)
+      moved =
+          moves w a pml4 (4096 * t.top) 39 (4096 * t.top) i 512 (top_word t) low at refl omega refl
+            refl built.top_there (omega low) (omega low)
+
+      go : (b : Bool)
+          → eqb i 0 ≡ b
+          → Answer access a (answer cpu r m la access (again (again (again (again w)))))
+      go true first =
+          let zeroth : i ≡ 0 = grind only first in
+          subst (λ x. Answer access a (answer cpu r m la access (again (again (again x)))))
+            (sym (moved ∙ ap after (ap (λ b. cond b (table_word t.middle) 0) first)))
+            (at_middle access a (omega zeroth) (after (table_word t.middle)) (
+              goes_down cpu r plain w la _ _ _ at
+                (table_links cpu plain.wide plain.narrow t.middle t.middle_fits)))
+      go false other =
+          let above : 1 ≤ i = grind only other in
+          let gone : IsLost (again w) = subst IsLost (sym moved) (
+            empty_entry w a pml4 (top_word t i) at.at_level refl
+              (ap (λ b. cond b (table_word t.middle) 0) other)) in
+          let still : again (again w) ≡ again w = lost_stays cpu r plain m (again w) la gone in
+          subst (λ x. Answer access a (answer cpu r m la access x))
+            (sym (ap again (ap again still ∙ still) ∙ still))
+            (lost access a (none_above t.count map a are (omega (above, t.count_fits))) (again w)
+              gone)
+
+  -- For every address below 2 ^ 47, the lower half of the canonical ones, the walk lets through what
+  -- the map permits, at that same address, and refuses the rest.
+  pub enforces_map : Enforces (λ a. a < 2 ^ 47) (paging cpu r m) map
+  unfolding Answer
+  enforces_map access a low = at_top access a low

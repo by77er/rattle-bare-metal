@@ -2,7 +2,7 @@
 -- `size * i` to the base. The laws hold for any codec, so an interrupt table, a page table and a
 -- vector table share them.
 
-from Bare.Codec use Codec
+from Bare.Codec use Codec, Word, from_bytes, word-reads, word_codec
 from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
 from native.Bool use leb, ltb
 from native.List use get_or, length, length-append, set
@@ -103,7 +103,7 @@ mod _ {E : Type 0} (codec : Codec E) where
   abbrev pub HoldsTable : Memory → (base : ℕ) → List E → Type 0
   HoldsTable m base es = read m base (table_size es) ≡ table_bytes es
 
-  length-table_bytes : (es : List E) → length (table_bytes es) ≡ table_size es
+  pub length-table_bytes : (es : List E) → length (table_bytes es) ≡ table_size es
   unfolding table_bytes table_size
   length-table_bytes [] = sym (mul-zero codec.size)
   length-table_bytes (e ∷ es) =
@@ -203,3 +203,35 @@ mod _ {E : Type 0} (codec : Codec E) where
         (subst (λ a. HoldsTable (write m a (codec.encode e)) (base + codec.size) (set es i e))
           (sym (next_place base i))
           (replaced m (base + codec.size) es parts.1 i e (le_of_suc-le-suc less)))
+
+-- In a table of words, the processor reads word `i`.
+pub reads_word : (size : ℕ) (positive : 0 < size) (m : Memory) (base : ℕ) (es : List (Word size))
+    → HoldsTable (word_codec size positive) m base es
+    → (i : ℕ) (d : Word size) → i < length es
+    → from_bytes (read m (base + size * i) size) ≡ (get_or es i d).value
+unfolding word_codec
+reads_word size positive m base es holds i d less =
+    ap from_bytes (entry_bytes (word_codec size positive) m base es holds i d less)
+    ∙ word-reads (get_or es i d)
+
+-- ## Tables given by a function
+
+unfoldable pub tabulate : {A : Type 0} (from count : ℕ) (f : ℕ → A) → List A
+tabulate from zero f = []
+tabulate from (suc n) f = f from ∷ tabulate (suc from) n f
+
+pub length-tabulate :
+    {A : Type 0} (from count : ℕ) (f : ℕ → A) → length (tabulate from count f) ≡ count
+unfolding tabulate
+length-tabulate from zero f = refl
+length-tabulate from (suc n) f = ap suc (length-tabulate (suc from) n f)
+
+pub get_or-tabulate : {A : Type 0} (from count : ℕ) (f : ℕ → A) (i : ℕ) (d : A)
+    → i < count
+    → get_or (tabulate from count f) i d ≡ f (from + i)
+unfolding tabulate
+get_or-tabulate from zero f i d never = absurd (not-suc-le-zero never)
+get_or-tabulate from (suc n) f zero d _ = ap f (sym (add-zero from))
+get_or-tabulate from (suc n) f (suc i) d less =
+    get_or-tabulate (suc from) n f i d (le_of_suc-le-suc less)
+    ∙ ap f (suc-add from i ∙ sym (add-suc from i))

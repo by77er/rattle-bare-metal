@@ -3,3 +3,5 @@
 pub mod Words
 pub mod Gates
 pub mod Interrupts
+pub mod PageEntries
+pub mod Paging
