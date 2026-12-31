@@ -33,3 +33,28 @@ ANTT_HOME=/path/to/rattle/antt ./check.sh
 ```
 
 `antt` has to be on the `PATH`, or named by `ANTT`. AnTT trusts its cache, so add `--no-cache` for a final verdict.
+
+## Versioning
+
+Releases follow [semantic versioning](https://semver.org). AnTT's project files hold no version, so each library's is in this table and in the [changelog](CHANGELOG.md), and each release has a tag `LIBRARY-vX.Y.Z`. The libraries have separate versions, so that one can move without the others.
+
+| Library | Version | Tag | Needs |
+|---|---|---|---|
+| `shared` | 0.1.0 | `shared-v0.1.0` | |
+| `platform` | 0.1.0 | `platform-v0.1.0` | `shared` 0.1 |
+| `instances/x86-64` | 0.1.0 | `x86-64-v0.1.0` | `shared` 0.1 |
+| `instances/cortex-m` | none yet, while it rests on assumed hardware rules | | `shared` 0.1 |
+| `arm-model`, `lowering` | none yet | | |
+
+While a version is 0.x, a minor release (0.1 → 0.2) may break what uses it, and a patch release (0.1.0 → 0.1.1) only fixes. The public API is a library's public definitions and the statements of its public theorems. These are breaking changes:
+
+- a public name removed or renamed, or one whose meaning changes
+- a theorem that asks for more or promises less, so a new premise too
+- a new assumption or axiom under a theorem
+- a move to another commit of Rattle that what uses the library has to follow
+
+A new proof of the same statement isn't one. Documents and `check.sh` may change in any release.
+
+## Licence
+
+Apache-2.0, like Rattle. See [LICENSE](LICENSE). Nothing here is copied from Rattle, from its x86 model or from Arm's manuals.
