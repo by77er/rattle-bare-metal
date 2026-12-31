@@ -1,0 +1,618 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- The 32-bit encodings but for floats, as numbers whose upper half is the first halfword.
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌^◌
+use ArmM.Base.Bits
+from ArmM.Base.Bits use Word
+use ArmM.Decode.Floats
+from ArmM.Decode.Rows use
+    Context, Row, all_plain, bits, condition, count_ones, first_of, flag, if_allowed, is, listed,
+    may_branch, plain, reg, signed_offset
+from ArmM.Syntax.Instr use
+    Alu, Barrier, CoprocessorOp, Decoded, Hint, Instr, Lanes, Offset, Operand, Part, Place,
+    Reversal, Shift, Size, Style, Test, instruction, undefined, unpredictable
+use ArmM.Syntax.Reg
+from ArmM.Syntax.Reg use Reg
+from native.Bool use leb
+from std.Bool use Bool, cond, false, true, not, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+
+abbrev row : (mask value : ℕ) → (Context → ℕ → Decoded) → Row
+row mask value meaning = record { mask = mask; value = value; meaning = meaning }
+
+-- The usual fields. Each has a number, for the checks, and a register.
+abbrev n_of : ℕ → ℕ
+n_of w = bits w 16 4
+
+abbrev t_of : ℕ → ℕ
+t_of w = bits w 12 4
+
+abbrev d_of : ℕ → ℕ
+d_of w = bits w 8 4
+
+abbrev m_of : ℕ → ℕ
+m_of w = bits w 0 4
+
+abbrev rn : ℕ → Reg
+rn w = reg w 16 4
+
+abbrev rt : ℕ → Reg
+rt w = reg w 12 4
+
+abbrev rd : ℕ → Reg
+rd w = reg w 8 4
+
+abbrev rm : ℕ → Reg
+rm w = reg w 0 4
+
+-- A register that is absent if its field is 15.
+abbrev unless_pc : ℕ → Option Reg
+unless_pc n = cond (is n 15) none (some (Reg.named n))
+
+abbrev otherwise : (test : Bool) → Decoded → Decoded → Decoded
+otherwise test x y = cond test x y
+
+-- ## Operands
+
+-- The shift of a constant shift. A right shift by 0 stands for 32, and a rotation by 0 for RRX.
+constant_shift : Reg → (kind amount : ℕ) → Operand
+constant_shift r zero k = Operand.shifted r Shift.lsl k
+constant_shift r (suc zero) k = Operand.shifted r Shift.lsr (cond (is k 0) 32 k)
+constant_shift r (suc (suc zero)) k = Operand.shifted r Shift.asr (cond (is k 0) 32 k)
+constant_shift r (suc (suc (suc n))) k =
+    cond (is k 0) (Operand.shifted r Shift.rrx 1) (Operand.shifted r Shift.ror k)
+
+abbrev amount : ℕ → ℕ
+amount w = bits w 12 3 * 4 + bits w 6 2
+
+abbrev shifted_rm : ℕ → Operand
+shifted_rm w = constant_shift (rm w) (bits w 4 2) (amount w)
+
+abbrev number : ℕ → Operand
+number k = Operand.constant (Bits.word k) none
+
+-- A constant of 12 bits that stands for a word: a byte in one of four patterns, or a byte with its
+-- top bit set that is rotated right by 8 to 31 places.
+abbrev twelve : ℕ → ℕ
+twelve w = bits w 26 1 * 2048 + bits w 12 3 * 256 + bits w 0 8
+
+-- A pattern of a byte that is repeated must not be of zeros.
+abbrev expands : ℕ → Bool
+expands k = is (bits k 10 2) 0 && (is (bits k 8 2) 0 || not (is (bits k 0 8) 0)) || not (is (bits k 10 2) 0)
+
+expand : ℕ → Operand
+expand k = cond (is (bits k 10 2) 0) (pattern_of (bits k 8 2)) rotated
+  where
+    b : ℕ
+    b = bits k 0 8
+    pattern_of : ℕ → Operand
+    pattern_of zero = number b
+    pattern_of (suc zero) = number (b * 0x10001)
+    pattern_of (suc (suc zero)) = number (b * 0x1000100)
+    pattern_of (suc (suc (suc p))) = number (b * 0x1010101)
+    rotated : Operand
+    rotated =
+        let value : Word = Bits.word ((128 + bits k 0 7) * 2 ^ (32 - bits k 7 5)) in
+        Operand.constant value (some (Bits.top value))
+
+-- ## Data processing with either kind of operand
+
+-- Which registers the operation `code` may name. `m_ok` says that the operand's register is fine.
+data_processing :
+    (code : ℕ) (sets : Bool) (n d : ℕ) (operand : Operand) (m_ok small_shift : Bool) → Decoded
+data_processing code sets n d operand m_ok small_shift = go code
+  where
+    to_d : Alu → Instr
+    to_d op = Instr.alu op sets (Reg.named d) (Reg.named n) operand
+    usual : Alu → Decoded
+    usual op = if_allowed (plain d && plain n && m_ok) (to_d op)
+    test : Test → Bool → Decoded
+    test op ok = if_allowed (ok && m_ok) (Instr.test op (Reg.named n) operand)
+    tested : Bool
+    tested = is d 15 && sets
+    -- ADD and SUB may use SP as the base, and then also change it.
+    sum : Alu → Decoded
+    sum op = if_allowed
+        (not (is d 15) && not (is n 15) && m_ok
+          && (not (is d 13) || (is n 13 && small_shift)))
+        (to_d op)
+    move : Bool → Decoded
+    move inverted = if_allowed (plain d && m_ok) (Instr.move inverted sets (Reg.named d) operand)
+    go : ℕ → Decoded
+    go zero = cond tested (test Test.tst (plain n)) (usual Alu.and)
+    go (suc zero) = usual Alu.bic
+    go (suc (suc zero)) = cond (is n 15) (move false) (usual Alu.orr)
+    go (suc (suc (suc zero))) = cond (is n 15) (move true) (usual Alu.orn)
+    go (suc (suc (suc (suc zero)))) = cond tested (test Test.teq (plain n)) (usual Alu.eor)
+    go (suc (suc (suc (suc (suc zero))))) = undefined
+    go (suc (suc (suc (suc (suc (suc zero)))))) = undefined
+    go (suc (suc (suc (suc (suc (suc (suc zero))))))) = undefined
+    go (suc (suc (suc (suc (suc (suc (suc (suc zero)))))))) =
+        cond tested (test Test.cmn (not (is n 15))) (sum Alu.add)
+    go (suc (suc (suc (suc (suc (suc (suc (suc (suc zero))))))))) = undefined
+    go (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc zero)))))))))) = usual Alu.adc
+    go (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc zero))))))))))) = usual Alu.sbc
+    go (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc zero)))))))))))) = undefined
+    go (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc zero))))))))))))) =
+        cond tested (test Test.cmp (not (is n 15))) (sum Alu.sub)
+    go (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc zero)))))))))))))) =
+        usual Alu.rsb
+    go (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc k))))))))))))))) =
+        undefined
+
+-- ## Tables
+
+pub several : List Row
+several = [
+  -- STM, LDM, STMDB and LDMDB, with PUSH and POP
+  row 0xffd00000 0xe8800000 (λ c w. store_list false w),
+  row 0xffd00000 0xe8900000 (λ c w. load_list c false w),
+  row 0xffd00000 0xe9000000 (λ c w. store_list true w),
+  row 0xffd00000 0xe9100000 (λ c w. load_list c true w)
+]
+  where
+    writes : ℕ → Bool
+    writes w = flag w 21
+    in_list : ℕ → Bool
+    in_list w = flag w (n_of w)
+    many : ℕ → Bool
+    many w = leb 2 (count_ones 16 (bits w 0 16))
+    store_list : Bool → ℕ → Decoded
+    store_list down w = if_allowed
+        (not (is (n_of w) 15) && many w && not (flag w 15) && not (flag w 13)
+          && not (writes w && in_list w))
+        (Instr.store_many down (writes w) (rn w) (listed (bits w 0 16)))
+    load_list : Context → Bool → ℕ → Decoded
+    load_list c down w = if_allowed
+        (not (is (n_of w) 15) && many w && not (flag w 13) && not (flag w 15 && flag w 14)
+          && (not (flag w 15) || may_branch c) && not (writes w && in_list w))
+        (Instr.load_many down (writes w) (rn w) (listed (bits w 0 16)))
+
+pub pairs_and_exclusives : List Row
+pairs_and_exclusives = [
+  row 0xffffffff 0xe97fe97f (λ c w. instruction Instr.secure_gateway),
+  -- TT, TTT, TTA and TTAT
+  row 0xfff0f000 0xe840f000 (λ c w. if_allowed
+      (plain (d_of w) && not (is (n_of w) 15) && is (bits w 0 6) 0)
+      (Instr.test_target (rd w) (rn w) (flag w 7) (flag w 6))),
+  row 0xfff00000 0xe8400000 (λ c w. if_allowed
+      (all_plain [ d_of w, t_of w ] && not (is (n_of w) 15) && differ w (d_of w))
+      (Instr.store_exclusive Size.word false (rd w) (rt w) (rn w) (bits w 0 8 * 4))),
+  row 0xfff00000 0xe8500000 (λ c w. if_allowed
+      (plain (t_of w) && not (is (n_of w) 15) && is (d_of w) 15)
+      (Instr.load_exclusive Size.word false (rt w) (rn w) (bits w 0 8 * 4))),
+  row 0xfff000f0 0xe8c00040 (store_x Size.byte false),
+  row 0xfff000f0 0xe8c00050 (store_x Size.half false),
+  row 0xfff000f0 0xe8c00080 (store_r Size.byte),
+  row 0xfff000f0 0xe8c00090 (store_r Size.half),
+  row 0xfff000f0 0xe8c000a0 (store_r Size.word),
+  row 0xfff000f0 0xe8c000c0 (store_x Size.byte true),
+  row 0xfff000f0 0xe8c000d0 (store_x Size.half true),
+  row 0xfff000f0 0xe8c000e0 (store_x Size.word true),
+  -- TBB and TBH
+  row 0xfff000e0 0xe8d00000 (λ c w. if_allowed
+      (not (is (n_of w) 13) && plain (m_of w) && may_branch c && is (bits w 8 8) 0xf0)
+      (Instr.branch_table (flag w 4) (rn w) (rm w))),
+  row 0xfff000f0 0xe8d00040 (load_x Size.byte false),
+  row 0xfff000f0 0xe8d00050 (load_x Size.half false),
+  row 0xfff000f0 0xe8d00080 (load_a Size.byte),
+  row 0xfff000f0 0xe8d00090 (load_a Size.half),
+  row 0xfff000f0 0xe8d000a0 (load_a Size.word),
+  row 0xfff000f0 0xe8d000c0 (load_x Size.byte true),
+  row 0xfff000f0 0xe8d000d0 (load_x Size.half true),
+  row 0xfff000f0 0xe8d000e0 (load_x Size.word true),
+  row 0xff600000 0xe8600000 (λ c w. two (flag w 20) w),
+  row 0xff400000 0xe9400000 (λ c w. two (flag w 20) w)
+]
+  where
+    differ : ℕ → ℕ → Bool
+    differ w d = not (is d (n_of w)) && not (is d (t_of w))
+    store_x : Size → Bool → Context → ℕ → Decoded
+    store_x size releases c w = if_allowed
+        (all_plain [ m_of w, t_of w ] && not (is (n_of w) 15) && differ w (m_of w) && is (d_of w) 15)
+        (Instr.store_exclusive size releases (rm w) (rt w) (rn w) 0)
+    load_x : Size → Bool → Context → ℕ → Decoded
+    load_x size acquires c w = if_allowed
+        (plain (t_of w) && not (is (n_of w) 15) && is (d_of w) 15 && is (m_of w) 15)
+        (Instr.load_exclusive size acquires (rt w) (rn w) 0)
+    store_r : Size → Context → ℕ → Decoded
+    store_r size c w = if_allowed
+        (plain (t_of w) && not (is (n_of w) 15) && is (d_of w) 15 && is (m_of w) 15)
+        (Instr.store_release size (rt w) (rn w))
+    load_a : Size → Context → ℕ → Decoded
+    load_a size c w = if_allowed
+        (plain (t_of w) && not (is (n_of w) 15) && is (d_of w) 15 && is (m_of w) 15)
+        (Instr.load_acquire size (rt w) (rn w))
+    -- LDRD and STRD. Bit 24 is the index and bit 21 the writeback.
+    two : Bool → ℕ → Decoded
+    two loads w =
+        let wb : Bool = flag w 21 in
+        let ok : Bool = all_plain [ t_of w, d_of w ]
+            && not (wb && (is (n_of w) (t_of w) || is (n_of w) (d_of w))) in
+        let offset : ℕ = bits w 0 8 * 4 in
+        let place : Place = Place.based (rn w) (Offset.by_constant (flag w 23) offset) (flag w 24) wb in
+        cond loads
+          (cond (is (n_of w) 15)
+            (if_allowed (ok && not (is (t_of w) (d_of w)) && not wb)
+              (Instr.load_two (rt w) (rd w) (Place.literal (flag w 23) offset)))
+            (if_allowed (ok && not (is (t_of w) (d_of w))) (Instr.load_two (rt w) (rd w) place)))
+          (if_allowed (ok && not (is (n_of w) 15)) (Instr.store_two (rt w) (rd w) place))
+
+pub constants : List Row
+constants = [
+  -- PKHBT and PKHTB
+  row 0xffe00000 0xeac00000 (λ c w. cond (flag w 20 || flag w 4) undefined
+      (if_allowed (all_plain [ n_of w, d_of w, m_of w ] && not (flag w 15))
+        (Instr.pack (flag w 5) (rd w) (rn w) (rm w)
+          (cond (flag w 5 && is (amount w) 0) 32 (amount w))))),
+  -- MOV of a register allows SP on one side.
+  row 0xfffff0f0 0xea4f0000 (λ c w. if_allowed
+      (not (is (d_of w) 15) && not (is (m_of w) 15) && not (is (d_of w) 13 && is (m_of w) 13))
+      (Instr.move false false (rd w) (Operand.shifted (rm w) Shift.lsl 0))),
+  row 0xfe000000 0xea000000 (λ c w. cond (flag w 15) unpredictable
+      (data_processing (bits w 21 4) (flag w 20) (n_of w) (d_of w) (shifted_rm w) (plain (m_of w))
+        (is (bits w 4 2) 0 && leb (amount w) 3))),
+  row 0xfa008000 0xf0000000 (λ c w.
+      data_processing (bits w 21 4) (flag w 20) (n_of w) (d_of w) (expand (twelve w))
+        (expands (twelve w)) true),
+  -- ADDW, SUBW and the two forms of ADR
+  row 0xfbff8000 0xf20f0000 (λ c w. if_allowed
+      (plain (d_of w)) (Instr.address (rd w) true (twelve w))),
+  row 0xfbff8000 0xf2af0000 (λ c w. if_allowed
+      (plain (d_of w)) (Instr.address (rd w) false (twelve w))),
+  row 0xfbf08000 0xf2000000 (λ c w. wide_sum Alu.add w),
+  row 0xfbf08000 0xf2a00000 (λ c w. wide_sum Alu.sub w),
+  -- MOVW and MOVT
+  row 0xfbf08000 0xf2400000 (λ c w. if_allowed
+      (plain (d_of w)) (Instr.move false false (rd w) (number (sixteen w)))),
+  row 0xfbf08000 0xf2c00000 (λ c w. if_allowed
+      (plain (d_of w)) (Instr.move_top (rd w) (sixteen w))),
+  -- SSAT16 and USAT16
+  row 0xfbf0f0c0 0xf3200000 (λ c w. if_allowed
+      (all_plain [ d_of w, n_of w ] && not (flag w 26) && is (bits w 4 2) 0)
+      (Instr.saturate16 true (bits w 0 4 + 1) (rd w) (rn w))),
+  row 0xfbf0f0c0 0xf3a00000 (λ c w. if_allowed
+      (all_plain [ d_of w, n_of w ] && not (flag w 26) && is (bits w 4 2) 0)
+      (Instr.saturate16 false (bits w 0 4) (rd w) (rn w))),
+  -- SSAT and USAT
+  row 0xfbd08000 0xf3000000 (λ c w. sat true (bits w 0 5 + 1) w),
+  row 0xfbd08000 0xf3800000 (λ c w. sat false (bits w 0 5) w),
+  -- SBFX, UBFX, BFI and BFC
+  row 0xfbf08000 0xf3400000 (λ c w. field_of true w),
+  row 0xfbf08000 0xf3c00000 (λ c w. field_of false w),
+  row 0xfbf08000 0xf3600000 (λ c w. if_allowed
+      (plain (d_of w) && not (is (n_of w) 13) && leb (amount w) (bits w 0 5)
+        && not (flag w 5) && not (flag w 26))
+      (Instr.insert (rd w) (unless_pc (n_of w)) (amount w) (bits w 0 5 + 1 - amount w)))
+]
+  where
+    sixteen : ℕ → ℕ
+    sixteen w = n_of w * 4096 + twelve w
+    wide_sum : Alu → ℕ → Decoded
+    wide_sum op w = if_allowed
+        (not (is (d_of w) 15) && (not (is (d_of w) 13) || is (n_of w) 13))
+        (Instr.alu op false (rd w) (rn w) (number (twelve w)))
+    sat : Bool → ℕ → ℕ → Decoded
+    sat is_signed width w = if_allowed
+        (all_plain [ d_of w, n_of w ] && not (flag w 5) && not (flag w 26))
+        (Instr.saturate is_signed width (rd w) (rn w) (cond (flag w 21) Shift.asr Shift.lsl) (amount w))
+    field_of : Bool → ℕ → Decoded
+    field_of is_signed w = if_allowed
+        (all_plain [ d_of w, n_of w ] && leb (amount w + bits w 0 5) 31 && not (flag w 5)
+          && not (flag w 26))
+        (Instr.extract is_signed (rd w) (rn w) (amount w) (bits w 0 5 + 1))
+
+wide_hint : ℕ → Hint
+wide_hint zero = Hint.nop
+wide_hint (suc zero) = Hint.yield
+wide_hint (suc (suc zero)) = Hint.wfe
+wide_hint (suc (suc (suc zero))) = Hint.wfi
+wide_hint (suc (suc (suc (suc zero)))) = Hint.sev
+wide_hint (suc (suc (suc (suc (suc n))))) = Hint.other
+
+pub branches : List Row
+branches = [
+  row 0xffe0d000 0xf3808000 (λ c w. if_allowed
+      (plain (n_of w) && not (flag w 20) && not (flag w 13) && is (bits w 8 2) 0 && special_fits (bits w 0 8) (bits w 10 2))
+      (Instr.write_special (bits w 0 8) (bits w 10 2) (rn w))),
+  row 0xffe0d000 0xf3e08000 (λ c w. if_allowed
+      (plain (d_of w) && is (n_of w) 15 && not (flag w 20) && not (flag w 13) && special (bits w 0 8)) (Instr.read_special (rd w) (bits w 0 8))),
+  row 0xffffff00 0xf3af8000 (λ c w. instruction (Instr.hint (wide_hint (bits w 0 8)))),
+  row 0xfffff800 0xf3af8800 (λ c w. unpredictable),
+  row 0xffffffff 0xf3bf8f2f (λ c w. instruction Instr.clear_exclusive),
+  row 0xfffffff0 0xf3bf8f40 (λ c w. instruction (Instr.barrier Barrier.dsb (bits w 0 4))),
+  row 0xfffffff0 0xf3bf8f50 (λ c w. instruction (Instr.barrier Barrier.dmb (bits w 0 4))),
+  row 0xfffffff0 0xf3bf8f60 (λ c w. instruction (Instr.barrier Barrier.isb (bits w 0 4))),
+  -- UDF, and what else has a condition of 14 or 15
+  row 0xfb80d000 0xf3808000 (λ c w. undefined),
+  row 0xf800d000 0xf0008000 (λ c w. if_allowed
+      (not c.in_block)
+      (Instr.branch (condition (bits w 22 4)) (signed_offset 21
+        (flagged w 26 * 0x100000 + flagged w 11 * 0x80000 + flagged w 13 * 0x40000
+          + bits w 16 6 * 4096 + bits w 0 11 * 2)))),
+  row 0xf800d000 0xf0009000 (λ c w. if_allowed
+      (may_branch c) (Instr.branch (condition 14) (far w))),
+  row 0xf800d000 0xf000d000 (λ c w. if_allowed (may_branch c) (Instr.call (far w)))
+]
+  where
+    flagged : ℕ → ℕ → ℕ
+    flagged w i = bits w i 1
+    -- Bits 13 and 11 are inverted if the sign is clear.
+    far : ℕ → Word
+    far w =
+        let s : ℕ = flagged w 26 in
+        signed_offset 25
+          (s * 0x1000000
+            + cond (is (flagged w 13) s) 0x800000 0
+            + cond (is (flagged w 11) s) 0x400000 0
+            + bits w 16 10 * 4096 + bits w 0 11 * 2)
+    -- The special registers that MRS and MSR know, in any version.
+    special : ℕ → Bool
+    special k =
+        leb k 3 || (leb 5 k && leb k 11) || (leb 16 k && leb k 20)
+        || is k 0x88 || is k 0x89 || is k 0x8a || is k 0x8b || is k 0x90 || is k 0x91 || is k 0x93
+        || is k 0x94 || is k 0x98
+    -- MSR may write the flags, the GE bits or both. Other registers take the first alone.
+    special_fits : ℕ → ℕ → Bool
+    special_fits k mask = special k && cond (leb k 3) (not (is mask 0)) (is mask 2)
+
+pub loads_and_stores : List Row
+loads_and_stores = [
+  -- Stores, by size: a register, 8 bits, then 12 bits as the offset
+  row 0xffff0000 0xf80f0000 (λ c w. undefined),
+  row 0xffff0000 0xf82f0000 (λ c w. undefined),
+  row 0xffff0000 0xf84f0000 (λ c w. undefined),
+  row 0xffff0000 0xf88f0000 (λ c w. undefined),
+  row 0xffff0000 0xf8af0000 (λ c w. undefined),
+  row 0xffff0000 0xf8cf0000 (λ c w. undefined),
+  row 0xfff00800 0xf8000800 (λ c w. st_short Size.byte w),
+  row 0xfff00800 0xf8200800 (λ c w. st_short Size.half w),
+  row 0xfff00800 0xf8400800 (λ c w. st_short Size.word w),
+  row 0xfff00fc0 0xf8000000 (λ c w. st Size.byte (plain (m_of w)) false (indexed w) w),
+  row 0xfff00fc0 0xf8200000 (λ c w. st Size.half (plain (m_of w)) false (indexed w) w),
+  row 0xfff00fc0 0xf8400000 (λ c w. st Size.word (plain (m_of w)) false (indexed w) w),
+  row 0xfff00000 0xf8800000 (λ c w. st Size.byte true false (at_offset w) w),
+  row 0xfff00000 0xf8a00000 (λ c w. st Size.half true false (at_offset w) w),
+  row 0xfff00000 0xf8c00000 (λ c w. st Size.word true false (at_offset w) w),
+  -- Loads relative to the PC
+  row 0xff7f0000 0xf81f0000 (λ c w. ld c Size.byte false true false (from_pc w) w),
+  row 0xff7f0000 0xf83f0000 (λ c w. ld c Size.half false true false (from_pc w) w),
+  row 0xff7f0000 0xf85f0000 (λ c w. ld c Size.word false true false (from_pc w) w),
+  row 0xff7f0000 0xf91f0000 (λ c w. ld c Size.byte true true false (from_pc w) w),
+  row 0xff7f0000 0xf93f0000 (λ c w. ld c Size.half true true false (from_pc w) w),
+  -- Loads as the stores above
+  row 0xfff00800 0xf8100800 (λ c w. ld_short c Size.byte false w),
+  row 0xfff00800 0xf8300800 (λ c w. ld_short c Size.half false w),
+  row 0xfff00800 0xf8500800 (λ c w. ld_short c Size.word false w),
+  row 0xfff00800 0xf9100800 (λ c w. ld_short c Size.byte true w),
+  row 0xfff00800 0xf9300800 (λ c w. ld_short c Size.half true w),
+  row 0xfff00fc0 0xf8100000 (λ c w. ld c Size.byte false (plain (m_of w)) false (indexed w) w),
+  row 0xfff00fc0 0xf8300000 (λ c w. ld c Size.half false (plain (m_of w)) false (indexed w) w),
+  row 0xfff00fc0 0xf8500000 (λ c w. ld c Size.word false (plain (m_of w)) false (indexed w) w),
+  row 0xfff00fc0 0xf9100000 (λ c w. ld c Size.byte true (plain (m_of w)) false (indexed w) w),
+  row 0xfff00fc0 0xf9300000 (λ c w. ld c Size.half true (plain (m_of w)) false (indexed w) w),
+  row 0xfff00000 0xf8900000 (λ c w. ld c Size.byte false true false (at_offset w) w),
+  row 0xfff00000 0xf8b00000 (λ c w. ld c Size.half false true false (at_offset w) w),
+  row 0xfff00000 0xf8d00000 (λ c w. ld c Size.word false true false (at_offset w) w),
+  row 0xfff00000 0xf9900000 (λ c w. ld c Size.byte true true false (at_offset w) w),
+  row 0xfff00000 0xf9b00000 (λ c w. ld c Size.half true true false (at_offset w) w)
+]
+  where
+    indexed : ℕ → Place
+    indexed w = Place.based (rn w) (Offset.by_register (rm w) (bits w 4 2)) true false
+    at_offset : ℕ → Place
+    at_offset w = Place.based (rn w) (Offset.by_constant true (bits w 0 12)) true false
+    from_pc : ℕ → Place
+    from_pc w = Place.literal (flag w 23) (bits w 0 12)
+    -- Bits 10, 9 and 8 are the index, the direction and the writeback.
+    short : ℕ → Place
+    short w =
+        Place.based (rn w) (Offset.by_constant (flag w 9) (bits w 0 8)) (flag w 10) (flag w 8)
+    unprivileged : ℕ → Bool
+    unprivileged w = is (bits w 8 3) 6
+    neither : ℕ → Bool
+    neither w = not (flag w 10) && not (flag w 8)
+    is_word : Size → Bool
+    is_word size = elim size [ Size.word ↦ true | _ ↦ false ]
+    st : Size → (ok : Bool) → (unpriv : Bool) → Place → ℕ → Decoded
+    st size ok unpriv place w = if_allowed
+        (ok && not (is (t_of w) 15) && (not (is (t_of w) 13) || (is_word size && not unpriv)))
+        (Instr.store size unpriv (rt w) place)
+    st_short : Size → ℕ → Decoded
+    st_short size w = cond (neither w) undefined
+        (st size (not (flag w 8 && is (n_of w) (t_of w))) (unprivileged w) (short w) w)
+    -- A load of a byte or a half to the PC is a hint to fetch ahead.
+    ld : Context → Size → (is_signed ok unpriv : Bool) → Place → ℕ → Decoded
+    ld c size is_signed ok unpriv place w =
+        let t : ℕ = t_of w in
+        cond (is_word size)
+          (if_allowed (ok && (not (is t 15) || may_branch c) && (plain t || not unpriv))
+            (Instr.load size is_signed unpriv (Reg.named t) place))
+          (cond (is t 15)
+            (if_allowed (ok && not unpriv) (Instr.hint Hint.other))
+            (if_allowed (ok && not (is t 13)) (Instr.load size is_signed unpriv (Reg.named t) place)))
+    ld_short : Context → Size → Bool → ℕ → Decoded
+    ld_short c size is_signed w = cond (neither w) undefined
+        (ld c size is_signed
+          (not (flag w 8 && is (n_of w) (t_of w))
+            && (is_word size || not (is (t_of w) 15) || is (bits w 8 3) 4))
+          (unprivileged w) (short w) w)
+
+pub register_operations : List Row
+register_operations = [
+  -- LSL, LSR, ASR and ROR by a register
+  row 0xff80f0f0 0xfa00f000 (λ c w. if_allowed
+      (all_plain [ d_of w, n_of w, m_of w ])
+      (Instr.move false (flag w 20) (rd w) (Operand.shifted_by (rn w) (shift_kind (bits w 21 2)) (rm w)))),
+  -- SXTAH and so on, and without an addition SXTH and so on
+  row 0xfff0f080 0xfa00f080 (extends true Part.a_half),
+  row 0xfff0f080 0xfa10f080 (extends false Part.a_half),
+  row 0xfff0f080 0xfa20f080 (extends true Part.two_bytes),
+  row 0xfff0f080 0xfa30f080 (extends false Part.two_bytes),
+  row 0xfff0f080 0xfa40f080 (extends true Part.a_byte),
+  row 0xfff0f080 0xfa50f080 (extends false Part.a_byte),
+  -- Lanes
+  row 0xfff0f080 0xfa90f000 (in_lanes Lanes.add16),
+  row 0xfff0f080 0xfaa0f000 (in_lanes Lanes.asx),
+  row 0xfff0f080 0xfae0f000 (in_lanes Lanes.sax),
+  row 0xfff0f080 0xfad0f000 (in_lanes Lanes.sub16),
+  row 0xfff0f080 0xfa80f000 (in_lanes Lanes.add8),
+  row 0xfff0f080 0xfac0f000 (in_lanes Lanes.sub8),
+  -- QADD, QDADD, QSUB and QDSUB
+  row 0xfff0f0c0 0xfa80f080 (λ c w. if_allowed
+      (all_plain [ d_of w, n_of w, m_of w ])
+      (Instr.saturating_add (flag w 5) (flag w 4) (rd w) (rm w) (rn w))),
+  row 0xfff0f0c0 0xfa90f080 (λ c w. twice w (Instr.reverse (reversal (bits w 4 2)) (rd w) (rm w))),
+  row 0xfff0f0f0 0xfaa0f080 (λ c w. if_allowed
+      (all_plain [ d_of w, n_of w, m_of w ]) (Instr.select (rd w) (rn w) (rm w))),
+  row 0xfff0f0f0 0xfab0f080 (λ c w. twice w (Instr.count_zeros (rd w) (rm w)))
+]
+  where
+    shift_kind : ℕ → Shift
+    shift_kind zero = Shift.lsl
+    shift_kind (suc zero) = Shift.lsr
+    shift_kind (suc (suc zero)) = Shift.asr
+    shift_kind (suc (suc (suc n))) = Shift.ror
+    extends : Bool → Part → Context → ℕ → Decoded
+    extends is_signed part c w = if_allowed
+        (all_plain [ d_of w, m_of w ] && not (is (n_of w) 13) && not (flag w 6))
+        (Instr.extend is_signed part (rd w) (rm w) (bits w 4 2 * 8) (unless_pc (n_of w)))
+    in_lanes : Lanes → Context → ℕ → Decoded
+    in_lanes op c w = style (bits w 4 2)
+      where
+        ok : Style → Decoded
+        ok s = if_allowed
+            (all_plain [ d_of w, n_of w, m_of w ])
+            (Instr.lanes op (not (flag w 6)) s (rd w) (rn w) (rm w))
+        style : ℕ → Decoded
+        style zero = ok Style.wraps
+        style (suc zero) = ok Style.saturates
+        style (suc (suc zero)) = ok Style.halves
+        style (suc (suc (suc n))) = undefined
+    reversal : ℕ → Reversal
+    reversal zero = Reversal.bytes
+    reversal (suc zero) = Reversal.bytes_in_halves
+    reversal (suc (suc zero)) = Reversal.bits
+    reversal (suc (suc (suc n))) = Reversal.signed_half
+    -- These name their operand twice.
+    twice : ℕ → Instr → Decoded
+    twice w i = if_allowed (all_plain [ d_of w, m_of w ] && is (n_of w) (m_of w)) i
+
+pub products : List Row
+products = [
+  row 0xfff0f0f0 0xfb00f000 (λ c w. three w (Instr.multiply false (rd w) (rn w) (rm w))),
+  row 0xfff000f0 0xfb000000 (λ c w. four w
+      (Instr.multiply_add false (rd w) (rn w) (rm w) (rt w))),
+  row 0xfff000f0 0xfb000010 (λ c w. cond (plain (t_of w)) (four w
+      (Instr.multiply_add true (rd w) (rn w) (rm w) (rt w))) unpredictable),
+  row 0xfff000c0 0xfb100000 (λ c w. four w
+      (Instr.multiply_halves (flag w 5) (flag w 4) (rd w) (rn w) (rm w) (unless_pc (t_of w)))),
+  row 0xfff000e0 0xfb200000 (λ c w. four w
+      (Instr.multiply_dual false (flag w 4) (rd w) (rn w) (rm w) (unless_pc (t_of w)))),
+  row 0xfff000e0 0xfb300000 (λ c w. four w
+      (Instr.multiply_by_half (flag w 4) (rd w) (rn w) (rm w) (unless_pc (t_of w)))),
+  row 0xfff000e0 0xfb400000 (λ c w. four w
+      (Instr.multiply_dual true (flag w 4) (rd w) (rn w) (rm w) (unless_pc (t_of w)))),
+  row 0xfff000e0 0xfb500000 (λ c w. four w
+      (Instr.multiply_top false (flag w 4) (rd w) (rn w) (rm w) (unless_pc (t_of w)))),
+  row 0xfff000e0 0xfb600000 (λ c w. cond (plain (t_of w)) (four w
+      (Instr.multiply_top true (flag w 4) (rd w) (rn w) (rm w) (some (rt w)))) unpredictable),
+  row 0xfff000f0 0xfb700000 (λ c w. four w
+      (Instr.sum_differences (rd w) (rn w) (rm w) (unless_pc (t_of w)))),
+  row 0xfff000f0 0xfb800000 (λ c w. long w
+      (Instr.multiply_long true false (rt w) (rd w) (rn w) (rm w))),
+  row 0xfff000f0 0xfb9000f0 (λ c w. cond (is (t_of w) 15) (three w
+      (Instr.divide true (rd w) (rn w) (rm w))) unpredictable),
+  row 0xfff000f0 0xfba00000 (λ c w. long w
+      (Instr.multiply_long false false (rt w) (rd w) (rn w) (rm w))),
+  row 0xfff000f0 0xfbb000f0 (λ c w. cond (is (t_of w) 15) (three w
+      (Instr.divide false (rd w) (rn w) (rm w))) unpredictable),
+  row 0xfff000f0 0xfbc00000 (λ c w. long w
+      (Instr.multiply_long true true (rt w) (rd w) (rn w) (rm w))),
+  row 0xfff000c0 0xfbc00080 (λ c w. long w
+      (Instr.multiply_halves_long (flag w 5) (flag w 4) (rt w) (rd w) (rn w) (rm w))),
+  row 0xfff000e0 0xfbc000c0 (λ c w. long w
+      (Instr.multiply_dual_long false (flag w 4) (rt w) (rd w) (rn w) (rm w))),
+  row 0xfff000e0 0xfbd000c0 (λ c w. long w
+      (Instr.multiply_dual_long true (flag w 4) (rt w) (rd w) (rn w) (rm w))),
+  row 0xfff000f0 0xfbe00000 (λ c w. long w
+      (Instr.multiply_long false true (rt w) (rd w) (rn w) (rm w))),
+  row 0xfff000f0 0xfbe00060 (λ c w. long w
+      (Instr.multiply_add_add (rt w) (rd w) (rn w) (rm w)))
+]
+  where
+    three : ℕ → Instr → Decoded
+    three w i = if_allowed (all_plain [ d_of w, n_of w, m_of w ]) i
+    four : ℕ → Instr → Decoded
+    four w i = if_allowed (all_plain [ d_of w, n_of w, m_of w ] && not (is (t_of w) 13)) i
+    long : ℕ → Instr → Decoded
+    long w i = if_allowed
+        (all_plain [ d_of w, t_of w, n_of w, m_of w ] && not (is (d_of w) (t_of w))) i
+
+-- Coprocessors 0 to 7. Numbers 10 and 11 are the floats, and the rest belong to Arm. What isn't
+-- known here still counts as an access, which comes to a fault.
+pub coprocessors : List Row
+coprocessors = [
+  row 0xeff00800 0xec400000 (λ c w. if_allowed
+      (all_plain [ t_of w, n_of w ])
+      (Instr.to_coprocessor_two (two_way w) (rt w) (rn w))),
+  row 0xeff00800 0xec500000 (λ c w. if_allowed
+      (all_plain [ t_of w, n_of w ] && not (is (t_of w) (n_of w)))
+      (Instr.from_coprocessor_two (two_way w) (rt w) (rn w))),
+  row 0xefe00800 0xec000000 (λ c w. undefined),
+  row 0xee100800 0xec000000 (λ c w. if_allowed
+      (not (is (n_of w) 15))
+      (Instr.store_coprocessor (one_way w) (flag w 22) (bits w 12 4) (place w))),
+  row 0xee1f0800 0xec1f0000 (λ c w. if_allowed
+      (flag w 24 && not (flag w 21))
+      (Instr.load_coprocessor (one_way w) (flag w 22) (bits w 12 4)
+        (Place.literal (flag w 23) (bits w 0 8 * 4)))),
+  row 0xee100800 0xec100000 (λ c w. instruction
+      (Instr.load_coprocessor (one_way w) (flag w 22) (bits w 12 4) (place w))),
+  row 0xef000810 0xee000000 (λ c w. instruction
+      (Instr.coprocessor
+        (record (one_way w) { opc1 = bits w 20 4 }) (bits w 12 4))),
+  row 0xef100810 0xee000010 (λ c w. if_allowed
+      (plain (t_of w)) (Instr.to_coprocessor (one_way w) (rt w))),
+  row 0xef100810 0xee100010 (λ c w. if_allowed
+      (not (is (t_of w) 13)) (Instr.from_coprocessor (one_way w) (rt w))),
+  row 0xee000800 0xec000800 (λ c w. instruction (Instr.coprocessor (one_way w) (bits w 12 4))),
+  row 0xef000800 0xee000800 (λ c w. instruction (Instr.coprocessor (one_way w) (bits w 12 4)))
+]
+  where
+    one_way : ℕ → CoprocessorOp
+    one_way w = record {
+      second = flag w 28;
+      number = bits w 8 4;
+      opc1 = bits w 21 3;
+      opc2 = bits w 5 3;
+      crn = bits w 16 4;
+      crm = bits w 0 4;
+    }
+    two_way : ℕ → CoprocessorOp
+    two_way w = record {
+      second = flag w 28; number = bits w 8 4; opc1 = bits w 4 4; opc2 = 0; crn = 0; crm = bits w 0 4;
+    }
+    place : ℕ → Place
+    place w = Place.based (rn w) (Offset.by_constant (flag w 23) (bits w 0 8 * 4)) (flag w 24) (flag w 21)
+
+-- The table for the first halfword's bits 12 to 9.
+unfoldable pub group : ℕ → List Row
+group w = cond (is (bits w 27 5) 0x1d)
+    (cond (flag w 26) coprocessors
+      (cond (flag w 25) constants (cond (flag w 22) pairs_and_exclusives several)))
+    (cond (is (bits w 27 5) 0x1e)
+      (cond (flag w 15) branches constants)
+      (cond (flag w 26) coprocessors
+        (cond (flag w 25) (cond (flag w 24) products register_operations) loads_and_stores)))
+
+-- Whether an encoding belongs to the floats: coprocessors 10 and 11. Without bit 27 it would be one
+-- with a constant or a branch.
+abbrev is_float : ℕ → Bool
+is_float w = flag w 27 && flag w 26 && not (is (bits w 24 2) 3) && is (bits w 9 3) 5
+
+unfoldable pub decode : Context → ℕ → Decoded
+unfolding
+    group several pairs_and_exclusives constants branches loads_and_stores register_operations
+    products coprocessors expand constant_shift data_processing wide_hint
+decode c w = first_of (cond (is_float w) (Floats.table w) (group w)) c w

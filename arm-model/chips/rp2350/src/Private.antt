@@ -1,0 +1,36 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- What the chip adds to each processor's private bus, at 0xe0080000: a choice of the interrupts that
+-- also count as its NMI, and a register about deep sleep, which is only stored.
+from Prim.Native.Nat use ℕ, bit_and, ◌%◌, ◌*◌, ◌+◌, ◌/◌
+from ArmM.Machine.Request use Access
+use ArmM.World.Device
+from ArmM.World.Device use Reply
+from native.Bool use eqb
+from std.Bool use Bool, cond, not
+
+pub record Private : Type 0 where
+  pub nmi : ℕ  -- as a mask of interrupts
+  pub sleep : ℕ
+
+abbrev pub initial : Private
+initial = record { nmi = 0; sleep = 2 }
+
+unfoldable pub read : Access → Private → Reply ℕ × Private
+read x s =
+    let o : ℕ = x.address.val % 0x1000 in
+    cond (eqb o 0) (Reply.answers (s.nmi % 0x100000000), s)
+      (cond (eqb o 4) (Reply.answers (s.nmi / 0x100000000), s)
+        -- Bit 2 answers bit 1 at some later time.
+        (Reply.unmodelled, s))
+
+unfoldable pub write : Access → ℕ → Private → Reply Unit × Private
+write x v s =
+    let o : ℕ = x.address.val % 0x1000 in
+    cond (eqb o 0)
+      (Device.accepts, record s { nmi = s.nmi / 0x100000000 * 0x100000000 + v % 0x100000000 })
+      (cond (eqb o 4)
+        (Device.accepts, record s { nmi = v % 0x100000 * 0x100000000 + s.nmi % 0x100000000 })
+        (cond (eqb o 8) (Device.accepts, record s { sleep = v % 4 }) (Reply.unmodelled, s)))
+
+abbrev pub urgent : (lines : ℕ) → Private → Bool
+urgent lines s = not (eqb (bit_and lines s.nmi) 0)

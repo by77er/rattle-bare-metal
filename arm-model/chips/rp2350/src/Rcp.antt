@@ -1,0 +1,124 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Coprocessor 7, the redundancy coprocessor. It checks values that a program holds twice, and
+-- counts the steps of a program. If a check fails it never answers, and once an exception ends that
+-- wait, it raises an NMI.
+--
+-- Two things about it aren't published, so the chip's settings supply them: how a canary follows
+-- from its tag and the salt, and the numbers of its random generator. How long it takes is left out.
+from Prim.Native.Nat use ℕ, bit_xor, ◌%◌, ◌*◌, ◌+◌
+use ArmM.Base.Bits
+from ArmM.Base.Bits use Word
+from ArmM.Syntax.Instr use CoprocessorOp
+use ArmM.World.Device
+from ArmM.World.Device use Reply
+from native.Bool use eqb, ltb
+from std.Bool use Bool, cond, false, true, not, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+
+pub record Hidden : Type 0 where
+  pub canary : (salt tag : ℕ) → ℕ
+  pub random : (salt drawn : ℕ) → ℕ  -- the number after `drawn` others
+
+pub record Rcp : Type 0 where
+  pub salt : Option ℕ
+  pub count : ℕ
+  pub drawn : ℕ
+  pub alarm : Bool  -- the NMI
+
+abbrev pub initial : Rcp
+initial = record { salt = none; count = 0; drawn = 0; alarm = false }
+
+-- The two values that stand for true and false.
+abbrev pub yes : ℕ
+yes = 0xa500a500
+
+abbrev pub no : ℕ
+no = 0x00c300c3
+
+is_truth : ℕ → Bool
+is_truth x = eqb x yes || eqb x no
+
+checked : Bool → Rcp → Reply Unit × Rcp
+checked ok s = (cond ok Device.accepts Reply.stalls, s)
+
+tag_of : CoprocessorOp → ℕ
+tag_of op = op.crn * 16 + op.crm
+
+abbrev plain : CoprocessorOp → (crm opc2 : ℕ) → Bool
+plain op crm opc2 = eqb op.crn 0 && eqb op.crm crm && eqb op.opc2 opc2
+
+-- Operation `k` on one value.
+unfoldable take_one : Hidden → CoprocessorOp → (x : ℕ) → (salt : ℕ) → Rcp → Reply Unit × Rcp
+unfolding is_truth checked tag_of
+take_one h op x salt s =
+    let is : ℕ → Bool = eqb op.opc1 in
+    cond (is 0 && eqb op.opc2 1) (checked (eqb x (h.canary salt (tag_of op) % 0x100000000)) s)
+      (cond (is 1 && plain op 0 0) (checked (is_truth x) s)
+      (cond (is 2 && plain op 0 0) (checked (eqb x yes) s)
+      (cond (is 3 && plain op 0 1) (checked (eqb x no) s)
+      (cond (is 4 && eqb op.opc2 0) (Device.accepts, record s { count = tag_of op })
+      (cond (is 5 && eqb op.opc2 1)
+        (checked (eqb s.count (tag_of op)) (record s { count = (s.count + 1) % 256 }))
+        (Reply.unmodelled, s))))))
+
+unfoldable take_two : CoprocessorOp → (x y : ℕ) → Rcp → Reply Unit × Rcp
+unfolding is_truth checked
+take_two op x y s =
+    let is : ℕ → ℕ → Bool = λ k m. eqb op.opc1 k && eqb op.crm m in
+    let z : ℕ = bit_xor x y in
+    cond (is 0 8) (checked (is_truth x && is_truth y) s)
+      (cond (is 1 0) (checked (eqb x yes && eqb y yes) s)
+      (cond (is 2 0) (checked (is_truth x && is_truth y && (eqb x yes || eqb y yes)) s)
+      (cond (is 3 8) (checked (is_truth z) s)
+      (cond (is 4 0) (checked (eqb z yes) s)
+      (cond (is 5 8) (checked (eqb z no) s)
+      (cond (is 6 8) (checked (eqb z 0x96009600) s)
+      (cond (is 7 0) (checked (eqb x y) s) (Reply.unmodelled, s))))))))
+
+-- Until the salt is set, everything but setting it and asking for it fails.
+unfoldable pub take : Hidden → CoprocessorOp → List Word → Rcp → Reply Unit × Rcp
+unfolding take_one take_two
+take h op values s = elim s.salt [
+  | none ↦ (Reply.stalls, s)
+  | some salt ↦ elim values [
+    | x ∷ [] ↦ take_one h op x.val salt s
+    | x ∷ y ∷ [] ↦ take_two op x.val y.val s
+    | _ ↦ (Reply.unmodelled, s)
+  ]
+]
+
+-- Either processor may set the salt of either: it is operation 8, and the last field says whose.
+-- What a second time does isn't documented.
+abbrev pub sets_salt : CoprocessorOp → List Word → Bool
+sets_salt op values = eqb op.opc1 8 && ltb op.crm 2 && elim values [ _ ∷ _ ∷ [] ↦ true | _ ↦ false ]
+
+unfoldable pub set_salt : List Word → Rcp → Reply Unit × Rcp
+set_salt values s = elim s.salt [
+  | some _ ↦ (Reply.unmodelled, s)
+  | none ↦ elim values [
+    | x ∷ y ∷ [] ↦ (Device.accepts, record s { salt = some (x.val + y.val * 0x100000000) })
+    | _ ↦ (Reply.unmodelled, s)
+  ]
+]
+
+unfoldable pub give : Hidden → CoprocessorOp → (count : ℕ) → Rcp → Reply (List Word) × Rcp
+unfolding tag_of
+give h op count s =
+    let is : ℕ → Bool = eqb op.opc1 in
+    let one : ℕ → Reply (List Word) = λ v. Reply.answers (Bits.word v ∷ []) in
+    cond (not (eqb count 1)) (Reply.unmodelled, s)
+      (cond (is 1 && plain op 0 0) (one (elim s.salt [ none ↦ no | some _ ↦ yes ]), s)
+        (elim s.salt [
+          | none ↦ (Reply.stalls, s)
+          | some salt ↦
+            cond (is 0 && eqb op.opc2 1) (one (h.canary salt (tag_of op)), s)
+              (cond (is 2 && plain op 0 0 && op.second)
+                (one (h.random salt s.drawn % 256), record s { drawn = s.drawn + 1 })
+                (Reply.unmodelled, s))
+        ]))
+
+-- The only operation without a value is the one that always fails.
+abbrev pub operate : CoprocessorOp → (crd : ℕ) → Rcp → Reply Unit × Rcp
+operate op crd s =
+    cond (eqb op.opc1 0 && eqb crd 0 && plain op 0 1) (Reply.stalls, s) (Reply.unmodelled, s)

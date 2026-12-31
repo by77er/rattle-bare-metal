@@ -1,0 +1,181 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- What a processor does next: take an exception, sleep on, or fetch and run one instruction.
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌
+use ArmM.Base.Bits
+from ArmM.Base.Bits use Word
+use ArmM.Base.List
+from ArmM.Config.Arch use Arch
+use ArmM.Decode.Narrow
+from ArmM.Decode.Rows use Context, condition
+use ArmM.Decode.Wide
+use ArmM.Exception.Entry
+use ArmM.Exception.Faults
+use ArmM.Exception.Priority
+use ArmM.Exception.Return
+from ArmM.Exec.Common use After, holds
+use ArmM.Exec.Provided
+use ArmM.Exec.Run
+from ArmM.Machine.Prog use Fault, MemoryFault, SecurityFault, Unknown
+use ArmM.Machine.Protection
+from ArmM.Machine.Protection use Attribution, Permission
+from ArmM.Machine.Request use Purpose, Request
+from ArmM.Machine.Sem use faulted, went
+from ArmM.Machine.Sem use
+    Sem, attempt, call, change, change_regs, core, fail, implementation, pure, regs, skip, stuck, when,
+    ◌>>=◌, ◌>>◌
+use ArmM.State.Banked
+from ArmM.State.Core use Activity, Core
+use ArmM.State.Regs
+from ArmM.State.Regs use Regs
+from ArmM.Syntax.Instr use Decoded, Instr
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, true, not, ◌&&◌, ◌||◌
+from std.Option use none, some
+
+-- ## Fetching
+
+-- Two bytes of code, and whether Non-secure code reads them from Secure memory, where only SG may
+-- stand.
+unfoldable pub fetch_half : Word → Sem (ℕ × Bool)
+fetch_half at = do
+  i ← implementation
+  c ← core
+  let r : Regs = c.regs
+  let found : Attribution = Protection.attribute i c.system true r.secure at
+  when (i.arch.security && r.secure && not found.to_secure)
+    (fail (Fault.security SecurityFault.bad_transition at))
+  when (not r.secure && found.to_secure && not found.callable)
+    (fail (Fault.security SecurityFault.bad_entry at))
+  -- The memory's state picks the protection unit, not the processor's.
+  let p : Permission = Protection.protect i.arch c.system
+      (Priority.wants_negative i.arch c.system r found.to_secure)
+      found.to_secure false
+      (record { writes = false; fetches = true; privileged = Regs.privileged_in r found.to_secure })
+      at
+  when (not p.allowed) (fail (Fault.protection MemoryFault.on_fetch at))
+  x ← call (Request.read (record {
+      address = at; size = 2; to_secure = found.to_secure; privileged = Regs.privileged r;
+      purpose = Purpose.fetching; kind = p.kind; ordered = false;
+    }))
+  elim x [
+    | some h ↦ pure (h % 0x10000, not r.secure && found.to_secure)
+    | none ↦ fail (Fault.bus MemoryFault.on_fetch at)
+  ]
+
+abbrev secure_gateway_code : ℕ
+secure_gateway_code = 0xe97fe97f
+
+-- The encoding of the instruction at the PC, and whether it is wide.
+unfoldable pub fetch : Sem (ℕ × Bool)
+fetch = do
+  r ← regs
+  one ← fetch_half r.pc
+  when (not r.thumb) (fail Fault.invalid_state)
+  cond (not (Narrow.starts_wide one.0))
+    (cond one.1 (fail (Fault.security SecurityFault.bad_entry r.pc)) (pure (one.0, false))) do
+      two ← fetch_half (Bits.word (r.pc.val + 2))
+      let w : ℕ = one.0 * 0x10000 + two.0
+      when ((one.1 || two.1) && not (eqb w secure_gateway_code && one.1))
+        (fail (Fault.security SecurityFault.bad_entry r.pc))
+      pure (w, true)
+
+-- ## Running
+
+abbrev in_block : ℕ → Bool
+in_block state = not (eqb (state % 16) 0)
+
+-- The state of an IT block after one more instruction.
+abbrev pub advance : ℕ → ℕ
+advance state = cond (eqb (state % 8) 0) 0 (state / 32 * 32 + state * 2 % 32)
+
+abbrev ignores_condition : Instr → Bool
+ignores_condition i = elim i [ Instr.breakpoint _ ↦ true | _ ↦ false ]
+
+unfoldable pub run_decoded : (is_wide : Bool) → (encoding : ℕ) → Decoded → Sem After
+run_decoded is_wide w d = do
+  i ← implementation
+  r ← regs
+  let ok : Bool = not (in_block r.block) || holds (condition (r.block / 16)) r.flags
+  change_regs λ q. record q {
+    next = Bits.word (q.pc.val + cond is_wide 4 2);
+    block = advance q.block;
+  }
+  elim d [
+    | Decoded.unpredictable ↦ stuck Unknown.unpredictable_instruction
+    | Decoded.undefined ↦ cond ok (fail Fault.undefined_instruction) (pure After.goes_on)
+    | Decoded.instruction x ↦
+      cond (not (ok || ignores_condition x)) (pure After.goes_on)
+        (cond (Provided.provides i.arch is_wide w x) (Run.run x) (fail Fault.undefined_instruction))
+  ]
+
+unfoldable pub instruction : Sem After
+instruction = do
+  found ← fetch
+  r ← regs
+  let c : Context = record { in_block = in_block r.block; ends_block = eqb (r.block % 16) 8 }
+  run_decoded found.1 found.0 (cond found.1 (Wide.decode c found.0) (Narrow.decode c found.0))
+
+abbrev go_to_next : Sem Unit
+go_to_next = change_regs λ r. record r { pc = r.next }
+
+-- ## Sleeping
+
+-- Whether an exception wakes the processor. PRIMASK doesn't stop that.
+unfoldable pub wakes : Arch → Core → Bool
+wakes a c =
+    let r : Regs = c.regs in
+    let without_masks : Regs = record r {
+        masks = record {
+          secure = record r.masks.secure { primask = false };
+          nonsecure = record r.masks.nonsecure { primask = false };
+        };
+      } in
+    elim (Priority.preempts a c.system (Priority.execution_priority a c.system without_masks))
+      [ none ↦ false | some _ ↦ true ]
+
+unfoldable pub sleep : (for_event : Bool) → Sem Unit
+sleep for_event = do
+  i ← implementation
+  c ← core
+  cond (wakes i.arch c) (change λ d. record d { activity = Activity.running })
+    (cond (for_event && c.event)
+      (change λ d. record d { event = false; activity = Activity.running })
+      (change λ d. record d { activity = Activity.sleeping for_event }))
+
+-- ## A step
+
+unfoldable pub run_one : Sem Unit
+run_one = do
+  i ← implementation
+  result ← attempt instruction
+  elim result [
+    | faulted f ↦ change (Faults.pend_fault i f)
+    | went after ↦ elim after [
+      | After.goes_on ↦ go_to_next
+      | After.exception_return x ↦ do
+        Return.exception_return x
+        c ← core
+        -- SCR can ask for sleep when the last handler ends.
+        when (not (Regs.handler_mode c.regs) && List.has (Banked.at c.system.sleep c.regs.secure) 1)
+          (sleep false)
+      | After.supervisor_call ↦ do
+        go_to_next
+        change λ c. Faults.pend_now i.arch
+          (record { number = Priority.sv_call; secure = c.regs.secure }) c
+      | After.waits for_event ↦ do go_to_next; sleep for_event
+    ]
+  ]
+
+unfoldable pub step : Sem Unit
+step = do
+  i ← implementation
+  c ← core
+  elim c.activity [
+    | Activity.locked_up ↦ skip
+    | Activity.sleeping for_event ↦ sleep for_event
+    | Activity.running ↦
+      elim (Priority.preempts i.arch c.system (Priority.execution_priority i.arch c.system c.regs)) [
+        | none ↦ run_one
+        | some _ ↦ Entry.interrupt
+      ]
+  ]

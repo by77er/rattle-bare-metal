@@ -1,0 +1,7 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Facts about the model, each checked by AnTT with no axiom (`docs/THEOREMS.md`).
+pub mod Arith
+pub mod Registers
+pub mod Store
+pub mod Logic
+pub mod Security

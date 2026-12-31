@@ -1,0 +1,32 @@
+-- SPDX-License-Identifier: Apache-2.0
+from Prim.Native.Nat use ℕ
+use ArmM.Decode.Narrow
+from ArmM.Decode.Rows use Context
+from ArmM.Syntax.Instr use Decoded
+use ArmM.Decode.Wide
+use ArmM.Exec.Provided
+use CortexM
+from ArmM.Config.Arch use Arch, Protection
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, true
+
+pub decode_any : (in_block ends_block is_wide : Bool) → ℕ → Decoded
+decode_any in_block ends_block is_wide w =
+    let c : Context = record { in_block = in_block; ends_block = ends_block } in
+    cond is_wide (Wide.decode c w) (Narrow.decode c w)
+
+-- Whether processor `k` has an instruction: M0, M3, M4, M23, M33 without the DSP instructions, or M33.
+pub provided : (k : ℕ) (is_wide : Bool) → ℕ → Bool
+provided k is_wide w = elim (decode_any false false is_wide w) [
+  | Decoded.instruction x ↦ Provided.provides arch is_wide w x
+  | _ ↦ false
+]
+  where
+    p : Protection
+    p = Protection.unprotected
+    arch : Arch
+    arch = cond (eqb k 0) (CortexM.cortex_m0 32 1)
+      (cond (eqb k 1) (CortexM.cortex_m3 32 8 p)
+        (cond (eqb k 2) (CortexM.cortex_m4 32 8 p false)
+          (cond (eqb k 3) (CortexM.cortex_m23 32 p true 8)
+            (CortexM.cortex_m33 32 8 p true 8 (eqb k 5) false))))

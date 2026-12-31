@@ -1,0 +1,144 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Memory gives back what was written, and a write leaves every other word alone.
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌
+use ArmM.World.Store
+from ArmM.World.Store use Tree
+from native.Bool use eqb, eqb-eq-false_iff, eqb-eq-true_iff
+from native.Nat use mul_comm, pow-suc
+from std.Bool use Bool, cond, false, true
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+pub get-blank : (d n : ℕ) → Store.get d Tree.blank n ≡ 0
+unfolding Store.get
+get-blank zero n = refl
+get-blank (suc d) n = refl
+
+pub get-set : (d : ℕ) (t : Tree) (n v : ℕ) → Store.get d (Store.set d t n v) n ≡ v
+unfolding Store.get Store.set
+get-set zero t n v = refl
+get-set (suc d) t n v = go (λ s. get-set d s (n / 2) v) (eqb (n % 2) 0) refl
+  where
+    below : Tree → Tree
+    below s = Store.set d s (n / 2) v
+    go : ((s : Tree) → Store.get d (below s) (n / 2) ≡ v)
+        → (b : Bool) → eqb (n % 2) 0 ≡ b
+        → Store.get (suc d) (cond b
+          (Tree.fork (below (Store.left t)) (Store.right t))
+          (Tree.fork (Store.left t) (below (Store.right t)))) n
+          ≡ v
+    go again true e = ap (λ c. cond c (Store.get d (below (Store.left t)) (n / 2)) (Store.get d (Store.right t) (n / 2))) e
+        ∙ again (Store.left t)
+    go again false e = ap (λ c. cond c (Store.get d (Store.left t) (n / 2)) (Store.get d (below (Store.right t)) (n / 2))) e
+        ∙ again (Store.right t)
+
+-- What a tree holds is what its halves hold.
+get-halves : (d : ℕ) (t : Tree) (k : ℕ)
+    → Store.get (suc d) t k
+      ≡ cond (eqb (k % 2) 0) (Store.get d (Store.left t) (k / 2)) (Store.get d (Store.right t) (k / 2))
+unfolding Store.get
+get-halves d (Tree.fork l r) k = refl
+get-halves d (Tree.word v) k = go (eqb (k % 2) 0)
+  where
+    go : (b : Bool) → 0 ≡ cond b (Store.get d Tree.blank (k / 2)) (Store.get d Tree.blank (k / 2))
+    go true = sym (get-blank d (k / 2))
+    go false = sym (get-blank d (k / 2))
+get-halves d Tree.blank k = go (eqb (k % 2) 0)
+  where
+    go : (b : Bool) → 0 ≡ cond b (Store.get d Tree.blank (k / 2)) (Store.get d Tree.blank (k / 2))
+    go true = sym (get-blank d (k / 2))
+    go false = sym (get-blank d (k / 2))
+
+-- Numbers of `d` binary digits.
+pub get-set_other : (d : ℕ) (t : Tree) (n k v : ℕ) → n < 2 ^ d → k < 2 ^ d → ¬ (n ≡ k)
+    → Store.get d (Store.set d t n v) k ≡ Store.get d t k
+unfolding Store.get Store.set
+get-set_other zero t n k v hn hk differ = absurd (differ (omega (hn, hk)))
+get-set_other (suc d) t n k v hn hk differ =
+    go (λ s a b c. get-set_other d s (n / 2) (k / 2) v a b c) (eqb (n % 2) 0) (eqb (k % 2) 0) refl refl ∙ sym (get-halves d t k)
+  where
+    below : Tree → Tree
+    below s = Store.set d s (n / 2) v
+    Goal : Bool → Bool → Type 0
+    Goal b c =
+        Store.get (suc d) (cond b
+          (Tree.fork (below (Store.left t)) (Store.right t))
+          (Tree.fork (Store.left t) (below (Store.right t)))) k
+        ≡ cond (eqb (k % 2) 0) (Store.get d (Store.left t) (k / 2)) (Store.get d (Store.right t) (k / 2))
+    choose : (c : Bool) (p q p' q' : ℕ) → eqb (k % 2) 0 ≡ c → (c ≡ true → p ≡ p') → (c ≡ false → q ≡ q')
+        → cond (eqb (k % 2) 0) p q ≡ cond (eqb (k % 2) 0) p' q'
+    choose true p q p' q' e f g =
+        ap (λ c. cond c p q) e ∙ f refl ∙ sym (ap (λ c. cond c p' q') e)
+    choose false p q p' q' e f g =
+        ap (λ c. cond c p q) e ∙ g refl ∙ sym (ap (λ c. cond c p' q') e)
+    small : 2 ^ suc d ≡ 2 * 2 ^ d
+    small = pow-suc 2 d ∙ mul_comm (2 ^ d) 2
+    Again : Type 0
+    Again = (s : Tree) → n / 2 < 2 ^ d → k / 2 < 2 ^ d → ¬ (n / 2 ≡ k / 2)
+        → Store.get d (below s) (k / 2) ≡ Store.get d s (k / 2)
+    inner : Again → (s : Tree) → n % 2 ≡ k % 2
+        → Store.get d (below s) (k / 2) ≡ Store.get d s (k / 2)
+    inner again s same = again s
+        (omega (hn, small)) (omega (hk, small)) (λ h. differ (omega (h, same)))
+    go : Again → (b c : Bool) → eqb (n % 2) 0 ≡ b → eqb (k % 2) 0 ≡ c → Goal b c
+    go again true true e f = choose true _ _ _ _ f
+        (λ _. inner again (Store.left t) (omega ((eqb-eq-true_iff _ _).0 e, (eqb-eq-true_iff _ _).0 f)))
+        (λ h. absurd (cc only h))
+    go again true false e f = choose false _ _ _ _ f (λ h. absurd (cc only h)) (λ _. refl)
+    go again false true e f = choose true _ _ _ _ f (λ _. refl) (λ h. absurd (cc only h))
+    go again false false e f = choose false _ _ _ _ f (λ h. absurd (cc only h))
+        (λ _. inner again (Store.right t) (omega ((eqb-eq-false_iff _ _).0 e, (eqb-eq-false_iff _ _).0 f)))
+
+-- ## Bytes and halves
+
+-- The accesses that the machine makes: 1, 2 or 4 bytes at a multiple of that.
+pub data Fits : (address size : ℕ) → Type 0 where
+  byte : {a : ℕ} → Fits a 1
+  half : {a : ℕ} → a % 2 ≡ 0 → Fits a 2
+  word : {a : ℕ} → a % 4 ≡ 0 → Fits a 4
+
+-- At byte `r` of a word.
+abbrev Kept : (w v size r : ℕ) → Type 0
+Kept w v size r =
+    let below : ℕ = 256 ^ r in
+    (w % below + v % 256 ^ size * below + w / (below * 256 ^ size) * (below * 256 ^ size)) / below
+      % 256 ^ size
+    ≡ v % 256 ^ size
+
+part-with : (w a size v : ℕ) → Fits a size
+    → Store.part (Store.with_part w a size v) a size ≡ v % 256 ^ size
+part-with w a size v byte = go (a % 4) omega
+  where
+    go : (r : ℕ) → r < 4 → Kept w v 1 r
+    go zero h = omega
+    go (suc zero) h = omega
+    go (suc (suc zero)) h = omega
+    go (suc (suc (suc zero))) h = omega
+    go (suc (suc (suc (suc r)))) h = absurd omega
+part-with w a size v (half e) = go (a % 4) omega (omega e)
+  where
+    go : (r : ℕ) → r < 4 → r % 2 ≡ 0 → Kept w v 2 r
+    go zero h even = omega
+    go (suc zero) h even = absurd omega
+    go (suc (suc zero)) h even = omega
+    go (suc (suc (suc zero))) h even = absurd omega
+    go (suc (suc (suc (suc r)))) h even = absurd omega
+part-with w a size v (word e) = go (a % 4) e
+  where
+    go : (r : ℕ) → r ≡ 0 → Kept w v 4 r
+    go zero h = omega
+    go (suc r) h = absurd omega
+
+pub read-write : (t : Tree) (a size v : ℕ) → Fits a size
+    → Store.read (Store.write t a size v) a size ≡ v % 256 ^ size
+unfolding Store.read Store.write
+read-write t a size v fits =
+    ap (λ w. Store.part w a size) (get-set Store.depth t (a / 4) _) ∙ part-with _ a size v fits
+
+-- A write changes nothing in any other word.
+pub read-write_other : (t : Tree) (a size v b other : ℕ)
+    → a < 0x100000000 → b < 0x100000000 → ¬ (a / 4 ≡ b / 4)
+    → Store.read (Store.write t a size v) b other ≡ Store.read t b other
+unfolding Store.read Store.write
+read-write_other t a size v b other ha hb differ =
+    ap (λ w. Store.part w b other)
+      (get-set_other Store.depth t (a / 4) (b / 4) _ (omega ha) (omega hb) differ)

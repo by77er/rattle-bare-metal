@@ -1,0 +1,86 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- An encoding is a pattern of fixed bits and what the rest of the bits mean. A table is a list of
+-- encodings, of which the first that fits counts.
+from Prim.Native.Nat use suc, zero, ℕ, bit_and, ◌%◌, ◌+◌, ◌/◌, ◌^◌
+use ArmM.Base.Bits
+from ArmM.Base.Bits use Word
+from ArmM.Syntax.Instr use Cond, Decoded, Instr, instruction, undefined, unpredictable
+use ArmM.Syntax.Reg
+from ArmM.Syntax.Reg use Reg
+from native.Bool use eqb
+from std.Bool use Bool, cond, true, not, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+
+-- Where an instruction stands. The meaning of some bits depends on it.
+pub record Context : Type 0 where
+  pub in_block : Bool  -- inside an IT block
+  pub ends_block : Bool  -- the last one of it
+
+module _ (c : Context) where
+  -- A branch may stand outside a block or at its end.
+  abbrev pub may_branch : Bool
+  may_branch = not c.in_block || c.ends_block
+
+pub record Row : Type 0 where
+  pub mask : ℕ
+  pub value : ℕ
+  pub meaning : Context → ℕ → Decoded
+
+unfoldable pub fits : Row → ℕ → Bool
+fits row w = eqb (bit_and w row.mask) row.value
+
+unfoldable pub first_of : List Row → Context → ℕ → Decoded
+first_of [] c w = undefined
+first_of (row ∷ rest) c w = cond (fits row w) (row.meaning c w) (first_of rest c w)
+
+-- `len` bits of `w` from bit `lo` up.
+abbrev pub bits : (w lo len : ℕ) → ℕ
+bits w lo len = w / 2 ^ lo % 2 ^ len
+
+abbrev pub flag : (w i : ℕ) → Bool
+flag w i = eqb (w / 2 ^ i % 2) 1
+
+abbrev pub reg : (w lo len : ℕ) → Reg
+reg w lo len = Reg.named (bits w lo len)
+
+-- The instruction if `allowed`, and nothing promised otherwise.
+abbrev pub if_allowed : Bool → Instr → Decoded
+if_allowed allowed i = cond allowed (instruction i) unpredictable
+
+abbrev pub is : ℕ → ℕ → Bool
+is = eqb
+
+-- Neither SP nor PC.
+abbrev pub plain : ℕ → Bool
+plain n = not (is n 13) && not (is n 15)
+
+unfoldable pub all_plain : List ℕ → Bool
+all_plain [] = true
+all_plain (n ∷ rest) = plain n && all_plain rest
+
+-- The registers whose bits are set in a mask, lowest first.
+unfoldable pub listed : ℕ → List Reg
+listed mask = go Reg.all mask
+  where
+    go : List Reg → ℕ → List Reg
+    go [] m = []
+    go (r ∷ rest) m = cond (eqb (m % 2) 1) (r ∷ go rest (m / 2)) (go rest (m / 2))
+
+unfoldable pub count_ones : (width : ℕ) → ℕ → ℕ
+count_ones zero m = 0
+count_ones (suc k) m = m % 2 + count_ones k (m / 2)
+
+unfoldable pub condition : ℕ → Cond
+condition n = go [
+      Cond.eq, Cond.ne, Cond.cs, Cond.cc, Cond.mi, Cond.pl, Cond.vs, Cond.vc,
+      Cond.hi, Cond.ls, Cond.ge, Cond.lt, Cond.gt, Cond.le
+    ] n
+  where
+    go : List Cond → ℕ → Cond
+    go [] k = Cond.al
+    go (x ∷ rest) zero = x
+    go (x ∷ rest) (suc k) = go rest k
+
+-- A field of `n` bits, as a signed number, in a word.
+abbrev pub signed_offset : (n : ℕ) → ℕ → Word
+signed_offset n x = Bits.sign_extend 32 (Bits.of n x)

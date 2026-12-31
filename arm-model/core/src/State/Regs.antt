@@ -1,0 +1,190 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- The registers that instructions name, and the special ones.
+from Prim.Native.Nat use ℕ, bit_and, ◌%◌, ◌*◌, ◌+◌, ◌/◌
+use ArmM.Base.Bits
+from ArmM.Base.Bits use Bits, Word
+use ArmM.State.Banked
+from ArmM.State.Banked use Banked
+from ArmM.Syntax.Reg use Reg
+from native.Bool use eqb
+from std.Bool use Bool, cond, not, ◌&&◌, ◌||◌
+from std.List use List
+
+-- R0 to R12.
+pub record General : Type 0 where
+  pub g0 : Word
+  pub g1 : Word
+  pub g2 : Word
+  pub g3 : Word
+  pub g4 : Word
+  pub g5 : Word
+  pub g6 : Word
+  pub g7 : Word
+  pub g8 : Word
+  pub g9 : Word
+  pub g10 : Word
+  pub g11 : Word
+  pub g12 : Word
+
+-- The condition flags, the sticky saturation flag, and the flags that SEL reads.
+pub record Flags : Type 0 where
+  pub n : Bool
+  pub z : Bool
+  pub c : Bool
+  pub v : Bool
+  pub q : Bool
+  pub ge : Bits 4
+
+-- CONTROL, one copy for each security state. `sfpa` counts in the Secure copy alone and `fpca` is
+-- shared, so the Non-secure copies of both are unused.
+pub record Control : Type 0 where
+  pub npriv : Bool
+  pub spsel : Bool
+
+pub record Masks : Type 0 where
+  pub primask : Bool
+  pub faultmask : Bool
+  pub basepri : ℕ
+
+pub record Stacks : Type 0 where
+  pub main : Word
+  pub process : Word
+  pub main_limit : Word
+  pub process_limit : Word
+
+pub record Regs : Type 0 where
+  pub general : General
+  pub lr : Word
+  pub pc : Word  -- of the instruction that runs
+  pub next : Word  -- of the one after it
+  pub flags : Flags
+  pub exception : ℕ  -- IPSR: 0 in Thread mode
+  pub block : ℕ  -- ITSTATE: 0 outside an IT block
+  pub thumb : Bool  -- EPSR.T
+  pub secure : Bool
+  pub control : Banked Control
+  pub fpca : Bool
+  pub sfpa : Bool
+  pub masks : Banked Masks
+  pub stacks : Banked Stacks
+  -- S0 to S31 as numbers below 2 ^ 32, and FPSCR.
+  pub floats : List Word
+  pub fpscr : Word
+
+module _ (r : Regs) where
+  abbrev pub handler_mode : Bool
+  handler_mode = not (eqb r.exception 0)
+
+  -- Whether SP is the process stack's, for code in the state `secure`.
+  abbrev pub uses_process : (secure : Bool) → Bool
+  uses_process secure = not handler_mode && (Banked.at r.control secure).spsel
+
+  abbrev pub privileged_in : (secure : Bool) → Bool
+  privileged_in secure = handler_mode || not (Banked.at r.control secure).npriv
+
+  abbrev pub privileged : Bool
+  privileged = privileged_in r.secure
+
+  abbrev pub sp_of : (secure : Bool) → Word
+  sp_of secure =
+      let s : Stacks = Banked.at r.stacks secure in cond (uses_process secure) s.process s.main
+
+  abbrev pub limit_of : (secure : Bool) → Word
+  limit_of secure =
+      let s : Stacks = Banked.at r.stacks secure in
+      cond (uses_process secure) s.process_limit s.main_limit
+
+  -- SP is always a multiple of 4.
+  unfoldable pub set_sp_of : (secure : Bool) → Word → Regs
+  set_sp_of secure x =
+      let s : Stacks = Banked.at r.stacks secure in
+      let aligned : Word = Bits.word (x.val / 4 * 4) in
+      record r {
+        stacks = Banked.put r.stacks secure
+          (cond (uses_process secure) (record s { process = aligned }) (record s { main = aligned }))
+      }
+
+unfoldable pub get_general : General → Reg → Word
+get_general g = elim [
+  | Reg.r0 ↦ g.g0
+  | Reg.r1 ↦ g.g1
+  | Reg.r2 ↦ g.g2
+  | Reg.r3 ↦ g.g3
+  | Reg.r4 ↦ g.g4
+  | Reg.r5 ↦ g.g5
+  | Reg.r6 ↦ g.g6
+  | Reg.r7 ↦ g.g7
+  | Reg.r8 ↦ g.g8
+  | Reg.r9 ↦ g.g9
+  | Reg.r10 ↦ g.g10
+  | Reg.r11 ↦ g.g11
+  | _ ↦ g.g12
+]
+
+unfoldable pub set_general : General → Reg → Word → General
+set_general g r x = elim r [
+  | Reg.r0 ↦ record g { g0 = x }
+  | Reg.r1 ↦ record g { g1 = x }
+  | Reg.r2 ↦ record g { g2 = x }
+  | Reg.r3 ↦ record g { g3 = x }
+  | Reg.r4 ↦ record g { g4 = x }
+  | Reg.r5 ↦ record g { g5 = x }
+  | Reg.r6 ↦ record g { g6 = x }
+  | Reg.r7 ↦ record g { g7 = x }
+  | Reg.r8 ↦ record g { g8 = x }
+  | Reg.r9 ↦ record g { g9 = x }
+  | Reg.r10 ↦ record g { g10 = x }
+  | Reg.r11 ↦ record g { g11 = x }
+  | Reg.r12 ↦ record g { g12 = x }
+  | _ ↦ g
+]
+
+-- What an instruction reads. The PC is that of the instruction, plus 4.
+unfoldable pub get : Regs → Reg → Word
+get r x = elim x [
+  | Reg.sp ↦ sp_of r r.secure
+  | Reg.lr ↦ r.lr
+  | Reg.pc ↦ Bits.word (r.pc.val + 4)
+  | other ↦ get_general r.general other
+]
+
+-- Writing the PC is a branch, which `Exec` treats apart.
+unfoldable pub set : Regs → Reg → Word → Regs
+set r x v = elim x [
+  | Reg.sp ↦ set_sp_of r r.secure v
+  | Reg.lr ↦ record r { lr = v }
+  | Reg.pc ↦ r
+  | other ↦ record r { general = set_general r.general other v }
+]
+
+abbrev bit_of : Bool → ℕ → ℕ
+bit_of b w = cond b w 0
+
+-- The flags as the top of a status register.
+unfoldable pub flags_word : Flags → ℕ
+flags_word f =
+    bit_of f.n 0x80000000 + bit_of f.z 0x40000000 + bit_of f.c 0x20000000 + bit_of f.v 0x10000000
+    + bit_of f.q 0x8000000 + f.ge.val * 0x10000
+
+unfoldable pub word_flags : Word → Flags
+word_flags w = record {
+  n = Bits.bit w 31;
+  z = Bits.bit w 30;
+  c = Bits.bit w 29;
+  v = Bits.bit w 28;
+  q = Bits.bit w 27;
+  ge = Bits.slice w 16 4;
+}
+
+-- ITSTATE is split over two fields.
+unfoldable pub status_word : Regs → ℕ
+status_word r =
+    flags_word r.flags + r.exception + bit_of r.thumb 0x1000000
+    + r.block % 4 * 0x2000000 + r.block / 4 * 0x400
+
+unfoldable pub block_of_status : Word → ℕ
+block_of_status w = Bits.field w 25 2 + Bits.field w 10 6 * 4
+
+-- The bits of FPSCR that exist: conditions, settings and what was raised.
+abbrev pub real_status : Word → Word
+real_status x = Bits.word (bit_and x.val 0xf7c0009f)

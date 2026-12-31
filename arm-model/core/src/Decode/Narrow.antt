@@ -1,0 +1,251 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- The 16-bit encodings.
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌/◌
+use ArmM.Base.Bits
+from ArmM.Decode.Rows use
+    Context, Row, bits, condition, count_ones, first_of, flag, if_allowed, is, listed, may_branch, reg,
+    signed_offset
+from ArmM.Syntax.Instr use
+    Alu, Decoded, Hint, Instr, Offset, Operand, Part, Place, Reversal, Shift, Size, Test,
+    instruction, undefined, unpredictable
+use ArmM.Syntax.Reg
+from ArmM.Syntax.Reg use Reg
+from native.Bool use leb
+from std.Bool use Bool, cond, false, true, not, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use none
+
+-- A constant that leaves the carry flag alone.
+abbrev number : ℕ → Operand
+number k = Operand.constant (Bits.word k) none
+
+abbrev plain_reg : Reg → Operand
+plain_reg r = Operand.shifted r Shift.lsl 0
+
+-- A shift by a constant, where 0 stands for 32 but in a left shift.
+abbrev full : ℕ → ℕ
+full k = cond (is k 0) 32 k
+
+abbrev row : (mask value : ℕ) → (Context → ℕ → Decoded) → Row
+row mask value meaning = record { mask = mask; value = value; meaning = meaning }
+
+abbrev at_offset : Reg → ℕ → Place
+at_offset rn k = Place.based rn (Offset.by_constant true k) true false
+
+abbrev at_register : Reg → Reg → Place
+at_register rn rm = Place.based rn (Offset.by_register rm 0) true false
+
+-- Data processing on two low registers, of which the first is also the destination.
+two_low : (code : ℕ) → (sets : Bool) → (rd rm : Reg) → Decoded
+two_low code sets rd rm = pick code [
+      alu Alu.and,
+      alu Alu.eor,
+      shift Shift.lsl,
+      shift Shift.lsr,
+      shift Shift.asr,
+      alu Alu.adc,
+      alu Alu.sbc,
+      shift Shift.ror,
+      test Test.tst,
+      Instr.alu Alu.rsb sets rd rm (number 0),
+      test Test.cmp,
+      test Test.cmn,
+      alu Alu.orr,
+      Instr.multiply sets rd rm rd,
+      alu Alu.bic,
+      Instr.move true sets rd (plain_reg rm)
+    ]
+  where
+    alu : Alu → Instr
+    alu op = Instr.alu op sets rd rd (plain_reg rm)
+    shift : Shift → Instr
+    shift by = Instr.move false sets rd (Operand.shifted_by rd by rm)
+    test : Test → Instr
+    test op = Instr.test op rd (plain_reg rm)
+    pick : ℕ → List Instr → Decoded
+    pick n [] = undefined
+    pick zero (i ∷ rest) = instruction i
+    pick (suc n) (i ∷ rest) = pick n rest
+
+by_register : (code : ℕ) → (rt : Reg) → Place → Instr
+by_register code rt place = go code
+  where
+    ld : Size → Bool → Instr
+    ld size is_signed = Instr.load size is_signed false rt place
+    st : Size → Instr
+    st size = Instr.store size false rt place
+    go : ℕ → Instr
+    go zero = st Size.word
+    go (suc zero) = st Size.half
+    go (suc (suc zero)) = st Size.byte
+    go (suc (suc (suc zero))) = ld Size.byte true
+    go (suc (suc (suc (suc zero)))) = ld Size.word false
+    go (suc (suc (suc (suc (suc zero))))) = ld Size.half false
+    go (suc (suc (suc (suc (suc (suc zero)))))) = ld Size.byte false
+    go (suc (suc (suc (suc (suc (suc (suc n))))))) = ld Size.half true
+
+hint_named : ℕ → Hint
+hint_named zero = Hint.nop
+hint_named (suc zero) = Hint.yield
+hint_named (suc (suc zero)) = Hint.wfe
+hint_named (suc (suc (suc zero))) = Hint.wfi
+hint_named (suc (suc (suc (suc zero)))) = Hint.sev
+hint_named (suc (suc (suc (suc (suc n))))) = Hint.other
+
+-- The register with its top bit in another place.
+abbrev split_reg : (w : ℕ) → ℕ
+split_reg w = bits w 7 1 * 8 + bits w 0 3
+
+pub shifts_and_sums : List Row
+shifts_and_sums = [
+  -- LSL (constant). A shift by 0 is a plain move, which must not stand in an IT block.
+  row 0xf800 0x0000 (λ c w. if_allowed
+      (not (c.in_block && is (bits w 6 5) 0))
+      (Instr.move false (not c.in_block) (reg w 0 3)
+        (Operand.shifted (reg w 3 3) Shift.lsl (bits w 6 5)))),
+  row 0xf800 0x0800 (λ c w. instruction
+      (Instr.move false (not c.in_block) (reg w 0 3)
+        (Operand.shifted (reg w 3 3) Shift.lsr (full (bits w 6 5))))),
+  row 0xf800 0x1000 (λ c w. instruction
+      (Instr.move false (not c.in_block) (reg w 0 3)
+        (Operand.shifted (reg w 3 3) Shift.asr (full (bits w 6 5))))),
+  row 0xfe00 0x1800 (λ c w. instruction
+      (Instr.alu Alu.add (not c.in_block) (reg w 0 3) (reg w 3 3) (plain_reg (reg w 6 3)))),
+  row 0xfe00 0x1a00 (λ c w. instruction
+      (Instr.alu Alu.sub (not c.in_block) (reg w 0 3) (reg w 3 3) (plain_reg (reg w 6 3)))),
+  row 0xfe00 0x1c00 (λ c w. instruction
+      (Instr.alu Alu.add (not c.in_block) (reg w 0 3) (reg w 3 3) (number (bits w 6 3)))),
+  row 0xfe00 0x1e00 (λ c w. instruction
+      (Instr.alu Alu.sub (not c.in_block) (reg w 0 3) (reg w 3 3) (number (bits w 6 3)))),
+  row 0xf800 0x2000 (λ c w. instruction
+      (Instr.move false (not c.in_block) (reg w 8 3) (number (bits w 0 8)))),
+  row 0xf800 0x2800 (λ c w. instruction
+      (Instr.test Test.cmp (reg w 8 3) (number (bits w 0 8)))),
+  row 0xf800 0x3000 (λ c w. instruction
+      (Instr.alu Alu.add (not c.in_block) (reg w 8 3) (reg w 8 3) (number (bits w 0 8)))),
+  row 0xf800 0x3800 (λ c w. instruction
+      (Instr.alu Alu.sub (not c.in_block) (reg w 8 3) (reg w 8 3) (number (bits w 0 8))))
+]
+
+branch_to : (links : Bool) → Context → ℕ → Decoded
+branch_to links c w =
+    let m : ℕ = bits w 3 4 in
+    let ns : Bool = flag w 2 in
+    if_allowed
+      (may_branch c && (not (is m 15) || (not links && not ns)) && (not (is m 13) || not ns))
+      (Instr.branch_to links ns (Reg.named m))
+
+pub registers : List Row
+registers = [
+  row 0xfc00 0x4000 (λ c w. two_low (bits w 6 4) (not c.in_block) (reg w 0 3) (reg w 3 3)),
+  -- ADD on any registers
+  row 0xff00 0x4400 (λ c w. let d = split_reg w in if_allowed
+      ((may_branch c || not (is d 15)) && not (is d 15 && is (bits w 3 4) 15))
+      (Instr.alu Alu.add false (Reg.named d) (Reg.named d) (plain_reg (reg w 3 4)))),
+  row 0xff00 0x4500 (λ c w. let n = split_reg w in let m = bits w 3 4 in if_allowed
+      ((leb 8 n || leb 8 m) && not (is n 15) && not (is m 15))
+      (Instr.test Test.cmp (Reg.named n) (plain_reg (Reg.named m)))),
+  row 0xff00 0x4600 (λ c w. let d = split_reg w in if_allowed
+      (may_branch c || not (is d 15))
+      (Instr.move false false (Reg.named d) (plain_reg (reg w 3 4)))),
+  -- BX and BXNS, whose two low bits are zero
+  row 0xff80 0x4700 (λ c w. cond (is (bits w 0 2) 0) (branch_to false c w) unpredictable),
+  -- BLX and BLXNS
+  row 0xff80 0x4780 (λ c w. cond (is (bits w 0 2) 0) (branch_to true c w) unpredictable)
+]
+
+pub memory : List Row
+memory = [
+  row 0xf800 0x4800 (λ c w. instruction
+      (Instr.load Size.word false false (reg w 8 3) (Place.literal true (bits w 0 8 * 4)))),
+  row 0xf000 0x5000 (λ c w. instruction
+      (by_register (bits w 9 3) (reg w 0 3) (at_register (reg w 3 3) (reg w 6 3)))),
+  row 0xf800 0x6000 (λ c w. instruction
+      (Instr.store Size.word false (reg w 0 3) (at_offset (reg w 3 3) (bits w 6 5 * 4)))),
+  row 0xf800 0x6800 (λ c w. instruction
+      (Instr.load Size.word false false (reg w 0 3) (at_offset (reg w 3 3) (bits w 6 5 * 4)))),
+  row 0xf800 0x7000 (λ c w. instruction
+      (Instr.store Size.byte false (reg w 0 3) (at_offset (reg w 3 3) (bits w 6 5)))),
+  row 0xf800 0x7800 (λ c w. instruction
+      (Instr.load Size.byte false false (reg w 0 3) (at_offset (reg w 3 3) (bits w 6 5)))),
+  row 0xf800 0x8000 (λ c w. instruction
+      (Instr.store Size.half false (reg w 0 3) (at_offset (reg w 3 3) (bits w 6 5 * 2)))),
+  row 0xf800 0x8800 (λ c w. instruction
+      (Instr.load Size.half false false (reg w 0 3) (at_offset (reg w 3 3) (bits w 6 5 * 2)))),
+  row 0xf800 0x9000 (λ c w. instruction
+      (Instr.store Size.word false (reg w 8 3) (at_offset Reg.sp (bits w 0 8 * 4)))),
+  row 0xf800 0x9800 (λ c w. instruction
+      (Instr.load Size.word false false (reg w 8 3) (at_offset Reg.sp (bits w 0 8 * 4)))),
+  -- ADR, and ADD and SUB of SP
+  row 0xf800 0xa000 (λ c w. instruction (Instr.address (reg w 8 3) true (bits w 0 8 * 4))),
+  row 0xf800 0xa800 (λ c w. instruction
+      (Instr.alu Alu.add false (reg w 8 3) Reg.sp (number (bits w 0 8 * 4)))),
+  row 0xff80 0xb000 (λ c w. instruction
+      (Instr.alu Alu.add false Reg.sp Reg.sp (number (bits w 0 7 * 4)))),
+  row 0xff80 0xb080 (λ c w. instruction
+      (Instr.alu Alu.sub false Reg.sp Reg.sp (number (bits w 0 7 * 4)))),
+  -- PUSH and POP
+  row 0xfe00 0xb400 (λ c w. if_allowed
+      (not (is (bits w 0 9) 0))
+      (Instr.store_many true true Reg.sp (listed (bits w 0 8 + bits w 8 1 * 0x4000)))),
+  row 0xfe00 0xbc00 (λ c w. if_allowed
+      (not (is (bits w 0 9) 0) && (may_branch c || not (flag w 8)))
+      (Instr.load_many false true Reg.sp (listed (bits w 0 8 + bits w 8 1 * 0x8000)))),
+  -- STM and LDM. A load writes the base back unless it loads it.
+  row 0xf800 0xc000 (λ c w. if_allowed
+      (not (is (bits w 0 8) 0))
+      (Instr.store_many false true (reg w 8 3) (listed (bits w 0 8)))),
+  row 0xf800 0xc800 (λ c w. if_allowed
+      (not (is (bits w 0 8) 0))
+      (Instr.load_many false (not (flag w (bits w 8 3))) (reg w 8 3) (listed (bits w 0 8))))
+]
+
+pub others : List Row
+others = [
+  row 0xffc0 0xb200 (λ c w. instruction
+      (Instr.extend true Part.a_half (reg w 0 3) (reg w 3 3) 0 none)),
+  row 0xffc0 0xb240 (λ c w. instruction
+      (Instr.extend true Part.a_byte (reg w 0 3) (reg w 3 3) 0 none)),
+  row 0xffc0 0xb280 (λ c w. instruction
+      (Instr.extend false Part.a_half (reg w 0 3) (reg w 3 3) 0 none)),
+  row 0xffc0 0xb2c0 (λ c w. instruction
+      (Instr.extend false Part.a_byte (reg w 0 3) (reg w 3 3) 0 none)),
+  -- CBZ and CBNZ
+  row 0xf500 0xb100 (λ c w. if_allowed
+      (not c.in_block)
+      (Instr.branch_if_zero (flag w 11) (reg w 0 3) (bits w 9 1 * 64 + bits w 3 5 * 2))),
+  row 0xffe0 0xb660 (λ c w. if_allowed
+      (not c.in_block && not (is (bits w 0 2) 0) && is (bits w 2 2) 0)
+      (Instr.change_masks (flag w 4) (flag w 1) (flag w 0))),
+  row 0xffc0 0xba00 (λ c w. instruction
+      (Instr.reverse Reversal.bytes (reg w 0 3) (reg w 3 3))),
+  row 0xffc0 0xba40 (λ c w. instruction
+      (Instr.reverse Reversal.bytes_in_halves (reg w 0 3) (reg w 3 3))),
+  row 0xffc0 0xbac0 (λ c w. instruction
+      (Instr.reverse Reversal.signed_half (reg w 0 3) (reg w 3 3))),
+  row 0xff00 0xbe00 (λ c w. instruction (Instr.breakpoint (bits w 0 8))),
+  row 0xff0f 0xbf00 (λ c w. instruction (Instr.hint (hint_named (bits w 4 4)))),
+  row 0xff00 0xbf00 (λ c w. let first = bits w 4 4 in if_allowed
+      (not c.in_block && not (is first 15)
+        && (not (is first 14) || is (count_ones 4 (bits w 0 4)) 1))
+      (Instr.if_then (bits w 0 8))),
+  row 0xff00 0xde00 (λ c w. undefined),
+  row 0xff00 0xdf00 (λ c w. instruction (Instr.supervisor_call (bits w 0 8))),
+  row 0xf000 0xd000 (λ c w. if_allowed
+      (not c.in_block)
+      (Instr.branch (condition (bits w 8 4)) (signed_offset 9 (bits w 0 8 * 2)))),
+  row 0xf800 0xe000 (λ c w. if_allowed
+      (may_branch c)
+      (Instr.branch (condition 14) (signed_offset 12 (bits w 0 11 * 2))))
+]
+
+pub table : List Row
+table = shifts_and_sums ++ (registers ++ (memory ++ others))
+
+unfoldable pub decode : Context → ℕ → Decoded
+unfolding table shifts_and_sums registers memory others two_low branch_to by_register hint_named
+decode c w = first_of table c w
+
+-- Whether a halfword begins a 32-bit instruction.
+unfoldable pub starts_wide : ℕ → Bool
+starts_wide w = leb 29 (w / 2048)

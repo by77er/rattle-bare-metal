@@ -1,0 +1,45 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Lists that stand for arrays, and numbers that stand for sets.
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from native.Bool use eqb
+from std.Bool use Bool, cond
+from std.List use List, [], ◌∷◌
+
+module _ {A : Type 0} where
+  unfoldable pub nth : List A → ℕ → A → A
+  nth [] n default = default
+  nth (a ∷ rest) zero default = a
+  nth (a ∷ rest) (suc n) default = nth rest n default
+
+  unfoldable pub replace : List A → ℕ → A → List A
+  replace [] n x = []
+  replace (a ∷ rest) zero x = x ∷ rest
+  replace (a ∷ rest) (suc n) x = a ∷ replace rest n x
+
+  unfoldable pub repeat : ℕ → A → List A
+  repeat zero a = []
+  repeat (suc n) a = a ∷ repeat n a
+
+unfoldable pub length : {A : Type 0} → List A → ℕ
+length [] = 0
+length (a ∷ rest) = suc (length rest)
+
+-- A set of numbers as a mask.
+unfoldable pub has : ℕ → ℕ → Bool
+has mask i = eqb (mask / 2 ^ i % 2) 1
+
+unfoldable pub with : ℕ → ℕ → ℕ
+with mask i = cond (has mask i) mask (mask + 2 ^ i)
+
+unfoldable pub without : ℕ → ℕ → ℕ
+without mask i = cond (has mask i) (mask - 2 ^ i) mask
+
+abbrev pub put : ℕ → ℕ → Bool → ℕ
+put mask i b = cond b (with mask i) (without mask i)
+
+-- Combine what `f` gives for each member, with their numbers counted from `first`.
+unfoldable pub over : {A : Type 0} → (width first mask : ℕ) → (ℕ → A → A) → A → A
+over zero first mask f a = a
+over (suc k) first mask f a =
+    cond (eqb mask 0) a
+      (over k (suc first) (mask / 2) f (cond (eqb (mask % 2) 1) (f first a) a))

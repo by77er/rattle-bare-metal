@@ -1,0 +1,106 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- What answers at addresses: memory, or a device with a state of its own. A device can also raise
+-- interrupts, change by itself between two steps of the processors, and reach memory itself.
+from Prim.Native.Nat use ℕ, bit_or, ◌%◌, ◌-◌, ◌/◌
+use ArmM.Base.Bits
+from ArmM.Machine.Request use Access
+use ArmM.World.Store
+from native.Bool use eqb, leb
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.Option use Option, none
+
+-- Who makes an access.
+pub data Requester : Type 0 where
+  processor : (number : ℕ) → Requester
+  device : (number : ℕ) → Requester  -- such as a DMA channel
+
+-- An access that a device wants to make.
+pub data Transfer : Type 0 where
+  fetch : (a : Access) → Transfer
+  store : (a : Access) (value : ℕ) → Transfer
+
+pub data Reply (A : Type 0) : Type 0 where
+  answers : (a : A) → Reply A
+  refuses : Reply A  -- an error
+  -- No answer yet. The one that asks waits, and asks again.
+  stalls : Reply A
+  -- The model doesn't say what happens, so nothing is promised from here on.
+  unmodelled : Reply A
+
+abbrev pub accepts : Reply Unit
+accepts = Reply.answers tt
+
+pub record Device (S : Type 0) : Type 0 where
+  pub read : Requester → Access → S → Reply ℕ × S
+  pub write : Requester → Access → (value : ℕ) → S → Reply Unit × S
+  -- The interrupts that it asks for now at processor `p`, as a mask.
+  pub lines : (p : ℕ) → S → ℕ
+  -- What it does by itself. `choice` picks one where several things may happen. It may do nothing.
+  pub advance : (choice : ℕ) → S → S
+  -- What channel `choice` wants from memory, and the answer: a value, or 0 for a store. `none` is an
+  -- error of the bus.
+  pub wants : (choice : ℕ) → S → Option Transfer
+  pub served : (choice : ℕ) → (answer : Option ℕ) → S → S
+
+module _ {S : Type 0} where
+  -- A device that only answers.
+  abbrev pub passive :
+      (Requester → Access → S → Reply ℕ × S) → (Requester → Access → ℕ → S → Reply Unit × S) → Device S
+  passive reads writes = record {
+    read = reads; write = writes; lines = λ _ _. 0; advance = λ _ s. s; wants = λ _ _. none;
+    served = λ _ _ s. s;
+  }
+
+  -- The same device, which sees addresses less `base`.
+  abbrev pub from_base : (base : ℕ) → Device S → Device S
+  from_base base d = record d {
+      read = λ who x. d.read who (moved x);
+      write = λ who x. d.write who (moved x);
+    }
+    where
+      moved : Access → Access
+      moved x = record x { address = Bits.word (x.address.val - base) }
+
+-- Addresses about which the model says nothing.
+abbrev pub not_covered : Device Unit
+not_covered = passive (λ _ _ s. (Reply.unmodelled, s)) (λ _ _ _ s. (Reply.unmodelled, s))
+
+-- Nothing is there.
+abbrev pub nothing : Device Unit
+nothing = passive (λ _ _ s. (Reply.refuses, s)) (λ _ _ _ s. (Reply.refuses, s))
+
+abbrev pub ram : Device Store.Tree
+ram = passive
+    (λ _ x s. (Reply.answers (Store.read s x.address.val x.size), s))
+    (λ _ x v s. (accepts, Store.write s x.address.val x.size v))
+
+-- A write to ROM is an error of the bus.
+abbrev pub rom : Device Store.Tree
+rom = passive (λ _ x s. (Reply.answers (Store.read s x.address.val x.size), s)) (λ _ _ _ s. (Reply.refuses, s))
+
+abbrev pub within : (low high : ℕ) → ℕ → Bool
+within low high x = leb low x && leb x high
+
+-- Two devices side by side. The first answers where `mine` says so. Even choices are for the first,
+-- odd ones for the second.
+unfoldable pub both : {S T : Type 0} → (mine : ℕ → Bool) → Device S → Device T → Device (S × T)
+both mine d e = record {
+  read = λ who x s. cond (mine x.address.val)
+    (let r = d.read who x s.0 in (r.0, (r.1, s.1)))
+    (let r = e.read who x s.1 in (r.0, (s.0, r.1)));
+  write = λ who x v s. cond (mine x.address.val)
+    (let r = d.write who x v s.0 in (r.0, (r.1, s.1)))
+    (let r = e.write who x v s.1 in (r.0, (s.0, r.1)));
+  lines = λ p s. bit_or (d.lines p s.0) (e.lines p s.1);
+  advance = λ n s. cond (eqb (n % 2) 0) (d.advance (n / 2) s.0, s.1) (s.0, e.advance (n / 2) s.1);
+  wants = λ n s. cond (eqb (n % 2) 0) (d.wants (n / 2) s.0) (e.wants (n / 2) s.1);
+  served = λ n a s. cond (eqb (n % 2) 0) (d.served (n / 2) a s.0, s.1) (s.0, e.served (n / 2) a s.1);
+}
+
+-- Let only some accesses through, such as those that a chip's filter allows.
+unfoldable pub filtered :
+    {S : Type 0} → (allows : Requester → (writes : Bool) → Access → S → Bool) → Device S → Device S
+filtered allows d = record d {
+  read = λ who x s. cond (allows who false x s) (d.read who x s) (Reply.refuses, s);
+  write = λ who x v s. cond (allows who true x s) (d.write who x v s) (Reply.refuses, s);
+}

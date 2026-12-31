@@ -1,0 +1,135 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Words of `n` bits, as numbers below `2 ^ n`. The bound is a negation, so two words with one number
+-- are equal by `refl` once the number is computed.
+from Prim.Native.Nat use suc, zero, ℕ, bit_and, bit_or, bit_xor, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from ArmM.Base.Equality use Eq
+from native.Bool use eqb, eqb-eq-true_iff, leb
+from native.Nat use lt_of_not-le, mod-lt, not-le_of_lt, one-le-pow, mod-eq_of_lt
+from std.Bool use Bool, cond
+from std.HLevel use is_prop→PathP, ¬_prop
+from std.List use List, [], ◌∷◌
+from std.Path use refl, ◌≡◌
+
+pub record Bits (n : ℕ) : Type 0 where
+  pub val : ℕ
+  pub bound : ¬ (2 ^ n ≤ val)
+
+abbrev pub Byte : Type 0
+Byte = Bits 8
+
+abbrev pub Half : Type 0
+Half = Bits 16
+
+abbrev pub Word : Type 0
+Word = Bits 32
+
+pub mod-bound : (n x : ℕ) → ¬ (2 ^ n ≤ x % 2 ^ n)
+mod-bound n x = not-le_of_lt (mod-lt x (one-le-pow n 2 omega))
+
+-- `x` modulo `2 ^ n`.
+unfoldable pub of : (n : ℕ) → ℕ → Bits n
+of n x = record { val = x % 2 ^ n; bound = mod-bound n x }
+
+abbrev pub word : ℕ → Word
+word x = of 32 x
+
+pub val-lt : {n : ℕ} (x : Bits n) → x.val < 2 ^ n
+val-lt x = lt_of_not-le x.bound
+
+pub ext : {n : ℕ} {x y : Bits n} → x.val ≡ y.val → x ≡ y
+ext {n} {x} {y} p = λ i. record {
+  val = p i;
+  bound = is_prop→PathP (λ j. ¬ (2 ^ n ≤ p j)) (λ j. ¬_prop) x.bound y.bound i;
+}
+
+pub val-of : (n x : ℕ) → (of n x).val ≡ x % 2 ^ n
+unfolding of
+val-of n x = refl
+
+pub val-of-small : (n x : ℕ) → x < 2 ^ n → (of n x).val ≡ x
+unfolding of
+val-of-small n x h = mod-eq_of_lt h
+
+pub of-val : {n : ℕ} (x : Bits n) → of n x.val ≡ x
+of-val {n} x = ext (val-of-small n x.val (val-lt x))
+
+instance abbrev pub eq_bits : {n : ℕ} → Eq (Bits n)
+eq_bits = record {
+  test = λ x y. eqb x.val y.val;
+  sound = λ x y h. ext ((eqb-eq-true_iff x.val y.val).0 h);
+  complete = λ x. (eqb-eq-true_iff x.val x.val).1 refl;
+}
+
+module _ {n : ℕ} where
+  infixl 65 ◌⊞◌ ◌⊟◌
+  -- Addition and subtraction that wrap.
+  unfoldable pub ◌⊞◌ : Bits n → Bits n → Bits n
+  x ⊞ y = of n (x.val + y.val)
+
+  unfoldable pub ◌⊟◌ : Bits n → Bits n → Bits n
+  x ⊟ y = of n (x.val + (2 ^ n - y.val))
+
+  unfoldable pub times : Bits n → Bits n → Bits n
+  times x y = of n (x.val * y.val)
+
+  unfoldable pub and : Bits n → Bits n → Bits n
+  and x y = of n (bit_and x.val y.val)
+
+  unfoldable pub or : Bits n → Bits n → Bits n
+  or x y = of n (bit_or x.val y.val)
+
+  unfoldable pub eor : Bits n → Bits n → Bits n
+  eor x y = of n (bit_xor x.val y.val)
+
+  unfoldable pub invert : Bits n → Bits n
+  invert x = of n (2 ^ n - 1 - x.val)
+
+  -- Shifts by any number of places. A count above `n` acts as `n`, which keeps it cheap.
+  unfoldable pub shl : Bits n → ℕ → Bits n
+  shl x k = cond (leb n k) (of n 0) (of n (x.val * 2 ^ k))
+
+  unfoldable pub shr : Bits n → ℕ → Bits n
+  shr x k = cond (leb n k) (of n 0) (of n (x.val / 2 ^ k))
+
+  unfoldable pub bit : Bits n → ℕ → Bool
+  bit x i = eqb (x.val / 2 ^ i % 2) 1
+
+  -- The sign.
+  unfoldable pub top : Bits n → Bool
+  top x = leb (2 ^ (n - 1)) x.val
+
+  unfoldable pub is_zero : Bits n → Bool
+  is_zero x = eqb x.val 0
+
+  -- The `len` bits from bit `lo` up.
+  unfoldable pub field : Bits n → (lo len : ℕ) → ℕ
+  field x lo len = x.val / 2 ^ lo % 2 ^ len
+
+  unfoldable pub slice : Bits n → (lo len : ℕ) → Bits len
+  slice x lo len = of len (x.val / 2 ^ lo)
+
+  -- `x` with `len` bits from bit `lo` up taken from the low end of `y`.
+  unfoldable pub insert : Bits n → (lo len : ℕ) → (y : ℕ) → Bits n
+  insert x lo len y =
+      of n (x.val % 2 ^ lo + y % 2 ^ len * 2 ^ lo + x.val / 2 ^ (lo + len) * 2 ^ (lo + len))
+
+  unfoldable pub set_bit : Bits n → ℕ → Bool → Bits n
+  set_bit x i b = insert x i 1 (cond b 1 0)
+
+  unfoldable pub zero_extend : (m : ℕ) → Bits n → Bits m
+  zero_extend m x = of m x.val
+
+  unfoldable pub sign_extend : (m : ℕ) → Bits n → Bits m
+  sign_extend m x = cond (top x) (of m (x.val + (2 ^ m - 2 ^ n))) (of m x.val)
+
+unfoldable pub join : {m n : ℕ} → (high : Bits m) (low : Bits n) → Bits (m + n)
+join {m} {n} high low = of (m + n) (high.val * 2 ^ n + low.val)
+
+-- Little-endian bytes, `count` of them.
+unfoldable pub to_bytes : (count : ℕ) → ℕ → List Byte
+to_bytes zero x = []
+to_bytes (suc count) x = of 8 x ∷ to_bytes count (x / 256)
+
+unfoldable pub of_bytes : List Byte → ℕ
+of_bytes [] = 0
+of_bytes (b ∷ rest) = b.val + 256 * of_bytes rest

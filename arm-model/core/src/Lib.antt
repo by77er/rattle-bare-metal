@@ -1,0 +1,17 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- The Arm M-profile core: what all Cortex-M processors share, with settings for what differs.
+pub mod Base
+pub mod Config
+pub mod Syntax
+pub mod Decode
+pub mod State
+pub mod Arith
+pub mod Float
+pub mod Machine
+pub mod Exception
+pub mod Exec
+pub mod Reset
+pub mod Step
+pub mod Outside
+pub mod World
+pub mod Laws

@@ -1,0 +1,232 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Loads, stores and branches.
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌^◌
+use ArmM.Base.Bits
+from ArmM.Base.Bits use Word, ◌⊞◌, ◌⊟◌
+use ArmM.Base.List
+use ArmM.Exec.Common
+from ArmM.Exec.Common use After, branch_exchange, branch_plain, check_base, finish, holds, is_pc
+use ArmM.Machine.Memory
+from ArmM.Machine.Memory use Origin
+from ArmM.Machine.Prog use Fault, MemoryFault
+from ArmM.Machine.Request use Purpose, Request
+from ArmM.Machine.Sem use
+    Sem, call, change, change_regs, fail, flags, get, pure, regs, set, on_fault, skip, unknown, when, ◌>>=◌,
+    ◌>>◌
+use ArmM.State.Regs
+from ArmM.State.Regs use Regs
+from ArmM.Syntax.Instr use Cond, Offset, Place, Size
+use ArmM.Syntax.Reg
+from ArmM.Syntax.Reg use Reg
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, true, not, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Option use none
+
+abbrev pub bytes : Size → ℕ
+bytes s = elim s [ Size.byte ↦ 1 | Size.half ↦ 2 | Size.word ↦ 4 ]
+
+abbrev same : Reg → Reg → Bool
+same a b = eqb (Reg.number a) (Reg.number b)
+
+abbrev as_code : Sem Origin
+as_code = do r ← regs; pure (Memory.usual r)
+
+-- The address of an access. A base that changes is checked and written here. A fault later in the
+-- instruction undoes the write.
+unfoldable pub locate : Place → Sem Word
+locate (Place.literal up k) = do
+  p ← get Reg.pc
+  let base : Word = Bits.word (p.val / 4 * 4)
+  pure (cond up (base ⊞ Bits.word k) (base ⊟ Bits.word k))
+locate (Place.based rn offset index writeback) = do
+  x ← get rn
+  y ← elim offset [
+    | Offset.by_constant up k ↦ pure (cond up (x ⊞ Bits.word k) (x ⊟ Bits.word k))
+    | Offset.by_register rm k ↦ do z ← get rm; pure (x ⊞ Bits.shl z k)
+  ]
+  when writeback do check_base rn x y; set rn y
+  pure (cond index y x)
+
+unfoldable pub load :
+    Size → (is_signed unprivileged : Bool) → Reg → Place → Sem After
+load size is_signed unprivileged rt place = do
+  o ← as_code
+  x ← locate place
+  v ← Memory.read (record o { privileged = o.privileged && not unprivileged }) x (bytes size)
+  let w : Word = cond is_signed (Bits.sign_extend 32 (Bits.of (8 * bytes size) v)) (Bits.word v)
+  cond (is_pc rt) (branch_exchange false w) (finish (set rt w))
+
+unfoldable pub store : Size → (unprivileged : Bool) → Reg → Place → Sem Unit
+store size unprivileged rt place = do
+  o ← as_code
+  v ← get rt
+  x ← locate place
+  Memory.write (record o { privileged = o.privileged && not unprivileged }) x (bytes size) v.val
+
+-- If one of several loads faults, any of the registers may have changed.
+unfoldable blur : List Reg → Sem Unit
+blur [] = skip
+blur (r ∷ rest) = do
+  usual ← get r
+  x ← unknown r usual
+  when (not (is_pc r)) (set r x)
+  blur rest
+
+unfoldable pub load_two : Reg → Reg → Place → Sem Unit
+unfolding blur
+load_two rt rt2 place = do
+  o ← as_code
+  x ← locate place
+  on_fault (blur [ rt, rt2 ]) do
+    v ← Memory.read_aligned o x 4
+    w ← Memory.read_aligned o (Memory.plus x 4) 4
+    set rt (Bits.word v)
+    set rt2 (Bits.word w)
+
+unfoldable pub store_two : Reg → Reg → Place → Sem Unit
+store_two rt rt2 place = do
+  o ← as_code
+  v ← get rt
+  w ← get rt2
+  x ← locate place
+  Memory.write_aligned o x 4 v.val
+  Memory.write_aligned o (Memory.plus x 4) 4 w.val
+
+-- ## Several registers, the lowest at the lowest address
+
+abbrev span : List Reg → ℕ
+span list = 4 * List.length list
+
+unfoldable pub load_many : (down writeback : Bool) → Reg → List Reg → Sem After
+unfolding blur
+load_many down writeback rn list = do
+  o ← as_code
+  x ← get rn
+  let low : Word = cond down (x ⊟ Bits.word (span list)) x
+  let new : Word = cond down low (x ⊞ Bits.word (span list))
+  when writeback do check_base rn x new; set rn new
+  on_fault (blur (others list)) (go o list low)
+  where
+    -- The base keeps its value.
+    others : List Reg → List Reg
+    others [] = []
+    others (r ∷ rest) = cond (same r rn) (others rest) (r ∷ others rest)
+    go : Origin → List Reg → Word → Sem After
+    go o [] at = pure After.goes_on
+    go o (r ∷ rest) at = do
+      v ← Memory.read_aligned o at 4
+      -- The PC comes last.
+      cond (is_pc r) (branch_exchange false (Bits.word v)) do
+        set r (Bits.word v)
+        go o rest (Memory.plus at 4)
+
+unfoldable pub store_many : (down writeback : Bool) → Reg → List Reg → Sem Unit
+store_many down writeback rn list = do
+  o ← as_code
+  x ← get rn
+  let low : Word = cond down (x ⊟ Bits.word (span list)) x
+  let new : Word = cond down low (x ⊞ Bits.word (span list))
+  when writeback (check_base rn x new)
+  go o true list low
+  when writeback (set rn new)
+  where
+    -- A base that changes and isn't the first one stored leaves an unknown value.
+    go : Origin → (first : Bool) → List Reg → Word → Sem Unit
+    go o first [] at = skip
+    go o first (r ∷ rest) at = do
+      x ← get r
+      v ← cond (writeback && same r rn && not first) (unknown r x) (pure x)
+      Memory.write_aligned o at 4 v.val
+      go o false rest (Memory.plus at 4)
+
+-- ## Exclusive and ordered accesses
+
+unfoldable pub load_exclusive : Size → (acquires : Bool) → (rt rn : Reg) → ℕ → Sem Unit
+load_exclusive size acquires rt rn k = do
+  o ← as_code
+  x ← get rn
+  v ← Memory.read_exclusive (record o { ordered = acquires }) (Memory.plus x k) (bytes size)
+  set rt (Bits.word v)
+
+unfoldable pub store_exclusive : Size → (releases : Bool) → (rd rt rn : Reg) → ℕ → Sem Unit
+store_exclusive size releases rd rt rn k = do
+  o ← as_code
+  x ← get rn
+  v ← get rt
+  ok ← Memory.write_exclusive (record o { ordered = releases }) (Memory.plus x k) (bytes size)
+    (v.val % 256 ^ bytes size)
+  set rd (Bits.word (cond ok 0 1))
+
+unfoldable pub clear_exclusive : Sem Unit
+clear_exclusive = do
+  change λ c. record c { mark = none }
+  call Request.clear_exclusive
+
+unfoldable pub load_acquire : Size → (rt rn : Reg) → Sem Unit
+load_acquire size rt rn = do
+  o ← as_code
+  x ← get rn
+  v ← Memory.read_aligned (record o { ordered = true }) x (bytes size)
+  set rt (Bits.word v)
+
+unfoldable pub store_release : Size → (rt rn : Reg) → Sem Unit
+store_release size rt rn = do
+  o ← as_code
+  x ← get rn
+  v ← get rt
+  Memory.write_aligned (record o { ordered = true }) x (bytes size) (v.val % 256 ^ bytes size)
+
+-- ## Branches
+
+abbrev relative : Word → Sem Unit
+relative offset = do p ← get Reg.pc; branch_plain (p ⊞ offset)
+
+unfoldable pub branch : Cond → Word → Sem Unit
+branch c offset = do f ← flags; when (holds c f) (relative offset)
+
+-- LR gets the address of the next instruction, marked as Thumb.
+abbrev link : Sem Unit
+link = change_regs λ r. record r { lr = Bits.word (r.next.val + 1) }
+
+unfoldable pub call_function : Word → Sem Unit
+call_function offset = do link; relative offset
+
+-- A call from Secure to Non-secure code hides the return address on the Secure stack.
+unfoldable pub call_nonsecure : Word → Sem Unit
+call_nonsecure target = do
+  r ← regs
+  let sp : Word = Regs.sp_of r true
+  let new : Word = sp ⊟ Bits.word 8
+  let o : Origin = record (Memory.usual r) { purpose = Purpose.stacking; why = MemoryFault.on_data }
+  Common.check_limit new
+  Memory.write_aligned o new 4 (r.next.val + 1)
+  Memory.write_aligned o (Memory.plus new 4) 4 (r.exception + cond r.sfpa 0x100000 0)
+  change_regs λ q. let pushed : Regs = Regs.set_sp_of q true new in record pushed {
+    lr = Bits.word 0xfeffffff; exception = cond (Regs.handler_mode q) 1 0;
+  }
+  Common.leave_secure target
+
+unfoldable pub branch_to : (links to_nonsecure : Bool) → Reg → Sem After
+branch_to links to_nonsecure rm = do
+  x ← get rm
+  r ← regs
+  when (to_nonsecure && not r.secure) (fail Fault.undefined_instruction)
+  cond (not links) (branch_exchange to_nonsecure x) (finish
+    (cond (to_nonsecure && not (Bits.bit x 0)) (call_nonsecure x) do
+      link
+      branch_plain x
+      change_regs λ q. record q { thumb = Bits.bit x 0 }))
+
+unfoldable pub branch_if_zero : (nonzero : Bool) → Reg → ℕ → Sem Unit
+branch_if_zero nonzero rn offset = do
+  x ← get rn
+  when (cond nonzero (not (Bits.is_zero x)) (Bits.is_zero x)) (relative (Bits.word offset))
+
+unfoldable pub branch_table : (halfwords : Bool) → (rn rm : Reg) → Sem Unit
+branch_table halfwords rn rm = do
+  o ← as_code
+  x ← get rn
+  y ← get rm
+  k ← cond halfwords (Memory.read o (x ⊞ Bits.shl y 1) 2) (Memory.read o (x ⊞ y) 1)
+  relative (Bits.word (2 * k))

@@ -1,0 +1,120 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Which part of the chip answers at an address. The devices at 0x40000000 to 0x5fffffff are left to
+-- a parameter: any `Device` can stand there.
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌
+use ArmM.Base.Bits
+from ArmM.Machine.Request use Access
+use ArmM.World.Device
+from ArmM.World.Device use Device, Reply, Requester
+use ArmM.World.Store
+from ArmM.World.Store use Tree
+use RP2350.Private
+from RP2350.Private use Private
+from RP2350.Rcp use Rcp
+use RP2350.Sio
+from RP2350.Sio use Sio
+from native.Bool use eqb
+from std.Bool use Bool, cond, ◌||◌
+from std.Option use Option
+
+-- What each of the two processors has for itself.
+pub record Two (A : Type 0) : Type 0 where
+  pub first : A
+  pub second : A
+
+abbrev pub of : {A : Type 0} → Two A → (p : ℕ) → A
+of t p = cond (eqb p 0) t.first t.second
+
+abbrev pub put : {A : Type 0} → Two A → (p : ℕ) → A → Two A
+put t p a = record { first = cond (eqb p 0) a t.first; second = cond (eqb p 0) t.second a }
+
+pub record World (P : Type 0) : Type 0 where
+  pub rom : Tree
+  pub flash : Tree
+  pub sram : Tree
+  pub sio : Sio
+  pub private : Two Private
+  pub rcp : Two Rcp
+  pub devices : P
+
+-- The parts of the address map.
+pub data Place : Type 0 where
+  rom flash sram devices sio private : Place
+  empty : Place  -- an error of the bus
+  uncovered : Place
+
+unfoldable pub place : ℕ → Place
+place x =
+    let at : ℕ → ℕ → Bool = λ low high. Device.within low high x in
+    cond (at 0 0x7fff) Place.rom
+      -- The cache's own memory lies at the end of the window for cached reads.
+      (cond (at 0x10000000 0x13ffbfff || at 0x14000000 0x17ffffff || at 0x1c000000 0x1fffffff)
+        Place.flash
+        (cond (at 0x20000000 0x20081fff) Place.sram
+          (cond (at 0x40000000 0x5fffffff) Place.devices
+            (cond (at 0xd0000000 0xd003ffff) Place.sio
+              (cond (at 0xe0080000 0xe0080fff) Place.private
+                (cond (at 0x13ffc000 0x1bffffff) Place.uncovered Place.empty))))))
+
+module _ {P : Type 0} (devices : Device P) where
+  abbrev memory : Access → Tree → Reply ℕ
+  memory x t = Reply.answers (Store.read t x.address.val x.size)
+
+  -- Three windows show the same flash.
+  abbrev in_flash : Access → Access
+  in_flash x = record x { address = Bits.word (x.address.val % 0x4000000) }
+
+  private_to : Requester → Option ℕ
+  private_to who = elim who [ Requester.processor p ↦ Option.some p | Requester.device _ ↦ Option.none ]
+
+  unfoldable read : Requester → Access → World P → Reply ℕ × World P
+  unfolding private_to
+  read who x s = elim (place x.address.val) [
+    | Place.rom ↦ (memory x s.rom, s)
+    | Place.flash ↦ (memory (in_flash x) s.flash, s)
+    | Place.sram ↦ (memory x s.sram, s)
+    | Place.devices ↦ let r = devices.read who x s.devices in (r.0, record s { devices = r.1 })
+    | Place.sio ↦ elim (private_to who) [
+      | Option.some p ↦ let r = Sio.read p x s.sio in (r.0, record s { sio = r.1 })
+      | Option.none ↦ (Reply.unmodelled, s)
+    ]
+    | Place.private ↦ elim (private_to who) [
+      | Option.some p ↦ let r = Private.read x (of s.private p) in
+        (r.0, record s { private = put s.private p r.1 })
+      | Option.none ↦ (Reply.refuses, s)
+    ]
+    | Place.empty ↦ (Reply.refuses, s)
+    | Place.uncovered ↦ (Reply.unmodelled, s)
+  ]
+
+  -- Writes to the ROM and to the flash's window are errors of the bus.
+  unfoldable write : Requester → Access → ℕ → World P → Reply Unit × World P
+  unfolding private_to
+  write who x v s = elim (place x.address.val) [
+    | Place.sram ↦
+      (Device.accepts, record s { sram = Store.write s.sram x.address.val x.size v })
+    | Place.devices ↦ let r = devices.write who x v s.devices in (r.0, record s { devices = r.1 })
+    | Place.sio ↦ elim (private_to who) [
+      | Option.some p ↦ let r = Sio.write p x v s.sio in (r.0, record s { sio = r.1 })
+      | Option.none ↦ (Reply.unmodelled, s)
+    ]
+    | Place.private ↦ elim (private_to who) [
+      | Option.some p ↦ let r = Private.write x v (of s.private p) in
+        (r.0, record s { private = put s.private p r.1 })
+      | Option.none ↦ (Reply.refuses, s)
+    ]
+    | Place.uncovered ↦ (Reply.unmodelled, s)
+    | _ ↦ (Reply.refuses, s)
+  ]
+
+  unfoldable pub lines : (p : ℕ) → World P → ℕ
+  lines p s = Sio.lines p s.sio + devices.lines p s.devices % 0x2000000
+
+  unfoldable pub bus : Device (World P)
+  unfolding read write
+  bus = record {
+    read = read; write = write; lines = lines;
+    advance = λ n s. record s { devices = devices.advance n s.devices };
+    wants = λ n s. devices.wants n s.devices;
+    served = λ n a s. record s { devices = devices.served n a s.devices };
+  }

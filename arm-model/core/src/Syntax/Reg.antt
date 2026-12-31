@@ -1,0 +1,34 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Register names.
+from Prim.Native.Nat use suc, zero, ℕ
+from std.List use List, [], ◌∷◌
+from std.Path use refl, ◌≡◌
+
+pub data Reg : Type 0 where
+  r0 r1 r2 r3 r4 r5 r6 r7 r8 r9 r10 r11 r12 sp lr pc : Reg
+
+abbrev pub number : Reg → ℕ
+number = elim [
+  | r0 ↦ 0 | r1 ↦ 1 | r2 ↦ 2 | r3 ↦ 3 | r4 ↦ 4 | r5 ↦ 5 | r6 ↦ 6 | r7 ↦ 7
+  | r8 ↦ 8 | r9 ↦ 9 | r10 ↦ 10 | r11 ↦ 11 | r12 ↦ 12 | sp ↦ 13 | lr ↦ 14 | pc ↦ 15
+]
+
+abbrev pub all : List Reg
+all = [ r0, r1, r2, r3, r4, r5, r6, r7, r8, r9, r10, r11, r12, sp, lr, pc ]
+
+at : List Reg → ℕ → Reg
+at [] n = pc
+at (r ∷ rest) zero = r
+at (r ∷ rest) (suc n) = at rest n
+
+-- The register of a four-bit field. Larger numbers don't occur.
+unfoldable pub named : ℕ → Reg
+unfolding at
+named n = at all n
+
+pub named-number : (r : Reg) → named (number r) ≡ r
+unfolding named at
+named-number = elim [
+  | r0 ↦ refl | r1 ↦ refl | r2 ↦ refl | r3 ↦ refl | r4 ↦ refl | r5 ↦ refl | r6 ↦ refl | r7 ↦ refl
+  | r8 ↦ refl | r9 ↦ refl | r10 ↦ refl | r11 ↦ refl | r12 ↦ refl | sp ↦ refl | lr ↦ refl | pc ↦ refl
+]

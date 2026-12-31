@@ -1,0 +1,111 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- The chip as a machine: two processors on one bus.
+from Prim.Native.Nat use ℕ
+use ArmM.Base.Bits
+from ArmM.Base.Bits use Word
+use ArmM.Base.List
+from ArmM.Config.Arch use Arch, Protection, Valid
+from ArmM.Machine.Sem use Implementation
+from ArmM.State.Regs use General
+use ArmM.World.Board
+from ArmM.World.Board use Chip, Coprocessors, Machine
+use ArmM.World.Device
+from ArmM.World.Device use Device, Reply
+from ArmM.World.Store use Tree
+use CortexM
+use RP2350.Attribution
+use RP2350.Bus
+from RP2350.Bus use World
+use RP2350.Gpioc
+use RP2350.Private
+use RP2350.Rcp
+from RP2350.Rcp use Hidden, Rcp
+use RP2350.Sio
+from native.Bool use eqb
+from std.Bool use cond, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Path use refl
+
+-- Cortex-M33 with 52 interrupts of 16 priorities, eight regions of memory protection for each
+-- state, eight of attribution, the DSP instructions and single-precision floats.
+abbrev pub arch : Arch
+arch = CortexM.cortex_m33 52 4 (Protection.by_limit 8 8) true 8 true true
+
+pub arch-valid : Valid arch
+arch-valid = record { holds = refl }
+
+unfoldable pub processor : Implementation
+processor = record {
+  arch = arch; fixed = Attribution.fixed; region = Attribution.region; secure_debug = true;
+  coprocessors = λ n. eqb n 0 || eqb n 4 || eqb n 7;
+  shares_exclusives = λ auxiliary. List.has auxiliary 29;
+}
+
+module _ {P : Type 0} (hidden : Hidden) (devices : Device P) where
+  on_rcp : {A : Type 0} → (p : ℕ) → (Rcp → Reply A × Rcp) → World P → Reply A × World P
+  on_rcp p f s = let r = f (Bus.of s.rcp p) in (r.0, record s { rcp = Bus.put s.rcp p r.1 })
+
+  on_sio : {A : Type 0} → (Sio.Sio → Reply A × Sio.Sio) → World P → Reply A × World P
+  on_sio f s = let r = f s.sio in (r.0, record s { sio = r.1 })
+
+  -- 0 is for GPIO, 4 for double-precision floats and 7 for redundancy. What 4 does isn't covered,
+  -- nor what 7 does for Non-secure code.
+  unfoldable coprocessors : Coprocessors (World P)
+  unfolding on_rcp on_sio
+  coprocessors = record {
+    operate = λ p secure op crd s.
+      cond (eqb op.number 7 && secure) (on_rcp p (Rcp.operate op crd) s) (Reply.unmodelled, s);
+    take = λ p secure op values s.
+      cond (eqb op.number 0) (on_sio (Gpioc.take secure op values) s)
+        (cond (eqb op.number 7 && secure)
+          (cond (Rcp.sets_salt op values)
+            (on_rcp op.crm (Rcp.set_salt values) s) (on_rcp p (Rcp.take hidden op values) s))
+          (Reply.unmodelled, s));
+    give = λ p secure op count s.
+      cond (eqb op.number 0) (on_sio (Gpioc.give secure op count) s)
+        (cond (eqb op.number 7 && secure) (on_rcp p (Rcp.give hidden op count) s)
+          (Reply.unmodelled, s));
+    abandoned = λ p s. record s {
+        rcp = Bus.put s.rcp p (record (Bus.of s.rcp p) { alarm = true });
+      };
+  }
+
+  -- The monitor for exclusives watches the SRAM. How large its blocks are isn't known here, and 16
+  -- bytes is a guess: a program that marks one place at a time is not affected.
+  unfoldable pub chip : Chip (World P)
+  unfolding coprocessors
+  chip = record {
+    processor = λ _. processor;
+    device = Bus.bus devices;
+    coprocessors = coprocessors;
+    urgent = λ p s.
+      (Bus.of s.rcp p).alarm || Private.urgent (Bus.lines devices p s) (Bus.of s.private p);
+    watches = Device.within 0x20000000 0x20081fff;
+    block = 16;
+    own_store_is_event = true;
+  }
+
+  abbrev pub world : (rom flash sram : Tree) → P → World P
+  world rom flash sram ready = record {
+    rom = rom; flash = flash; sram = sram; sio = Sio.initial;
+    private = record { first = Private.initial; second = Private.initial };
+    rcp = record { first = Rcp.initial; second = Rcp.initial };
+    devices = ready;
+  }
+
+  -- Both processors come out of reset, and run what the ROM holds.
+  unfoldable pub power_on : World P → General → List Word → Machine (World P)
+  power_on w general floats = record {
+    world = w;
+    processors = Board.reset chip 0 (Bits.word 0) general floats
+      ∷ Board.reset chip 1 (Bits.word 0) general floats ∷ [];
+  }
+
+  -- Processor 0 starts from a vector table, such as the one in flash that a program begins with, and
+  -- processor 1 is off. The boot ROM comes first on a real chip, and leaves other registers changed
+  -- than the two that the table sets (`docs/COVERAGE.md`).
+  unfoldable pub start_at : (vectors : Word) → World P → General → List Word → Machine (World P)
+  start_at vectors w general floats = record {
+    world = w;
+    processors = Board.reset chip 0 vectors general floats ∷ Board.fresh Board.Running.off ∷ [];
+  }

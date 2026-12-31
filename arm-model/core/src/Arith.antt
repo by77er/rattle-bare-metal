@@ -1,0 +1,115 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Arithmetic of the integer instructions, on words alone.
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+use ArmM.Base.Bits
+from ArmM.Base.Bits use Half, Word
+use ArmM.Base.Int
+from ArmM.Base.Int use Int, nat
+from ArmM.Syntax.Instr use Shift
+from native.Bool use eqb, leb
+from std.Bool use Bool, beq, cond, false, true, not, ◌&&◌
+
+pub record Sum : Type 0 where
+  pub result : Word
+  pub carry : Bool
+  pub overflow : Bool
+
+-- Addition with a carry, which also serves subtraction, as `x + ~y + 1`.
+unfoldable pub add_with_carry : Word → Word → Bool → Sum
+add_with_carry x y c =
+    let total : ℕ = x.val + y.val + cond c 1 0 in
+    let result : Word = Bits.word total in
+    record {
+      result = result;
+      carry = leb 0x100000000 total;
+      overflow = beq (Bits.top x) (Bits.top y) && not (beq (Bits.top result) (Bits.top x));
+    }
+
+unfoldable pub rotate_right : Word → ℕ → Word
+rotate_right y j = Bits.word (y.val / 2 ^ j + y.val % 2 ^ j * 2 ^ (32 - j))
+
+pub record Shifted : Type 0 where
+  pub result : Word
+  pub carry : Bool
+
+-- A shift, with the last bit shifted out. By 0 places it leaves the carry as it was.
+unfoldable pub shift : Shift → ℕ → Word → Bool → Shifted
+shift by k x c = elim by [
+  | Shift.rrx ↦ record {
+    result = Bits.word (x.val / 2 + cond c 0x80000000 0); carry = Bits.bit x 0;
+  }
+  | Shift.lsl ↦ unless_none (record {
+    result = Bits.shl x k; carry = leb k 32 && Bits.bit x (32 - k);
+  })
+  | Shift.lsr ↦ unless_none (record {
+    result = Bits.shr x k; carry = leb k 32 && Bits.bit x (k - 1);
+  })
+  | Shift.asr ↦ unless_none (cond (leb 32 k)
+      (record { result = cond (Bits.top x) (Bits.word 0xffffffff) (Bits.word 0); carry = Bits.top x })
+      (record {
+        result = Int.to_bits 32 (Int.shift_down (Int.signed x) k); carry = Bits.bit x (k - 1);
+      }))
+  | Shift.ror ↦
+    let r : Word = rotate_right x (k % 32) in unless_none (record { result = r; carry = Bits.top r })
+]
+  where
+    unless_none : Shifted → Shifted
+    unless_none s = cond (eqb k 0) (record { result = x; carry = c }) s
+
+pub record Saturated : Type 0 where
+  pub result : Word
+  pub clamped : Bool
+
+-- The closest number to `i` that fits in `n` bits, signed or not, in a word.
+unfoldable pub saturate_signed : ℕ → Int → Saturated
+saturate_signed n i =
+    cond (Int.lt (nat (2 ^ (n - 1) - 1)) i)
+      (record { result = Bits.word (2 ^ (n - 1) - 1); clamped = true })
+      (cond (Int.lt i (Int.neg (nat (2 ^ (n - 1)))))
+        (record { result = Bits.word (0x100000000 - 2 ^ (n - 1)); clamped = true })
+        (record { result = Int.to_bits 32 i; clamped = false }))
+
+unfoldable pub saturate_unsigned : ℕ → Int → Saturated
+saturate_unsigned n i =
+    cond (Int.lt (nat (2 ^ n - 1)) i)
+      (record { result = Bits.word (2 ^ n - 1); clamped = true })
+      (cond (Int.lt i (nat 0))
+        (record { result = Bits.word 0; clamped = true })
+        (record { result = Int.to_bits 32 i; clamped = false }))
+
+unfoldable pub leading_zeros : Word → ℕ
+leading_zeros x = go 32
+  where
+    go : ℕ → ℕ
+    go zero = 32
+    go (suc k) = cond (Bits.bit x k) (31 - k) (go k)
+
+unfoldable pub reverse_bits : Word → Word
+reverse_bits x = Bits.word (go 32 x.val 0)
+  where
+    go : ℕ → ℕ → ℕ → ℕ
+    go zero y acc = acc
+    go (suc k) y acc = go k (y / 2) (acc * 2 + y % 2)
+
+abbrev pub lane : Word → (i : ℕ) → ℕ
+lane x i = x.val / 256 ^ i % 256
+
+unfoldable pub reverse_bytes : Word → Word
+reverse_bytes x =
+    Bits.word (lane x 0 * 0x1000000 + lane x 1 * 0x10000 + lane x 2 * 0x100 + lane x 3)
+
+unfoldable pub reverse_in_halves : Word → Word
+reverse_in_halves x =
+    Bits.word (lane x 2 * 0x1000000 + lane x 3 * 0x10000 + lane x 0 * 0x100 + lane x 1)
+
+unfoldable pub reverse_signed_half : Word → Word
+reverse_signed_half x = Bits.sign_extend 32 (Bits.of 16 (lane x 0 * 0x100 + lane x 1))
+
+abbrev pub low : Word → Half
+low x = Bits.slice x 0 16
+
+abbrev pub high : Word → Half
+high x = Bits.slice x 16 16
+
+abbrev pub half : (is_top : Bool) → Word → Half
+half is_top x = cond is_top (high x) (low x)

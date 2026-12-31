@@ -1,0 +1,148 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- The language in which instructions are written: a program that changes a copy of the processor's
+-- state. The copy counts once the program is done. If it faults, the registers keep their old
+-- values, and only the system registers and what has gone out to memory stay changed.
+from Prim.Native.Nat use ℕ
+from ArmM.Base.Bits use Word
+use ArmM.Base.Bits
+from ArmM.Config.Arch use Arch
+use ArmM.Machine.Prog
+from ArmM.Machine.Prog use Exit, Fault, Prog, Unknown, ask, done, ends
+from ArmM.Machine.Request use Answer, Request
+from ArmM.State.Core use Core
+use ArmM.State.Regs
+from ArmM.State.Regs use Flags, Regs
+from ArmM.State.System use System
+from ArmM.Syntax.Reg use Reg
+from std.Bool use Bool, cond, true
+from std.List use List, [], ◌∷◌
+from std.Option use Option
+
+-- What the chip fixes about an address, whatever the SAU says.
+pub data Fixed : Type 0 where
+  exempt : Fixed  -- not checked: Secure for Secure code and Non-secure for the rest
+  secure : (callable : Bool) → Fixed  -- `callable`: holds gateways for Non-secure code
+  nonsecure : Fixed
+
+-- What an implementer decides.
+pub record Implementation : Type 0 where
+  pub arch : Arch
+  -- What it fixes about addresses. A chip may do so in one way for fetches and in another for data.
+  pub fixed : (fetches : Bool) → Word → Fixed
+  -- The number that the chip gives the region around an address, if any. Only TT shows it.
+  pub region : Word → Option ℕ
+  -- Whether the chip lets a debugger into Secure state, which then takes breakpoints too.
+  pub secure_debug : Bool
+  -- Which of the coprocessors 0 to 7 exist.
+  pub coprocessors : ℕ → Bool
+  -- Whether a value of ACTLR makes all exclusive accesses shared ones, whatever the memory is like.
+  pub shares_exclusives : (auxiliary : ℕ) → Bool
+
+abbrev pub Sem : Type 0 → Type 0
+Sem A = Implementation → Core → Prog (A × Core)
+
+module _ {A : Type 0} where
+  abbrev pub pure : A → Sem A
+  pure a = λ _ s. done (a, s)
+
+  abbrev pub ◌>>=◌ : {B : Type 0} → Sem A → (A → Sem B) → Sem B
+  ◌>>=◌ m f = λ i s. Prog.bind (m i s) λ x. f x.0 i x.1
+
+  abbrev pub ◌>>◌ : Sem (Unit {0}) → Sem A → Sem A
+  ◌>>◌ m f = λ i s. Prog.bind (m i s) λ x. f i x.1
+
+  abbrev pub fail : Fault → Sem A
+  fail f = λ _ s. ends (Exit.fault f s)
+
+  abbrev pub stuck : Unknown → Sem A
+  stuck why = λ _ _. ends (Exit.stuck why)
+
+abbrev pub skip : Sem Unit
+skip = pure tt
+
+abbrev pub call : (q : Request) → Sem (Answer q)
+call q = λ _ s. ask q λ a. done (a, s)
+
+abbrev pub implementation : Sem Implementation
+implementation = λ i s. done (i, s)
+
+abbrev pub arch : Sem Arch
+arch = λ i s. done (i.arch, s)
+
+abbrev pub core : Sem Core
+core = λ _ s. done (s, s)
+
+abbrev pub change : (Core → Core) → Sem Unit
+change f = λ _ s. done (tt, f s)
+
+abbrev pub regs : Sem Regs
+regs = λ _ s. done (s.regs, s)
+
+abbrev pub change_regs : (Regs → Regs) → Sem Unit
+change_regs f = λ _ s. done (tt, record s { regs = f s.regs })
+
+abbrev pub system : Sem System
+system = λ _ s. done (s.system, s)
+
+abbrev pub change_system : (System → System) → Sem Unit
+change_system f = λ _ s. done (tt, record s { system = f s.system })
+
+abbrev pub when : Bool → Sem Unit → Sem Unit
+when b m = cond b m skip
+
+unfoldable pub each : {A : Type 0} → List A → (A → Sem Unit) → Sem Unit
+each [] f = skip
+each (a ∷ rest) f = do f a; each rest f
+
+-- ## Registers
+
+abbrev pub get : Reg → Sem Word
+get r = λ _ s. done (Regs.get s.regs r, s)
+
+abbrev pub set : Reg → Word → Sem Unit
+set r x = λ _ s. done (tt, record s { regs = Regs.set s.regs r x })
+
+abbrev pub flags : Sem Flags
+flags = λ _ s. done (s.regs.flags, s)
+
+abbrev pub set_flags : (Flags → Flags) → Sem Unit
+set_flags f = change_regs λ r. record r { flags = f r.flags }
+
+abbrev pub saturated : Bool → Sem Unit
+saturated b = when b (set_flags λ f. record f { q = true })
+
+-- ## What is left open
+
+abbrev pub unknown : Reg → (usual : Word) → Sem Word
+unknown r usual = λ _ s. ask (Request.unknown r usual) λ n. done (Bits.word n, s)
+
+abbrev pub unknown_float : ℕ → (usual : Word) → Sem Word
+unknown_float k usual = λ _ s. ask (Request.unknown_float k usual) λ n. done (Bits.word n, s)
+
+-- Keep the registers as they are now, even if the instruction can't be completed.
+abbrev pub keep_registers : Sem Unit
+keep_registers = λ _ s. done (tt, record s { before = s.regs })
+
+pub data Outcome (A : Type 0) : Type 0 where
+  went : (a : A) → Outcome A
+  faulted : (f : Fault) → Outcome A
+
+-- Run `m`. If it faults, the registers are as before, and the answer is the fault.
+unfoldable pub attempt : {A : Type 0} → Sem A → Sem (Outcome A)
+attempt {A} m = λ i s. go s.before (m i (record s { before = s.regs }))
+  where
+    go : Regs → Prog (A × Core) → Prog (Outcome A × Core)
+    go outer (done (a, t)) = done (went a, record t { before = outer })
+    go outer (ends (Exit.fault f kept)) =
+        done (faulted f, record kept { regs = kept.before; before = outer })
+    go outer (ends (Exit.stuck why)) = ends (Exit.stuck why)
+    go outer (ask q k) = ask q λ a. go outer (k a)
+
+-- Run `m`. If it faults, do `undo` before the fault counts, and keep what that does to registers.
+unfoldable pub on_fault : {A : Type 0} → (undo : Sem Unit) → Sem A → Sem A
+on_fault undo m = do
+  result ← attempt m
+  elim result [
+    | went a ↦ pure a
+    | faulted f ↦ do undo; keep_registers; fail f
+  ]

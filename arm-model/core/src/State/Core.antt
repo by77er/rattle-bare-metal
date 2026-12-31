@@ -1,0 +1,28 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- One processor's state between instructions.
+from Prim.Native.Nat use ℕ
+from ArmM.Base.Bits use Word
+from ArmM.State.Regs use Regs
+from ArmM.State.System use System
+from std.Bool use Bool
+from std.Option use Option
+
+-- An exclusive load marks an address, and an exclusive store succeeds only at a mark.
+pub record Mark : Type 0 where
+  pub address : Word
+  pub size : ℕ
+
+pub data Activity : Type 0 where
+  running : Activity
+  sleeping : (for_event : Bool) → Activity
+  -- A fault in a handler of the highest priority. Only a reset or an NMI helps.
+  locked_up : Activity
+
+pub record Core : Type 0 where
+  pub regs : Regs
+  pub system : System
+  pub mark : Option Mark
+  pub event : Bool  -- the event register, for WFE
+  pub activity : Activity
+  -- What the registers go back to if the instruction that runs can't be completed.
+  pub before : Regs

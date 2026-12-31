@@ -1,0 +1,68 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Reasoning about programs that make requests. `Safe Q P p` says that every request of `p` fits `Q`,
+-- whatever the answers are, and that `P` holds of the result if `p` ends with one. A fault or a stop
+-- is no result, so it is always safe.
+from ArmM.Machine.Prog use Fault, Prog, Unknown, ask, done, ends
+use ArmM.Machine.Prog
+from ArmM.Machine.Request use Answer, Request
+use ArmM.Machine.Sem
+from ArmM.Machine.Sem use Implementation, Sem
+from ArmM.State.Core use Core
+from std.Bool use Bool, cond, false, true
+from std.Path use refl, ◌≡◌
+
+module _ (Q : Request → Type 0) where
+  pub data Safe {A : Type 0} (P : A → Type 0) : Prog A → Type 0 where
+    result : {a : A} (h : P a) → Safe P (done a)
+    ended : {e : Prog.Exit} → Safe P (ends e)
+    asked : {q : Request} {k : Answer q → Prog A} (h : Q q) (rest : (a : Answer q) → Safe P (k a))
+        → Safe P (ask q k)
+
+  pub weaken : {A : Type 0} {P R : A → Type 0} {p : Prog A}
+      → ((a : A) → P a → R a) → Safe P p → Safe R p
+  weaken f (result {a} h) = result (f a h)
+  weaken f ended = ended
+  weaken f (asked h rest) = asked h λ a. weaken f (rest a)
+
+  -- One program after another.
+  pub after : {A B : Type 0} {P : A → Type 0} {R : B → Type 0} {p : Prog A} {f : A → Prog B}
+      → Safe P p → ((a : A) → P a → Safe R (f a)) → Safe R (Prog.bind p f)
+  unfolding Prog.bind
+  after (result {a} h) g = g a h
+  after ended g = ended
+  after (asked h rest) g = asked h λ a. after (rest a) g
+
+  -- After a check, what it checked is known.
+  pub unless_fault : {B : Type 0} {R : B → Type 0} {b : Bool} {f : Fault} {i : Implementation} {s : Core}
+      {k : Unit × Core → Prog B}
+      → (b ≡ false → Safe R (k (tt, s)))
+      → Safe R (Prog.bind (Sem.when b (Sem.fail f) i s) k)
+  unfolding Prog.bind
+  unless_fault {R = R} {b} {f} {i} {s} {k} h = go b h
+    where
+      go : (c : Bool) → (c ≡ false → Safe R (k (tt, s)))
+          → Safe R (Prog.bind (Sem.when c (Sem.fail f) i s) k)
+      go true h' = ended
+      go false h' = h' refl
+
+  pub unless_stuck : {B : Type 0} {R : B → Type 0} {b : Bool} {why : Unknown} {i : Implementation}
+      {s : Core} {k : Unit × Core → Prog B}
+      → (b ≡ false → Safe R (k (tt, s)))
+      → Safe R (Prog.bind (Sem.when b (Sem.stuck why) i s) k)
+  unfolding Prog.bind
+  unless_stuck {R = R} {b} {why} {i} {s} {k} h = go b h
+    where
+      go : (c : Bool) → (c ≡ false → Safe R (k (tt, s)))
+          → Safe R (Prog.bind (Sem.when c (Sem.stuck why) i s) k)
+      go true h' = ended
+      go false h' = h' refl
+
+  -- A choice between two programs.
+  pub either : {A : Type 0} {R : A × Core → Type 0} {b : Bool} {m n : Sem A} {i : Implementation} {s : Core}
+      → (b ≡ true → Safe R (m i s)) → (b ≡ false → Safe R (n i s)) → Safe R (cond b m n i s)
+  either {R = R} {b} {m} {n} {i} {s} f g = go b f g
+    where
+      go : (c : Bool) → (c ≡ true → Safe R (m i s)) → (c ≡ false → Safe R (n i s))
+          → Safe R (cond c m n i s)
+      go true f' g' = f' refl
+      go false f' g' = g' refl

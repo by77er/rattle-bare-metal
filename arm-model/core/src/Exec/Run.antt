@@ -1,0 +1,93 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- The meaning of every instruction.
+from ArmM.Exec.Common use After, finish
+use ArmM.Exec.Coprocessor
+use ArmM.Exec.Floats
+use ArmM.Exec.Integer
+use ArmM.Exec.Special
+use ArmM.Exec.Transfer
+from ArmM.Machine.Prog use Fault
+from ArmM.Machine.Sem use Sem, change_regs, fail, pure
+from ArmM.Syntax.Instr use Instr
+from std.List use [], ◌∷◌
+
+unfoldable pub run : Instr → Sem After
+run i = elim i [
+  | Instr.alu op sets rd rn o ↦ finish (Integer.alu op sets rd rn o)
+  | Instr.move inverted sets rd o ↦ finish (Integer.move inverted sets rd o)
+  | Instr.test op rn o ↦ finish (Integer.test op rn o)
+  | Instr.move_top rd k ↦ finish (Integer.move_top rd k)
+  | Instr.address rd up k ↦ finish (Integer.address rd up k)
+  | Instr.extend is_signed part rd rm rotate plus ↦
+    finish (Integer.extend is_signed part rd rm rotate plus)
+  | Instr.extract is_signed rd rn low width ↦ finish (Integer.extract is_signed rd rn low width)
+  | Instr.insert rd rn low width ↦ finish (Integer.insert rd rn low width)
+  | Instr.count_zeros rd rm ↦ finish (Integer.count_zeros rd rm)
+  | Instr.reverse how rd rm ↦ finish (Integer.reverse how rd rm)
+  | Instr.pack top_first rd rn rm k ↦ finish (Integer.pack top_first rd rn rm k)
+  | Instr.select rd rn rm ↦ finish (Integer.select rd rn rm)
+  | Instr.saturate is_signed width rd rn by k ↦
+    finish (Integer.saturate is_signed width rd rn by k)
+  | Instr.saturate16 is_signed width rd rn ↦ finish (Integer.saturate16 is_signed width rd rn)
+  | Instr.saturating_add subtracts doubles rd rm rn ↦
+    finish (Integer.saturating_add subtracts doubles rd rm rn)
+  | Instr.lanes op is_signed style rd rn rm ↦ finish (Integer.lanes op is_signed style rd rn rm)
+  | Instr.sum_differences rd rn rm plus ↦ finish (Integer.sum_differences rd rn rm plus)
+  | Instr.multiply sets rd rn rm ↦ finish (Integer.multiply sets rd rn rm)
+  | Instr.multiply_add subtracts rd rn rm ra ↦
+    finish (Integer.multiply_add subtracts rd rn rm ra)
+  | Instr.multiply_long is_signed accumulates lo hi rn rm ↦
+    finish (Integer.multiply_long is_signed accumulates lo hi rn rm)
+  | Instr.multiply_add_add lo hi rn rm ↦ finish (Integer.multiply_add_add lo hi rn rm)
+  | Instr.multiply_halves nt mt rd rn rm plus ↦
+    finish (Integer.multiply_halves nt mt rd rn rm plus)
+  | Instr.multiply_halves_long nt mt lo hi rn rm ↦
+    finish (Integer.multiply_halves_long nt mt lo hi rn rm)
+  | Instr.multiply_by_half mt rd rn rm plus ↦ finish (Integer.multiply_by_half mt rd rn rm plus)
+  | Instr.multiply_dual subtracts exchanges rd rn rm plus ↦
+    finish (Integer.multiply_dual subtracts exchanges rd rn rm plus)
+  | Instr.multiply_dual_long subtracts exchanges lo hi rn rm ↦
+    finish (Integer.multiply_dual_long subtracts exchanges lo hi rn rm)
+  | Instr.multiply_top subtracts rounds rd rn rm plus ↦
+    finish (Integer.multiply_top subtracts rounds rd rn rm plus)
+  | Instr.divide is_signed rd rn rm ↦ finish (Integer.divide is_signed rd rn rm)
+  | Instr.load size is_signed unprivileged rt place ↦
+    Transfer.load size is_signed unprivileged rt place
+  | Instr.store size unprivileged rt place ↦ finish (Transfer.store size unprivileged rt place)
+  | Instr.load_two rt rt2 place ↦ finish (Transfer.load_two rt rt2 place)
+  | Instr.store_two rt rt2 place ↦ finish (Transfer.store_two rt rt2 place)
+  | Instr.load_many down writeback rn list ↦ Transfer.load_many down writeback rn list
+  | Instr.store_many down writeback rn list ↦ finish (Transfer.store_many down writeback rn list)
+  | Instr.load_exclusive size acquires rt rn k ↦
+    finish (Transfer.load_exclusive size acquires rt rn k)
+  | Instr.store_exclusive size releases rd rt rn k ↦
+    finish (Transfer.store_exclusive size releases rd rt rn k)
+  | Instr.clear_exclusive ↦ finish Transfer.clear_exclusive
+  | Instr.load_acquire size rt rn ↦ finish (Transfer.load_acquire size rt rn)
+  | Instr.store_release size rt rn ↦ finish (Transfer.store_release size rt rn)
+  | Instr.branch c offset ↦ finish (Transfer.branch c offset)
+  | Instr.call offset ↦ finish (Transfer.call_function offset)
+  | Instr.branch_to links to_nonsecure rm ↦ Transfer.branch_to links to_nonsecure rm
+  | Instr.branch_if_zero nonzero rn offset ↦ finish (Transfer.branch_if_zero nonzero rn offset)
+  | Instr.branch_table halfwords rn rm ↦ finish (Transfer.branch_table halfwords rn rm)
+  | Instr.if_then state ↦ finish (change_regs λ r. record r { block = state })
+  | Instr.supervisor_call number ↦ pure After.supervisor_call
+  | Instr.breakpoint number ↦ fail Fault.breakpoint
+  | Instr.hint which ↦ Special.hint which
+  | Instr.barrier which option ↦ finish (Special.barrier which option)
+  | Instr.change_masks disables primask faultmask ↦
+    finish (Special.change_masks disables primask faultmask)
+  | Instr.read_special rd which ↦ finish (Special.read_special rd which)
+  | Instr.write_special which mask rn ↦ finish (Special.write_special which mask rn)
+  | Instr.secure_gateway ↦ finish Special.secure_gateway
+  | Instr.test_target rd rn alternate unprivileged ↦
+    finish (Special.test_target rd rn alternate unprivileged)
+  | Instr.coprocessor op crd ↦ finish (Coprocessor.operate op crd)
+  | Instr.to_coprocessor op rt ↦ finish (Coprocessor.send op [ rt ])
+  | Instr.from_coprocessor op rt ↦ finish (Coprocessor.receive op [ rt ])
+  | Instr.to_coprocessor_two op rt rt2 ↦ finish (Coprocessor.send op [ rt, rt2 ])
+  | Instr.from_coprocessor_two op rt rt2 ↦ finish (Coprocessor.receive op [ rt, rt2 ])
+  | Instr.load_coprocessor op long crd place ↦ finish (Coprocessor.transfer op)
+  | Instr.store_coprocessor op long crd place ↦ finish (Coprocessor.transfer op)
+  | Instr.float x ↦ finish (Floats.run x)
+]

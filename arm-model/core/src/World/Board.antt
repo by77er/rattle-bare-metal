@@ -1,0 +1,347 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Processors, memory and devices together. One move of the machine is one request of a processor, or
+-- something that happens by itself. Which move comes next is a choice, so a theorem about all lists
+-- of choices is one about everything that this model allows.
+--
+-- The requests reach memory one at a time, and each processor makes its own in program order. The
+-- architecture allows more (`docs/SCOPE.md`).
+from Prim.Native.Nat use suc, ℕ, bit_and, bit_or, bit_xor, ◌%◌, ◌*◌, ◌+◌, ◌/◌
+from ArmM.Base.Bits use Word
+use ArmM.Base.List
+from ArmM.Config.Arch use Arch
+use ArmM.Exception.Priority
+from ArmM.Machine.Prog use Exit, Prog, Unknown, ask, done, ends
+from ArmM.Machine.Request use Access, Answer, MemoryType, Request
+from ArmM.Machine.Sem use Implementation
+use ArmM.Outside
+use ArmM.Reset
+use ArmM.Step
+from ArmM.State.Core use Core
+from ArmM.State.Regs use General
+from ArmM.Syntax.Instr use CoprocessorOp
+from ArmM.World.Device use Device, Reply, Requester, Transfer
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, true, not, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+
+-- ## What a chip supplies
+
+-- The coprocessors of processor `p`, which can work on the state of the devices. If one stalls, the
+-- processor waits until an exception takes it away. If one refuses, the instruction is undefined.
+pub record Coprocessors (S : Type 0) : Type 0 where
+  pub operate : (p : ℕ) → (secure : Bool) → CoprocessorOp → (crd : ℕ) → S → Reply Unit × S
+  pub take : (p : ℕ) → (secure : Bool) → CoprocessorOp → List Word → S → Reply Unit × S
+  pub give : (p : ℕ) → (secure : Bool) → CoprocessorOp → (count : ℕ) → S → Reply (List Word) × S
+  -- What happens when an exception ends a wait for a coprocessor.
+  pub abandoned : (p : ℕ) → S → S
+
+abbrev pub no_coprocessors : {S : Type 0} → Coprocessors S
+no_coprocessors = record {
+  operate = λ _ _ _ _ s. (Reply.refuses, s); take = λ _ _ _ _ s. (Reply.refuses, s);
+  give = λ _ _ _ _ s. (Reply.refuses, s); abandoned = λ _ s. s;
+}
+
+pub record Chip (S : Type 0) : Type 0 where
+  pub processor : (p : ℕ) → Implementation
+  pub device : Device S
+  pub coprocessors : Coprocessors S
+  -- Whether the NMI of processor `p` is asked for.
+  pub urgent : (p : ℕ) → S → Bool
+  -- The monitor for exclusive accesses that several processors make to the same place: where it
+  -- watches, and in blocks of how many bytes.
+  pub watches : ℕ → Bool
+  pub block : ℕ
+  -- Whether a processor's own successful exclusive store sends it an event, as the loss of a mark to
+  -- another does.
+  pub own_store_is_event : Bool
+
+-- ## The machine's state
+
+pub data Running : Type 0 where
+  between : (c : Core) → Running
+  -- In a step that began with `start`, waiting for an answer.
+  within : (start : Core) (rest : Prog (Unit × Core)) → Running
+  waiting : (start : Core) → Running  -- for a coprocessor that doesn't answer
+  stopped : (why : Unknown) → Running  -- nothing is promised from here on
+  off : Running
+
+pub record Processor : Type 0 where
+  pub running : Running
+  -- The block of memory that its last exclusive load marked for all to see.
+  pub mark : Option ℕ
+  -- Interrupts as masks, where bit 0 is the NMI and bit `n + 1` is interrupt `n`: those that were
+  -- asked for at the last move, and those that were asked for newly since the last instruction.
+  pub asked : ℕ
+  pub arrived : ℕ
+  pub woken : Bool  -- whether an event arrived since then
+
+pub record Machine (S : Type 0) : Type 0 where
+  pub world : S
+  pub processors : List Processor
+
+abbrev pub fresh : Running → Processor
+fresh r = record { running = r; mark = none; asked = 0; arrived = 0; woken = false }
+
+abbrev pub processor : {S : Type 0} → Machine S → ℕ → Processor
+processor m p = List.nth m.processors p (fresh Running.off)
+
+pub data Choice : Type 0 where
+  -- Processor `p` goes on to its next request. `luck` settles what the architecture leaves open.
+  run : (p luck : ℕ) → Choice
+  tick : (p : ℕ) (secure : Bool) → Choice  -- of the timer's clock
+  advance : (n : ℕ) → Choice  -- a device does something by itself
+  transfer : (n : ℕ) → Choice  -- a device makes an access
+  event : (p : ℕ) → Choice  -- WFE may wake for no reason
+  lose : (p : ℕ) → Choice  -- a mark may be lost for no reason
+
+-- ## Marks
+
+unfoldable pub each_other : (skipped here : ℕ) → (Processor → Processor) → List Processor → List Processor
+each_other skipped here f [] = []
+each_other skipped here f (q ∷ rest) =
+    cond (eqb here skipped) q (f q) ∷ each_other skipped (suc here) f rest
+
+abbrev pub lose_mark : (is_event : Bool) → Processor → Processor
+lose_mark is_event q = elim q.mark [
+  | none ↦ q
+  | some _ ↦ record q { mark = none; woken = q.woken || is_event }
+]
+
+abbrev pub holds_mark : ℕ → Processor → Bool
+holds_mark b q = elim q.mark [ none ↦ false | some x ↦ eqb x b ]
+
+abbrev pub lose_mark_of : (block : ℕ) → Processor → Processor
+lose_mark_of b q = cond (holds_mark b q) (lose_mark true q) q
+
+-- An access is shared if the memory's attributes say so. Devices always are.
+abbrev is_shared : Access → Bool
+is_shared x = elim x.kind [ MemoryType.device ↦ true | MemoryType.normal b ↦ b ]
+
+module _ {S : Type 0} (chip : Chip S) where
+  abbrev update : (p : ℕ) → (Processor → Processor) → Machine S → Machine S
+  update p f m = record m { processors = List.replace m.processors p (f (processor m p)) }
+
+  abbrev block_of : Access → ℕ
+  block_of x = x.address.val / chip.block
+
+  -- A store takes the marks that others have on its block. `p` is the storing processor, or a number
+  -- that none has.
+  abbrev after_store : (p : ℕ) → Access → Machine S → Machine S
+  after_store p x m = record m {
+    processors = each_other p 0 (lose_mark_of (block_of x)) m.processors;
+  }
+
+  -- ## Serving requests
+
+  pub data Served (A : Type 0) : Type 0 where
+    answer : (a : A) (after : Machine S) → Served A
+    again : (after : Machine S) → Served A  -- ask again at the next move
+    abandoned : (after : Machine S) → Served A  -- wait until an exception
+    unknown : Served A
+
+  -- What an access of a device or memory comes to.
+  abbrev from_device :
+      {A B : Type 0} → (A → Machine S → Served B) → (refused : B) → Machine S → Reply A × S → Served B
+  from_device good refused m r =
+      let after : Machine S = record m { world = r.1 } in elim r.0 [
+        | Reply.answers a ↦ good a after
+        | Reply.refuses ↦ Served.answer refused after
+        | Reply.stalls ↦ Served.again after
+        | Reply.unmodelled ↦ Served.unknown
+      ]
+
+  abbrev from_coprocessor :
+      {A B : Type 0} → (A → B) → (refused : B) → Machine S → Reply A × S → Served B
+  from_coprocessor good refused m r =
+      let after : Machine S = record m { world = r.1 } in elim r.0 [
+        | Reply.answers a ↦ Served.answer (good a) after
+        | Reply.refuses ↦ Served.answer refused after
+        | Reply.stalls ↦ Served.abandoned after
+        | Reply.unmodelled ↦ Served.unknown
+      ]
+
+  unfoldable serve_read : (p : ℕ) → Access → (marks : Bool) → Machine S → Served (Option ℕ)
+  serve_read p x marks m = from_device
+      (λ v after. Served.answer (some v)
+        (cond marks (update p (λ y. record y { mark = some (block_of x) }) after) after))
+      none m (chip.device.read (Requester.processor p) x m.world)
+
+  unfoldable serve_write : (p : ℕ) → Access → ℕ → Machine S → Served Bool
+  serve_write p x v m = from_device (λ _ after. Served.answer true (after_store p x after))
+      false m (chip.device.write (Requester.processor p) x v m.world)
+
+  -- Outside what the monitor watches, a shared exclusive load is an error of the bus, or leaves no
+  -- mark, so that the store never succeeds.
+  unfoldable serve_read_exclusive : (p luck : ℕ) → Access → Machine S → Served (Option ℕ)
+  unfolding serve_read
+  serve_read_exclusive p luck x m =
+      cond (not (is_shared x)) (serve_read p x false m)
+        (cond (chip.watches x.address.val) (serve_read p x true m)
+          (cond (eqb (luck % 2) 0) (Served.answer none m) (serve_read p x false m)))
+
+  unfoldable serve_write_exclusive : (p : ℕ) → Access → ℕ → Machine S → Served (Option Bool)
+  serve_write_exclusive p x v m =
+      cond (is_shared x && not (chip.watches x.address.val && holds_mark (block_of x) (processor m p)))
+        (Served.answer (some false) m)
+        (from_device
+          (λ _ after. Served.answer (some true)
+            (cond (is_shared x)
+              (update p (lose_mark chip.own_store_is_event) (after_store p x after))
+              (after_store p x after)))
+          none m (chip.device.write (Requester.processor p) x v m.world))
+
+  unfoldable serve : (p luck : ℕ) → (q : Request) → Machine S → Served (Answer q)
+  unfolding serve_read serve_write serve_read_exclusive serve_write_exclusive
+  serve p luck (Request.read x) m = serve_read p x false m
+  serve p luck (Request.write x v) m = serve_write p x v m
+  serve p luck (Request.read_exclusive x) m = serve_read_exclusive p luck x m
+  serve p luck (Request.write_exclusive x v) m = serve_write_exclusive p x v m
+  serve p luck Request.clear_exclusive m = Served.answer tt m
+  serve p luck (Request.barrier which option) m = Served.answer tt m
+  serve p luck Request.send_event m = Served.answer tt
+      (record m { processors = each_other p 0 (λ q. record q { woken = true }) m.processors })
+  serve p luck (Request.any bound) m = Served.answer (luck % suc bound) m
+  serve p luck (Request.unknown r usual) m = Served.answer (luck % 0x100000000) m
+  serve p luck (Request.unknown_float r usual) m = Served.answer (luck % 0x100000000) m
+  serve p luck (Request.coprocessor secure op crd) m =
+      from_coprocessor (λ _. true) false m (chip.coprocessors.operate p secure op crd m.world)
+  serve p luck (Request.to_coprocessor secure op values) m =
+      from_coprocessor (λ _. true) false m (chip.coprocessors.take p secure op values m.world)
+  serve p luck (Request.from_coprocessor secure op count) m =
+      from_coprocessor some none m (chip.coprocessors.give p secure op count m.world)
+
+  -- ## Interrupts
+
+  -- Note which interrupts are asked for now.
+  unfoldable pub listen : Machine S → Machine S
+  listen m = record m { processors = go 0 m.processors }
+    where
+      go : ℕ → List Processor → List Processor
+      go p [] = []
+      go p (q ∷ rest) =
+          let now : ℕ = 2 * chip.device.lines p m.world + cond (chip.urgent p m.world) 1 0 in
+          record q {
+            asked = now; arrived = bit_or q.arrived (bit_xor now (bit_and now q.asked));
+          } ∷ go (suc p) rest
+
+  -- Hand a processor what arrived. An interrupt that is still asked for counts again once its
+  -- handler has ended.
+  unfoldable deliver : Arch → Processor → Core → Core
+  deliver a q c =
+      let lines : ℕ = q.asked / 2 in
+      let again : ℕ = bit_xor lines (bit_and lines c.system.interrupts.active) in
+      let c1 : Core = Outside.interrupt_lines a (bit_or (q.arrived / 2) again) c in
+      let c2 : Core = cond (eqb (q.arrived % 2) 1) (Outside.nmi_line a c1) c1 in
+      cond q.woken (Outside.event c2) c2
+
+  abbrev received : Processor → Processor
+  received q = record q { arrived = 0; woken = false }
+
+  -- ## Moves
+
+  -- What a program comes to, up to its next request.
+  unfoldable settle : (start : Core) → Prog (Unit × Core) → Running
+  settle start (done r) = Running.between r.1
+  settle start (ask q k) = Running.within start (ask q k)
+  settle start (ends (Exit.stuck why)) = Running.stopped why
+  settle start (ends (Exit.fault f kept)) = Running.stopped Unknown.not_modelled
+
+  unfoldable go_on : (p luck : ℕ) → (start : Core) → Prog (Unit × Core) → Machine S → Machine S
+  unfolding settle serve
+  go_on p luck start (ask q k) m = elim (serve p luck q m) [
+    | Served.answer a after ↦ update p (λ x. record x { running = settle start (k a) }) after
+    | Served.again after ↦ after
+    | Served.abandoned after ↦ update p (λ x. record x { running = Running.waiting start }) after
+    | Served.unknown ↦ update p (λ x. record x { running = Running.stopped Unknown.not_modelled }) m
+  ]
+  go_on p luck start (done r) m = update p (λ x. record x { running = Running.between r.1 }) m
+  go_on p luck start (ends e) m = update p (λ x. record x { running = settle start (ends e) }) m
+
+  unfoldable pub run_processor : (p luck : ℕ) → Machine S → Machine S
+  unfolding deliver settle go_on
+  run_processor p luck m =
+      let q : Processor = processor m p in
+      let i : Implementation = chip.processor p in
+      elim q.running [
+        | Running.off ↦ m
+        | Running.stopped _ ↦ m
+        | Running.within start rest ↦ go_on p luck start rest m
+        | Running.between c0 ↦
+          let c : Core = deliver i.arch q c0 in
+          update p (λ x. record (received x) { running = settle c (Step.step i c) }) m
+        | Running.waiting start ↦
+          let c : Core = deliver i.arch q start in
+          let now : ℕ = Priority.execution_priority i.arch c.system c.regs in
+          elim (Priority.preempts i.arch c.system now) [
+            | none ↦ update p (λ x. record (received x) { running = Running.waiting c }) m
+            | some _ ↦ update p (λ x. record (received x) { running = Running.between c })
+              (record m { world = chip.coprocessors.abandoned p m.world })
+          ]
+      ]
+
+  abbrev stop_all : Machine S → Machine S
+  stop_all m = record m {
+    processors = each_other (List.length m.processors) 0
+      (λ q. record q { running = Running.stopped Unknown.not_modelled }) m.processors;
+  }
+
+  -- An access that a device makes. If nothing is known about its result, then about nothing else.
+  unfoldable pub serve_device : ℕ → Machine S → Machine S
+  serve_device n m = elim (chip.device.wants n m.world) [
+    | none ↦ m
+    | some t ↦ elim t [
+      | Transfer.fetch x ↦
+        let (r, after) = made (chip.device.read (Requester.device n) x m.world) in elim r [
+          | Reply.answers v ↦ told after (some v)
+          | Reply.refuses ↦ told after none
+          | Reply.stalls ↦ after
+          | Reply.unmodelled ↦ stop_all m
+        ]
+      | Transfer.store x v ↦
+        let (r, after) = made (chip.device.write (Requester.device n) x v m.world) in elim r [
+          | Reply.answers _ ↦ told (after_store (List.length m.processors) x after) (some 0)
+          | Reply.refuses ↦ told after none
+          | Reply.stalls ↦ after
+          | Reply.unmodelled ↦ stop_all m
+        ]
+    ]
+  ]
+    where
+      made : {A : Type 0} → Reply A × S → Reply A × Machine S
+      made r = (r.0, record m { world = r.1 })
+      told : Machine S → Option ℕ → Machine S
+      told after r = record after { world = chip.device.served n r after.world }
+
+  -- The timer counts in whatever state its processor is between two instructions.
+  unfoldable tick_once : Arch → (secure : Bool) → Running → Running
+  tick_once a secure r = elim r [
+    | Running.between c ↦ Running.between (Outside.tick a secure c)
+    | Running.waiting c ↦ Running.waiting (Outside.tick a secure c)
+    | other ↦ other
+  ]
+
+  unfoldable pub move : Choice → Machine S → Machine S
+  unfolding tick_once
+  move x m = listen (elim x [
+    | Choice.run p luck ↦ run_processor p luck m
+    | Choice.tick p secure ↦
+      update p (λ q. record q { running = tick_once (chip.processor p).arch secure q.running }) m
+    | Choice.advance n ↦ record m { world = chip.device.advance n m.world }
+    | Choice.transfer n ↦ serve_device n m
+    | Choice.event p ↦ update p (λ q. record q { woken = true }) m
+    | Choice.lose p ↦ update p (lose_mark true) m
+  ])
+
+  unfoldable pub moves : List Choice → Machine S → Machine S
+  moves [] m = m
+  moves (x ∷ rest) m = moves rest (move x m)
+
+  -- ## Starting
+
+  -- A processor that comes out of reset, and first reads its stack pointer and start address.
+  unfoldable pub reset : (p : ℕ) → (vectors : Word) → General → (floats : List Word) → Processor
+  unfolding settle
+  reset p vectors general floats =
+      let c : Core = Reset.initial (chip.processor p).arch vectors general floats in
+      fresh (settle c (Reset.start (chip.processor p) c))

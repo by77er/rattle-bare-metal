@@ -1,0 +1,157 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- What the instructions of Armv6-M, Armv7-M and Armv8-M say, without floats' details and without
+-- how they are encoded. Several mnemonics share one constructor where one rule serves them.
+--
+-- Whether an instruction sets the flags is settled by the decoder, which knows about IT blocks.
+from Prim.Native.Nat use ℕ
+from ArmM.Base.Bits use Word
+from ArmM.Syntax.FloatInstr use FloatInstr
+from ArmM.Syntax.Reg use Reg
+from std.Bool use Bool
+from std.List use List
+from std.Option use Option
+
+pub data Shift : Type 0 where
+  lsl lsr asr ror rrx : Shift
+
+-- The second operand of data processing.
+pub data Operand : Type 0 where
+  -- A constant, with the carry flag that making it gives, if it gives one.
+  constant : (value : Word) (carry : Option Bool) → Operand
+  shifted : (rm : Reg) (by : Shift) (amount : ℕ) → Operand
+  -- Shifted by the low byte of a register.
+  shifted_by : (rm : Reg) (by : Shift) (rs : Reg) → Operand
+
+pub data Alu : Type 0 where
+  and bic orr orn eor add adc sub sbc rsb : Alu
+
+pub data Test : Type 0 where
+  tst teq cmn cmp : Test
+
+pub data Size : Type 0 where
+  byte half word : Size
+
+-- What is widened by an extension: the low byte, the low half, or bytes 0 and 2 to halves.
+pub data Part : Type 0 where
+  a_byte a_half two_bytes : Part
+
+pub data Reversal : Type 0 where
+  bytes bytes_in_halves signed_half bits : Reversal
+
+-- Operations on lanes of 16 or 8 bits. `asx` adds the upper half and subtracts the lower one, each
+-- with the other half of the second operand. `sax` does the reverse.
+pub data Lanes : Type 0 where
+  add16 asx sax sub16 add8 sub8 : Lanes
+
+pub data Style : Type 0 where
+  wraps saturates halves : Style
+
+-- Where a load or store goes.
+pub data Offset : Type 0 where
+  by_constant : (up : Bool) (offset : ℕ) → Offset
+  by_register : (rm : Reg) (left : ℕ) → Offset
+
+pub data Place : Type 0 where
+  -- `index`: the offset counts for this access. `writeback`: the base becomes the sum.
+  based : (rn : Reg) (offset : Offset) (index writeback : Bool) → Place
+  -- Relative to the address of this instruction, plus 4, rounded down to a word.
+  literal : (up : Bool) (offset : ℕ) → Place
+
+pub data Hint : Type 0 where
+  nop yield wfe wfi sev other : Hint
+
+pub data Barrier : Type 0 where
+  dsb dmb isb : Barrier
+
+-- Fields of a coprocessor instruction. `second` is the variant with a 2 in its name.
+pub record CoprocessorOp : Type 0 where
+  pub second : Bool
+  pub number : ℕ
+  pub opc1 : ℕ
+  pub opc2 : ℕ
+  pub crn : ℕ
+  pub crm : ℕ
+
+pub data Cond : Type 0 where
+  eq ne cs cc mi pl vs vc hi ls ge lt gt le al : Cond
+
+pub data Instr : Type 0 where
+  -- ## Data processing
+  alu : (op : Alu) (sets : Bool) (rd rn : Reg) (operand : Operand) → Instr
+  move : (inverted sets : Bool) (rd : Reg) (operand : Operand) → Instr
+  test : (op : Test) (rn : Reg) (operand : Operand) → Instr
+  move_top : (rd : Reg) (value : ℕ) → Instr
+  address : (rd : Reg) (up : Bool) (offset : ℕ) → Instr
+  extend : (is_signed : Bool) (part : Part) (rd rm : Reg) (rotate : ℕ) (plus : Option Reg) → Instr
+  extract : (is_signed : Bool) (rd rn : Reg) (low width : ℕ) → Instr
+  -- Copy low bits of a register, or zeros, into a field.
+  insert : (rd : Reg) (rn : Option Reg) (low width : ℕ) → Instr
+  count_zeros : (rd rm : Reg) → Instr
+  reverse : (how : Reversal) (rd rm : Reg) → Instr
+  pack : (top_first : Bool) (rd rn rm : Reg) (amount : ℕ) → Instr
+  select : (rd rn rm : Reg) → Instr
+  -- ## Saturation and lanes
+  saturate : (is_signed : Bool) (width : ℕ) (rd rn : Reg) (by : Shift) (amount : ℕ) → Instr
+  saturate16 : (is_signed : Bool) (width : ℕ) (rd rn : Reg) → Instr
+  saturating_add : (subtracts doubles : Bool) (rd rm rn : Reg) → Instr
+  lanes : (op : Lanes) (is_signed : Bool) (style : Style) (rd rn rm : Reg) → Instr
+  sum_differences : (rd rn rm : Reg) (plus : Option Reg) → Instr
+  -- ## Multiplication and division
+  multiply : (sets : Bool) (rd rn rm : Reg) → Instr
+  multiply_add : (subtracts : Bool) (rd rn rm ra : Reg) → Instr
+  multiply_long : (is_signed accumulates : Bool) (low high rn rm : Reg) → Instr
+  multiply_add_add : (low high rn rm : Reg) → Instr
+  multiply_halves : (n_top m_top : Bool) (rd rn rm : Reg) (plus : Option Reg) → Instr
+  multiply_halves_long : (n_top m_top : Bool) (low high rn rm : Reg) → Instr
+  multiply_by_half : (m_top : Bool) (rd rn rm : Reg) (plus : Option Reg) → Instr
+  multiply_dual : (subtracts exchanges : Bool) (rd rn rm : Reg) (plus : Option Reg) → Instr
+  multiply_dual_long : (subtracts exchanges : Bool) (low high rn rm : Reg) → Instr
+  multiply_top : (subtracts rounds : Bool) (rd rn rm : Reg) (plus : Option Reg) → Instr
+  divide : (is_signed : Bool) (rd rn rm : Reg) → Instr
+  -- ## Memory
+  load : (size : Size) (is_signed unprivileged : Bool) (rt : Reg) (place : Place) → Instr
+  store : (size : Size) (unprivileged : Bool) (rt : Reg) (place : Place) → Instr
+  load_two : (rt rt2 : Reg) (place : Place) → Instr
+  store_two : (rt rt2 : Reg) (place : Place) → Instr
+  -- `down`: the lowest address is the base less four for each register.
+  load_many : (down writeback : Bool) (rn : Reg) (list : List Reg) → Instr
+  store_many : (down writeback : Bool) (rn : Reg) (list : List Reg) → Instr
+  load_exclusive : (size : Size) (acquires : Bool) (rt rn : Reg) (offset : ℕ) → Instr
+  store_exclusive : (size : Size) (releases : Bool) (rd rt rn : Reg) (offset : ℕ) → Instr
+  clear_exclusive : Instr
+  load_acquire : (size : Size) (rt rn : Reg) → Instr
+  store_release : (size : Size) (rt rn : Reg) → Instr
+  -- ## Branches
+  branch : (when : Cond) (offset : Word) → Instr
+  call : (offset : Word) → Instr
+  branch_to : (links to_nonsecure : Bool) (rm : Reg) → Instr
+  branch_if_zero : (nonzero : Bool) (rn : Reg) (offset : ℕ) → Instr
+  branch_table : (halfwords : Bool) (rn rm : Reg) → Instr
+  if_then : (state : ℕ) → Instr  -- the new ITSTATE
+  -- ## System
+  supervisor_call : (number : ℕ) → Instr
+  breakpoint : (number : ℕ) → Instr
+  hint : (which : Hint) → Instr
+  barrier : (which : Barrier) (option : ℕ) → Instr
+  change_masks : (disables primask faultmask : Bool) → Instr
+  read_special : (rd : Reg) (which : ℕ) → Instr
+  write_special : (which mask : ℕ) (rn : Reg) → Instr
+  secure_gateway : Instr
+  test_target : (rd rn : Reg) (alternate unprivileged : Bool) → Instr
+  -- ## Coprocessors
+  coprocessor : (op : CoprocessorOp) (crd : ℕ) → Instr
+  to_coprocessor : (op : CoprocessorOp) (rt : Reg) → Instr
+  from_coprocessor : (op : CoprocessorOp) (rt : Reg) → Instr  -- PC stands for the flags
+  to_coprocessor_two : (op : CoprocessorOp) (rt rt2 : Reg) → Instr
+  from_coprocessor_two : (op : CoprocessorOp) (rt rt2 : Reg) → Instr
+  load_coprocessor : (op : CoprocessorOp) (long : Bool) (crd : ℕ) (place : Place) → Instr
+  store_coprocessor : (op : CoprocessorOp) (long : Bool) (crd : ℕ) (place : Place) → Instr
+  float : (i : FloatInstr) → Instr
+
+-- What a pattern of bits means.
+pub data Decoded : Type 0 where
+  instruction : (i : Instr) → Decoded
+  -- Takes the UsageFault for an undefined instruction.
+  undefined : Decoded
+  -- The architecture promises nothing.
+  unpredictable : Decoded

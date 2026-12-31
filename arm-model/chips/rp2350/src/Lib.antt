@@ -1,0 +1,10 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- The Arm side of the RP2350: two Cortex-M33 processors, and what their instructions reach.
+pub mod Attribution
+pub mod Registers
+pub mod Sio
+pub mod Gpioc
+pub mod Rcp
+pub mod Private
+pub mod Bus
+pub mod Chip

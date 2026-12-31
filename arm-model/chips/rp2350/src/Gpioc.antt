@@ -1,0 +1,59 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Coprocessor 0, which reaches the GPIO registers of the SIO in one instruction. Operations that the
+-- SDK doesn't name are not covered.
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌^◌
+use ArmM.Base.Bits
+from ArmM.Base.Bits use Word
+from ArmM.Syntax.Instr use CoprocessorOp
+use ArmM.World.Device
+from ArmM.World.Device use Reply
+from RP2350.Registers use Way
+use RP2350.Sio
+from RP2350.Sio use Sio
+from native.Bool use eqb, ltb
+from std.Bool use Bool, cond, false, true, not, ◌&&◌
+from std.List use List, [], ◌∷◌
+
+way_of : ℕ → Way
+way_of k = cond (eqb (k % 4) 0) Way.put
+    (cond (eqb (k % 4) 1) Way.flip (cond (eqb (k % 4) 2) Way.raise Way.lower))
+
+-- The registers are numbered 0 and 1 for the outputs, 4 and 5 for their enables, 8 and 9 for inputs.
+unfoldable pub take : (secure : Bool) → CoprocessorOp → List Word → Sio → Reply Unit × Sio
+unfolding way_of
+take secure op values s =
+    let enables : Bool = eqb (op.crm / 4) 1 in
+    let high : Bool = eqb (op.crm % 4) 1 in
+    let ok : Bool = not op.second && eqb op.opc2 0 && eqb op.crn 0 && ltb op.crm 6 && ltb (op.crm % 4) 2 in
+    let w : Way = way_of op.opc1 in
+    let done : Sio → Reply Unit × Sio = λ x. (Device.accepts, x) in
+    let unknown : Reply Unit × Sio = (Reply.unmodelled, s) in
+    cond (not ok) unknown (elim values [
+      | x ∷ [] ↦
+        cond (ltb op.opc1 4) (done (Sio.change_half enables secure high w x.val s))
+          (cond (ltb op.opc1 8 && not high && not (eqb op.opc1 4))
+            (done (Sio.change_pins enables secure w (2 ^ (x.val % 64)) s)) unknown)
+      | x ∷ y ∷ [] ↦
+        cond high unknown
+          (cond (ltb op.opc1 4)
+            (done (Sio.change_pins enables secure w (x.val + y.val * 0x100000000) s))
+            (cond (ltb op.opc1 8)
+              (done (Sio.change_pins enables secure
+                (cond (eqb op.opc1 4) (cond (eqb (y.val % 2) 1) Way.raise Way.lower) w)
+                (cond (eqb op.opc1 4) 1 (y.val % 2) * 2 ^ (x.val % 64)) s))
+              (cond (ltb op.opc1 12 && ltb y.val 2)
+                (done (Sio.change_half enables secure (eqb y.val 1) w x.val s)) unknown)))
+      | _ ↦ unknown
+    ])
+
+unfoldable pub give :
+    (secure : Bool) → CoprocessorOp → (count : ℕ) → Sio → Reply (List Word) × Sio
+give secure op count s =
+    let pins : ℕ = cond (eqb (op.crm / 4) 0) s.outputs (cond (eqb (op.crm / 4) 1) s.enables s.inputs) in
+    let half : Bool → Word = λ high. Bits.word (Sio.shown s secure high pins) in
+    let high : Bool = eqb (op.crm % 4) 1 in
+    let ok : Bool = not op.second && eqb op.opc1 0 && eqb op.opc2 0 && eqb op.crn 0 && ltb op.crm 10
+      && ltb (op.crm % 4) 2 in
+    cond (not ok) (Reply.unmodelled, s)
+      (cond (eqb count 1) (Reply.answers (half high ∷ []), s)
+        (cond high (Reply.unmodelled, s) (Reply.answers (half false ∷ half true ∷ []), s)))

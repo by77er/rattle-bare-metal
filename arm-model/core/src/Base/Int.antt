@@ -1,0 +1,64 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Integers, for signed results. `negsuc k` is `-(k + 1)`.
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+use ArmM.Base.Bits
+from ArmM.Base.Bits use Bits
+from native.Bool use leb, ltb
+from std.Bool use Bool, cond, false, true
+
+pub data Int : Type 0 where
+  nat negsuc : ℕ → Int
+
+-- `m - n`.
+unfoldable pub diff : ℕ → ℕ → Int
+diff m n = cond (leb n m) (nat (m - n)) (negsuc (n - m - 1))
+
+unfoldable pub neg : Int → Int
+neg (nat zero) = nat 0
+neg (nat (suc k)) = negsuc k
+neg (negsuc k) = nat (suc k)
+
+unfoldable pub add : Int → Int → Int
+add (nat a) (nat b) = nat (a + b)
+add (nat a) (negsuc b) = diff a (suc b)
+add (negsuc a) (nat b) = diff b (suc a)
+add (negsuc a) (negsuc b) = negsuc (suc (a + b))
+
+unfoldable pub sub : Int → Int → Int
+sub x y = add x (neg y)
+
+unfoldable pub mul : Int → Int → Int
+mul (nat a) (nat b) = nat (a * b)
+mul (nat a) (negsuc b) = neg (nat (a * suc b))
+mul (negsuc a) (nat b) = neg (nat (suc a * b))
+mul (negsuc a) (negsuc b) = nat (suc a * suc b)
+
+unfoldable pub lt : Int → Int → Bool
+lt (nat a) (nat b) = ltb a b
+lt (nat a) (negsuc b) = false
+lt (negsuc a) (nat b) = true
+lt (negsuc a) (negsuc b) = ltb b a
+
+-- Division that rounds toward zero. Division by zero gives zero.
+unfoldable pub quot : Int → Int → Int
+quot (nat a) (nat b) = nat (a / b)
+quot (nat a) (negsuc b) = neg (nat (a / suc b))
+quot (negsuc a) (nat b) = neg (nat (suc a / b))
+quot (negsuc a) (negsuc b) = nat (suc a / suc b)
+
+-- Division by `2 ^ k` that rounds down, as an arithmetic shift does.
+unfoldable pub shift_down : Int → ℕ → Int
+shift_down (nat a) k = nat (a / 2 ^ k)
+shift_down (negsuc a) k = negsuc (a / 2 ^ k)
+
+module _ {n : ℕ} where
+  unfoldable pub unsigned : Bits n → Int
+  unsigned x = nat x.val
+
+  unfoldable pub signed : Bits n → Int
+  signed x = cond (Bits.top x) (negsuc (2 ^ n - 1 - x.val)) (nat x.val)
+
+-- The low `n` bits in two's complement.
+unfoldable pub to_bits : (n : ℕ) → Int → Bits n
+to_bits n (nat a) = Bits.of n a
+to_bits n (negsuc a) = Bits.of n (2 ^ n - 1 - a % 2 ^ n)

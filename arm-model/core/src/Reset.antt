@@ -1,0 +1,103 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- What a processor holds after a reset. The architecture leaves the general registers and the float
+-- registers unknown, so they are parameters.
+from Prim.Native.Nat use ℕ, ◌*◌, ◌/◌
+use ArmM.Base.Bits
+from ArmM.Base.Bits use Word
+use ArmM.Base.List
+from ArmM.Config.Arch use Arch, Protection, has_floats, is_mainline, is_v7
+use ArmM.Exception.Entry
+use ArmM.Exception.Priority
+from ArmM.Machine.Sem use Sem, change, change_regs, implementation, ◌>>=◌
+use ArmM.State.Banked
+from ArmM.State.Core use Activity, Core
+use ArmM.State.Regs
+from ArmM.State.Regs use General, Regs
+from ArmM.State.System use Mpu, Region, System
+from std.Bool use Bool, cond, false, true
+from std.List use List
+from std.Option use none, some
+
+abbrev z : Word
+z = Bits.word 0
+
+abbrev empty : ℕ → List Region
+empty n = List.repeat n (record { base = z; limit = z })
+
+unfoldable pub initial_system : Arch → (vectors : Word) → System
+initial_system a vectors = record {
+  vectors = Banked.both vectors;
+  faults = Banked.both (record {
+    pending = 0; active = 0; enabled = 0; priorities = List.repeat 12 0;
+  });
+  interrupts = record {
+    enabled = 0; pending = 0; active = 0; nonsecure = 0; priorities = List.repeat a.interrupts 0;
+  };
+  group = Banked.both 0;
+  prioritize_secure = false; faults_nonsecure = false; reset_secure_only = false;
+  sleep = Banked.both 0;
+  -- The stack's alignment to 8 bytes is on. Baseline has no unaligned accesses.
+  configuration = Banked.both (cond (is_v7 a) 0x200 (cond (is_mainline a) 0x201 0x208));
+  fault_status = Banked.both 0; bus_status = 0; hard_status = 0;
+  memory_fault = Banked.both z; bus_fault = z; secure_status = 0; secure_fault = z;
+  auxiliary = 0;
+  ticks = Banked.both (record {
+    enabled = false; interrupts = false; source = false; flagged = false; reload = 0; count = 0;
+  });
+  mpu = record { secure = mpu true; nonsecure = mpu false };
+  sau = record {
+    enabled = false; all_nonsecure = false; number = 0; regions = empty a.attribution;
+  };
+  coprocessors = Banked.both 0; nonsecure_coprocessors = 0;
+  float_context = cond (has_floats a)
+    (record { secure = cond a.security 0xc0000004 0xc0000000; nonsecure = 0x80000000 }) (Banked.both 0);
+  float_address = Banked.both z; float_defaults = Banked.both 0;
+}
+  where
+    count : (secure : Bool) → ℕ
+    count secure = elim a.protection [
+      | Protection.unprotected ↦ 0
+      | Protection.by_size n ↦ n
+      | Protection.by_limit s n ↦ cond secure s n
+    ]
+    mpu : (secure : Bool) → Mpu
+    mpu secure = record {
+      control = 0; number = 0; regions = empty (count secure); attributes = List.repeat 8 0;
+    }
+
+-- The state before the two reads of the vector table. `vectors` is the address of the table that the
+-- implementer chose.
+unfoldable pub initial : Arch → (vectors : Word) → General → (floats : List Word) → Core
+initial a vectors general floats = let r : Regs = record {
+    general = general; lr = Bits.word 0xffffffff; pc = z; next = z;
+    flags = Regs.word_flags z; exception = 0; block = 0; thumb = true; secure = a.security;
+    control = Banked.both (record { npriv = false; spsel = false });
+    fpca = false; sfpa = false;
+    masks = Banked.both (record { primask = false; faultmask = false; basepri = 0 });
+    stacks = Banked.both (record { main = z; process = z; main_limit = z; process_limit = z });
+    floats = floats; fpscr = z;
+  } in record {
+    regs = r; before = r; system = initial_system a vectors;
+    mark = none; event = false; activity = Activity.running;
+  }
+
+-- The stack pointer is word 0 of the table, and the address of the first instruction is word 1.
+unfoldable pub start : Sem Unit
+start = do
+  i ← implementation
+  let vector : ℕ → Priority.Exception = λ n. record { number = n; secure = i.arch.security }
+  sp ← Entry.read_vector (vector 0)
+  pc ← Entry.read_vector (vector 1)
+  elim sp [
+    | none ↦ lock
+    | some x ↦ elim pc [
+      | none ↦ lock
+      | some y ↦ change_regs λ r.
+        record (Regs.set_sp_of r r.secure x) {
+          pc = Bits.word (y.val / 2 * 2); next = Bits.word (y.val / 2 * 2); thumb = Bits.bit y 0;
+        }
+    ]
+  ]
+  where
+    lock : Sem Unit
+    lock = change λ c. record c { activity = Activity.locked_up }

@@ -1,0 +1,80 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Entry points for running the model on a processor like the ones that the simulators have.
+from Prim.Native.Nat use ℕ, ◌%◌, ◌/◌
+use ArmM.Base.Bits
+from ArmM.Base.Bits use Word
+use ArmM.Base.List
+from ArmM.Config.Arch use Arch, Floats, Protection
+from ArmM.Machine.Prog use Prog
+from ArmM.Machine.Sem use Fixed, Implementation
+use ArmM.Outside
+use ArmM.Reset
+use ArmM.Step
+from ArmM.State.Core use Core
+from ArmM.State.Regs use General
+use CortexM
+from native.Bool use eqb
+from std.Option use Option, none, some
+from std.Bool use Bool, cond, false, true
+
+pub record Entry : Type 0 where
+  pub implementation : Implementation
+  pub initial : Core
+  pub start : Core → Prog (Unit × Core)
+  pub step : Core → Prog (Unit × Core)
+  pub interrupt : ℕ → Core → Core
+  pub tick : Bool → Core → Core
+
+zeros : General
+zeros = let z : Word = Bits.word 0 in record {
+  g0 = z; g1 = z; g2 = z; g3 = z; g4 = z; g5 = z; g6 = z; g7 = z; g8 = z; g9 = z; g10 = z; g11 = z;
+  g12 = z;
+}
+
+entry : Arch → (Bool → Word → Fixed) → (Word → Option ℕ) → (vectors : ℕ) → Entry
+entry a fixed region vectors =
+    let i : Implementation =
+        record {
+          arch = a; fixed = fixed; region = region; secure_debug = false; coprocessors = λ _. false;
+          shares_exclusives = λ _. false;
+        } in
+    record {
+      implementation = i;
+      initial = Reset.initial a (Bits.word vectors) zeros (List.repeat 32 (Bits.word 0));
+      start = Reset.start i;
+      step = Step.step i;
+      interrupt = Outside.interrupt_line a;
+      tick = Outside.tick a;
+    }
+
+-- A Cortex-M33 with everything, and memory that the chip says nothing about.
+pub m33 : Entry
+m33 = entry (CortexM.cortex_m33 96 8 (Protection.by_limit 8 8) true 8 true true)
+    (λ _ _. Fixed.nonsecure) (λ _. none) 0
+
+-- The others, as QEMU has them.
+bare : Arch → Entry
+bare a = entry a (λ _ _. Fixed.nonsecure) (λ _. none) 0
+
+pub m0 : Entry
+m0 = bare (CortexM.cortex_m0 32 1)
+
+pub m3 : Entry
+m3 = bare (CortexM.cortex_m3 32 8 (Protection.by_size 8))
+
+pub m4 : Entry
+m4 = bare (CortexM.cortex_m4 32 8 (Protection.by_size 8) true)
+
+pub m7 : Entry
+m7 = bare (CortexM.cortex_m7 32 8 (Protection.by_size 8) Floats.double)
+
+-- The one of QEMU's board mps2-an505, which takes bit 28 of an address to mean Secure, and here lets
+-- both kinds of Secure memory hold gateways.
+pub an505 : Entry
+an505 = entry
+    (record (CortexM.cortex_m33 92 8 (Protection.by_limit 8 8) true 8 true true) { cpuid = 0x410fd213 })
+    chip (λ x. some (x.val / 0x10000000)) 0x10000000
+  where
+    chip : Bool → Word → Fixed
+    chip _ x = cond (eqb (x.val / 0x10000000 % 2) 1)
+        (Fixed.secure (eqb (x.val / 0x40000000) 0)) Fixed.nonsecure

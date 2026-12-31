@@ -1,0 +1,8 @@
+{
+  "name": "RP2350",
+  "mounts": {
+    "std": "../../../.deps/antt-lib", "native": "../../../.deps/antt-lib/native", "ArmM": "../../core",
+    "CortexM": "../../cortex"
+  },
+  "native-extensions": ["nat"]
+}

@@ -1,0 +1,246 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Loads and stores, with every check that comes before them.
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+use ArmM.Base.Bits
+from ArmM.Base.Bits use Word
+use ArmM.Base.List
+from ArmM.Config.Arch use is_mainline
+use ArmM.Exception.Priority
+use ArmM.Machine.Control
+from ArmM.Machine.Prog use Fault, MemoryFault, SecurityFault, Unknown
+use ArmM.Machine.Protection
+from ArmM.Machine.Protection use Attribution, Permission, Wish
+from ArmM.Machine.Request use Access, MemoryType, Purpose, Request
+from ArmM.Machine.Sem use
+    Implementation, Sem, call, change, core, fail, implementation, pure, skip, stuck, when, ◌>>=◌,
+    ◌>>◌
+use ArmM.State.Banked
+from ArmM.State.Core use Core
+use ArmM.State.Regs
+from ArmM.State.Regs use Regs
+from native.Bool use eqb, ltb
+from std.Bool use Bool, cond, false, true, not, ◌&&◌, ◌||◌
+from std.Option use Option, none, some
+
+-- For whom and why memory is reached.
+pub record Origin : Type 0 where
+  pub from_secure : Bool
+  pub privileged : Bool
+  pub purpose : Purpose
+  pub why : MemoryFault  -- which fault to report
+  pub ordered : Bool
+  -- Whether to act as at a negative priority, if not as the processor is now.
+  pub negative : Option Bool
+
+-- As an instruction of the running code.
+unfoldable pub usual : Regs → Origin
+usual r = record {
+  from_secure = r.secure;
+  privileged = Regs.privileged r;
+  purpose = Purpose.data_access;
+  why = MemoryFault.on_data;
+  ordered = false;
+  negative = none;
+}
+
+-- The end of the private bus is left to the chip.
+abbrev pub in_system_space : ℕ → Bool
+in_system_space x = Protection.within 0xe0000000 0xe00fffff x && not (Protection.within 0xe0080000 0xe00fefff x)
+
+-- What the units say about an access. `aligned` is false for one that is a part of an unaligned one.
+pub record Verdict : Type 0 where
+  pub refusal : Option Fault
+  pub access : Access  -- if it isn't refused
+
+unfoldable pub judge :
+    Implementation → Core → (writes aligned : Bool) → Origin → (address : Word) → (size : ℕ) → Verdict
+judge i s writes aligned o address size =
+    let found : Attribution = Protection.attribute i s.system false o.from_secure address in
+    let wish : Wish = record { writes = writes; fetches = false; privileged = o.privileged } in
+    let negative : Bool =
+      elim o.negative [
+        | some b ↦ b
+        | none ↦ Priority.wants_negative i.arch s.system s.regs o.from_secure
+      ] in
+    let p : Permission =
+      Protection.protect i.arch s.system negative o.from_secure false wish address in
+    let is_device : Bool = elim p.kind [ MemoryType.device ↦ true | MemoryType.normal _ ↦ false ] in
+    record {
+      -- This is the order in which the faults count.
+      refusal =
+        cond (p.allowed && is_device && not aligned) (some Fault.unaligned)
+          (cond (not o.from_secure && found.to_secure)
+            (some (Fault.security SecurityFault.bad_access address))
+            (cond (not p.allowed) (some (Fault.protection o.why address)) none));
+      access = record {
+        address = address; size = size; to_secure = found.to_secure; privileged = o.privileged;
+        purpose = o.purpose; kind = p.kind; ordered = o.ordered;
+      };
+    }
+
+abbrev pub obey : Verdict → Sem Access
+obey v = elim v.refusal [ some f ↦ fail f | none ↦ pure v.access ]
+
+unfoldable pub check : (writes aligned : Bool) → Origin → (address : Word) → (size : ℕ) → Sem Access
+check writes aligned o address size = λ i s. obey (judge i s writes aligned o address size) i s
+
+-- ## The system control space
+
+pub data Space : Type 0 where
+  own other : Space  -- the reader's copies, or the Non-secure ones for Secure code
+  untracked : Space  -- debug and trace
+
+unfoldable pub space_of : ℕ → Space
+space_of x = cond (Protection.within 0xe000e000 0xe000efff x) Space.own
+    (cond (Protection.within 0xe002e000 0xe002efff x) Space.other Space.untracked)
+
+-- Unprivileged code gets a BusFault here, but for STIR if the system allows it.
+unfoldable pub may_enter : Core → Origin → ℕ → Bool
+may_enter s o x =
+    o.privileged || (eqb x 0xe000ef00 && List.has (Banked.at s.system.configuration o.from_secure) 1)
+
+unfoldable pub system_read : Origin → (address size : ℕ) → Sem ℕ
+system_read o x size = do
+  i ← implementation
+  s ← core
+  when (not (may_enter s o x)) (fail (Fault.bus o.why (Bits.word x)))
+  let offset : ℕ = x % 4096
+  when (ltb size 4 && not (Control.has_parts offset)) (stuck Unknown.unpredictable_register)
+  when (Control.is_identity offset) (stuck Unknown.not_modelled)
+  let from_word : ℕ → ℕ = λ w. w / 256 ^ (x % 4) % 256 ^ size
+  elim (space_of x) [
+    | Space.own ↦ do
+      change λ c. Control.after_read i c o.from_secure (offset / 4 * 4)
+      pure (from_word (Control.read i s o.from_secure (offset / 4 * 4)))
+    | Space.other ↦ do
+      when o.from_secure (change λ c. Control.after_read i c false (offset / 4 * 4))
+      pure (cond o.from_secure (from_word (Control.read i s false (offset / 4 * 4))) 0)
+    | Space.untracked ↦ stuck Unknown.not_modelled
+  ]
+
+unfoldable pub system_write : Origin → (address size value : ℕ) → Sem Unit
+system_write o x size v = do
+  i ← implementation
+  s ← core
+  when (not (may_enter s o x)) (fail (Fault.bus o.why (Bits.word x)))
+  let offset : ℕ = x % 4096 / 4 * 4
+  let lanes : ℕ = (2 ^ size - 1) * 2 ^ (x % 4)
+  let write_as : Bool → Sem Unit = λ view.
+      elim (Control.write i s view offset lanes (v * 256 ^ (x % 4))) [
+        | some t ↦ change λ _. t
+        | none ↦ stuck Unknown.unpredictable_register
+      ]
+  elim (space_of x) [
+    | Space.own ↦ write_as o.from_secure
+    | Space.other ↦ when o.from_secure (write_as false)
+    | Space.untracked ↦ stuck Unknown.not_modelled
+  ]
+
+-- ## One access, which is aligned
+
+unfoldable pub read_one : (aligned : Bool) → Origin → Word → (size : ℕ) → Sem ℕ
+read_one aligned o address size = do
+  a ← check false aligned o address size
+  cond (in_system_space address.val) (system_read o address.val size) do
+    found ← call (Request.read a)
+    elim found [ some v ↦ pure (v % 256 ^ size) | none ↦ fail (Fault.bus o.why address) ]
+
+unfoldable pub write_one : (aligned : Bool) → Origin → Word → (size value : ℕ) → Sem Unit
+write_one aligned o address size v = do
+  a ← check true aligned o address size
+  cond (in_system_space address.val) (system_write o address.val size v) do
+    ok ← call (Request.write a v)
+    when (not ok) (fail (Fault.bus o.why address))
+
+abbrev pub is_aligned : Word → ℕ → Bool
+is_aligned address size = eqb (address.val % size) 0
+
+abbrev pub plus : Word → ℕ → Word
+plus x k = Bits.word (x.val + k)
+
+unfoldable pub read_aligned : Origin → Word → (size : ℕ) → Sem ℕ
+read_aligned o address size =
+    cond (is_aligned address size) (read_one true o address size) (fail Fault.unaligned)
+
+unfoldable pub write_aligned : Origin → Word → (size value : ℕ) → Sem Unit
+write_aligned o address size v =
+    cond (is_aligned address size) (write_one true o address size v) (fail Fault.unaligned)
+
+-- An access that need not be aligned. If it isn't, it goes byte by byte, unless the processor has
+-- no such accesses or is set to refuse them.
+unfoldable pub refuses_unaligned : Implementation → Core → Bool
+refuses_unaligned i s =
+    not (is_mainline i.arch) || List.has (Banked.at s.system.configuration s.regs.secure) 3
+
+unfoldable pub read : Origin → Word → (size : ℕ) → Sem ℕ
+read o address size =
+    cond (is_aligned address size) (read_one true o address size) do
+      i ← implementation
+      s ← core
+      cond (refuses_unaligned i s) (fail Fault.unaligned) (go size 0)
+  where
+    go : ℕ → ℕ → Sem ℕ
+    go zero k = pure 0
+    go (suc n) k = do
+      b ← read_one false o (plus address k) 1
+      rest ← go n (suc k)
+      pure (b + 256 * rest)
+
+unfoldable pub write : Origin → Word → (size value : ℕ) → Sem Unit
+write o address size v =
+    cond (is_aligned address size) (write_one true o address size (v % 256 ^ size)) do
+      i ← implementation
+      s ← core
+      cond (refuses_unaligned i s) (fail Fault.unaligned) (go size 0 v)
+  where
+    go : ℕ → ℕ → ℕ → Sem Unit
+    go zero k w = skip
+    go (suc n) k w = do
+      write_one false o (plus address k) 1 (w % 256)
+      go n (suc k) (w / 256)
+
+-- ## Exclusive accesses
+
+-- The processor may be set to make all of them shared.
+abbrev for_all : Implementation → Core → Access → Access
+for_all i s a = cond (i.shares_exclusives s.system.auxiliary)
+    (record a {
+      kind = elim a.kind [
+        | MemoryType.normal _ ↦ MemoryType.normal true
+        | MemoryType.device ↦ MemoryType.device
+      ];
+    })
+    a
+
+unfoldable pub read_exclusive : Origin → Word → (size : ℕ) → Sem ℕ
+read_exclusive o address size =
+    cond (not (is_aligned address size)) (fail Fault.unaligned) do
+      i ← implementation
+      s ← core
+      a ← check false true o address size
+      cond (in_system_space address.val) (stuck Unknown.unpredictable_instruction) do
+        found ← call (Request.read_exclusive (for_all i s a))
+        change λ c. record c { mark = some (record { address = address; size = size }) }
+        elim found [ some v ↦ pure (v % 256 ^ size) | none ↦ fail (Fault.bus o.why address) ]
+
+-- Whether it stored. A mark of another place or size may count or not.
+unfoldable pub write_exclusive : Origin → Word → (size value : ℕ) → Sem Bool
+write_exclusive o address size v =
+    cond (not (is_aligned address size)) (fail Fault.unaligned) do
+      i ← implementation
+      s ← core
+      change λ c. record c { mark = none }
+      luck ← elim s.mark [
+        | none ↦ pure 0
+        | some m ↦
+          cond (eqb m.address.val address.val && eqb m.size size) (pure 1) (call (Request.any 1))
+      ]
+      -- Without a mark, a processor may still report the fault that the access would have had.
+      cond (eqb luck 0) (do
+        reports ← call (Request.any 1)
+        when (eqb reports 1) do a ← check true true o address size; skip
+        pure false) do
+        a ← check true true o address size
+        cond (in_system_space address.val) (stuck Unknown.unpredictable_instruction) do
+          answer ← call (Request.write_exclusive (for_all i s a) v)
+          elim answer [ some stored ↦ pure stored | none ↦ fail (Fault.bus o.why address) ]

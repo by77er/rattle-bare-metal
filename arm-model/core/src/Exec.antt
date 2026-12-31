@@ -1,0 +1,10 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- What each instruction does.
+pub mod Common
+pub mod Integer
+pub mod Transfer
+pub mod Special
+pub mod Coprocessor
+pub mod Floats
+pub mod Run
+pub mod Provided

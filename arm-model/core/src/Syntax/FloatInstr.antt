@@ -1,0 +1,58 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Instructions of the floating-point extension. `wide` means double precision. Registers are numbers:
+-- S0 to S31, or D0 to D15 where the instruction is wide.
+from Prim.Native.Nat use ℕ
+from ArmM.Float use Rounding
+from ArmM.Syntax.Reg use Reg
+from std.Bool use Bool
+
+pub data Binary : Type 0 where
+  mul nmul add sub div maxnm minnm : Binary
+
+pub data Unary : Type 0 where
+  copy abs neg sqrt : Unary
+
+-- Where a rounding comes from: the instruction, or FPSCR.
+pub data HowRounded : Type 0 where
+  by_instruction : (r : Rounding) → HowRounded
+  by_status : HowRounded
+
+pub data FloatInstr : Type 0 where
+  binary : (wide : Bool) (op : Binary) (d n m : ℕ) → FloatInstr
+  -- `d` becomes `±d ± n * m`. `fused`: rounded once.
+  accumulate : (wide fused negates_sum negates_product : Bool) (d n m : ℕ) → FloatInstr
+  unary : (wide : Bool) (op : Unary) (d m : ℕ) → FloatInstr
+  constant : (wide : Bool) (d value : ℕ) → FloatInstr
+  -- VCMP, with zero if `m` isn't given by a register.
+  compare : (wide all_nans with_zero : Bool) (d m : ℕ) → FloatInstr
+  -- VSEL, for one of EQ, VS, GE and GT.
+  select : (wide : Bool) (cc : ℕ) (d n m : ℕ) → FloatInstr
+  round_whole : (wide : Bool) (how : HowRounded) (shows : Bool) (d m : ℕ) → FloatInstr
+  -- To and from whole numbers of 32 bits, which stand in a single register.
+  to_whole : (wide : Bool) (how : HowRounded) (is_signed : Bool) (d m : ℕ) → FloatInstr
+  from_whole : (wide is_signed : Bool) (d m : ℕ) → FloatInstr
+  -- To and from numbers of `size` bits with `places` after the point, in place.
+  to_fixed : (wide is_signed : Bool) (size places d : ℕ) → FloatInstr
+  from_fixed : (wide is_signed : Bool) (size places d : ℕ) → FloatInstr
+  -- Between single and double. `wide` is the source.
+  resize : (wide : Bool) (d m : ℕ) → FloatInstr
+  -- Half precision in one half of a single register.
+  from_half : (wide is_top : Bool) (d m : ℕ) → FloatInstr
+  to_half : (wide is_top : Bool) (d m : ℕ) → FloatInstr
+  -- ## Moves
+  to_core : (rt : Reg) (n : ℕ) → FloatInstr
+  from_core : (n : ℕ) (rt : Reg) → FloatInstr
+  -- Two neighbouring single registers from `m` on, which may be one double register.
+  to_core_two : (rt rt2 : Reg) (m : ℕ) → FloatInstr
+  from_core_two : (m : ℕ) (rt rt2 : Reg) → FloatInstr
+  read_status : (rt : Reg) → FloatInstr  -- the PC stands for the condition flags
+  write_status : (rt : Reg) → FloatInstr
+  -- ## Memory
+  -- `count` single registers from `first` on.
+  load : (first count : ℕ) (rn : Reg) (up : Bool) (offset : ℕ) → FloatInstr
+  store : (first count : ℕ) (rn : Reg) (up : Bool) (offset : ℕ) → FloatInstr
+  load_many : (first count : ℕ) (down writeback : Bool) (rn : Reg) → FloatInstr
+  store_many : (first count : ℕ) (down writeback : Bool) (rn : Reg) → FloatInstr
+  -- Save the floats of Secure code before a call to Non-secure code, and take them back.
+  lazy_store : (rn : Reg) → FloatInstr
+  lazy_load : (rn : Reg) → FloatInstr

@@ -1,0 +1,87 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- What an instruction reads from a register is what was last written there.
+from Prim.Native.Nat use ℕ, ◌*◌, ◌/◌
+use ArmM.Base.Bits
+from ArmM.Base.Bits use Word
+use ArmM.State.Banked
+from ArmM.State.Banked use Banked
+use ArmM.State.Regs
+from ArmM.State.Regs use Control, Regs, Stacks
+from ArmM.Syntax.Reg use Reg
+from std.Bool use Bool, cond, false, true, not, ◌&&◌
+from std.Path use refl, ◌≡◌
+
+-- What a register keeps of a value: SP loses its two lowest bits.
+abbrev pub kept : Reg → Word → Word
+kept r x = elim r [ Reg.sp ↦ Bits.word (x.val / 4 * 4) | _ ↦ x ]
+
+-- Writes to the PC are branches, so they aren't covered.
+abbrev pub holds_values : Reg → Type 0
+holds_values r = elim r [ Reg.pc ↦ ⊥ | _ ↦ Unit ]
+
+stack_read : (b : Banked Stacks) (s : Bool) (process : Bool) (x : Word)
+    → (let t : Stacks = Banked.at b s in
+        let u : Stacks = Banked.at (Banked.put b s
+          (cond process (record t { process = x }) (record t { main = x }))) s in
+        cond process u.process u.main)
+      ≡ x
+stack_read b true true x = refl
+stack_read b true false x = refl
+stack_read b false true x = refl
+stack_read b false false x = refl
+
+pub get-set : (r : Regs) (k : Reg) (x : Word) → holds_values k → Regs.get (Regs.set r k x) k ≡ kept k x
+unfolding Regs.get Regs.set Regs.get_general Regs.set_general Regs.set_sp_of
+get-set r Reg.r0 x ok = refl
+get-set r Reg.r1 x ok = refl
+get-set r Reg.r2 x ok = refl
+get-set r Reg.r3 x ok = refl
+get-set r Reg.r4 x ok = refl
+get-set r Reg.r5 x ok = refl
+get-set r Reg.r6 x ok = refl
+get-set r Reg.r7 x ok = refl
+get-set r Reg.r8 x ok = refl
+get-set r Reg.r9 x ok = refl
+get-set r Reg.r10 x ok = refl
+get-set r Reg.r11 x ok = refl
+get-set r Reg.r12 x ok = refl
+get-set r Reg.sp x ok =
+    stack_read r.stacks r.secure (Regs.uses_process r r.secure) (Bits.word (x.val / 4 * 4))
+get-set r Reg.lr x ok = refl
+get-set r Reg.pc x ok = absurd ok
+
+-- The others keep what they had.
+pub get-set_other : (r : Regs) (k j : Reg) (x : Word) → ¬ (k ≡ j)
+    → Regs.get (Regs.set r k x) j ≡ Regs.get r j
+unfolding Regs.get Regs.set Regs.get_general Regs.set_general Regs.set_sp_of
+get-set_other r Reg.r0 Reg.r0 x h = absurd (h refl)
+get-set_other r Reg.r0 j x h = refl
+get-set_other r Reg.r1 Reg.r1 x h = absurd (h refl)
+get-set_other r Reg.r1 j x h = refl
+get-set_other r Reg.r2 Reg.r2 x h = absurd (h refl)
+get-set_other r Reg.r2 j x h = refl
+get-set_other r Reg.r3 Reg.r3 x h = absurd (h refl)
+get-set_other r Reg.r3 j x h = refl
+get-set_other r Reg.r4 Reg.r4 x h = absurd (h refl)
+get-set_other r Reg.r4 j x h = refl
+get-set_other r Reg.r5 Reg.r5 x h = absurd (h refl)
+get-set_other r Reg.r5 j x h = refl
+get-set_other r Reg.r6 Reg.r6 x h = absurd (h refl)
+get-set_other r Reg.r6 j x h = refl
+get-set_other r Reg.r7 Reg.r7 x h = absurd (h refl)
+get-set_other r Reg.r7 j x h = refl
+get-set_other r Reg.r8 Reg.r8 x h = absurd (h refl)
+get-set_other r Reg.r8 j x h = refl
+get-set_other r Reg.r9 Reg.r9 x h = absurd (h refl)
+get-set_other r Reg.r9 j x h = refl
+get-set_other r Reg.r10 Reg.r10 x h = absurd (h refl)
+get-set_other r Reg.r10 j x h = refl
+get-set_other r Reg.r11 Reg.r11 x h = absurd (h refl)
+get-set_other r Reg.r11 j x h = refl
+get-set_other r Reg.r12 Reg.r12 x h = absurd (h refl)
+get-set_other r Reg.r12 j x h = refl
+get-set_other r Reg.sp Reg.sp x h = absurd (h refl)
+get-set_other r Reg.sp j x h = refl
+get-set_other r Reg.lr Reg.lr x h = absurd (h refl)
+get-set_other r Reg.lr j x h = refl
+get-set_other r Reg.pc j x h = refl

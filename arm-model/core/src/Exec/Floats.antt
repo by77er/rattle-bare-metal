@@ -1,0 +1,439 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Instructions of the floating-point extension.
+from Prim.Native.Nat use suc, zero, ℕ, bit_or, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+use ArmM.Base.Bits
+from ArmM.Base.Bits use Word, ◌⊞◌, ◌⊟◌
+use ArmM.Base.List
+from ArmM.Config.Arch use Arch, has_double, has_floats, has_floats_v5
+use ArmM.Exception.Faults
+use ArmM.Exception.Frames
+use ArmM.Exception.Priority
+from ArmM.Exec.Common use check_base, holds, is_pc
+use ArmM.Exec.Coprocessor
+use ArmM.Float
+from ArmM.Float use Format, Mode, Result, Rounding, double, half, single
+use ArmM.Machine.Memory
+from ArmM.Machine.Memory use Origin
+from ArmM.Machine.Prog use Fault, MemoryFault, SecurityFault
+from ArmM.Machine.Sem use faulted, went
+from ArmM.Machine.Sem use
+    Sem, attempt, change, change_regs, change_system, core, fail, get, implementation, keep_registers, on_fault,
+    pure, regs, set,
+    set_flags, skip, unknown_float, when, ◌>>=◌, ◌>>◌
+use ArmM.State.Banked
+use ArmM.State.Regs
+from ArmM.State.Regs use Regs
+from ArmM.State.System use System
+from ArmM.Syntax.FloatInstr use Binary, FloatInstr, HowRounded, Unary
+from ArmM.Syntax.Instr use Cond
+from ArmM.Syntax.Reg use Reg
+from native.Bool use eqb, leb
+from std.Bool use Bool, cond, false, true, not, ◌&&◌, ◌||◌
+from std.List use List
+from std.Option use none, some
+
+-- ## Before any of them
+
+-- Carry out a save that an exception put off. The state of the code that owned the floats decides
+-- what it may do. A fault that can be taken now stops the instruction, with the save still to do.
+unfoldable pub save_now : Sem Unit
+save_now = do
+  i ← implementation
+  c ← core
+  let s : System = c.system
+  let secure : Bool = Frames.context_bit s true 2
+  let bit_of : ℕ → Bool = Frames.context_bit s secure
+  let privileged : Bool = not (bit_of 1)
+  let all : Bool = Frames.saves_all s secure
+  let o : Origin = record {
+    from_secure = secure; privileged = privileged;
+    purpose = (Frames.stack_origin secure privileged MemoryFault.on_lazy).purpose;
+    why = MemoryFault.on_lazy; ordered = false;
+    negative = some (not (Frames.context_bit s true 4));
+  }
+  let save : Sem Unit = do
+    when (not (Frames.floats_open s secure privileged)) (fail (Fault.no_coprocessor false))
+    when (i.arch.security && not secure && not (List.has s.nonsecure_coprocessors 10))
+      (fail (Fault.no_coprocessor true))
+    -- The frame did not fit on the stack, so there is no place for them.
+    when (not (bit_of 9)) (Frames.save_floats o (Banked.at s.float_address secure) all)
+  f ← attempt save
+  elim f [
+    | went _ ↦ skip
+    | faulted x ↦ do
+      change (Faults.pend_lazy i (as_lazy x) secure)
+      d ← core
+      let now : ℕ = Priority.execution_priority i.arch d.system d.regs
+      elim (Priority.preempts i.arch d.system now)
+        [ none ↦ skip | some _ ↦ fail Fault.already_pending ]
+  ]
+  change_system (Frames.set_context_bit secure 0 false)
+  Frames.blur_floats all
+  where
+    as_lazy : Fault → Fault
+    as_lazy f = elim f [
+      | Fault.security why address ↦ Fault.security SecurityFault.lazy_access address
+      | other ↦ other
+    ]
+
+-- Check the access, save what is due, and begin a new context if the running code has none.
+unfoldable pub enter : (is_provided : Bool) → Sem Unit
+enter is_provided = do
+  i ← implementation
+  Coprocessor.check_access 10 (has_floats i.arch)
+  when (not is_provided) (fail Fault.undefined_instruction)
+  c0 ← core
+  when (Frames.context_bit c0.system (Frames.context_bit c0.system true 2) 0) save_now
+  c ← core
+  let r : Regs = c.regs
+  let secure : Bool = r.secure
+  when i.arch.security (change_system (Frames.set_context_bit true 2 secure))
+  when (Frames.context_bit c.system secure 31 && (not r.fpca || (secure && not r.sfpa)))
+    (change_regs λ q. record q {
+      fpca = true; sfpa = q.sfpa || secure;
+      fpscr = Bits.word (Banked.at c.system.float_defaults secure);
+    })
+  -- All of this counts even if the instruction then faults.
+  keep_registers
+
+-- ## Registers
+
+abbrev one : List Word → ℕ → ℕ
+one l k = (List.nth l k (Bits.word 0)).val
+
+abbrev read : (wide : Bool) → ℕ → Sem ℕ
+read wide k = do
+  r ← regs
+  pure (cond wide (one r.floats (2 * k) + one r.floats (2 * k + 1) * 0x100000000) (one r.floats k))
+
+abbrev put : ℕ → ℕ → Regs → Regs
+put k x r = record r { floats = List.replace r.floats k (Bits.word x) }
+
+abbrev write : (wide : Bool) → ℕ → ℕ → Sem Unit
+write wide k x = cond wide
+    (change_regs λ r. put (2 * k + 1) (x / 0x100000000) (put (2 * k) x r))
+    (change_regs (put k x))
+
+abbrev format : (wide : Bool) → Format
+format wide = cond wide double single
+
+abbrev rounding_of : Word → Rounding
+rounding_of s = cond (Bits.bit s 23) (cond (Bits.bit s 22) Rounding.to_zero Rounding.down)
+    (cond (Bits.bit s 22) Rounding.up Rounding.to_even)
+
+abbrev mode_of : Word → Mode
+mode_of s = record {
+  default_nans = Bits.bit s 25; flush = Bits.bit s 24; rounding = rounding_of s;
+}
+
+abbrev mode : Sem Mode
+mode = do r ← regs; pure (mode_of r.fpscr)
+
+abbrev raise : ℕ → Sem Unit
+raise bits = change_regs λ r. record r { fpscr = Bits.word (bit_or r.fpscr.val bits) }
+
+-- Write a result, and keep note of what it raised.
+abbrev give : (wide : Bool) → ℕ → Result → Sem Unit
+give wide d r = do write wide d r.value; raise r.raised
+
+abbrev with_rounding : HowRounded → Mode → Mode
+with_rounding how m = elim how [
+  | HowRounded.by_instruction r ↦ record m { rounding = r }
+  | HowRounded.by_status ↦ m
+]
+
+-- ## Operations
+
+unfoldable pub binary : (wide : Bool) → Binary → (d n m : ℕ) → Sem Unit
+binary wide op d n m = do
+  x ← read wide n
+  y ← read wide m
+  s ← mode
+  let f : Format = format wide
+  give wide d (elim op [
+    | Binary.mul ↦ Float.multiply f s x y
+    | Binary.nmul ↦
+      let r : Result = Float.multiply f s x y in record r { value = Float.negate f r.value }
+    | Binary.add ↦ Float.add f s x y
+    | Binary.sub ↦ Float.subtract f s x y
+    | Binary.div ↦ Float.divide f s x y
+    | Binary.maxnm ↦ Float.choose f s true x y
+    | Binary.minnm ↦ Float.choose f s false x y
+  ])
+
+unfoldable pub accumulate :
+    (wide fused negates_sum negates_product : Bool) → (d n m : ℕ) → Sem Unit
+accumulate wide fused negates_sum negates_product d n m = do
+  a ← read wide d
+  x ← read wide n
+  y ← read wide m
+  s ← mode
+  let f : Format = format wide
+  let sum : ℕ = cond negates_sum (Float.negate f a) a
+  cond fused
+    -- VFMS and VFNMA negate the first factor.
+    (give wide d (Float.multiply_add f s sum (cond negates_product (Float.negate f x) x) y))
+    (do
+      let p : Result = Float.multiply f s x y
+      let q : ℕ = cond negates_product (Float.negate f p.value) p.value
+      raise p.raised
+      give wide d (Float.add f s sum q))
+
+unfoldable pub unary : (wide : Bool) → Unary → (d m : ℕ) → Sem Unit
+unary wide op d m = do
+  x ← read wide m
+  s ← mode
+  let f : Format = format wide
+  give wide d (elim op [
+    | Unary.copy ↦ Float.exactly x
+    | Unary.abs ↦ Float.exactly (Float.absolute f x)
+    | Unary.neg ↦ Float.exactly (Float.negate f x)
+    | Unary.sqrt ↦ Float.square_root f s x
+  ])
+
+unfoldable pub compare : (wide all_nans with_zero : Bool) → (d m : ℕ) → Sem Unit
+compare wide all_nans with_zero d m = do
+  x ← read wide d
+  y ← cond with_zero (pure 0) (read wide m)
+  s ← mode
+  let r : Result = Float.compare (format wide) s all_nans x y
+  raise r.raised
+  change_regs λ q. record q {
+    fpscr = Bits.word (q.fpscr.val % 0x10000000 + r.value * 0x10000000);
+  }
+
+unfoldable pub select : (wide : Bool) → (cc d n m : ℕ) → Sem Unit
+select wide cc d n m = do
+  x ← read wide n
+  y ← read wide m
+  r ← regs
+  let c : Cond = cond (eqb cc 0) Cond.eq (cond (eqb cc 1) Cond.vs (cond (eqb cc 2) Cond.ge Cond.gt))
+  write wide d (cond (holds c r.flags) x y)
+
+unfoldable pub convert_half : (to_half wide is_top : Bool) → (d m : ℕ) → Sem Unit
+convert_half to_half wide is_top d m = do
+  r ← regs
+  let h : Format = half (Bits.bit r.fpscr 26)
+  let s : Mode = mode_of r.fpscr
+  cond to_half (do
+    x ← read wide m
+    old ← read false d
+    let y : Result = Float.convert (format wide) h s x
+    raise y.raised
+    write false d (cond is_top (old % 0x10000 + y.value * 0x10000) (old / 0x10000 * 0x10000 + y.value))) do
+      x ← read false m
+      give wide d (Float.convert h (format wide) s (cond is_top (x / 0x10000) (x % 0x10000)))
+
+unfoldable pub fixed_to_float : (wide is_signed : Bool) → (size places d : ℕ) → Sem Unit
+fixed_to_float wide is_signed size places d = do
+  x ← read wide d
+  s ← mode
+  give wide d (Float.from_fixed (format wide) (record s { rounding = Rounding.to_even }) is_signed size places x)
+
+unfoldable pub float_to_fixed : (wide is_signed : Bool) → (size places d : ℕ) → Sem Unit
+float_to_fixed wide is_signed size places d = do
+  x ← read wide d
+  s ← mode
+  let r : Result = Float.to_fixed (format wide) (record s { rounding = Rounding.to_zero }) is_signed size places x
+  -- The result fills the register, with its sign.
+  let full : ℕ = cond wide (2 ^ 64) (2 ^ 32)
+  let v : ℕ = cond (is_signed && leb (2 ^ (size - 1)) r.value) (r.value + (full - 2 ^ size)) r.value
+  give wide d (record { value = v; raised = r.raised })
+
+-- ## Memory
+
+abbrev base_of : Reg → Sem Word
+base_of rn = do x ← get rn; pure (cond (is_pc rn) (Bits.word (x.val / 4 * 4)) x)
+
+unfoldable load_from : Origin → (first count : ℕ) → Word → Sem Unit
+load_from o k zero at = skip
+load_from o k (suc n) at = do
+  x ← Memory.read_aligned o at 4
+  change_regs (put k x)
+  load_from o (suc k) n (Memory.plus at 4)
+
+-- If one of several loads faults, any of the registers may have changed.
+unfoldable load_all : Origin → (first count : ℕ) → Word → Sem Unit
+unfolding load_from
+load_all o k n at = on_fault (cond (eqb n 1) skip (blur n k)) (load_from o k n at)
+  where
+    blur : ℕ → ℕ → Sem Unit
+    blur zero j = skip
+    blur (suc m) j = do
+      r ← regs
+      x ← unknown_float j (Bits.word (one r.floats j))
+      change_regs (put j x.val)
+      blur m (suc j)
+
+unfoldable store_from : Origin → (first count : ℕ) → Word → Sem Unit
+store_from o k zero at = skip
+store_from o k (suc n) at = do
+  r ← regs
+  Memory.write_aligned o at 4 (one r.floats k)
+  store_from o (suc k) n (Memory.plus at 4)
+
+unfoldable pub transfer : (loads : Bool) → (first count : ℕ) → Reg → (up : Bool) → ℕ → Sem Unit
+unfolding load_all store_from
+transfer loads first count rn up offset = do
+  x ← base_of rn
+  r ← regs
+  let at : Word = cond up (x ⊞ Bits.word offset) (x ⊟ Bits.word offset)
+  cond loads (load_all (Memory.usual r) first count at) (store_from (Memory.usual r) first count at)
+
+unfoldable pub transfer_many :
+    (loads : Bool) → (first count : ℕ) → (down writeback : Bool) → Reg → Sem Unit
+unfolding load_all store_from
+transfer_many loads first count down writeback rn = do
+  x ← get rn
+  r ← regs
+  let low : Word = cond down (x ⊟ Bits.word (4 * count)) x
+  let new : Word = cond down low (x ⊞ Bits.word (4 * count))
+  when writeback (check_base rn x new)
+  cond loads (load_all (Memory.usual r) first count low) (store_from (Memory.usual r) first count low)
+  when writeback (set rn new)
+
+-- ## Around calls to Non-secure code
+
+-- Save the floats of Secure code, or leave room for them as an exception would.
+unfoldable pub lazy_store : Reg → Sem Unit
+lazy_store rn = do
+  i ← implementation
+  c ← core
+  at ← get rn
+  let r : Regs = c.regs
+  when (not r.secure) (fail Fault.undefined_instruction)
+  when (has_floats i.arch && r.sfpa) do
+    Coprocessor.check_access 10 true
+    when (Frames.context_bit c.system true 0)
+      (fail (Fault.security SecurityFault.bad_lazy_state at))
+    when (not (eqb (at.val % 8) 0)) (fail Fault.unaligned)
+    let all : Bool = Frames.saves_all c.system true
+    cond (List.has c.system.float_context.secure 30) (Frames.postpone_floats at false) do
+      Frames.save_floats (Memory.usual r) at all
+      Frames.blur_floats all
+    change_regs λ q. record q { fpca = false }
+
+unfoldable pub lazy_load : Reg → Sem Unit
+lazy_load rn = do
+  i ← implementation
+  c ← core
+  at ← get rn
+  let r : Regs = c.regs
+  when (not r.secure) (fail Fault.undefined_instruction)
+  when (has_floats i.arch && r.sfpa) do
+    Coprocessor.check_access 10 true
+    cond (Frames.context_bit c.system true 0)
+      -- They never left the registers.
+      (change_system (Frames.set_context_bit true 0 false)) do
+        when (not (eqb (at.val % 8) 0)) (fail Fault.unaligned)
+        Frames.restore_floats (Memory.usual r) at (Frames.saves_all c.system true)
+    change_regs λ q. record q { fpca = true }
+
+-- ## All of them
+
+-- Whether an instruction needs double precision, and whether it came with version 5.
+unfoldable pub is_double : FloatInstr → Bool
+is_double i = elim i [
+  | FloatInstr.binary wide _ _ _ _ ↦ wide
+  | FloatInstr.accumulate wide _ _ _ _ _ _ ↦ wide
+  | FloatInstr.unary wide _ _ _ ↦ wide
+  | FloatInstr.constant wide _ _ ↦ wide
+  | FloatInstr.compare wide _ _ _ _ ↦ wide
+  | FloatInstr.select wide _ _ _ _ ↦ wide
+  | FloatInstr.round_whole wide _ _ _ _ ↦ wide
+  | FloatInstr.to_whole wide _ _ _ _ ↦ wide
+  | FloatInstr.from_whole wide _ _ _ ↦ wide
+  | FloatInstr.to_fixed wide _ _ _ _ ↦ wide
+  | FloatInstr.from_fixed wide _ _ _ _ ↦ wide
+  | FloatInstr.resize _ _ _ ↦ true
+  | FloatInstr.from_half wide _ _ _ ↦ wide
+  | FloatInstr.to_half wide _ _ _ ↦ wide
+  | _ ↦ false
+]
+
+unfoldable pub is_v5 : FloatInstr → Bool
+is_v5 i = elim i [
+  | FloatInstr.binary _ op _ _ _ ↦ elim op [ Binary.maxnm ↦ true | Binary.minnm ↦ true | _ ↦ false ]
+  | FloatInstr.select _ _ _ _ _ ↦ true
+  | FloatInstr.round_whole _ _ _ _ _ ↦ true
+  | FloatInstr.to_whole _ how _ _ _ ↦ elim how [
+    | HowRounded.by_status ↦ false
+    | HowRounded.by_instruction r ↦ elim r [ Rounding.to_zero ↦ false | _ ↦ true ]
+  ]
+  | _ ↦ false
+]
+
+abbrev is_provided : Arch → FloatInstr → Bool
+is_provided a i = (has_double a || not (is_double i)) && (has_floats_v5 a || not (is_v5 i))
+
+unfoldable operate : FloatInstr → Sem Unit
+operate i = elim i [
+  | FloatInstr.binary wide op d n m ↦ binary wide op d n m
+  | FloatInstr.accumulate wide fused ns np d n m ↦ accumulate wide fused ns np d n m
+  | FloatInstr.unary wide op d m ↦ unary wide op d m
+  | FloatInstr.constant wide d value ↦ write wide d value
+  | FloatInstr.compare wide all_nans with_zero d m ↦ compare wide all_nans with_zero d m
+  | FloatInstr.select wide cc d n m ↦ select wide cc d n m
+  | FloatInstr.round_whole wide how shows d m ↦ do
+    x ← read wide m
+    s ← mode
+    give wide d (Float.to_whole (format wide) (with_rounding how s) shows x)
+  | FloatInstr.to_whole wide how is_signed d m ↦ do
+    x ← read wide m
+    s ← mode
+    give false d (Float.to_fixed (format wide) (with_rounding how s) is_signed 32 0 x)
+  | FloatInstr.from_whole wide is_signed d m ↦ do
+    x ← read false m
+    s ← mode
+    give wide d (Float.from_fixed (format wide) s is_signed 32 0 x)
+  | FloatInstr.to_fixed wide is_signed size places d ↦ float_to_fixed wide is_signed size places d
+  | FloatInstr.from_fixed wide is_signed size places d ↦ fixed_to_float wide is_signed size places d
+  | FloatInstr.resize wide d m ↦ do
+    x ← read wide m
+    s ← mode
+    give (not wide) d (Float.convert (format wide) (format (not wide)) s x)
+  | FloatInstr.from_half wide is_top d m ↦ convert_half false wide is_top d m
+  | FloatInstr.to_half wide is_top d m ↦ convert_half true wide is_top d m
+  | FloatInstr.to_core rt n ↦ do x ← read false n; set rt (Bits.word x)
+  | FloatInstr.from_core n rt ↦ do x ← get rt; write false n x.val
+  | FloatInstr.to_core_two rt rt2 m ↦ do
+    x ← read false m
+    y ← read false (suc m)
+    set rt (Bits.word x)
+    set rt2 (Bits.word y)
+  | FloatInstr.from_core_two m rt rt2 ↦ do
+    x ← get rt
+    y ← get rt2
+    write false m x.val
+    write false (suc m) y.val
+  | FloatInstr.read_status rt ↦ do
+    r ← regs
+    let s : Word = r.fpscr
+    cond (is_pc rt)
+      (set_flags λ f. record f {
+        n = Bits.bit s 31; z = Bits.bit s 30; c = Bits.bit s 29; v = Bits.bit s 28;
+      })
+      (set rt s)
+  | FloatInstr.write_status rt ↦ do
+    x ← get rt
+    change_regs λ q. record q { fpscr = Regs.real_status x }
+  | FloatInstr.load first count rn up offset ↦ transfer true first count rn up offset
+  | FloatInstr.store first count rn up offset ↦ transfer false first count rn up offset
+  | FloatInstr.load_many first count down writeback rn ↦
+    transfer_many true first count down writeback rn
+  | FloatInstr.store_many first count down writeback rn ↦
+    transfer_many false first count down writeback rn
+  | FloatInstr.lazy_store rn ↦ lazy_store rn
+  | FloatInstr.lazy_load rn ↦ lazy_load rn
+]
+
+unfoldable pub run : FloatInstr → Sem Unit
+unfolding operate
+run i = elim i [
+  | FloatInstr.lazy_store rn ↦ lazy_store rn
+  | FloatInstr.lazy_load rn ↦ lazy_load rn
+  | other ↦ do
+    c ← implementation
+    enter (is_provided c.arch other)
+    operate other
+]

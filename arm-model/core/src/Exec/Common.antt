@@ -1,0 +1,159 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- What several kinds of instruction share.
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌/◌
+use ArmM.Arith
+from ArmM.Arith use Shifted
+use ArmM.Base.Bits
+from ArmM.Base.Bits use Word
+use ArmM.Base.List
+from ArmM.Config.Arch use Arch, has_stack_limits, is_v8
+use ArmM.Exception.Priority
+use ArmM.Machine.Memory
+from ArmM.Machine.Memory use Origin
+from ArmM.Machine.Prog use Fault, MemoryFault
+from ArmM.Machine.Request use Purpose
+from ArmM.Machine.Sem use Sem, change_regs, core, fail, implementation, pure, regs, when, ◌>>=◌, ◌>>◌
+use ArmM.State.Banked
+from ArmM.State.Core use Core
+use ArmM.State.Regs
+from ArmM.State.Regs use Regs, handler_mode
+from ArmM.Syntax.Instr use Cond, Operand
+from ArmM.Syntax.Reg use Reg
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, beq, cond, false, true, not, ◌&&◌, ◌||◌
+from std.Option use none, some
+
+-- What follows an instruction, beside the next one.
+pub data After : Type 0 where
+  goes_on : After
+  exception_return : (value : Word) → After
+  supervisor_call : After
+  waits : (for_event : Bool) → After
+
+abbrev pub finish : Sem Unit → Sem After
+finish m = do m; pure After.goes_on
+
+abbrev pub is_sp : Reg → Bool
+is_sp r = elim r [ Reg.sp ↦ true | _ ↦ false ]
+
+abbrev pub is_pc : Reg → Bool
+is_pc r = elim r [ Reg.pc ↦ true | _ ↦ false ]
+
+unfoldable pub operand : Operand → Sem Shifted
+operand (Operand.constant x c) = do
+  r ← regs
+  pure (record { result = x; carry = elim c [ none ↦ r.flags.c | some b ↦ b ] })
+operand (Operand.shifted rm by k) = do
+  r ← regs
+  pure (Arith.shift by k (Regs.get r rm) r.flags.c)
+operand (Operand.shifted_by rm by rs) = do
+  r ← regs
+  pure (Arith.shift by ((Regs.get r rs).val % 256) (Regs.get r rm) r.flags.c)
+
+-- N and Z from a result, and C from a shift.
+abbrev pub set_logical : Word → Bool → Sem Unit
+set_logical x c = change_regs λ r.
+    record r { flags = record r.flags { n = Bits.top x; z = Bits.is_zero x; c = c } }
+
+abbrev pub set_nz : Word → Sem Unit
+set_nz x = change_regs λ r.
+    record r { flags = record r.flags { n = Bits.top x; z = Bits.is_zero x } }
+
+abbrev pub set_arithmetic : Arith.Sum → Sem Unit
+set_arithmetic a = change_regs λ r.
+    record r {
+      flags = record r.flags {
+        n = Bits.top a.result; z = Bits.is_zero a.result; c = a.carry; v = a.overflow;
+      };
+    }
+
+unfoldable pub holds : Cond → Regs.Flags → Bool
+holds c f = elim c [
+  | Cond.eq ↦ f.z
+  | Cond.ne ↦ not f.z
+  | Cond.cs ↦ f.c
+  | Cond.cc ↦ not f.c
+  | Cond.mi ↦ f.n
+  | Cond.pl ↦ not f.n
+  | Cond.vs ↦ f.v
+  | Cond.vc ↦ not f.v
+  | Cond.hi ↦ f.c && not f.z
+  | Cond.ls ↦ not f.c || f.z
+  | Cond.ge ↦ beq f.n f.v
+  | Cond.lt ↦ not (beq f.n f.v)
+  | Cond.gt ↦ not f.z && beq f.n f.v
+  | Cond.le ↦ f.z || not (beq f.n f.v)
+  | Cond.al ↦ true
+]
+
+-- ## The stack
+
+-- Whether an address lies below the stack's limit, where Armv8-M stops programs. The check can be
+-- set to stand aside in handlers of HardFault and NMI.
+unfoldable pub below_limit : Arch → Core → (secure : Bool) → Word → Bool
+below_limit a s secure x =
+    has_stack_limits a secure
+      && ltb x.val (Regs.limit_of s.regs secure).val
+      && not (List.has (Banked.at s.system.configuration secure) 10
+        && Priority.wants_negative a s.system s.regs secure)
+
+unfoldable pub check_limit : Word → Sem Unit
+check_limit x = do
+  i ← implementation
+  s ← core
+  when (below_limit i.arch s s.regs.secure x) (fail Fault.stack_limit)
+
+-- Change a base register. If that is SP, neither the old nor the new value may be below the limit.
+unfoldable pub check_base : Reg → (old new : Word) → Sem Unit
+check_base rn old new = when (is_sp rn) (check_limit (cond (ltb new.val old.val) new old))
+
+-- ## Branches
+
+abbrev pub branch_plain : Word → Sem Unit
+branch_plain x = change_regs λ r. record r { next = Bits.word (x.val / 2 * 2) }
+
+-- Values that end an exception when a handler branches to them.
+abbrev pub is_exception_return : Arch → Regs → Word → Bool
+is_exception_return a r x =
+    handler_mode r && leb (cond (is_v8 a) 0xff000000 0xf0000000) x.val
+
+abbrev pub is_function_return : Arch → Word → Bool
+is_function_return a x = a.security && eqb (x.val / 2) 0x7f7fffff
+
+-- Leave Secure state for Non-secure code.
+abbrev pub leave_secure : Word → Sem Unit
+leave_secure x = do
+  branch_plain x
+  change_regs λ r. record r { secure = false; thumb = true; sfpa = false }
+
+-- A function that Secure code called has returned: take the return address and the exception number
+-- from the Secure stack. The number must fit the mode, or a fault is due.
+unfoldable pub function_return : Sem Unit
+function_return = do
+  r ← regs
+  let sp : Word = Regs.sp_of r true
+  let o : Origin = record {
+    from_secure = true; privileged = Regs.privileged_in r true; purpose = Purpose.stacking;
+    why = MemoryFault.on_unstacking; ordered = false; negative = none;
+  }
+  back ← Memory.read_aligned o sp 4
+  status ← Memory.read_aligned o (Memory.plus sp 4) 4
+  let number : ℕ = status % 512
+  let fits : Bool = cond (eqb r.exception 0) (eqb number 0) (eqb r.exception 1 && not (eqb number 0))
+  when (not fits) (fail (Fault.invalid_return true))
+  change_regs λ q. let popped : Regs = Regs.set_sp_of q true (Memory.plus sp 8) in record popped {
+    secure = true; exception = number; block = 0; sfpa = List.has status 20;
+    thumb = List.has back 0; next = Bits.word (back / 2 * 2);
+  }
+
+-- A branch whose lowest bit chooses the instruction set. Only Thumb exists, so a 0 there makes the
+-- next instruction fault. In BXNS it stands for Non-secure code instead.
+unfoldable pub branch_exchange : (may_leave : Bool) → Word → Sem After
+branch_exchange may_leave x = do
+  i ← implementation
+  r ← regs
+  cond (is_exception_return i.arch r x) (pure (After.exception_return x))
+    (cond (is_function_return i.arch x) (finish function_return)
+      (cond (may_leave && not (Bits.bit x 0)) (finish (leave_secure x)) (finish do
+        branch_plain x
+        change_regs λ q. record q { thumb = Bits.bit x 0 })))

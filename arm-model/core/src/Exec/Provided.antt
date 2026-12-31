@@ -1,0 +1,79 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Which instructions a processor has. The decoder knows those of Armv8-M Mainline with every
+-- extension. What a processor lacks is undefined on it.
+from Prim.Native.Nat use ℕ, bit_and
+from ArmM.Config.Arch use Arch, is_mainline, is_v8
+from ArmM.Syntax.Instr use Instr, Part
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, true, not, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use none, some
+
+-- A mask and the value under it.
+any_fits : List (ℕ × ℕ) → ℕ → Bool
+any_fits [] w = false
+any_fits ((mask, value) ∷ rest) w = eqb (bit_and w mask) value || any_fits rest w
+
+-- The 32-bit encodings of Armv6-M: BL, MSR, MRS and the barriers.
+wide_v6 : List (ℕ × ℕ)
+wide_v6 = [
+  (0xf800d000, 0xf000d000), (0xffe0d000, 0xf3808000), (0xffe0d000, 0xf3e08000),
+  (0xfffffff0, 0xf3bf8f40), (0xfffffff0, 0xf3bf8f50), (0xfffffff0, 0xf3bf8f60)
+]
+
+-- What Armv8-M Baseline adds: B, MOVW, MOVT, division, exclusive and ordered accesses, and the
+-- instructions of the Security Extension.
+wide_v8 : List (ℕ × ℕ)
+wide_v8 = [
+  (0xf800d000, 0xf0009000), (0xfbf08000, 0xf2400000), (0xfbf08000, 0xf2c00000),
+  (0xfff000f0, 0xfb9000f0), (0xfff000f0, 0xfbb000f0), (0xfff00000, 0xe8500000),
+  (0xfff00000, 0xe8400000), (0xffffffff, 0xf3bf8f2f), (0xffe000c0, 0xe8c00040),
+  (0xffe00080, 0xe8c00080), (0xffffffff, 0xe97fe97f)
+]
+
+-- Instructions of the DSP Extension.
+unfoldable pub is_dsp : Instr → Bool
+is_dsp i = elim i [
+  | Instr.lanes _ _ _ _ _ _ ↦ true
+  | Instr.select _ _ _ ↦ true
+  | Instr.pack _ _ _ _ _ ↦ true
+  | Instr.extend _ part _ _ _ plus ↦
+    elim part [ Part.two_bytes ↦ true | _ ↦ elim plus [ none ↦ false | some _ ↦ true ] ]
+  | Instr.saturate16 _ _ _ _ ↦ true
+  | Instr.saturating_add _ _ _ _ _ ↦ true
+  | Instr.sum_differences _ _ _ _ ↦ true
+  | Instr.multiply_add_add _ _ _ _ ↦ true
+  | Instr.multiply_halves _ _ _ _ _ _ ↦ true
+  | Instr.multiply_halves_long _ _ _ _ _ _ ↦ true
+  | Instr.multiply_by_half _ _ _ _ _ ↦ true
+  | Instr.multiply_dual _ _ _ _ _ _ ↦ true
+  | Instr.multiply_dual_long _ _ _ _ _ _ ↦ true
+  | Instr.multiply_top _ _ _ _ _ _ ↦ true
+  | _ ↦ false
+]
+
+-- Instructions that came with Armv8-M.
+unfoldable pub is_new : Instr → Bool
+is_new i = elim i [
+  | Instr.load_acquire _ _ _ ↦ true
+  | Instr.store_release _ _ _ ↦ true
+  | Instr.load_exclusive _ acquires _ _ _ ↦ acquires
+  | Instr.store_exclusive _ releases _ _ _ _ ↦ releases
+  | Instr.secure_gateway ↦ true
+  | Instr.test_target _ _ _ _ ↦ true
+  | _ ↦ false
+]
+
+unfoldable pub provides : Arch → (is_wide : Bool) → (encoding : ℕ) → Instr → Bool
+unfolding any_fits wide_v6 wide_v8
+provides a is_wide w i =
+    (a.dsp || not (is_dsp i))
+    && (is_v8 a || not (is_new i))
+    && elim i [ Instr.branch_to _ to_nonsecure _ ↦ a.security || not to_nonsecure | _ ↦ true ]
+    && (is_mainline a || cond is_wide
+      (any_fits wide_v6 w || (is_v8 a && any_fits wide_v8 w))
+      (elim i [
+        | Instr.if_then _ ↦ false
+        | Instr.branch_if_zero _ _ _ ↦ is_v8 a
+        | _ ↦ true
+      ]))

@@ -1,0 +1,229 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Taking an exception: save the state, choose the most urgent exception, and go to its handler.
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌
+use ArmM.Base.Bits
+from ArmM.Base.Bits use Word
+use ArmM.Base.List
+from ArmM.Config.Arch use Arch, is_v8
+use ArmM.Exception.Faults
+use ArmM.Exception.Frames
+use ArmM.Exception.Priority
+from ArmM.Exception.Priority use Exception
+from ArmM.Machine.Prog use Fault
+use ArmM.Machine.Protection
+from ArmM.Machine.Protection use Attribution
+from ArmM.Machine.Request use MemoryType, Purpose, Request
+from ArmM.Machine.Sem use
+    Sem, call, change, change_regs, core, implementation, pure, regs, skip, unknown, when, ◌>>=◌, ◌>>◌
+use ArmM.State.Banked
+from ArmM.State.Core use Activity, Core
+use ArmM.State.Regs
+from ArmM.State.Regs use General, Regs
+from ArmM.Syntax.Reg use Reg
+from ArmM.State.System use Faults, System
+from native.Bool use eqb, leb
+from std.Bool use Bool, cond, false, true, not, ◌&&◌, ◌||◌
+from std.Option use Option, none, some
+
+-- EXC_RETURN, the value that LR holds in a handler.
+pub record Link : Type 0 where
+  pub from_secure : Bool  -- bit 6: whose stack holds the frame
+  pub saves_rest : Bool  -- bit 5: R4 to R11 aren't on the stack
+  pub basic : Bool  -- bit 4: a frame without floats
+  pub thread : Bool  -- bit 3
+  pub process : Bool  -- bit 2
+  pub to_secure : Bool  -- bit 0: whose exception it was
+
+abbrev b2n : Bool → ℕ → ℕ
+b2n b w = cond b w 0
+
+unfoldable pub link_word : Link → ℕ
+link_word l =
+    0xffffff80 + b2n l.from_secure 0x40 + b2n l.saves_rest 0x20 + b2n l.basic 0x10
+      + b2n l.thread 0x8 + b2n l.process 0x4 + b2n l.to_secure 0x1
+
+unfoldable pub word_link : Word → Link
+word_link x = record {
+  from_secure = Bits.bit x 6; saves_rest = Bits.bit x 5; basic = Bits.bit x 4;
+  thread = Bits.bit x 3; process = Bits.bit x 2; to_secure = Bits.bit x 0;
+}
+
+abbrev put_control : (secure spsel : Bool) → Regs → Regs
+put_control secure spsel r = record r {
+  control = Banked.put r.control secure (record (Banked.at r.control secure) { spsel = spsel });
+}
+
+-- The address of the handler. The read uses the default memory map, and can fail for the bus or for
+-- security.
+unfoldable pub read_vector : Exception → Sem (Option Word)
+read_vector e = do
+  i ← implementation
+  c ← core
+  let at : Word = Bits.word ((Banked.at c.system.vectors e.secure).val + 4 * e.number)
+  let found : Attribution = Protection.attribute i c.system false e.secure at
+  cond (not e.secure && found.to_secure)
+    (do change (vector_fault i.arch true); pure none) do
+    x ← call (Request.read (record {
+      address = at; size = 4; to_secure = found.to_secure; privileged = true;
+      purpose = Purpose.vector_read; kind = MemoryType.normal false; ordered = false;
+    }))
+    elim x [
+      | some v ↦ pure (some (Bits.word v))
+      | none ↦ do change (vector_fault i.arch e.secure); pure none
+    ]
+  where
+    vector_fault : Arch → (secure : Bool) → Core → Core
+    vector_fault a secure d = Faults.pend_now a
+        (record { number = Priority.hard_fault; secure = secure })
+        (record d { system = Faults.record_fault secure Fault.vector_table d.system })
+
+-- What a handler finds in the registers that the frame saves, and in the flags, is open. Non-secure
+-- handlers find zeros there. They also find zeros in R4 to R11, if the code in the background was
+-- Secure.
+hide_registers : (all : Bool) → Regs → Regs
+hide_registers all r =
+    let z : Word = Bits.word 0 in
+    let g : General = r.general in
+    let some_zero : General = record g { g0 = z; g1 = z; g2 = z; g3 = z; g12 = z } in
+    record r {
+      general = cond all (record {
+        g0 = z; g1 = z; g2 = z; g3 = z; g4 = z; g5 = z; g6 = z; g7 = z; g8 = z; g9 = z; g10 = z;
+        g11 = z; g12 = z;
+      }) some_zero;
+      flags = Regs.word_flags z;
+    }
+
+-- `all`: R4 to R11 are on the stack as well.
+unfoldable pub blur_registers : (all : Bool) → Sem Unit
+blur_registers all = do
+  r ← regs
+  let g : General = r.general
+  x0 ← unknown Reg.r0 g.g0
+  x1 ← unknown Reg.r1 g.g1
+  x2 ← unknown Reg.r2 g.g2
+  x3 ← unknown Reg.r3 g.g3
+  x12 ← unknown Reg.r12 g.g12
+  f ← unknown Reg.pc (Bits.word (Regs.flags_word r.flags))
+  change_regs λ q. record q {
+    general = record q.general { g0 = x0; g1 = x1; g2 = x2; g3 = x3; g12 = x12 };
+    flags = Regs.word_flags f;
+  }
+  when all do
+    x4 ← unknown Reg.r4 g.g4
+    x5 ← unknown Reg.r5 g.g5
+    x6 ← unknown Reg.r6 g.g6
+    x7 ← unknown Reg.r7 g.g7
+    x8 ← unknown Reg.r8 g.g8
+    x9 ← unknown Reg.r9 g.g9
+    x10 ← unknown Reg.r10 g.g10
+    x11 ← unknown Reg.r11 g.g11
+    change_regs λ q. record q {
+      general = record q.general {
+        g4 = x4; g5 = x5; g6 = x6; g7 = x7; g8 = x8; g9 = x9; g10 = x10; g11 = x11;
+      };
+    }
+
+abbrev activate : Arch → Exception → System → System
+activate a e s = cond (leb 16 e.number)
+    (record s {
+      interrupts = record s.interrupts {
+        pending = List.without s.interrupts.pending (e.number - 16);
+        active = List.with s.interrupts.active (e.number - 16);
+      };
+    })
+    (let copy : Bool = Priority.copy_of a s e.number e.secure in
+      let f : Faults = Banked.at s.faults copy in record s {
+      faults = Banked.put s.faults copy
+        (record f {
+          pending = List.without f.pending e.number; active = List.with f.active e.number;
+        });
+    })
+
+-- Go to the handler of the most urgent exception. `tail`: the frame is on the stack already, from an
+-- exception that ends now. What goes wrong here leads to another exception, more urgent than the
+-- last, so a few attempts are enough.
+unfoldable pub take : (attempts : ℕ) → (tail : Bool) → Link → Sem Unit
+unfolding hide_registers
+take zero tail l = change λ c. record c { activity = Activity.locked_up }
+take (suc more) tail l = do
+  i ← implementation
+  c ← core
+  elim (locked c) [
+    | true ↦ skip
+    | false ↦ elim (Priority.due i.arch c.system) [
+      | none ↦ change λ d. record d { activity = Activity.locked_up }
+      | some e ↦ do
+        let a : Arch = i.arch
+        let saved_before : Bool = tail && not l.to_secure
+        let must_push : Bool =
+            a.security && l.from_secure && not e.secure && l.saves_rest && not saved_before
+        let process : Bool = cond tail (l.thread && l.process)
+            (Regs.uses_process c.regs true)
+        let privileged : Bool = not l.thread || not c.regs.control.secure.npriv
+        when must_push (Frames.push_saved process privileged l.basic)
+        d ← core
+        cond (a.security && not e.secure) (change_regs (hide_registers l.from_secure))
+          (blur_registers (a.security && l.from_secure && (saved_before || not l.saves_rest)))
+        -- A failure to save may have made another exception due.
+        cond (must_push && changed i.arch e d) (take more true (after_push l)) do
+          v ← read_vector e
+          elim v [
+            | none ↦ take more true (cond must_push (after_push l) l)
+            | some address ↦ change λ x. enter a e address (new_link a l saved_before e x.regs) x
+          ]
+    ]
+  ]
+  where
+    locked : Core → Bool
+    locked c = elim c.activity [ Activity.locked_up ↦ true | _ ↦ false ]
+    changed : Arch → Exception → Core → Bool
+    changed a e d = locked d || elim (Priority.due a d.system) [
+      | none ↦ true
+      | some f ↦ not (eqb f.number e.number) || not (eqb (b2n f.secure 1) (b2n e.secure 1))
+    ]
+    -- As if a Non-secure exception had ended, which has R4 to R11 on the stack.
+    after_push : Link → Link
+    after_push k = record k { to_secure = false }
+    new_link : Arch → Link → Bool → Exception → Regs → Link
+    new_link a k saved_before e r = cond (is_v8 a)
+        (record k {
+          saves_rest = cond (a.security && k.from_secure)
+            (cond e.secure (k.saves_rest && not saved_before) true) k.saves_rest;
+          to_secure = e.secure;
+          process = (Banked.at r.control e.secure).spsel;
+        })
+        k
+    enter : Arch → Exception → Word → Link → Core → Core
+    enter a e address k x =
+        let r : Regs = put_control e.secure false (record x.regs {
+            exception = e.number; secure = e.secure; block = 0; fpca = false; sfpa = false;
+            lr = Bits.word (link_word k); thumb = Bits.bit address 0;
+            pc = Bits.word (address.val / 2 * 2); next = Bits.word (address.val / 2 * 2);
+          }) in
+        record x {
+          regs = r; system = activate a e x.system; mark = none; event = true;
+          activity = Activity.running;
+        }
+
+-- What the running code looks like to `take`, once its frame is on the stack.
+unfoldable pub link_of : Arch → Regs → Link
+link_of a r = cond (is_v8 a)
+    (record {
+      from_secure = r.secure; saves_rest = true; basic = not r.fpca;
+      thread = not (Regs.handler_mode r); process = false; to_secure = false;
+    })
+    (record {
+      from_secure = true; saves_rest = true; basic = not r.fpca;
+      thread = not (Regs.handler_mode r); process = Regs.uses_process r false; to_secure = true;
+    })
+
+abbrev pub attempts_enough : ℕ
+attempts_enough = 6
+
+-- Interrupt the running code.
+unfoldable pub interrupt : Sem Unit
+interrupt = do
+  i ← implementation
+  r ← regs
+  Frames.push_frame
+  take attempts_enough false (link_of i.arch r)

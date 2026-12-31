@@ -1,0 +1,92 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Settings for the processors that the core model fits. Each takes the choices that the maker of a
+-- chip has, and comes with a proof that some usual choice is one the architecture allows.
+from Prim.Native.Nat use ℕ
+from ArmM.Config.Arch use Arch, Floats, Protection, Valid, Version
+from std.Bool use Bool, cond, false, true
+from std.Path use refl
+
+-- ## Armv6-M
+
+abbrev pub cortex_m0 : (interrupts : ℕ) (ticks : ℕ) → Arch
+cortex_m0 interrupts ticks = record {
+  version = Version.v6; dsp = false; floats = Floats.no_floats; protection = Protection.unprotected;
+  security = false; attribution = 0; unprivileged = false; movable_vectors = false;
+  priority_bits = 2; interrupts = interrupts; ticks = ticks; cpuid = 0x410cc200;
+}
+
+abbrev pub cortex_m0plus :
+    (interrupts : ℕ) (ticks : ℕ) (protection : Protection) (unprivileged movable_vectors : Bool) → Arch
+cortex_m0plus interrupts ticks protection unprivileged movable_vectors = record {
+  version = Version.v6; dsp = false; floats = Floats.no_floats; protection = protection;
+  security = false; attribution = 0; unprivileged = unprivileged; movable_vectors = movable_vectors;
+  priority_bits = 2; interrupts = interrupts; ticks = ticks; cpuid = 0x410cc601;
+}
+
+-- ## Armv7-M
+
+abbrev pub cortex_m3 : (interrupts priority_bits : ℕ) (protection : Protection) → Arch
+cortex_m3 interrupts priority_bits protection = record {
+  version = Version.v7; dsp = false; floats = Floats.no_floats; protection = protection;
+  security = false; attribution = 0; unprivileged = true; movable_vectors = true;
+  priority_bits = priority_bits; interrupts = interrupts; ticks = 1; cpuid = 0x412fc231;
+}
+
+abbrev pub cortex_m4 : (interrupts priority_bits : ℕ) (protection : Protection) (floats : Bool) → Arch
+cortex_m4 interrupts priority_bits protection floats = record {
+  version = Version.v7; dsp = true;
+  floats = cond floats (Floats.single false) Floats.no_floats; protection = protection;
+  security = false; attribution = 0; unprivileged = true; movable_vectors = true;
+  priority_bits = priority_bits; interrupts = interrupts; ticks = 1; cpuid = 0x410fc241;
+}
+
+abbrev pub cortex_m7 : (interrupts priority_bits : ℕ) (protection : Protection) (floats : Floats) → Arch
+cortex_m7 interrupts priority_bits protection floats = record {
+  version = Version.v7; dsp = true; floats = floats; protection = protection;
+  security = false; attribution = 0; unprivileged = true; movable_vectors = true;
+  priority_bits = priority_bits; interrupts = interrupts; ticks = 1; cpuid = 0x411fc272;
+}
+
+-- ## Armv8-M
+
+abbrev pub cortex_m23 :
+    (interrupts : ℕ) (protection : Protection) (security : Bool) (attribution : ℕ) → Arch
+cortex_m23 interrupts protection security attribution = record {
+  version = Version.v8_base; dsp = false; floats = Floats.no_floats; protection = protection;
+  security = security; attribution = attribution; unprivileged = true; movable_vectors = true;
+  priority_bits = 2; interrupts = interrupts; ticks = cond security 2 1; cpuid = 0x411cd200;
+}
+
+abbrev pub cortex_m33 :
+    (interrupts priority_bits : ℕ) (protection : Protection) (security : Bool) (attribution : ℕ)
+    (dsp floats : Bool) → Arch
+cortex_m33 interrupts priority_bits protection security attribution dsp floats = record {
+  version = Version.v8_main; dsp = dsp;
+  floats = cond floats (Floats.single true) Floats.no_floats; protection = protection;
+  security = security; attribution = attribution; unprivileged = true; movable_vectors = true;
+  priority_bits = priority_bits; interrupts = interrupts; ticks = cond security 2 1;
+  cpuid = 0x411fd210;
+}
+
+-- ## Usual choices are allowed
+
+pub m0-valid : Valid (cortex_m0 32 1)
+m0-valid = record { holds = refl }
+
+pub m0plus-valid : Valid (cortex_m0plus 26 1 (Protection.by_size 8) true true)
+m0plus-valid = record { holds = refl }
+
+pub m3-valid : Valid (cortex_m3 240 4 (Protection.by_size 8))
+m3-valid = record { holds = refl }
+
+pub m4-valid : Valid (cortex_m4 240 4 (Protection.by_size 8) true)
+m4-valid = record { holds = refl }
+
+pub m7-valid : Valid (cortex_m7 240 4 (Protection.by_size 16) Floats.double)
+m7-valid = record { holds = refl }
+
+pub m23-valid : Valid (cortex_m23 32 (Protection.by_limit 8 8) true 8)
+m23-valid = record { holds = refl }
+
+pub m33-valid : Valid (cortex_m33 52 4 (Protection.by_limit 8 8) true 8 true true)
+m33-valid = record { holds = refl }

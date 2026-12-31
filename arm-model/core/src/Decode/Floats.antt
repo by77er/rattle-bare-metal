@@ -1,0 +1,240 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- 32-bit encodings of the floating-point extension: coprocessors 10 and 11.
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from ArmM.Decode.Rows use Row, bits, flag, is, plain, reg
+from ArmM.Float use Rounding
+from ArmM.Syntax.FloatInstr use Binary, FloatInstr, HowRounded, Unary
+from ArmM.Syntax.Instr use Decoded, Instr, instruction, unpredictable
+from native.Bool use leb
+from std.Bool use Bool, cond, false, true, not, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+
+abbrev row : (mask value : ℕ) → (ℕ → Decoded) → Row
+row mask value f = record { mask = mask; value = value; meaning = λ c w. f w }
+
+-- An encoding without a meaning still counts as an access to coprocessor 10, which may be closed.
+abbrev absent : ℕ → Decoded
+absent w = instruction (Instr.coprocessor
+    (record { second = false; number = 10; opc1 = 0; opc2 = 0; crn = 0; crm = 0 }) 0)
+
+abbrev yes : FloatInstr → Decoded
+yes i = instruction (Instr.float i)
+
+abbrev if_ok : Bool → FloatInstr → Decoded
+if_ok ok i = cond ok (yes i) unpredictable
+
+-- Bit 8 says double precision.
+abbrev wide : ℕ → Bool
+wide w = flag w 8
+
+-- A register has four bits together and one apart, which is the lowest for S and the highest for D.
+abbrev number : (is_wide : Bool) → (four one : ℕ) → ℕ
+number is_wide four one = cond is_wide (four + 16 * one) (2 * four + one)
+
+abbrev d_as : (is_wide : Bool) → ℕ → ℕ
+d_as s w = number s (bits w 12 4) (bits w 22 1)
+abbrev n_as : (is_wide : Bool) → ℕ → ℕ
+n_as s w = number s (bits w 16 4) (bits w 7 1)
+abbrev m_as : (is_wide : Bool) → ℕ → ℕ
+m_as s w = number s (bits w 0 4) (bits w 5 1)
+
+abbrev d : ℕ → ℕ
+d w = d_as (wide w) w
+abbrev n : ℕ → ℕ
+n w = n_as (wide w) w
+abbrev m : ℕ → ℕ
+m w = m_as (wide w) w
+
+-- Only D0 to D15 exist.
+abbrev low_registers : ℕ → Bool
+low_registers w = not (wide w) || (leb (d w) 15 && leb (n w) 15 && leb (m w) 15)
+
+abbrev low_two : ℕ → Bool
+low_two w = not (wide w) || (leb (d w) 15 && leb (m w) 15)
+
+-- An operation that needs its registers to exist.
+abbrev three : ℕ → FloatInstr → Decoded
+three w i = cond (low_registers w) (yes i) (absent w)
+abbrev two : ℕ → FloatInstr → Decoded
+two w i = cond (low_two w) (yes i) (absent w)
+
+abbrev two_ways : ℕ → FloatInstr → FloatInstr → Decoded
+two_ways w a b = three w (cond (flag w 6) b a)
+
+-- The eight bits of a constant: a sign, two bits of exponent with the rest filled in, and four bits of
+-- fraction.
+unfoldable pub expand : (is_wide : Bool) → ℕ → ℕ
+expand is_wide x =
+    let sign : ℕ = x / 128 in
+    let b : ℕ = x / 64 % 2 in
+    let rest : ℕ = x % 64 in
+    cond is_wide
+      (sign * 2 ^ 63 + (1 - b) * 2 ^ 62 + b * 255 * 2 ^ 54 + rest * 2 ^ 48)
+      (sign * 2 ^ 31 + (1 - b) * 2 ^ 30 + b * 31 * 2 ^ 25 + rest * 2 ^ 19)
+
+directed : ℕ → Rounding
+directed zero = Rounding.ties_away
+directed (suc zero) = Rounding.to_even
+directed (suc (suc zero)) = Rounding.up
+directed (suc (suc (suc k))) = Rounding.down
+
+fixed : ℕ → Decoded
+fixed w =
+    let size : ℕ = cond (flag w 7) 32 16 in
+    let imm : ℕ = bits w 0 4 * 2 + bits w 5 1 in
+    let to : Bool = flag w 18 in
+    cond (not (leb imm size)) unpredictable (cond (not (leb (d w) (cond (wide w) 15 31))) (absent w)
+      (yes (cond to (FloatInstr.to_fixed (wide w) (not (flag w 16)) size (size - imm) (d w))
+        (FloatInstr.from_fixed (wide w) (not (flag w 16)) size (size - imm) (d w)))))
+
+pub arithmetic : List Row
+arithmetic = [
+  -- VMLA, VMLS, VNMLS, VNMLA
+  row 0xffb00e10 0xee000a00 (λ w. two_ways w
+      (FloatInstr.accumulate (wide w) false false false (d w) (n w) (m w))
+      (FloatInstr.accumulate (wide w) false false true (d w) (n w) (m w))),
+  row 0xffb00e10 0xee100a00 (λ w. two_ways w
+      (FloatInstr.accumulate (wide w) false true false (d w) (n w) (m w))
+      (FloatInstr.accumulate (wide w) false true true (d w) (n w) (m w))),
+  row 0xffb00e10 0xee200a00 (λ w. two_ways w
+      (FloatInstr.binary (wide w) Binary.mul (d w) (n w) (m w))
+      (FloatInstr.binary (wide w) Binary.nmul (d w) (n w) (m w))),
+  row 0xffb00e10 0xee300a00 (λ w. two_ways w
+      (FloatInstr.binary (wide w) Binary.add (d w) (n w) (m w))
+      (FloatInstr.binary (wide w) Binary.sub (d w) (n w) (m w))),
+  row 0xffb00e50 0xee800a00 (λ w. three w
+      (FloatInstr.binary (wide w) Binary.div (d w) (n w) (m w))),
+  -- VFNMS, VFNMA, VFMA, VFMS
+  row 0xffb00e10 0xee900a00 (λ w. two_ways w
+      (FloatInstr.accumulate (wide w) true true false (d w) (n w) (m w))
+      (FloatInstr.accumulate (wide w) true true true (d w) (n w) (m w))),
+  row 0xffb00e10 0xeea00a00 (λ w. two_ways w
+      (FloatInstr.accumulate (wide w) true false false (d w) (n w) (m w))
+      (FloatInstr.accumulate (wide w) true false true (d w) (n w) (m w))),
+  row 0xffb00e50 0xeeb00a00 (λ w. cond (not (is (bits w 5 1) 0) || flag w 7) unpredictable (two w
+      (FloatInstr.constant (wide w) (d w) (expand (wide w) (bits w 16 4 * 16 + bits w 0 4))))),
+  row 0xffbf0ed0 0xeeb00a40 (λ w. two w (FloatInstr.unary (wide w) Unary.copy (d w) (m w))),
+  row 0xffbf0ed0 0xeeb00ac0 (λ w. two w (FloatInstr.unary (wide w) Unary.abs (d w) (m w))),
+  row 0xffbf0ed0 0xeeb10a40 (λ w. two w (FloatInstr.unary (wide w) Unary.neg (d w) (m w))),
+  row 0xffbf0ed0 0xeeb10ac0 (λ w. two w (FloatInstr.unary (wide w) Unary.sqrt (d w) (m w))),
+  -- VCVTB and VCVTT, where half precision is in a single register
+  row 0xffbf0e50 0xeeb20a40 (λ w. cond (wide w && not (leb (d w) 15)) (absent w)
+      (yes (FloatInstr.from_half (wide w) (flag w 7) (d w) (m_as false w)))),
+  row 0xffbf0e50 0xeeb30a40 (λ w. cond (wide w && not (leb (m w) 15)) (absent w)
+      (yes (FloatInstr.to_half (wide w) (flag w 7) (d_as false w) (m w)))),
+  row 0xffbf0e50 0xeeb40a40 (λ w. two w
+      (FloatInstr.compare (wide w) (flag w 7) false (d w) (m w))),
+  row 0xffbf0e50 0xeeb50a40 (λ w. cond (is (bits w 0 4) 0 && not (flag w 5))
+      (cond (not (wide w) || leb (d w) 15) (yes (FloatInstr.compare (wide w) (flag w 7) true (d w) 0)) (absent w))
+      unpredictable),
+  -- VRINTR, VRINTZ, VRINTX
+  row 0xffbf0ed0 0xeeb60a40 (λ w. two w
+      (FloatInstr.round_whole (wide w) HowRounded.by_status false (d w) (m w))),
+  row 0xffbf0ed0 0xeeb60ac0 (λ w. two w
+      (FloatInstr.round_whole (wide w) (HowRounded.by_instruction Rounding.to_zero) false (d w) (m w))),
+  row 0xffbf0ed0 0xeeb70a40 (λ w. two w
+      (FloatInstr.round_whole (wide w) HowRounded.by_status true (d w) (m w))),
+  row 0xffbf0ed0 0xeeb70ac0 (λ w.
+      cond (leb (d_as (not (wide w)) w) (cond (wide w) 31 15) && leb (m w) (cond (wide w) 15 31))
+        (yes (FloatInstr.resize (wide w) (d_as (not (wide w)) w) (m w))) (absent w)),
+  row 0xffbf0e50 0xeeb80a40 (λ w. cond (wide w && not (leb (d w) 15)) (absent w)
+      (yes (FloatInstr.from_whole (wide w) (flag w 7) (d w) (m_as false w)))),
+  row 0xffbe0e50 0xeebc0a40 (λ w. cond (wide w && not (leb (m w) 15)) (absent w)
+      (yes (FloatInstr.to_whole (wide w)
+        (cond (flag w 7) (HowRounded.by_instruction Rounding.to_zero) HowRounded.by_status)
+        (flag w 16) (d_as false w) (m w)))),
+  row 0xffba0e50 0xeeba0a40 fixed,
+  row 0 0 absent
+]
+
+pub added_by_v5 : List Row
+added_by_v5 = [
+  row 0xff800e50 0xfe000a00 (λ w. three w
+      (FloatInstr.select (wide w) (bits w 20 2) (d w) (n w) (m w))),
+  row 0xffb00e10 0xfe800a00 (λ w. two_ways w
+      (FloatInstr.binary (wide w) Binary.maxnm (d w) (n w) (m w))
+      (FloatInstr.binary (wide w) Binary.minnm (d w) (n w) (m w))),
+  row 0xffbc0ed0 0xfeb80a40 (λ w. two w
+      (FloatInstr.round_whole (wide w) (HowRounded.by_instruction (directed (bits w 16 2))) false
+        (d w) (m w))),
+  row 0xffbc0e50 0xfebc0a40 (λ w. cond (wide w && not (leb (m w) 15)) (absent w)
+      (yes (FloatInstr.to_whole (wide w) (HowRounded.by_instruction (directed (bits w 16 2)))
+        (flag w 7) (d_as false w) (m w)))),
+  row 0 0 absent
+]
+
+pub moves : List Row
+moves = [
+  row 0xfff00f7f 0xee000a10 (λ w. if_ok (plain (bits w 12 4))
+      (FloatInstr.from_core (n_as false w) (reg w 12 4))),
+  row 0xfff00f7f 0xee100a10 (λ w. if_ok (plain (bits w 12 4))
+      (FloatInstr.to_core (reg w 12 4) (n_as false w))),
+  -- One half of a double register
+  row 0xffd00f7f 0xee000b10 (λ w. cond (flag w 7) (absent w) (if_ok (plain (bits w 12 4))
+      (FloatInstr.from_core (2 * bits w 16 4 + bits w 21 1) (reg w 12 4)))),
+  row 0xffd00f7f 0xee100b10 (λ w. cond (flag w 7) (absent w) (if_ok (plain (bits w 12 4))
+      (FloatInstr.to_core (reg w 12 4) (2 * bits w 16 4 + bits w 21 1)))),
+  row 0xffff0fff 0xeee10a10 (λ w. if_ok (plain (bits w 12 4)) (FloatInstr.write_status (reg w 12 4))),
+  row 0xffff0fff 0xeef10a10 (λ w. if_ok (not (is (bits w 12 4) 13))
+      (FloatInstr.read_status (reg w 12 4))),
+  -- Other registers of the extension, which instructions of this profile must not name
+  row 0xffe00f10 0xeee00a10 (λ w. unpredictable),
+  row 0 0 absent
+]
+
+-- The registers of a load or store of several, as single ones. A count that isn't possible is
+-- unpredictable.
+abbrev count_fits : ℕ → Bool
+count_fits w = not (is (bits w 0 8) 0)
+    && cond (wide w) (leb (bits w 0 8) 32 && leb (2 * d w + bits w 0 8) 32)
+      (leb (d w + bits w 0 8) 32)
+
+abbrev first : ℕ → ℕ
+first w = cond (wide w) (2 * d w) (d w)
+
+abbrev one_or_two : ℕ → ℕ
+one_or_two w = cond (wide w) 2 1
+
+pub transfers : List Row
+transfers = [
+  row 0xffb00fff 0xec200a00 (λ w. cond (flag w 22) (absent w) (if_ok (not (is (bits w 16 4) 15) && is (bits w 12 4) 0) (FloatInstr.lazy_store (reg w 16 4)))),
+  row 0xffb00fff 0xec300a00 (λ w. cond (flag w 22) (absent w) (if_ok (not (is (bits w 16 4) 15) && is (bits w 12 4) 0) (FloatInstr.lazy_load (reg w 16 4)))),
+  row 0xfff00ed0 0xec400a10 (λ w.
+      let at : ℕ = cond (wide w) (2 * m w) (m w) in
+      cond (not (leb at 31)) (absent w)
+        (if_ok (plain (bits w 12 4) && plain (bits w 16 4) && not (is at 31))
+          (FloatInstr.from_core_two at (reg w 12 4) (reg w 16 4)))),
+  row 0xfff00ed0 0xec500a10 (λ w.
+      let at : ℕ = cond (wide w) (2 * m w) (m w) in
+      cond (not (leb at 31)) (absent w)
+        (if_ok (plain (bits w 12 4) && plain (bits w 16 4) && not (is at 31)
+            && not (is (bits w 12 4) (bits w 16 4)))
+          (FloatInstr.to_core_two (reg w 12 4) (reg w 16 4) at))),
+  -- VSTR and VLDR
+  row 0xff300e00 0xed000a00 (λ w. cond (not (leb (first w) 31)) (absent w)
+      (if_ok (not (is (bits w 16 4) 15))
+        (FloatInstr.store (first w) (one_or_two w) (reg w 16 4) (flag w 23) (bits w 0 8 * 4)))),
+  row 0xff300e00 0xed100a00 (λ w. cond (not (leb (first w) 31)) (absent w)
+      (yes (FloatInstr.load (first w) (one_or_two w) (reg w 16 4) (flag w 23) (bits w 0 8 * 4)))),
+  -- VSTM and VLDM: with the first register at the base, or the last just below it
+  row 0xff900e00 0xec800a00 (λ w. many w false),
+  row 0xff900e00 0xec900a00 (λ w. many w false),
+  row 0xffb00e00 0xed200a00 (λ w. many w true),
+  row 0xffb00e00 0xed300a00 (λ w. many w true),
+  row 0 0 absent
+]
+  where
+    many : ℕ → (down : Bool) → Decoded
+    many w down =
+        let back : Bool = flag w 21 in
+        cond (count_fits w && not (is (bits w 16 4) 15) && not (wide w && flag w 0))
+          (yes (cond (flag w 20)
+            (FloatInstr.load_many (first w) (bits w 0 8) down back (reg w 16 4))
+            (FloatInstr.store_many (first w) (bits w 0 8) down back (reg w 16 4))))
+          unpredictable
+
+-- The table for an encoding with 101 in bits 11 to 9.
+unfoldable pub table : ℕ → List Row
+unfolding arithmetic added_by_v5 moves transfers directed fixed
+table w = cond (is (bits w 24 8) 0xee) (cond (flag w 4) moves arithmetic)
+    (cond (is (bits w 24 8) 0xfe) added_by_v5 transfers)

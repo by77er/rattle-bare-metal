@@ -1,0 +1,27 @@
+# What is proved
+
+AnTT checks each of these, with no axiom. They are statements about the model, not about a chip. `./build.sh check --no-cache` checks them all again.
+
+| Theorem | Says |
+|---|---|
+| **The adder**, `ArmM.Laws.Arith` | |
+| `sum-value`, `sum-exact` | The result is the sum modulo 2^32, and with the carry flag it is the whole sum. |
+| `signed-sum`, `signed-overflow` | The overflow flag is set exactly when the sum of the signed values doesn't fit, and otherwise the result is that sum. |
+| `difference`, `difference-carry` | Adding the complement and 1 subtracts, and the carry then says that nothing was borrowed. |
+| **Registers**, `ArmM.Laws.Registers` | |
+| `get-set`, `get-set_other` | A register gives back what was written, with SP's two lowest bits cleared, and a write changes no other register. |
+| **Memory**, `ArmM.Laws.Store` | |
+| `read-write` | An aligned read gives back what a write of the same size stored there. |
+| `read-write_other` | A write changes nothing in any other word. |
+| **Programs that make requests**, `ArmM.Laws.Logic` | |
+| `after`, `weaken`, `unless_fault`, `unless_stuck`, `either` | Rules for showing that every request of a program fits a condition, and that its result does. |
+| **Security**, `ArmM.Laws.Security` | |
+| `check-outside`, `read-outside`, `write-outside` | A load or store on behalf of Non-secure code never goes out as a Secure access, whatever the SAU, the chip's attribution, the MPU and the answers of memory are. |
+| **Settings**, `CortexM`, `RP2350.Chip` | |
+| `m0-valid` to `m33-valid`, `arch-valid` | The settings of each named processor, and of the RP2350, are a combination that the architecture allows. |
+
+## What isn't proved
+
+- That the model says what Arm's manual says. The manual can't be read by a proof checker, so this rests on reading and on the tests.
+- That the JavaScript which the tests run says what the model says. `tests/agree.py` compares them on samples.
+- Anything about a whole instruction or program. The rules in `ArmM.Laws.Logic` are a start for that.

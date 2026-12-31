@@ -1,0 +1,8 @@
+{
+  "name": "Tests",
+  "mounts": {
+    "std": "../../.deps/antt-lib", "native": "../../.deps/antt-lib/native", "ArmM": "../core", "CortexM": "../cortex",
+    "RP2350": "../chips/rp2350"
+  },
+  "native-extensions": ["nat"]
+}

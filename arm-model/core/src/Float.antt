@@ -1,0 +1,528 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Floating-point arithmetic of IEEE 754, with Arm's choices where the standard leaves some. Each
+-- operation computes the exact result and rounds it once.
+from Prim.Native.Nat use suc, zero, ℕ, bit_or, log2, max, min, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, beq, cond, false, true, not, ◌&&◌, ◌||◌
+from std.Option use Option, none, some
+
+-- ## Formats
+
+pub record Format : Type 0 where
+  pub exponent : ℕ  -- how many bits
+  pub fraction : ℕ
+  pub alternative : Bool  -- Arm's half precision with no infinities and no NaNs
+
+abbrev pub half : (alternative : Bool) → Format
+half alternative = record { exponent = 5; fraction = 10; alternative = alternative }
+abbrev pub single : Format
+single = record { exponent = 8; fraction = 23; alternative = false }
+abbrev pub double : Format
+double = record { exponent = 11; fraction = 52; alternative = false }
+
+module _ (f : Format) where
+  abbrev pub width : ℕ
+  width = 1 + f.exponent + f.fraction
+  abbrev pub sign_bit : ℕ
+  sign_bit = 2 ^ (f.exponent + f.fraction)
+  abbrev pub top_exponent : ℕ
+  top_exponent = 2 ^ f.exponent - 1
+  abbrev pub bias : ℕ
+  bias = 2 ^ (f.exponent - 1) - 1
+  -- An infinity, and the NaN that operations make.
+  abbrev pub infinite : ℕ
+  infinite = top_exponent * 2 ^ f.fraction
+  abbrev pub quiet_bit : ℕ
+  quiet_bit = 2 ^ (f.fraction - 1)
+  abbrev pub default_nan : ℕ
+  default_nan = infinite + quiet_bit
+  abbrev pub signed : Bool → ℕ → ℕ
+  signed negative x = x + cond negative sign_bit 0
+  abbrev pub negate : ℕ → ℕ
+  negate x = cond (leb sign_bit x) (x - sign_bit) (x + sign_bit)
+  abbrev pub absolute : ℕ → ℕ
+  absolute x = x % sign_bit
+
+-- ## Settings and flags
+
+pub data Rounding : Type 0 where
+  to_even up down to_zero ties_away : Rounding
+
+-- From FPSCR: what NaNs to give, whether numbers near zero become zero, and how to round.
+pub record Mode : Type 0 where
+  pub default_nans : Bool
+  pub flush : Bool
+  pub rounding : Rounding
+
+-- The bits of FPSCR that record what happened.
+abbrev pub invalid : ℕ
+invalid = 1
+abbrev pub division_by_zero : ℕ
+division_by_zero = 2
+abbrev pub overflow : ℕ
+overflow = 4
+abbrev pub underflow : ℕ
+underflow = 8
+abbrev pub inexact : ℕ
+inexact = 16
+abbrev pub denormal_input : ℕ
+denormal_input = 128
+
+pub record Result : Type 0 where
+  pub value : ℕ
+  pub raised : ℕ
+
+abbrev pub exactly : ℕ → Result
+exactly x = record { value = x; raised = 0 }
+
+-- ## Numbers
+
+-- `origin` more than the exponent, so that the sums here stay above zero.
+abbrev pub origin : ℕ
+origin = 10000
+
+pub data Value : Type 0 where
+  nan : (is_quiet : Bool) (bits : ℕ) → Value
+  infinity : (negative : Bool) → Value
+  -- `mantissa * 2 ^ (exponent - origin)`
+  finite : (negative : Bool) (mantissa exponent : ℕ) → Value
+
+pub record Read : Type 0 where
+  pub value : Value
+  pub raised : ℕ
+
+unfoldable pub read : Format → (flush : Bool) → ℕ → Read
+read f flush x =
+    let negative : Bool = leb (sign_bit f) x in
+    let e : ℕ = x / 2 ^ f.fraction % 2 ^ f.exponent in
+    let m : ℕ = x % 2 ^ f.fraction in
+    let least : ℕ = origin + 1 - bias f - f.fraction in
+    cond (eqb e 0)
+      (cond (flush && not (eqb m 0))
+        (record { value = finite negative 0 least; raised = denormal_input })
+        (record { value = finite negative m least; raised = 0 }))
+      (cond (eqb e (top_exponent f) && not f.alternative)
+        (record {
+          value = cond (eqb m 0) (infinity negative) (nan (leb (quiet_bit f) m) x); raised = 0;
+        })
+        (record { value = finite negative (m + 2 ^ f.fraction) (least + (e - 1)); raised = 0 }))
+
+-- ## Rounding
+
+-- Whether to take the next number up, from the lowest bit kept and what comes after it, compared
+-- with one half: `after` is 0 for nothing, 1 for less, 2 for the same, and 3 for more.
+unfoldable pub rounds_up : Rounding → (negative odd : Bool) → (after : ℕ) → Bool
+rounds_up r negative odd after = elim r [
+  | to_even ↦ eqb after 3 || (eqb after 2 && odd)
+  | ties_away ↦ leb 2 after
+  | up ↦ not negative && leb 1 after
+  | down ↦ negative && leb 1 after
+  | to_zero ↦ false
+]
+
+abbrev pub compare_half : (rest whole : ℕ) → ℕ
+compare_half rest whole =
+    cond (eqb rest 0) 0 (cond (ltb (2 * rest) whole) 1 (cond (eqb (2 * rest) whole) 2 3))
+
+-- `m * 2 ^ (e - origin)` in units of `2 ^ (unit - origin)`: a whole number, and whether it is exact.
+unfoldable pub to_units : Rounding → (negative : Bool) → (m e unit : ℕ) → ℕ × Bool
+to_units r negative m e unit =
+    cond (leb unit e) (m * 2 ^ (e - unit), true)
+      (let whole : ℕ = 2 ^ (unit - e) in
+        let rest : ℕ = m % whole in
+        let q : ℕ = m / whole in
+        (q + cond (rounds_up r negative (eqb (q % 2) 1) (compare_half rest whole)) 1 0, eqb rest 0))
+
+-- The number of a format closest to `m * 2 ^ (e - origin)`.
+unfoldable pub round : Format → Mode → (negative : Bool) → (m e : ℕ) → Result
+round f mode negative m e =
+    cond (eqb m 0) (exactly (signed f negative 0))
+      (let leading : ℕ = e + log2 m in
+        let least_normal : ℕ = origin + 1 - bias f in
+        let is_tiny : Bool = ltb leading least_normal in
+        cond (mode.flush && is_tiny)
+          (record { value = signed f negative 0; raised = underflow })
+          (let unit : ℕ = max leading least_normal - f.fraction in
+            let q : ℕ × Bool = to_units mode.rounding negative m e unit in
+            -- A carry into the next power of two comes out right in this sum.
+            let bits : ℕ = q.0 + cond is_tiny 0 ((leading - least_normal) * 2 ^ f.fraction) in
+            cond (ltb bits (infinite f + cond f.alternative (2 ^ f.fraction) 0))
+              (record {
+                value = signed f negative bits;
+                raised = cond q.1 0 (inexact + cond is_tiny underflow 0);
+              })
+              (too_big negative)))
+  where
+    too_big : Bool → Result
+    too_big negative =
+        cond f.alternative
+          (record { value = signed f negative (2 ^ (f.exponent + f.fraction) - 1); raised = invalid })
+          (record {
+            value = signed f negative (cond (stays mode.rounding negative) (infinite f - 1) (infinite f));
+            raised = overflow + inexact;
+          })
+      where
+        -- Rounding toward zero gives the largest number.
+        stays : Rounding → Bool → Bool
+        stays r negative = elim r [ to_even ↦ false | ties_away ↦ false | up ↦ negative | down ↦ not negative | to_zero ↦ true ]
+
+-- ## NaNs
+
+-- What an operation gives for a NaN among its operands. A signalling one becomes quiet.
+unfoldable pub from_nan : Format → Mode → (is_quiet : Bool) → (bits : ℕ) → Result
+from_nan f mode is_quiet bits = record {
+  value = cond mode.default_nans (default_nan f) (cond is_quiet bits (bits + quiet_bit f));
+  raised = cond is_quiet 0 invalid;
+}
+
+-- Signalling NaNs count first, then quiet ones, each from the first operand on.
+unfoldable pub first_nan : Format → Mode → Value → Value → Option Result
+first_nan f mode x y = elim x [
+  | nan false b ↦ some (from_nan f mode false b)
+  | nan true b ↦ elim y [ nan false c ↦ some (from_nan f mode false c) | _ ↦ some (from_nan f mode true b) ]
+  | _ ↦ elim y [ nan q c ↦ some (from_nan f mode q c) | _ ↦ none ]
+]
+
+unfoldable pub first_nan_of_three : Format → Mode → Value → Value → Value → Option Result
+first_nan_of_three f mode x y z = elim x [
+  | nan false b ↦ some (from_nan f mode false b)
+  | nan true b ↦ elim (loud y z) [ some r ↦ some r | none ↦ some (from_nan f mode true b) ]
+  | _ ↦ first_nan f mode y z
+]
+  where
+    loud : Value → Value → Option Result
+    loud y z = elim y [
+      | nan false b ↦ some (from_nan f mode false b)
+      | _ ↦ elim z [ nan false c ↦ some (from_nan f mode false c) | _ ↦ none ]
+    ]
+
+abbrev refused : Format → Result
+refused f = record { value = default_nan f; raised = invalid }
+
+abbrev also : ℕ → Result → Result
+also raised r = record { value = r.value; raised = bit_or r.raised raised }
+
+-- ## Sums and products
+
+-- The exact sum of two numbers, rounded. An exact zero is positive, but when rounding down.
+unfoldable pub sum_finite :
+    Format → Mode → (n1 : Bool) → (m1 e1 : ℕ) → (n2 : Bool) → (m2 e2 : ℕ) → Result
+sum_finite f mode n1 m1 e1 n2 m2 e2 =
+    let e : ℕ = min e1 e2 in
+    let a : ℕ = m1 * 2 ^ (e1 - e) in
+    let b : ℕ = m2 * 2 ^ (e2 - e) in
+    cond (beq n1 n2) (round f mode n1 (a + b) e)
+      (cond (eqb a b)
+        (exactly (signed f (elim mode.rounding [ down ↦ true | _ ↦ false ]) 0))
+        (cond (ltb b a) (round f mode n1 (a - b) e) (round f mode n2 (b - a) e)))
+
+unfoldable pub add_values : Format → Mode → Value → Value → Result
+add_values f mode x y = elim (first_nan f mode x y) [
+  | some r ↦ r
+  | none ↦ elim x [
+    | nan q b ↦ refused f
+    | infinity n1 ↦ elim y [
+      | infinity n2 ↦ cond (beq n1 n2) (exactly (signed f n1 (infinite f))) (refused f)
+      | _ ↦ exactly (signed f n1 (infinite f))
+    ]
+    | finite n1 m1 e1 ↦ elim y [
+      | nan q b ↦ refused f
+      | infinity n2 ↦ exactly (signed f n2 (infinite f))
+      | finite n2 m2 e2 ↦ sum_finite f mode n1 m1 e1 n2 m2 e2
+    ]
+  ]
+]
+
+unfoldable pub add : Format → Mode → ℕ → ℕ → Result
+add f mode x y =
+    let a : Read = read f mode.flush x in
+    let b : Read = read f mode.flush y in
+    also (bit_or a.raised b.raised) (add_values f mode a.value b.value)
+
+negate_value : Format → Value → Value
+negate_value f v = elim v [
+  | nan q b ↦ nan q b
+  | infinity n ↦ infinity (not n)
+  | finite n m e ↦ finite (not n) m e
+]
+
+-- Subtraction negates the second operand, but leaves the sign of a NaN alone.
+unfoldable pub subtract : Format → Mode → ℕ → ℕ → Result
+unfolding negate_value
+subtract f mode x y =
+    let a : Read = read f mode.flush x in
+    let b : Read = read f mode.flush y in
+    also (bit_or a.raised b.raised) (add_values f mode a.value (negate_value f b.value))
+
+abbrev is_zero : Value → Bool
+is_zero v = elim v [ finite _ m _ ↦ eqb m 0 | _ ↦ false ]
+
+abbrev is_infinite : Value → Bool
+is_infinite v = elim v [ infinity _ ↦ true | _ ↦ false ]
+
+abbrev is_negative : Value → Bool
+is_negative v = elim v [ nan _ _ ↦ false | infinity n ↦ n | finite n _ _ ↦ n ]
+
+abbrev differ : Bool → Bool → Bool
+differ a b = not (beq a b)
+
+unfoldable pub multiply : Format → Mode → ℕ → ℕ → Result
+multiply f mode x y =
+    let a : Read = read f mode.flush x in
+    let b : Read = read f mode.flush y in
+    also (bit_or a.raised b.raised) (go a.value b.value)
+  where
+    go : Value → Value → Result
+    go v w = elim (first_nan f mode v w) [
+      | some r ↦ r
+      | none ↦
+        let n : Bool = differ (is_negative v) (is_negative w) in
+        cond ((is_infinite v && is_zero w) || (is_zero v && is_infinite w)) (refused f)
+          (cond (is_infinite v || is_infinite w) (exactly (signed f n (infinite f)))
+            (elim v [
+              | finite _ m1 e1 ↦ elim w [
+                | finite _ m2 e2 ↦ round f mode n (m1 * m2) (e1 + e2 - origin)
+                | _ ↦ refused f
+              ]
+              | _ ↦ refused f
+            ]))
+    ]
+
+unfoldable pub divide : Format → Mode → ℕ → ℕ → Result
+divide f mode x y =
+    let a : Read = read f mode.flush x in
+    let b : Read = read f mode.flush y in
+    also (bit_or a.raised b.raised) (go a.value b.value)
+  where
+    -- Enough bits of the quotient, and one more that says whether anything is left.
+    quotient : Bool → (m1 e1 m2 e2 : ℕ) → Result
+    quotient n m1 e1 m2 e2 =
+        let k : ℕ = f.fraction + 3 + log2 m2 in
+        let q : ℕ = m1 * 2 ^ k / m2 in
+        let rest : ℕ = m1 * 2 ^ k % m2 in
+        round f mode n (2 * q + cond (eqb rest 0) 0 1) (origin + e1 - e2 - k - 1)
+    go : Value → Value → Result
+    go v w = elim (first_nan f mode v w) [
+      | some r ↦ r
+      | none ↦
+        let n : Bool = differ (is_negative v) (is_negative w) in
+        cond ((is_infinite v && is_infinite w) || (is_zero v && is_zero w)) (refused f)
+          (cond (is_infinite v) (exactly (signed f n (infinite f)))
+            (cond (is_zero w)
+              (record { value = signed f n (infinite f); raised = division_by_zero })
+              (cond (is_infinite w || is_zero v) (exactly (signed f n 0))
+                (elim v [
+                  | finite _ m1 e1 ↦ elim w [
+                    | finite _ m2 e2 ↦ quotient n m1 e1 m2 e2
+                    | _ ↦ refused f
+                  ]
+                  | _ ↦ refused f
+                ]))))
+    ]
+
+-- `x * y + addend`, rounded once.
+unfoldable pub multiply_add : Format → Mode → (addend x y : ℕ) → Result
+multiply_add f mode addend x y =
+    let c : Read = read f mode.flush addend in
+    let a : Read = read f mode.flush x in
+    let b : Read = read f mode.flush y in
+    also (bit_or c.raised (bit_or a.raised b.raised)) (go c.value a.value b.value)
+  where
+    is_quiet : Value → Bool
+    is_quiet v = elim v [ nan q _ ↦ q | _ ↦ false ]
+    go : Value → Value → Value → Result
+    go c v w =
+        let clash : Bool = (is_infinite v && is_zero w) || (is_zero v && is_infinite w) in
+        cond (clash && is_quiet c) (refused f) (elim (first_nan_of_three f mode c v w) [
+          | some r ↦ r
+          | none ↦
+            let n : Bool = differ (is_negative v) (is_negative w) in
+            let is_large : Bool = is_infinite v || is_infinite w in
+            cond (clash || (is_infinite c && is_large && differ (is_negative c) n)) (refused f)
+              (cond is_large (exactly (signed f n (infinite f)))
+                (cond (is_infinite c) (exactly (signed f (is_negative c) (infinite f)))
+                  (elim v [
+                    | finite _ m1 e1 ↦ elim w [
+                      | finite _ m2 e2 ↦ elim c [
+                        | finite nc mc ec ↦
+                          sum_finite f mode nc mc ec n (m1 * m2) (e1 + e2 - origin)
+                        | _ ↦ refused f
+                      ]
+                      | _ ↦ refused f
+                    ]
+                    | _ ↦ refused f
+                  ])))
+        ])
+
+-- The largest number whose square is at most `x`, found bit by bit from bit `n - 1`.
+unfoldable pub root : (n x : ℕ) → ℕ
+root n x = go n 0
+  where
+    go : ℕ → ℕ → ℕ
+    go zero r = r
+    go (suc k) r = let t : ℕ = r + 2 ^ k in go k (cond (leb (t * t) x) t r)
+
+unfoldable pub square_root : Format → Mode → ℕ → Result
+square_root f mode x =
+    let a : Read = read f mode.flush x in also a.raised (go a.value)
+  where
+    go : Value → Result
+    go v = elim v [
+      | nan q b ↦ from_nan f mode q b
+      | infinity n ↦ cond n (refused f) (exactly (infinite f))
+      | finite n m e ↦
+        cond (eqb m 0) (exactly (signed f n 0))
+          (cond n (refused f)
+            -- Make the exponent even and the number long enough.
+            (let odd : ℕ = (e + origin) % 2 in
+              let k : ℕ = f.fraction + 3 in
+              let long : ℕ = m * 2 ^ (2 * k + odd) in
+              let bits : ℕ = f.fraction + k + 3 in
+              let r : ℕ = root bits long in
+              round f mode false (2 * r + cond (eqb (r * r) long) 0 1)
+                ((e + origin - odd) / 2 - k - 1)))
+    ]
+
+-- ## Comparison
+
+pub data Order : Type 0 where
+  less equal greater unordered : Order
+
+abbrev flip : Order → Order
+flip o = elim o [ less ↦ greater | equal ↦ equal | greater ↦ less | unordered ↦ unordered ]
+
+unfoldable pub order : Value → Value → Order
+order v w = elim v [
+  | nan _ _ ↦ unordered
+  | infinity n ↦ elim w [
+    | nan _ _ ↦ unordered
+    | infinity k ↦ cond (beq n k) equal (cond n less greater)
+    | finite _ _ _ ↦ cond n less greater
+  ]
+  | finite n m e ↦ elim w [
+    | nan _ _ ↦ unordered
+    | infinity k ↦ cond k greater less
+    | finite k p d ↦
+      cond (eqb m 0 && eqb p 0) equal
+        (cond (beq n k || eqb m 0 || eqb p 0) (same_side (cond (eqb m 0) k n) m e p d) (cond n less greater))
+  ]
+]
+  where
+    same_side : (negative : Bool) → (m e p d : ℕ) → Order
+    same_side negative m e p d =
+        let low : ℕ = min e d in
+        let a : ℕ = m * 2 ^ (e - low) in
+        let b : ℕ = p * 2 ^ (d - low) in
+        let o : Order = cond (ltb a b) less (cond (eqb a b) equal greater) in
+        cond negative (flip o) o
+
+-- The four condition flags as a number, and what the comparison raises.
+unfoldable pub compare : Format → Mode → (all_nans : Bool) → ℕ → ℕ → Result
+compare f mode all_nans x y =
+    let a : Read = read f mode.flush x in
+    let b : Read = read f mode.flush y in
+    let noisy : Value → Bool = λ v. elim v [ nan q _ ↦ all_nans || not q | _ ↦ false ] in
+    record {
+      value = elim (order a.value b.value) [ less ↦ 8 | equal ↦ 6 | greater ↦ 2 | unordered ↦ 3 ];
+      raised = bit_or (bit_or a.raised b.raised) (cond (noisy a.value || noisy b.value) invalid 0);
+    }
+
+-- The larger or smaller of two. One quiet NaN counts as missing. Zeros order by sign.
+unfoldable pub choose : Format → Mode → (largest : Bool) → ℕ → ℕ → Result
+choose f mode largest x y =
+    let a : Read = read f mode.flush x in
+    let b : Read = read f mode.flush y in
+    let v : Value = a.value in
+    let w : Value = b.value in
+    also (bit_or a.raised b.raised)
+      (cond (is_quiet v && not (is_quiet w) && not (is_loud w)) (again w)
+        (cond (is_quiet w && not (is_quiet v) && not (is_loud v)) (again v)
+          (elim (first_nan f mode v w) [
+            | some r ↦ r
+            | none ↦ cond (is_zero v && is_zero w)
+              (exactly (signed f (cond largest (is_negative v && is_negative w) (is_negative v || is_negative w)) 0))
+              (elim (order v w) [
+                | greater ↦ again (cond largest v w)
+                | _ ↦ again (cond largest w v)
+              ])
+          ])))
+  where
+    is_quiet : Value → Bool
+    is_quiet v = elim v [ nan q _ ↦ q | _ ↦ false ]
+    is_loud : Value → Bool
+    is_loud v = elim v [ nan q _ ↦ not q | _ ↦ false ]
+    again : Value → Result
+    again v = elim v [
+      | nan q b ↦ from_nan f mode q b
+      | infinity n ↦ exactly (signed f n (infinite f))
+      | finite n m e ↦ round f mode n m e
+    ]
+
+-- ## Conversions
+
+-- To a whole number in the same format. `shows`: whether to raise the flag for an inexact result.
+unfoldable pub to_whole : Format → Mode → (shows : Bool) → ℕ → Result
+to_whole f mode shows x =
+    let a : Read = read f mode.flush x in also a.raised (go a.value)
+  where
+    go : Value → Result
+    go v = elim v [
+      | nan q b ↦ from_nan f mode q b
+      | infinity n ↦ exactly (signed f n (infinite f))
+      | finite n m e ↦
+        let q : ℕ × Bool = to_units mode.rounding n m e origin in
+        let r : Result = round f mode n q.0 origin in
+        record { value = r.value; raised = cond (shows && not q.1) inexact 0 }
+    ]
+
+-- To a number of `size` bits in two's complement, or without a sign, in units of `2 ^ -places`.
+unfoldable pub to_fixed : Format → Mode → (is_signed : Bool) → (size places : ℕ) → ℕ → Result
+to_fixed f mode is_signed size places x =
+    let a : Read = read f mode.flush x in also a.raised (go a.value)
+  where
+    most : ℕ
+    most = cond is_signed (2 ^ (size - 1) - 1) (2 ^ size - 1)
+    least : ℕ
+    least = cond is_signed (2 ^ (size - 1)) 0
+    clamped : Bool → Result
+    clamped n = record { value = cond n (cond is_signed (2 ^ (size - 1)) 0) most; raised = invalid }
+    go : Value → Result
+    go v = elim v [
+      | nan _ _ ↦ record { value = 0; raised = invalid }
+      | infinity n ↦ clamped n
+      | finite n m e ↦
+        let q : ℕ × Bool = to_units mode.rounding n m e (origin - places) in
+        cond (ltb (cond n least most) q.0) (clamped n)
+          (record { value = cond n ((2 ^ size - q.0) % 2 ^ size) q.0; raised = cond q.1 0 inexact })
+    ]
+
+unfoldable pub from_fixed : Format → Mode → (is_signed : Bool) → (size places : ℕ) → ℕ → Result
+from_fixed f mode is_signed size places x =
+    let y : ℕ = x % 2 ^ size in
+    cond (is_signed && leb (2 ^ (size - 1)) y)
+      (round f mode true (2 ^ size - y) (origin - places))
+      (round f mode false y (origin - places))
+
+-- Between formats. NaNs keep the upper bits of their fraction. Half precision has denormal numbers
+-- even where others become zero.
+unfoldable pub convert : (from to : Format) → Mode → ℕ → Result
+convert from to mode x =
+    let a : Read = read from (mode.flush && leb 8 from.exponent) x in also a.raised (go a.value)
+  where
+    go : Value → Result
+    go v = elim v [
+      | nan q b ↦
+        let n : Bool = leb (sign_bit from) b in
+        cond to.alternative
+          (record { value = signed to n 0; raised = invalid })
+          (record {
+            value = cond mode.default_nans (default_nan to)
+                (signed to n (infinite to + quiet_bit to
+                  + b % quiet_bit from * 2 ^ to.fraction / 2 ^ from.fraction));
+            raised = cond q 0 invalid;
+          })
+      | infinity n ↦ cond to.alternative
+        (record { value = signed to n (2 ^ (to.exponent + to.fraction) - 1); raised = invalid })
+        (exactly (signed to n (infinite to)))
+      | finite n m e ↦ round to (record mode { flush = mode.flush && leb 8 to.exponent }) n m e
+    ]

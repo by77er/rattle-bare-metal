@@ -1,0 +1,55 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- What the world does to a processor between its steps: interrupts, events, and the timer's ticks.
+from Prim.Native.Nat use ℕ, bit_or, ◌%◌, ◌+◌, ◌-◌, ◌^◌
+use ArmM.Base.List
+from ArmM.Config.Arch use Arch
+use ArmM.Exception.Faults
+from ArmM.Exception.Priority use Exception, nmi, sys_tick
+use ArmM.Exception.Priority
+use ArmM.State.Banked
+from ArmM.State.Core use Core
+from ArmM.State.System use Tick
+from native.Bool use eqb, ltb
+from std.Bool use Bool, cond, false, true, not, ◌&&◌, ◌||◌
+
+-- With SEVONPEND, an exception that becomes pending counts as an event.
+abbrev pend : Arch → Exception → Core → Core
+pend a e c = record c {
+  system = Faults.set_pending a e c.system;
+  event = c.event || List.has c.system.sleep.secure 4 || List.has c.system.sleep.nonsecure 4;
+}
+
+-- Interrupt `n` of the chip, counted from 0. One that the processor lacks does nothing.
+unfoldable pub interrupt_line : Arch → ℕ → Core → Core
+interrupt_line a n c =
+    cond (ltb n a.interrupts) (pend a (record { number = 16 + n; secure = false }) c) c
+
+-- Several at once, as a mask.
+unfoldable pub interrupt_lines : Arch → (mask : ℕ) → Core → Core
+interrupt_lines a mask c =
+    let before : ℕ = c.system.interrupts.pending in
+    let after : ℕ = bit_or before (mask % 2 ^ a.interrupts) in
+    let wakes : Bool = List.has c.system.sleep.secure 4 || List.has c.system.sleep.nonsecure 4 in
+    cond (eqb after before) c (record c {
+      system = record c.system { interrupts = record c.system.interrupts { pending = after } };
+      event = c.event || wakes;
+    })
+
+unfoldable pub nmi_line : Arch → Core → Core
+nmi_line a c = pend a (record { number = nmi; secure = Priority.owner a c.system nmi }) c
+
+-- Another processor has sent an event.
+abbrev pub event : Core → Core
+event c = record c { event = true }
+
+-- One tick of a timer's clock: count down, and start again from the reload value after 0.
+unfoldable pub tick : Arch → (secure : Bool) → Core → Core
+tick a secure c =
+    let t : Tick = Banked.at c.system.ticks secure in
+    cond (not t.enabled) c
+      (let after : Tick = cond (eqb t.count 0)
+          (record t { count = t.reload })
+          (record t { count = t.count - 1; flagged = t.flagged || eqb t.count 1 }) in
+        let d : Core =
+            record c { system = record c.system { ticks = Banked.put c.system.ticks secure after } } in
+        cond (eqb t.count 1 && t.interrupts) (pend a (record { number = sys_tick; secure = secure }) d) d)

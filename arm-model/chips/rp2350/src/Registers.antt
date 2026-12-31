@@ -1,0 +1,37 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- How the chip's device registers take accesses, for the devices to share.
+--
+-- A register is 32 bits wide. A narrower write puts its bits into every byte or half of the word, and
+-- the whole register takes it. A narrower read gets its part of the word.
+from Prim.Native.Nat use ℕ, bit_and, bit_or, bit_xor, ◌%◌, ◌*◌, ◌/◌, ◌^◌
+from ArmM.Machine.Request use Access
+from native.Bool use eqb
+from std.Bool use cond
+
+-- A write can also set, clear or flip the bits that it names. For most devices, bits 12 and 13 of
+-- the address say which. The SIO has registers of its own for that.
+pub data Way : Type 0 where
+  put flip raise lower : Way
+
+unfoldable pub way_of : (address : ℕ) → Way
+way_of x = let k : ℕ = x / 0x1000 % 4 in
+    cond (eqb k 0) Way.put (cond (eqb k 1) Way.flip (cond (eqb k 2) Way.raise Way.lower))
+
+unfoldable pub apply : Way → (old new : ℕ) → ℕ
+apply w old new = elim w [
+  | Way.put ↦ new
+  | Way.flip ↦ bit_xor old new
+  | Way.raise ↦ bit_or old new
+  | Way.lower ↦ bit_and old (bit_xor new 0xffffffff)
+]
+
+abbrev pub widen : (size value : ℕ) → ℕ
+widen size v = cond (eqb size 1) (v % 0x100 * 0x01010101)
+    (cond (eqb size 2) (v % 0x10000 * 0x00010001) (v % 0x100000000))
+
+abbrev pub narrow : Access → (word : ℕ) → ℕ
+narrow x w = w / 256 ^ (x.address.val % 4) % 256 ^ x.size
+
+-- The offset of a register in a block of 4096 bytes.
+abbrev pub offset : Access → ℕ
+offset x = x.address.val % 0x1000 / 4 * 4

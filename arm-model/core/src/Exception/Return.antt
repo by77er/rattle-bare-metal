@@ -1,0 +1,210 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Ending a handler: check the value that it branched to, and take the state back from the stack, or
+-- go straight to the next handler.
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌
+use ArmM.Base.Bits
+from ArmM.Base.Bits use Word
+use ArmM.Base.List
+from ArmM.Config.Arch use Arch, has_floats, is_mainline, is_v8
+use ArmM.Exception.Entry
+from ArmM.Exception.Entry use Link
+use ArmM.Exception.Faults
+use ArmM.Exception.Frames
+use ArmM.Exception.Priority
+from ArmM.Exception.Priority use Exception
+use ArmM.Machine.Memory
+from ArmM.Machine.Memory use Origin
+from ArmM.Machine.Prog use Fault, MemoryFault, SecurityFault, Unknown
+from ArmM.Machine.Sem use
+    Sem, change, change_regs, change_system, core, fail, implementation, pure, regs, stuck, when, ◌>>=◌,
+    ◌>>◌
+use ArmM.State.Banked
+from ArmM.State.Core use Core
+use ArmM.State.Regs
+from ArmM.State.Regs use Masks, Regs
+from ArmM.State.System use Faults, System
+from native.Bool use eqb, leb
+from std.Bool use Bool, beq, cond, false, true, not, ◌&&◌, ◌||◌
+from std.Option use Option, none, some
+
+-- ## The exception that ends
+
+abbrev is_active : Arch → System → Exception → Bool
+is_active a s e = cond (leb 16 e.number) (List.has s.interrupts.active (e.number - 16))
+    (List.has (Banked.at s.faults (Priority.copy_of a s e.number e.secure)).active e.number)
+
+abbrev deactivate : Arch → Exception → System → System
+deactivate a e s = cond (leb 16 e.number)
+    (record s {
+      interrupts = record s.interrupts { active = List.without s.interrupts.active (e.number - 16) };
+    })
+    (let copy : Bool = Priority.copy_of a s e.number e.secure in
+      let f : Faults = Banked.at s.faults copy in record s {
+      faults = Banked.put s.faults copy (record f { active = List.without f.active e.number });
+    })
+
+-- Whether the exception can belong to the state that the return names.
+abbrev fits : Arch → System → (number : ℕ) → (secure : Bool) → Bool
+fits a s number secure = Priority.is_banked number || beq secure (Priority.owner a s number)
+
+-- At a negative priority, Armv8-M always ends the handler of HardFault or NMI that causes it.
+-- One that belongs to the other state than the return says stays active.
+unfoldable pub ending : Arch → System → (number : ℕ) → (secure : Bool) → Option Exception
+ending a s number secure =
+    let now : ℕ = Priority.active_priority a s in
+    cond (is_v8 a && leb now 3)
+      (cond (eqb now 2) (some (record { number = 2; secure = Priority.owner a s 2 }))
+        (cond (eqb now 1) (some (record { number = 3; secure = true }))
+          (some (record { number = 3; secure = a.security && not s.faults_nonsecure }))))
+      (cond (fits a s number secure) (some (record { number = number; secure = secure })) none)
+
+abbrev any_active : System → Bool
+any_active s = not (eqb (s.interrupts.active + s.faults.secure.active + s.faults.nonsecure.active) 0)
+
+-- ## The return
+
+-- `x` is the value that the handler branched to.
+unfoldable pub exception_return : Word → Sem Unit
+exception_return x = do
+  i ← implementation
+  c0 ← core
+  let a : Arch = i.arch
+  when (not (eqb (x.val / 128 % 0x20000) 0x1ffff)) (stuck Unknown.unpredictable_return)
+  let asked : Link = Entry.word_link x
+  -- Non-secure code can't end a Secure exception.
+  let cheats : Bool = a.security && not c0.regs.secure && (asked.to_secure || not asked.saves_rest)
+  let l : Link = cond cheats (record asked { to_secure = false }) asked
+  let number : ℕ = c0.regs.exception
+  let named : Bool = a.security && l.to_secure
+  let was_active : Bool = fits a c0.system number named
+      && is_active a c0.system (record { number = number; secure = named })
+  let ended : Option Exception = ending a c0.system number named
+  let clears_mask : Bool = not (eqb c0.regs.exception 2)
+      && (not a.security || leb 4 (Priority.active_priority a c0.system))
+  change λ c.
+    let view : Bool = a.security && l.to_secure in
+    let r : Regs = c.regs in
+    let masks : Banked.Banked Masks = Banked.put r.masks view
+        (record (Banked.at r.masks view) { faultmask = false }) in
+    record c {
+      system = elim ended [ none ↦ c.system | some e ↦ deactivate a e c.system ]; mark = none; event = true;
+      regs = cond clears_mask (record r { masks = masks }) r;
+    }
+  c1 ← core
+  let nested : Bool = any_active c1.system
+  let low : ℕ = x.val % 16
+  let bad : Bool = not was_active || cond (is_v8 a)
+      (Bits.bit x 1 || (not a.security && (l.from_secure || l.to_secure || not l.saves_rest))
+        || (not l.basic && not (has_floats a)))
+      (not (eqb low 1) && not ((eqb low 9 || eqb low 13)
+        && (not nested || List.has (Banked.at c1.system.configuration false) 0)))
+  when (is_v8 a || eqb low 9 || eqb low 13) (change_regs λ r. record r {
+    control = Banked.put r.control (a.security && l.to_secure)
+      (record (Banked.at r.control (a.security && l.to_secure)) { spsel = l.process });
+  })
+  -- What a handler left in the float registers is cleared if FPCCR asks for it.
+  c2 ← core
+  let leaves_floats : Bool = c2.regs.fpca && List.has c2.system.float_context.secure 28
+  let lazy_clash : Bool = leaves_floats
+      && Frames.context_bit c2.system (a.security && l.to_secure) 0
+  when (leaves_floats && not lazy_clash) (change_regs λ r. record r {
+    floats = Frames.cleared_low r.floats; fpscr = Bits.word 0;
+  })
+  cond cheats (fault_instead l (Fault.security SecurityFault.bad_return x))
+    (cond bad (fault_instead l (Fault.invalid_return false))
+      (cond lazy_clash (fault_instead l (Fault.security SecurityFault.bad_lazy_state x)) do
+        -- Another exception may be due before the code in the background goes on.
+        cond (is_due a c2) (Entry.take Entry.attempts_enough true l) (unstack l)))
+  where
+    is_due : Arch → Core → Bool
+    is_due a c = elim (Priority.preempts a c.system (Priority.execution_priority a c.system c.regs))
+        [ none ↦ false | some _ ↦ true ]
+    fault_instead : Link → Fault → Sem Unit
+    fault_instead l f = do
+      i ← implementation
+      change (Faults.pend_fault i f)
+      Entry.take Entry.attempts_enough true l
+    -- Take the frame back.
+    unstack : Link → Sem Unit
+    unstack l = do
+      i ← implementation
+      let a : Arch = i.arch
+      let secure : Bool = a.security && l.from_secure
+      change_regs λ r. record r { secure = secure }
+      c ← core
+      let process : Bool = Frames.on_process c.regs secure l.thread
+      let privileged : Bool = not l.thread || not (Banked.at c.regs.control secure).npriv
+      let o : Origin = Frames.stack_origin secure privileged MemoryFault.on_unstacking
+      let has_rest : Bool = secure && (not l.to_secure || not l.saves_rest)
+      let at0 : Word = Frames.stack_of c.regs secure process
+      let at : Word = cond has_rest (Memory.plus at0 0x28) at0
+      -- What comes from the stack is in the registers even if the return then fails.
+      let first : Sem Unit = when has_rest do
+          mark ← Memory.read_aligned o at0 4
+          when (not (eqb mark (Frames.signature a l.basic)))
+            (fail (Fault.security SecurityFault.bad_signature at0))
+          rest ← Frames.pop_words o (Memory.plus at0 8) 8
+          let w : ℕ → Word = Frames.word_at rest
+          change_regs λ r. record r { general = record r.general {
+              g4 = w 0; g5 = w 1; g6 = w 2; g7 = w 3; g8 = w 4; g9 = w 5; g10 = w 6; g11 = w 7;
+            } }
+      let second : Sem Unit = do
+          frame ← Frames.pop_words o at 6
+          let w : ℕ → Word = Frames.word_at frame
+          change_regs λ r. record r {
+            general = record r.general { g0 = w 0; g1 = w 1; g2 = w 2; g3 = w 3; g12 = w 4 };
+            lr = w 5;
+          }
+      let last : Sem Unit = do
+        frame ← Frames.pop_words o (Memory.plus at 24) 2
+        let target : Word = Frames.word_at frame 0
+        let status : Word = Frames.word_at frame 1
+        let into_handler : Bool = not (eqb (status.val % 512) 0)
+        -- The number in the frame must fit the mode.
+        when (is_v8 a && beq into_handler l.thread) (fail (Fault.invalid_return false))
+        d ← core
+        let layout : Frames.Layout =
+            record { floats = not l.basic; all = Frames.saves_all d.system secure }
+        when (not l.basic) (take_floats secure privileged (Memory.plus at 0x20) layout.all)
+        change_regs λ r.
+          let popped : Regs = record r {
+              pc = Bits.word (target.val / 2 * 2); next = Bits.word (target.val / 2 * 2);
+              flags = restored_flags a (Regs.word_flags status);
+              thumb = Bits.bit status 24;
+              block = cond (is_mainline a) (Regs.block_of_status status) 0;
+              fpca = not l.basic;
+              sfpa = cond secure (Bits.bit status 20) r.sfpa;
+            } in
+          let above : ℕ = at.val + Frames.size_of layout + cond (Bits.bit status 9) 4 0 in
+          record (Frames.set_stack_of popped secure process (Bits.word above)) {
+            exception = status.val % 512;
+          }
+      ok ← in_turn first (in_turn second (Frames.without_fault last))
+      -- A frame that can't be read leads to a fault, with the frame still there.
+      when (not ok) (Entry.take Entry.attempts_enough true l)
+      when (ok && not (is_v8 a)) do
+        r ← regs
+        when (beq (Regs.handler_mode r) l.thread) do
+          Frames.push_frame
+          change (Faults.pend_fault i (Fault.invalid_return false))
+          Entry.take Entry.attempts_enough false l
+      where
+        in_turn : Sem Unit → Sem Bool → Sem Bool
+        in_turn m rest = do ok ← Frames.without_fault m; cond ok rest (pure false)
+        restored_flags : Arch → Regs.Flags → Regs.Flags
+        restored_flags a f = cond a.dsp f (record f { ge = Bits.of 4 0 })
+        take_floats : (secure privileged : Bool) → Word → (all : Bool) → Sem Unit
+        take_floats secure privileged at all = do
+          i ← implementation
+          c ← core
+          let s : System = c.system
+          let o : Origin = Frames.stack_origin secure privileged MemoryFault.on_unstacking
+          when (i.arch.security && not secure && Frames.context_bit s true 0)
+            (fail (Fault.security SecurityFault.bad_lazy_state at))
+          cond (Frames.context_bit s secure 0)
+            -- They never left the registers.
+            (change_system (Frames.set_context_bit secure 0 false)) do
+              when (not (Frames.floats_open s secure privileged)) (fail (Fault.no_coprocessor secure))
+              when (i.arch.security && not secure && not (List.has s.nonsecure_coprocessors 10))
+                (fail (Fault.no_coprocessor true))
+              Frames.restore_floats o at all

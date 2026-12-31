@@ -1,0 +1,161 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Which exception runs, and how urgent it is. A smaller number is more urgent. The architecture
+-- counts from -4 and the model from 0, so each priority here is 4 more than in the manual.
+from Prim.Native.Nat use ℕ, bit_and, min, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌, ◌*◌
+use ArmM.Base.List
+from ArmM.Config.Arch use Arch
+use ArmM.State.Banked
+from ArmM.State.Banked use Banked
+from ArmM.State.Regs use Masks, Regs
+from ArmM.State.System use Faults, System
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, beq, cond, false, true, not, ◌&&◌, ◌||◌
+from std.Option use Option, none, some
+
+-- An exception and the security state that takes it.
+pub record Exception : Type 0 where
+  pub number : ℕ
+  pub secure : Bool
+
+-- Names of the numbers up to 15. Interrupt `i` is exception `16 + i`.
+abbrev pub reset_ : ℕ
+reset_ = 1
+abbrev pub nmi : ℕ
+nmi = 2
+abbrev pub hard_fault : ℕ
+hard_fault = 3
+abbrev pub mem_manage : ℕ
+mem_manage = 4
+abbrev pub bus_fault : ℕ
+bus_fault = 5
+abbrev pub usage_fault : ℕ
+usage_fault = 6
+abbrev pub secure_fault : ℕ
+secure_fault = 7
+abbrev pub sv_call : ℕ
+sv_call = 11
+abbrev pub debug_monitor : ℕ
+debug_monitor = 12
+abbrev pub pend_sv : ℕ
+pend_sv = 14
+abbrev pub sys_tick : ℕ
+sys_tick = 15
+
+-- The priority of code that no exception and no mask protects.
+abbrev pub lowest : ℕ
+lowest = 260
+
+-- What is not more urgent than this can't be stopped by a configurable fault.
+abbrev pub zero_priority : ℕ
+zero_priority = 4
+
+-- Exceptions that each security state has its own of. The rest belong to one state at a time.
+abbrev pub is_banked : ℕ → Bool
+is_banked n = eqb n 3 || eqb n 4 || eqb n 6 || eqb n 11 || eqb n 14 || eqb n 15
+
+module _ (a : Arch) (s : System) where
+  -- The copy of `Faults` that holds an exception, for the state `secure`.
+  abbrev pub copy_of : ℕ → (secure : Bool) → Bool
+  copy_of n secure = cond (is_banked n) secure a.security
+
+  -- With PRIS, Non-secure priorities fill only the less urgent half.
+  abbrev pub restricted : (secure : Bool) → ℕ → ℕ
+  restricted secure p = cond (not secure && s.prioritize_secure) (128 + p / 2) p
+
+  -- The part of a priority that decides about preemption.
+  abbrev pub grouped : (secure : Bool) → ℕ → ℕ
+  grouped secure p = let g : ℕ = 2 * 2 ^ Banked.at s.group secure in p - p % g
+
+  unfoldable pub configured : Exception → ℕ
+  configured e = cond (leb 16 e.number)
+      (List.nth s.interrupts.priorities (e.number - 16) 0)
+      (List.nth (Banked.at s.faults (copy_of e.number e.secure)).priorities (e.number - 4) 0)
+
+  unfoldable pub priority : (by_group : Bool) → Exception → ℕ
+  priority by_group e =
+      cond (eqb e.number reset_) 0
+        (cond (eqb e.number nmi) 2
+          (cond (eqb e.number hard_fault) (cond (e.secure && s.faults_nonsecure) 1 3)
+            (let p : ℕ = configured e in
+              4 + restricted e.secure (cond by_group (grouped e.secure p) p))))
+
+  -- The state that takes an exception which has no copy for each.
+  abbrev pub owner : ℕ → Bool
+  owner number = a.security
+      && cond (leb 16 number)
+        (not (List.has s.interrupts.nonsecure (number - 16)))
+        (cond (eqb number nmi || eqb number bus_fault) (not s.faults_nonsecure) true)
+
+  -- The most urgent of the active exceptions, by group priority.
+  unfoldable pub active_priority : ℕ
+  active_priority =
+      List.over a.interrupts 16 s.interrupts.active
+        (λ n p. min p (priority true (record { number = n; secure = owner n })))
+        (List.over 16 0 s.faults.secure.active
+          (λ n p. min p (priority true (record { number = n; secure = is_banked n || owner n })))
+          (List.over 16 0 s.faults.nonsecure.active
+            (λ n p. min p (priority true (record { number = n; secure = false })))
+            lowest))
+
+  -- What the mask registers of one state raise the priority to.
+  unfoldable pub masked_priority : Banked Masks → (secure : Bool) → ℕ
+  masked_priority b secure =
+      let m : Masks = Banked.at b secure in
+      let base : ℕ = cond (eqb m.basepri 0) lowest (4 + restricted secure (grouped secure m.basepri)) in
+      let prime : ℕ = cond m.primask (4 + restricted secure 0) lowest in
+      let fault : ℕ = cond m.faultmask
+          (cond secure (cond s.faults_nonsecure 1 3)
+            (cond (s.faults_nonsecure || not a.security) 3 (4 + restricted false 0)))
+          lowest in
+      min base (min prime fault)
+
+  unfoldable pub execution_priority : Regs → ℕ
+  execution_priority r =
+      min active_priority
+        (min (masked_priority r.masks false)
+          (cond a.security (masked_priority r.masks true) lowest))
+
+  -- Whether a handler of HardFault or NMI runs, or FAULTMASK acts like one.
+  abbrev pub is_negative : Regs → Bool
+  is_negative r = leb (execution_priority r) 3
+
+  -- Whether one of the states has asked for such a priority, whatever the priority then is. The MPU
+  -- and the stack limits of that state can be set to stand aside.
+  unfoldable pub wants_negative : Regs → (secure : Bool) → Bool
+  wants_negative r secure =
+      (Banked.at r.masks secure).faultmask
+        || List.has (Banked.at s.faults secure).active hard_fault
+        || (List.has (Banked.at s.faults a.security).active nmi && beq (owner nmi) secure)
+
+  -- ## What is pending
+
+  -- Exceptions 1 to 15 that may be taken once pending: the configurable faults only if enabled.
+  abbrev ready : Faults → ℕ
+  ready f = bit_and f.pending (0xff0f + bit_and f.enabled 0xf0)
+
+  better : Option (Exception × ℕ) → Exception → Option (Exception × ℕ)
+  better none e = some (e, priority false e)
+  better (some (d, p)) e = let q : ℕ = priority false e in cond
+      (ltb q p || (eqb q p && ltb e.number d.number)) (some (e, q)) (some (d, p))
+
+  -- The most urgent exception that is pending and enabled. Equals go by number, Secure first.
+  unfoldable pub due : Option Exception
+  unfolding better
+  due = elim all [ none ↦ none | some (e, p) ↦ some e ]
+    where
+      system_ones : Option (Exception × ℕ)
+      system_ones =
+          List.over 16 0 (ready s.faults.nonsecure)
+            (λ n best. better best (record { number = n; secure = false }))
+            (List.over 16 0 (ready s.faults.secure)
+              (λ n best. better best (record { number = n; secure = is_banked n || owner n })) none)
+      all : Option (Exception × ℕ)
+      all = List.over a.interrupts 16 (bit_and s.interrupts.pending s.interrupts.enabled)
+          (λ n best. better best (record { number = n; secure = owner n })) system_ones
+
+  -- The exception that interrupts code of the priority `now`.
+  unfoldable pub preempts : (now : ℕ) → Option Exception
+  preempts now = elim due [
+    | none ↦ none
+    | some e ↦ cond (ltb (priority true e) now) (some e) none
+  ]

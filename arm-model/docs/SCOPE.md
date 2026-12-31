@@ -1,0 +1,98 @@
+# Scope
+
+A formal model, in AnTT, of the Arm side of the RP2350: two Cortex-M33 processors and the parts of the chip that their instructions reach directly. It is built so that other Cortex-M processors can use the same core.
+
+## Three layers
+
+| Layer | Folder | Holds |
+|---|---|---|
+| Core, `ArmM` | `core` | What Armv6-M, Armv7-M and Armv8-M share: registers, Thumb decoding, instructions, exceptions, memory protection, security states, and a machine of one or more processors. Every rule takes the settings `Arch`. |
+| Processor, `CortexM` | `cortex` | Values of `Arch`, and what an architecture leaves to the implementer, for named processors. |
+| Chip, `RP2350` | `chips/rp2350` | Memory map, fixed security attributes, coprocessors, the monitor for exclusives between the two cores, and the start state. |
+
+A layer imports only those above it.
+
+The devices of the RP2350 beyond its core, such as its timers, UARTs, PIO and DMA, are not modelled yet. There is a place for them: `ArmM.World.Device` says what a device is, and the chip takes one as a parameter for the addresses from 0x40000000 to 0x5fffffff. A device has a state of its own, answers reads and writes, raises interrupts, changes by itself between two steps of the processors, and can reach memory as another requester, as DMA does. Small devices combine into a large one.
+
+### What a setting can do
+
+The versions are not subsets of each other, so `Arch` works in two ways.
+
+- **Presence:** an instruction, register or extension is there or not. Examples are divide, IT blocks, the DSP instructions, BASEPRI and the security extension.
+- **Choice of rule:** the same event has different rules. Examples are:
+  - memory protection: regions of a power of two with subregions (v6-M, v7-M), or a base and a limit where an overlap faults (v8-M);
+  - exception return: the meaning of the EXC_RETURN bits, the integrity signature, and the checks;
+  - stack limits, which only v8-M has;
+  - what an unaligned access does, and which faults escalate to HardFault.
+
+`Arch.Valid` says which combinations exist. Theorems about the core are stated over every valid setting where they hold.
+
+### Which processors it is meant for
+
+| Processor | Version | Still needed beyond the RP2350 |
+|---|---|---|
+| Cortex-M33, M35P | v8-M Mainline | nothing in the core; its own settings |
+| Cortex-M23 | v8-M Baseline | tests of its security |
+| Cortex-M0, M0+ | v6-M | tests of the MPU. The RP2040 would add a chip layer of its own, a small one. |
+| Cortex-M3, M4 | v7-M, v7E-M | bit-banding; tests of the MPU |
+| Cortex-M7 | v7E-M | as M4, and also caches and TCMs |
+| Cortex-M52, M55, M85 | v8.1-M | vectors (MVE), low-overhead loops, PXN and more. Not planned here. |
+
+Cortex-A and Cortex-R share only the lower part: words, shifts, flags, and most Thumb encodings. Their modes, banked registers, exceptions, page tables and memory order are different, so they need a core of their own.
+
+## What is covered
+
+For the RP2350, in the order of building:
+
+1. **Integers:** all of Armv8-M Mainline's integer and DSP instructions, with IT blocks, exclusives, load-acquire and store-release.
+2. **System:** exception entry, return, tail-chaining, priorities and escalation; faults; NVIC, SysTick and system registers; sleep and events.
+3. **Security and protection:** Secure and Non-secure state, SAU and the chip's fixed attributes, SG, BXNS, BLXNS, TT; the MPU; stack limits.
+4. **Floats:** the single-precision extension FPv5, with lazy stacking.
+5. **Chip:** address map, fixed attribution, the single-cycle IO block, the GPIO and redundancy coprocessors, and two processors with a shared monitor for exclusives.
+
+`docs/COVERAGE.md` has the details, with what is left out.
+
+## What is left out
+
+- The double-precision coprocessor. An instruction for it stops the model.
+- Time: cycles, wait states and bus priority. A run says which steps happen, not when.
+- Debug: halting, breakpoints, watchpoints and trace. The debugger is assumed absent.
+- Power states below ordinary sleep, clocks, and voltage. Glitches and radiation too.
+- The Hazard3 (RISC-V) processors.
+- The boot ROM's code. It is ordinary code that the model could run, but no image of it is included.
+- Behaviour that Arm calls UNPREDICTABLE. The model stops there and names the reason, so a proof about a program has to rule it out.
+
+## Memory order
+
+Armv8-M allows more reordering than a simple interleaving. `ArmM.World.Board` serves accesses one at a time, each processor's in program order, and any processor may be next. That is stronger than the architecture promises, so a proof about two cores that rests on it also rests on the assumption that the chip behaves so, or on barriers. A weaker memory system comes later.
+
+## Why AnTT alone
+
+Rattle's own x86 model is written in Lean and AnTT. The proof of Rattle's compiler uses the AnTT one, so a model for Rattle has to be in AnTT. A second version in Lean would have to be kept in step by hand, and nothing here needs it. The cost is speed: the AnTT checker runs programs much more slowly than compiled Lean would.
+
+## For a compiler proof
+
+A proof that compiled code does what its source says would need these from the model, and they shape it:
+
+- An instruction is a tree of requests to memory and the system, so other cores and interrupts can come between any two.
+- Decoding is a function on halfwords, so a proof can start from the bytes of a file. An encoder with a proof that decoding undoes it would save much work.
+- The subset of instructions that a compiler emits can be stated as a predicate on decoded instructions.
+- The start state, vector table and stack are definitions, not prose.
+
+It would also need things that this model doesn't give: a statement of what can be observed of a program on a bare chip, where Rattle's current one is about a Linux process, and a meaning in Rattle for device memory, volatile accesses and interrupts.
+
+## Evidence
+
+| Kind | What it says |
+|---|---|
+| Proved | Theorems that AnTT checks, listed in `docs/THEOREMS.md`. They are about the model. |
+| Tested | That the model agrees with other tools: LLVM for encodings, QEMU and Unicorn for behaviour. |
+| Assumed | That the model agrees with the manuals and with the chip. No RP2350 was at hand, so nothing has been compared with one. |
+
+QEMU and Unicorn share code, so they count as one witness, and QEMU has known gaps for this processor. Where they differ from Arm's manual the model follows the manual and `docs/DIFFERENCES.md` says so.
+
+## Sources
+
+- *Armv8-M Architecture Reference Manual*, Arm DDI 0553. Arm doesn't permit copying it, so the rules here are written afresh and refer to it by name.
+- *RP2350 Datasheet*, Raspberry Pi, and the headers of `pico-sdk` (BSD-3-Clause), from which register reset values and the address map come.
+- The structure follows Rattle's `x86-model` (Apache-2.0).

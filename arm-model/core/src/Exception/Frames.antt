@@ -1,0 +1,278 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- What goes onto the stack when an exception starts, and comes back when it returns.
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌
+use ArmM.Base.Bits
+from ArmM.Base.Bits use Word
+use ArmM.Base.List
+from ArmM.Config.Arch use Arch, has_floats, has_stack_limits
+use ArmM.Exception.Faults
+use ArmM.Exception.Priority
+from ArmM.Exception.Priority use Exception
+use ArmM.Machine.Memory
+from ArmM.Machine.Memory use Origin
+from ArmM.Machine.Prog use Fault, MemoryFault, SecurityFault
+from ArmM.Machine.Request use Purpose
+from ArmM.Machine.Sem use faulted, went
+from ArmM.Machine.Sem use
+    Sem, attempt, change, change_regs, change_system, core, implementation, pure, regs, skip, when,
+    unknown_float, ◌>>=◌, ◌>>◌
+use ArmM.State.Banked
+from ArmM.State.Core use Core
+use ArmM.State.Regs
+from ArmM.State.Regs use Regs
+from ArmM.State.System use System
+from native.Bool use eqb, ltb
+from std.Bool use Bool, cond, false, true, not, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use none
+
+-- ## Catching faults
+
+-- Run `m`, and make its fault pending. Says whether there was none.
+unfoldable pub without_fault : Sem Unit → Sem Bool
+without_fault m = do
+  i ← implementation
+  f ← attempt m
+  elim f [
+    | went _ ↦ pure true
+    | faulted x ↦ do change (Faults.pend_fault i x); pure false
+  ]
+
+-- ## Words on the stack
+
+abbrev pub stack_origin : (secure privileged : Bool) → MemoryFault → Origin
+stack_origin secure privileged why = record {
+  from_secure = secure; privileged = privileged; purpose = Purpose.stacking; why = why;
+  ordered = false; negative = none;
+}
+
+unfoldable pub push_words : Origin → Word → List ℕ → Sem Unit
+push_words o at [] = skip
+push_words o at (x ∷ rest) = do
+  Memory.write_aligned o at 4 (x % 0x100000000)
+  push_words o (Memory.plus at 4) rest
+
+unfoldable pub pop_words : Origin → Word → (count : ℕ) → Sem (List Word)
+pop_words o at zero = pure []
+pop_words o at (suc n) = do
+  x ← Memory.read_aligned o at 4
+  rest ← pop_words o (Memory.plus at 4) n
+  pure (Bits.word x ∷ rest)
+
+abbrev pub word_at : List Word → ℕ → Word
+word_at l n = List.nth l n (Bits.word 0)
+
+unfoldable pub values : List Word → List ℕ
+values [] = []
+values (x ∷ rest) = x.val ∷ values rest
+
+-- ## Floats in a frame
+
+-- Bits of FPCCR
+abbrev pub context_bit : System → (secure : Bool) → ℕ → Bool
+context_bit s secure n = List.has (Banked.at s.float_context secure) n
+
+abbrev pub set_context_bit : (secure : Bool) → ℕ → Bool → System → System
+set_context_bit secure n b s = record s {
+  float_context = Banked.put s.float_context secure
+    (List.put (Banked.at s.float_context secure) n b);
+}
+
+-- Whether Secure code asks for all floats to be saved, not half of them.
+abbrev pub saves_all : System → (secure : Bool) → Bool
+saves_all s secure = secure && List.has s.float_context.secure 26
+
+-- Whether code of a state may use the floats: the coprocessors 10 and 11.
+unfoldable pub floats_open : System → (secure privileged : Bool) → Bool
+floats_open s secure privileged =
+    let access : ℕ = Banked.at s.coprocessors secure / 0x100000 % 4 in
+    eqb access 3 || (eqb access 1 && privileged)
+
+abbrev nonsecure_may : Arch → System → Bool
+nonsecure_may a s = not a.security || List.has s.nonsecure_coprocessors 10
+
+unfoldable first : ℕ → List Word → List Word
+first zero l = []
+first (suc n) [] = []
+first (suc n) (x ∷ rest) = x ∷ first n rest
+
+unfoldable drop : ℕ → List Word → List Word
+drop zero l = l
+drop (suc n) [] = []
+drop (suc n) (x ∷ rest) = drop n rest
+
+unfoldable append : List Word → List Word → List Word
+append [] m = m
+append (x ∷ rest) m = x ∷ append rest m
+
+abbrev pub no_floats : List Word
+no_floats = List.repeat 32 (Bits.word 0)
+
+-- S0 to S15, FPSCR, an empty word, and perhaps S16 to S31.
+unfoldable pub save_floats : Origin → Word → (all : Bool) → Sem Unit
+unfolding first drop
+save_floats o at all = do
+  r ← regs
+  push_words o at (values (first 16 r.floats))
+  push_words o (Memory.plus at 64) [ r.fpscr.val ]
+  when all (push_words o (Memory.plus at 72) (values (drop 16 r.floats)))
+
+-- Saving all of them also clears them, so that nothing leaks.
+abbrev pub forget_floats : Sem Unit
+forget_floats = change_regs λ r. record r { floats = no_floats; fpscr = Bits.word 0 }
+
+-- The first half and the status of a context that was saved are open from then on. If all of it was
+-- saved, it is cleared.
+unfoldable pub blur_floats : (all : Bool) → Sem Unit
+blur_floats all = cond all forget_floats do
+    go 16 0
+    r ← regs
+    x ← unknown_float 32 r.fpscr
+    change_regs λ q. record q { fpscr = Regs.real_status x }
+  where
+    go : ℕ → ℕ → Sem Unit
+    go zero k = skip
+    go (suc n) k = do
+      r ← regs
+      x ← unknown_float k (word_at r.floats k)
+      change_regs λ q. record q { floats = List.replace q.floats k x }
+      go n (suc k)
+
+unfoldable pub cleared_low : List Word → List Word
+unfolding append drop
+cleared_low l = append (List.repeat 16 (Bits.word 0)) (drop 16 l)
+
+unfoldable pub restore_floats : Origin → Word → (all : Bool) → Sem Unit
+unfolding append drop
+restore_floats o at all = do
+  low ← pop_words o at 16
+  status ← pop_words o (Memory.plus at 64) 1
+  r ← regs
+  high ← cond all (pop_words o (Memory.plus at 72) 16) (pure (drop 16 r.floats))
+  change_regs λ q. record q { floats = append low high; fpscr = Regs.real_status (word_at status 0) }
+
+-- Whether an exception could be taken now, which a lazy save needs to know later.
+abbrev is_ready : Arch → Core → Exception → Bool
+is_ready a c e =
+    let now : ℕ = Priority.execution_priority a c.system c.regs in
+    cond (eqb e.number 3) (ltb 3 now)
+      (Faults.is_enabled a c.system e
+        && ltb (Priority.priority a c.system true e) now)
+
+-- Leave room for the floats and remember where, to be filled only if the handler uses floats.
+unfoldable pub postpone_floats : (at : Word) → (below_limit : Bool) → Sem Unit
+postpone_floats at below_limit = do
+  i ← implementation
+  c ← core
+  let secure : Bool = c.regs.secure
+  let ready : ℕ → Bool → Bool = λ n state. is_ready i.arch c (record { number = n; secure = state })
+  change_system λ s0.
+    let s1 = record s0 { float_address = Banked.put s0.float_address secure (Bits.word (at.val / 8 * 8)) } in
+    let s2 = set_context_bit secure 0 true s1 in
+    let s3 = set_context_bit secure 1 (not (Regs.privileged c.regs)) s2 in
+    let s4 = set_context_bit secure 3 (not (Regs.handler_mode c.regs)) s3 in
+    let s5 = set_context_bit secure 9 below_limit s4 in
+    let s6 = set_context_bit true 2 secure s5 in
+    let s7 = set_context_bit true 4 (ready 3 false) s6 in
+    let s8 = set_context_bit true 6 (ready 5 (Priority.owner i.arch s0 5)) s7 in
+    let s9 = set_context_bit secure 5 (ready 4 secure) s8 in
+    let s10 = set_context_bit false 10 (ready 6 false) s9 in
+    cond i.arch.security (set_context_bit true 10 (ready 6 true) (set_context_bit true 7 (ready 7 true) s10)) s10
+
+-- ## The basic frame
+
+pub record Layout : Type 0 where
+  pub floats : Bool
+  pub all : Bool
+
+abbrev pub size_of : Layout → ℕ
+size_of l = 0x20 + cond l.floats (0x48 + cond l.all 0x40 0) 0
+
+-- Save the state of the running code on its stack. Faults become pending.
+unfoldable pub push_frame : Sem Unit
+push_frame = do
+  i ← implementation
+  c ← core
+  let r : Regs = c.regs
+  let s : System = c.system
+  let a : Arch = i.arch
+  -- Without access to the floats, Non-secure code gets no room for them, and a fault.
+  let layout : Layout = record {
+    floats = r.fpca && (r.secure || nonsecure_may a s); all = r.fpca && saves_all s r.secure;
+  }
+  let sp : Word = Regs.sp_of r r.secure
+  -- Frames start at multiples of 8, unless Armv7-M is set otherwise.
+  let pads : Bool = Bits.bit sp 2 && List.has (Banked.at s.configuration r.secure) 9
+  let below : ℕ = size_of layout + cond pads 4 0
+  let new : Word = Bits.word (sp.val + (0x100000000 - below))
+  let limit : Word = Regs.limit_of r r.secure
+  let status : ℕ = Regs.status_word r + cond pads 0x200 0 + cond (r.secure && r.sfpa) 0x100000 0
+  let o : Origin = stack_origin r.secure (Regs.privileged r) MemoryFault.on_stacking
+  let too_low : Bool = has_stack_limits a r.secure && ltb new.val limit.val
+  let floats_at : Word = Memory.plus new 0x20
+  -- A stack too small for the frame gets none.
+  ok ← cond too_low (do change (Faults.pend_fault i Fault.stack_limit); pure false) (without_fault do
+      push_words o new [
+        r.general.g0.val, r.general.g1.val, r.general.g2.val, r.general.g3.val, r.general.g12.val,
+        r.lr.val, r.pc.val, status
+      ])
+  when r.fpca (
+    -- Floats of the last owner that still wait to be saved can't be there together with new ones.
+    cond (a.security && context_bit s (context_bit s true 2) 0)
+      (change (Faults.pend_fault i (Fault.security SecurityFault.bad_lazy_state sp)))
+      (cond (not r.secure && not (nonsecure_may a s))
+        (change (Faults.pend_fault i (Fault.no_coprocessor true)))
+        (cond (List.has s.float_context.secure 30)
+          (postpone_floats floats_at (has_stack_limits a r.secure && ltb floats_at.val limit.val))
+          (cond (not (floats_open s r.secure (Regs.privileged r)))
+            (change (Faults.pend_fault i (Fault.no_coprocessor false))) (do
+              when ok do saved ← without_fault (save_floats o floats_at layout.all); skip
+              blur_floats layout.all)))))
+  change_regs λ q. Regs.set_sp_of q q.secure (cond too_low limit new)
+
+-- ## The registers that Non-secure handlers must not see
+
+-- A mark that shows a frame of this kind. Its lowest bit says that there are no floats.
+abbrev pub signature : Arch → (basic : Bool) → ℕ
+signature a basic = 0xfefa125a + cond (not (has_floats a) || basic) 1 0
+
+-- Which of a state's stacks counts, for code that need not be running.
+abbrev pub on_process : Regs → (secure thread : Bool) → Bool
+on_process r secure thread = thread && (Banked.at r.control secure).spsel
+
+abbrev pub stack_of : Regs → (secure process : Bool) → Word
+stack_of r secure process =
+    cond process (Banked.at r.stacks secure).process (Banked.at r.stacks secure).main
+
+abbrev pub limit_on : Regs → (secure process : Bool) → Word
+limit_on r secure process =
+    cond process (Banked.at r.stacks secure).process_limit (Banked.at r.stacks secure).main_limit
+
+abbrev pub set_stack_of : Regs → (secure process : Bool) → Word → Regs
+set_stack_of r secure process x =
+    let y : Word = Bits.word (x.val / 4 * 4) in
+    let s : Regs.Stacks = Banked.at r.stacks secure in
+    record r { stacks = Banked.put r.stacks secure
+      (cond process (record s { process = y }) (record s { main = y })) }
+
+-- R4 to R11 and the signature, on the Secure stack of the code in the background.
+unfoldable pub push_saved : (process privileged basic : Bool) → Sem Unit
+push_saved process privileged basic = do
+  i ← implementation
+  c ← core
+  let r : Regs = c.regs
+  let sp : Word = stack_of r true process
+  let new : Word = Bits.word (sp.val + (0x100000000 - 0x28))
+  let limit : Word = limit_on r true process
+  let o : Origin = stack_origin true privileged MemoryFault.on_stacking
+  cond (ltb new.val limit.val) (do
+    change λ d. Faults.pend_now i.arch (record { number = Priority.usage_fault; secure = true })
+      (record d { system = Faults.record_fault true Fault.stack_limit d.system })
+    change_regs λ q. set_stack_of q true process limit) do
+    ok ← without_fault do
+      push_words o new [ signature i.arch basic ]
+      push_words o (Memory.plus new 8) [
+        r.general.g4.val, r.general.g5.val, r.general.g6.val, r.general.g7.val,
+        r.general.g8.val, r.general.g9.val, r.general.g10.val, r.general.g11.val
+      ]
+    change_regs λ q. set_stack_of q true process new

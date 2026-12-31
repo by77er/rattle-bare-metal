@@ -1,0 +1,92 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Instructions that pass values to and from coprocessors, which the chip supplies.
+from Prim.Native.Nat use ℕ, ◌%◌, ◌/◌, ◌^◌
+use ArmM.Base.Bits
+from ArmM.Base.Bits use Word
+use ArmM.Base.List
+from ArmM.Config.Arch use has_floats
+from ArmM.Exec.Common use is_pc
+from ArmM.Machine.Prog use Fault
+from ArmM.Machine.Request use Request
+from ArmM.Machine.Sem use
+    Sem, call, core, fail, get, implementation, pure, regs, set, set_flags, skip, when, ◌>>=◌, ◌>>◌
+use ArmM.State.Banked
+use ArmM.State.Regs
+from ArmM.Syntax.Instr use CoprocessorOp
+from ArmM.Syntax.Reg use Reg
+from native.Bool use eqb, ltb
+from std.Bool use Bool, cond, true, not, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use none, some
+
+-- Whether the running code may use coprocessor `n`: two bits of CPACR say for each state whether
+-- none, privileged, or all code may. NSACR says whether Non-secure code may at all.
+unfoldable pub check_access : (n : ℕ) → (exists_ : Bool) → Sem Unit
+check_access n exists_ = do
+  i ← implementation
+  s ← core
+  let access : ℕ = Banked.at s.system.coprocessors s.regs.secure / 4 ^ n % 4
+  let ok : Bool = eqb access 3 || (eqb access 1 && Regs.privileged s.regs)
+  when (not exists_ || not ok) (fail (Fault.no_coprocessor s.regs.secure))
+  when (i.arch.security && not s.regs.secure
+      && not (List.has s.system.nonsecure_coprocessors n))
+    (fail (Fault.no_coprocessor true))
+
+-- Number 10 stands for the floats, whose instructions aren't these.
+unfoldable guard : CoprocessorOp → Sem Unit
+guard op = do
+  i ← implementation
+  let n : ℕ = op.number
+  let is_float : Bool = eqb n 10 || eqb n 11
+  check_access (cond is_float 10 n) (cond is_float (has_floats i.arch) (ltb n 8 && i.coprocessors n))
+  when is_float (fail Fault.undefined_instruction)
+
+-- A coprocessor that doesn't know the operation makes it undefined.
+abbrev accepted : Bool → Sem Unit
+accepted ok = when (not ok) (fail Fault.undefined_instruction)
+
+unfoldable pub operate : CoprocessorOp → ℕ → Sem Unit
+unfolding guard
+operate op crd = do
+  guard op
+  r ← regs
+  ok ← call (Request.coprocessor r.secure op crd)
+  accepted ok
+
+unfoldable pub send : CoprocessorOp → List Reg → Sem Unit
+unfolding guard
+send op from = do
+  guard op
+  values ← collect from
+  r ← regs
+  ok ← call (Request.to_coprocessor r.secure op values)
+  accepted ok
+  where
+    collect : List Reg → Sem (List Word)
+    collect [] = pure []
+    collect (r ∷ rest) = do x ← get r; more ← collect rest; pure (x ∷ more)
+
+unfoldable pub receive : CoprocessorOp → List Reg → Sem Unit
+unfolding guard
+receive op to = do
+  guard op
+  r ← regs
+  answer ← call (Request.from_coprocessor r.secure op (List.length to))
+  elim answer [ none ↦ fail Fault.undefined_instruction | some values ↦ share to values ]
+  where
+    share : List Reg → List Word → Sem Unit
+    share [] values = skip
+    share (r ∷ rest) [] = skip
+    share (r ∷ rest) (x ∷ more) = do
+      -- The PC stands for the flags.
+      cond (is_pc r)
+        (set_flags λ f. record f {
+          n = Bits.bit x 31; z = Bits.bit x 30; c = Bits.bit x 29; v = Bits.bit x 28;
+        })
+        (set r x)
+      share rest more
+
+-- Loads and stores of coprocessor registers, which the interface of Cortex-M33 lacks.
+unfoldable pub transfer : CoprocessorOp → Sem Unit
+unfolding guard
+transfer op = do guard op; fail Fault.undefined_instruction

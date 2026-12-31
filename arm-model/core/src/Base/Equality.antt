@@ -1,0 +1,13 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Tests of equality that answer in `Bool`, and are right.
+from std.Bool use Bool, true
+from std.Path use ◌≡◌
+
+pub record Eq (A : Type 0) : Type 0 where
+  pub test : A → A → Bool
+  pub sound : (a b : A) → test a b ≡ true → a ≡ b
+  pub complete : (a : A) → test a a ≡ true
+
+infix 50 ◌==◌
+abbrev pub ◌==◌ : {A : Type 0} ⦃eq : Eq A⦄ → A → A → Bool
+◌==◌ ⦃eq⦄ a b = eq.test a b

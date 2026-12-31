@@ -1,0 +1,30 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- State that Secure and Non-secure code each have a copy of. A processor without the Security
+-- Extension is always in Non-secure state and uses that copy alone.
+from std.Bool use Bool, cond, false, true
+from std.Path use refl, ◌≡◌
+
+pub record Banked (A : Type 0) : Type 0 where
+  pub secure : A
+  pub nonsecure : A
+
+module _ {A : Type 0} where
+  abbrev pub both : A → Banked A
+  both a = record { secure = a; nonsecure = a }
+
+  -- The copy for a state, which `true` calls Secure.
+  abbrev pub at : Banked A → (secure : Bool) → A
+  at b s = cond s b.secure b.nonsecure
+
+  abbrev pub put : Banked A → (secure : Bool) → A → Banked A
+  put b s a = record {
+    secure = cond s a b.secure;
+    nonsecure = cond s b.nonsecure a;
+  }
+
+  pub at-put : (b : Banked A) (s : Bool) (a : A) → at (put b s a) s ≡ a
+  at-put b true a = refl
+  at-put b false a = refl
+
+  pub at-put_other : (b : Banked A) (a : A) → at (put b true a) false ≡ at b false
+  at-put_other b a = refl

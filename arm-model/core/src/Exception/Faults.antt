@@ -1,0 +1,153 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- From a fault to a pending exception: which one, for which state, and what the status registers
+-- say. One that can't be taken at once escalates to HardFault, and if that can't be taken either,
+-- the processor locks up.
+from Prim.Native.Nat use ℕ, bit_or, ◌-◌
+use ArmM.Base.List
+from ArmM.Config.Arch use Arch
+use ArmM.Exception.Priority
+from ArmM.Exception.Priority use Exception
+from ArmM.Machine.Prog use Fault, MemoryFault, SecurityFault
+from ArmM.Machine.Sem use Implementation
+use ArmM.State.Banked
+from ArmM.State.Core use Activity, Core
+from ArmM.State.System use Faults, System
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, cond, false, true, not, ◌&&◌, ◌||◌
+
+-- ## The status registers
+
+-- UFSR and MMFSR are banked. The bits count from the start of CFSR.
+abbrev mark_status : (secure : Bool) → (bits : ℕ) → System → System
+mark_status secure bits s = record s {
+  fault_status = Banked.put s.fault_status secure (bit_or (Banked.at s.fault_status secure) bits);
+}
+
+abbrev mark_hard : (bits : ℕ) → System → System
+mark_hard bits s = record s { hard_status = bit_or s.hard_status bits }
+
+abbrev mark_secure : (bits : ℕ) → System → System
+mark_secure bits s = record s { secure_status = bit_or s.secure_status bits }
+
+-- The bit for each kind of access, in MMFSR and, two places on for some, in BFSR.
+abbrev protection_bit : MemoryFault → ℕ
+protection_bit why = elim why [
+  | MemoryFault.on_fetch ↦ 0x1
+  | MemoryFault.on_data ↦ 0x82  -- and the address is valid
+  | MemoryFault.on_stacking ↦ 0x10
+  | MemoryFault.on_unstacking ↦ 0x8
+  | MemoryFault.on_lazy ↦ 0x20
+]
+
+abbrev bus_bit : MemoryFault → ℕ
+bus_bit why = elim why [ MemoryFault.on_fetch ↦ 0x1 | other ↦ protection_bit other ]
+
+abbrev is_data : MemoryFault → Bool
+is_data why = elim why [ MemoryFault.on_data ↦ true | _ ↦ false ]
+
+-- What a fault leaves in the registers.
+unfoldable pub record_fault : (secure : Bool) → Fault → System → System
+record_fault secure f s = elim f [
+  | Fault.undefined_instruction ↦ mark_status secure 0x10000 s
+  | Fault.invalid_state ↦ mark_status secure 0x20000 s
+  | Fault.invalid_return to_secure ↦ mark_status (secure || to_secure) 0x40000 s
+  | Fault.no_coprocessor to_secure ↦ mark_status (secure || to_secure) 0x80000 s
+  | Fault.stack_limit ↦ mark_status secure 0x100000 s
+  | Fault.unaligned ↦ mark_status secure 0x1000000 s
+  | Fault.divide_by_zero ↦ mark_status secure 0x2000000 s
+  | Fault.protection why address ↦
+    let t : System = mark_status secure (protection_bit why) s in
+    cond (is_data why) (record t { memory_fault = Banked.put t.memory_fault secure address }) t
+  | Fault.bus why address ↦ record s {
+    bus_status = bit_or s.bus_status (bus_bit why);
+    bus_fault = cond (is_data why) address s.bus_fault;
+  }
+  | Fault.security why address ↦ elim why [
+    | SecurityFault.bad_entry ↦ mark_secure 0x1 s
+    | SecurityFault.bad_signature ↦ mark_secure 0x2 s
+    | SecurityFault.bad_return ↦ mark_secure 0x4 s
+    | SecurityFault.bad_access ↦ record (mark_secure 0x48 s) { secure_fault = address }
+    | SecurityFault.bad_transition ↦ mark_secure 0x10 s
+    | SecurityFault.lazy_access ↦ record (mark_secure 0x60 s) { secure_fault = address }
+    | SecurityFault.bad_lazy_state ↦ mark_secure 0x80 s
+  ]
+  | Fault.vector_table ↦ mark_hard 0x2 s
+  | Fault.breakpoint ↦ mark_hard 0x80000000 s
+  | Fault.already_pending ↦ s
+]
+
+-- ## Which exception
+
+unfoldable pub exception_of : Implementation → System → (secure : Bool) → Fault → Exception
+exception_of i s secure f = elim f [
+  | Fault.protection _ _ ↦ record { number = Priority.mem_manage; secure = secure }
+  | Fault.bus _ _ ↦ record { number = Priority.bus_fault; secure = Priority.owner i.arch s 5 }
+  | Fault.security _ _ ↦ record { number = Priority.secure_fault; secure = true }
+  | Fault.vector_table ↦ record { number = Priority.hard_fault; secure = secure }
+  | Fault.breakpoint ↦
+    record { number = Priority.hard_fault; secure = i.arch.security && i.secure_debug }
+  | Fault.invalid_return to_secure ↦
+    record { number = Priority.usage_fault; secure = secure || to_secure }
+  | Fault.no_coprocessor to_secure ↦
+    record { number = Priority.usage_fault; secure = secure || to_secure }
+  | _ ↦ record { number = Priority.usage_fault; secure = secure }
+]
+
+abbrev pub set_pending : Arch → Exception → System → System
+set_pending a e s = cond (leb 16 e.number)
+    (record s {
+      interrupts = record s.interrupts { pending = List.with s.interrupts.pending (e.number - 16) };
+    })
+    (let copy : Bool = Priority.copy_of a s e.number e.secure in
+      let f : Faults = Banked.at s.faults copy in record s {
+        faults = Banked.put s.faults copy (record f { pending = List.with f.pending e.number });
+      })
+
+abbrev pub is_enabled : Arch → System → Exception → Bool
+is_enabled a s e = leb 8 e.number
+    || List.has (Banked.at s.faults (Priority.copy_of a s e.number e.secure)).enabled e.number
+
+-- Whether HardFault runs in Secure state for a cause that belongs to the state `secure`.
+abbrev hard_state : Arch → System → (secure : Bool) → Bool
+hard_state a s secure = a.security && (secure || not s.faults_nonsecure)
+
+-- Make an exception pending that has to be taken before the program goes on.
+unfoldable pub pend_now : Arch → Exception → Core → Core
+pend_now a e c =
+    let s : System = c.system in
+    let now : ℕ = Priority.execution_priority a s c.regs in
+    let hard : Exception =
+      record { number = Priority.hard_fault; secure = hard_state a s e.secure } in
+    let is_hard : Bool = eqb e.number Priority.hard_fault in
+    cond (not is_hard && is_enabled a s e && ltb (Priority.priority a s true e) now)
+      (record c { system = set_pending a e s })
+      (let t : System = cond is_hard s (mark_hard 0x40000000 s) in
+        cond (ltb (Priority.priority a s true hard) now)
+          (record c { system = set_pending a hard t })
+          (record c { system = t; activity = Activity.locked_up }))
+
+unfoldable pub pend_fault : Implementation → Fault → Core → Core
+pend_fault i f c = elim f [ Fault.already_pending ↦ c | g ↦
+    let secure : Bool = c.regs.secure in
+    pend_now i.arch (exception_of i c.system secure g)
+      (record c { system = record_fault secure g c.system }) ]
+
+-- The same for a fault of a lazy save, which counts for the code that owned the floats. Whether it can
+-- be taken was settled when the save was put off, and is in FPCCR.
+unfoldable pub pend_lazy : Implementation → Fault → (secure : Bool) → Core → Core
+pend_lazy i f secure c =
+    let a : Arch = i.arch in
+    let s : System = record_fault secure f c.system in
+    let e : Exception = exception_of i s secure f in
+    let bit_of : (copy : Bool) → ℕ → Bool = λ copy n. List.has (Banked.at s.float_context copy) n in
+    let is_ready : Bool =
+        cond (eqb e.number 4) (bit_of e.secure 5)
+          (cond (eqb e.number 5) (bit_of true 6)
+            (cond (eqb e.number 6) (bit_of e.secure 10) (bit_of true 7))) in
+    let hard : Exception =
+      record { number = Priority.hard_fault; secure = hard_state a s e.secure } in
+    cond is_ready (record c { system = set_pending a e s })
+      (let t : System = mark_hard 0x40000000 s in
+        cond (bit_of true 4 || ltb (Priority.priority a s true hard) (Priority.execution_priority a s c.regs))
+          (record c { system = set_pending a hard t })
+          (record c { system = t; activity = Activity.locked_up }))

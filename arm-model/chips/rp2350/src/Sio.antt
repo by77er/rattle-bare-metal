@@ -1,0 +1,204 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- The single-cycle IO block: which processor is asking, the GPIO registers, the two FIFOs and the
+-- doorbells between the processors, and the spinlocks. Secure and Non-secure code each have their
+-- own set, except for the GPIO registers.
+--
+-- The interpolators, the TMDS encoder and the RISC-V timer are left out.
+from Prim.Native.Nat use ℕ, bit_and, bit_or, bit_xor, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+use ArmM.Base.List
+use ArmM.State.Banked
+from ArmM.State.Banked use Banked
+from ArmM.Machine.Request use Access
+use ArmM.World.Device
+from ArmM.World.Device use Reply
+use RP2350.Registers
+from RP2350.Registers use Way
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, cond, false, true, not, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+
+-- One side of the FIFO that processor `p` reads, and what it has done wrong.
+pub record Side : Type 0 where
+  pub incoming : List ℕ
+  pub read_empty : Bool
+  pub wrote_full : Bool
+  pub bells : ℕ
+
+pub record Set : Type 0 where
+  pub first : Side  -- of processor 0
+  pub second : Side
+  pub locks : ℕ  -- as a mask
+
+pub record Sio : Type 0 where
+  pub sets : Banked Set
+  -- For 64 pins: GPIO 0 to 47, then USB and QSPI from bit 56.
+  pub outputs : ℕ
+  pub enables : ℕ
+  pub inputs : ℕ
+  -- The pins that Non-secure code may use, as the chip's access control says.
+  pub nonsecure_pins : ℕ
+
+abbrev empty_side : Side
+empty_side = record { incoming = []; read_empty = false; wrote_full = false; bells = 0 }
+
+abbrev pub initial : Sio
+initial = record {
+  sets = Banked.both (record { first = empty_side; second = empty_side; locks = 0 });
+  outputs = 0; enables = 0; inputs = 0; nonsecure_pins = 0;
+}
+
+abbrev pub side : Set → (p : ℕ) → Side
+side s p = cond (eqb p 0) s.first s.second
+
+abbrev put_side : (p : ℕ) → Side → Set → Set
+put_side p x s = cond (eqb p 0) (record s { first = x }) (record s { second = x })
+
+abbrev other : ℕ → ℕ
+other p = cond (eqb p 0) 1 0
+
+-- A FIFO holds this many words. The header of the SDK's register list says 8 and its text 4.
+abbrev pub fifo_depth : ℕ
+fifo_depth = 4
+
+abbrev b2n : Bool → ℕ → ℕ
+b2n b w = cond b w 0
+
+abbrev is_empty : List ℕ → Bool
+is_empty xs = elim xs [ [] ↦ true | _ ∷ _ ↦ false ]
+
+unfoldable pub fifo_status : Set → (p : ℕ) → ℕ
+fifo_status s p =
+    b2n (not (is_empty (side s p).incoming)) 1
+      + b2n (ltb (List.length (side s (other p)).incoming) fifo_depth) 2
+      + b2n (side s p).wrote_full 4 + b2n (side s p).read_empty 8
+
+-- ## GPIO
+
+abbrev pub all_pins : ℕ
+all_pins = 0xff00ffffffffffff
+
+abbrev pub visible : Sio → (secure : Bool) → ℕ
+visible s secure = cond secure all_pins s.nonsecure_pins
+
+-- Change the outputs, or whether they are driven, in one go. The pins that the code may not use stay.
+unfoldable pub change_pins : (of_enables secure : Bool) → Way → (bits : ℕ) → Sio → Sio
+change_pins of_enables secure w bits s =
+    let old : ℕ = cond of_enables s.enables s.outputs in
+    let may : ℕ = visible s secure in
+    let new : ℕ = bit_or (bit_and (Registers.apply w old (bits % 2 ^ 64)) may)
+        (bit_xor old (bit_and old may)) in
+    cond of_enables (record s { enables = new }) (record s { outputs = new })
+
+-- The same for one half of the pins, which leaves the other half alone.
+unfoldable pub change_half : (of_enables secure high : Bool) → Way → (bits : ℕ) → Sio → Sio
+change_half of_enables secure high w bits s =
+    let old : ℕ = cond of_enables s.enables s.outputs in
+    let half : ℕ = cond high 0x100000000 1 in
+    let now : ℕ = Registers.apply w (old / half % 0x100000000) (bits % 0x100000000) in
+    let rest : ℕ = cond high (old % 0x100000000) (old / 0x100000000 * 0x100000000) in
+    change_pins of_enables secure Way.put (now * half + rest) s
+
+abbrev pub shown : Sio → (secure high : Bool) → (pins : ℕ) → ℕ
+shown s secure high pins =
+    bit_and pins (visible s secure) / cond high 0x100000000 1 % 0x100000000
+
+-- ## The registers
+
+abbrev at : (offset : ℕ) → ℕ → Bool
+at o n = eqb o n
+
+unfoldable pub read_word : (p : ℕ) → (secure : Bool) → (offset : ℕ) → Sio → Reply ℕ × Sio
+read_word p secure o s =
+    let set : Set = Banked.at s.sets secure in
+    let mine : Side = side set p in
+    let gives : ℕ → Reply ℕ × Sio = λ v. (Reply.answers v, s) in
+    let keep : Set → Sio = λ x. record s { sets = Banked.put s.sets secure x } in
+    cond (at o 0x000) (gives p)
+      (cond (at o 0x004) (gives (shown s secure false s.inputs))
+      (cond (at o 0x008) (gives (shown s secure true s.inputs))
+      (cond (at o 0x010) (gives (shown s secure false s.outputs))
+      (cond (at o 0x014) (gives (shown s secure true s.outputs))
+      (cond (at o 0x030) (gives (shown s secure false s.enables))
+      (cond (at o 0x034) (gives (shown s secure true s.enables))
+      (cond (at o 0x050) (gives (fifo_status set p))
+      (cond (at o 0x058)
+        (elim mine.incoming [
+          -- The value of such a read isn't documented.
+          | [] ↦ (Reply.unmodelled, s)
+          | v ∷ rest ↦
+            (Reply.answers v, keep (put_side p (record mine { incoming = rest }) set))
+        ])
+      (cond (at o 0x05c) (gives set.locks)
+      (cond (Device.within 0x100 0x17c o)
+        (let n : ℕ = (o - 0x100) / 4 in
+          cond (List.has set.locks n) (gives 0)
+            (Reply.answers (2 ^ n), keep (record set { locks = List.with set.locks n })))
+      (cond (at o 0x180 || at o 0x184) (gives (side set (other p)).bells)
+      (cond (at o 0x188 || at o 0x18c) (gives mine.bells) (Reply.unmodelled, s)))))))))))))
+
+unfoldable pub write_word :
+    (p : ℕ) → (secure : Bool) → (offset value : ℕ) → Sio → Reply Unit × Sio
+write_word p secure o v s =
+    let set : Set = Banked.at s.sets secure in
+    let mine : Side = side set p in
+    let theirs : Side = side set (other p) in
+    let takes : Sio → Reply Unit × Sio = λ x. (Device.accepts, x) in
+    let keep : Set → Reply Unit × Sio = λ x. takes (record s { sets = Banked.put s.sets secure x }) in
+    let ring : (whose : ℕ) → Side → Way → Reply Unit × Sio = λ whose x w.
+        keep (put_side whose (record x { bells = Registers.apply w x.bells (v % 256) }) set) in
+    let half : Bool = eqb (o / 4 % 2) 1 in
+    cond (Device.within 0x010 0x02c o)
+      (takes (change_half false secure half (way_at (o - 0x010)) v s))
+      (cond (Device.within 0x030 0x04c o)
+        (takes (change_half true secure half (way_at (o - 0x030)) v s))
+      -- Any write to the status forgets both mistakes.
+      (cond (at o 0x050)
+        (keep (put_side p (record mine { read_empty = false; wrote_full = false }) set))
+      (cond (at o 0x054)
+        (cond (ltb (List.length theirs.incoming) fifo_depth)
+          (keep (put_side (other p)
+            (record theirs { incoming = add theirs.incoming (v % 0x100000000) }) set))
+          (keep (put_side p (record mine { wrote_full = true }) set)))
+      (cond (Device.within 0x100 0x17c o)
+        (keep (record set { locks = List.without set.locks ((o - 0x100) / 4) }))
+      (cond (at o 0x180) (ring (other p) theirs Way.raise)
+      (cond (at o 0x184) (ring (other p) theirs Way.lower)
+      (cond (at o 0x188) (ring p mine Way.raise)
+      (cond (at o 0x18c) (ring p mine Way.lower)
+      -- Registers that can only be read.
+      (cond (leb o 0x008 || at o 0x058 || at o 0x05c) (takes s) (Reply.unmodelled, s))))))))))
+  where
+    -- Four pairs of registers: put, set, clear and flip.
+    way_at : ℕ → Way
+    way_at k = cond (ltb k 8) Way.put
+        (cond (ltb k 16) Way.raise (cond (ltb k 24) Way.lower Way.flip))
+    add : List ℕ → ℕ → List ℕ
+    add [] x = x ∷ []
+    add (y ∷ rest) x = y ∷ add rest x
+
+-- ## Interrupts
+
+-- Interrupts 25 to 28: FIFO and doorbells of the Secure set, then of the other.
+unfoldable pub lines : (p : ℕ) → Sio → ℕ
+lines p s = of s.sets.secure 0x2000000 0x4000000 + of s.sets.nonsecure 0x8000000 0x10000000
+  where
+    of : Set → (fifo bell : ℕ) → ℕ
+    of set fifo bell =
+        b2n (not (eqb (bit_and (fifo_status set p) 0xd) 0)) fifo
+          + b2n (not (eqb (side set p).bells 0)) bell
+
+-- ## As a device
+
+-- Secure code sees its own set at the first address, and the Non-secure one at the second.
+unfoldable pub read : (p : ℕ) → Access → Sio → Reply ℕ × Sio
+read p x s =
+    let second : Bool = eqb (x.address.val / 0x20000 % 2) 1 in
+    cond (second && not x.to_secure) (Reply.unmodelled, s)
+      (let r = read_word p (x.to_secure && not second) (Registers.offset x) s in
+        (elim r.0 [ Reply.answers v ↦ Reply.answers (Registers.narrow x v) | other_ ↦ other_ ], r.1))
+
+unfoldable pub write : (p : ℕ) → Access → ℕ → Sio → Reply Unit × Sio
+write p x v s =
+    let second : Bool = eqb (x.address.val / 0x20000 % 2) 1 in
+    cond (second && not x.to_secure) (Reply.unmodelled, s)
+      (write_word p (x.to_secure && not second) (Registers.offset x) (Registers.widen x.size v) s)

@@ -1,0 +1,217 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Special registers, hints, barriers and the instructions of the Security Extension.
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+use ArmM.Base.Bits
+from ArmM.Base.Bits use Word
+use ArmM.Base.List
+from ArmM.Config.Arch use Arch, has_floats, is_mainline, is_v8
+use ArmM.Exception.Priority
+from ArmM.Exec.Common use After, finish
+from ArmM.Machine.Prog use Fault, Unknown
+use ArmM.Machine.Protection
+from ArmM.Machine.Protection use Attribution, Permission
+from ArmM.Machine.Request use Request
+from ArmM.Machine.Sem use
+    Implementation, Sem, call, change, change_regs, core, fail, get, implementation, pure, regs, set,
+    skip, stuck, when, ◌>>=◌, ◌>>◌
+use ArmM.State.Banked
+from ArmM.State.Core use Core
+use ArmM.State.Regs
+from ArmM.State.Regs use Control, Flags, Masks, Regs, Stacks
+from ArmM.Syntax.Instr use Barrier, Hint
+from ArmM.Syntax.Reg use Reg
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, cond, false, true, not, ◌&&◌, ◌||◌
+from std.Option use Option, none, some
+
+abbrev b2n : Bool → ℕ → ℕ
+b2n b w = cond b w 0
+
+-- ## The numbers of special registers
+
+-- Numbers from 0x80 name the Non-secure copy, for Secure code.
+abbrev is_other : ℕ → Bool
+is_other k = leb 0x80 k
+
+unfoldable pub exists_ : Arch → ℕ → Bool
+exists_ a k =
+    let n : ℕ = k % 0x80 in
+    (not (is_other k) || (a.security && leb 8 n))
+    && (leb n 9 || eqb n 16 || eqb n 20
+      || ((eqb n 10 || eqb n 11) && is_v8 a)
+      || (leb 17 n && leb n 19 && is_mainline a)
+      || eqb k 0x98)
+
+-- The control register as one of the states sees it.
+unfoldable pub control_word : Regs → (secure : Bool) → ℕ
+control_word r secure =
+    let c : Control = Banked.at r.control secure in
+    b2n c.npriv 1 + b2n c.spsel 2 + b2n r.fpca 4 + b2n (secure && r.sfpa) 8
+
+unfoldable pub value_of : Arch → Regs → ℕ → ℕ
+value_of a r k =
+    let n : ℕ = k % 0x80 in
+    let view : Bool = r.secure && not (is_other k) in
+    let st : Stacks = Banked.at r.stacks view in
+    let m : Masks = Banked.at r.masks view in
+    -- The parts of the status register. EPSR reads as zero, and IPSR does for unprivileged code.
+    cond (ltb k 8)
+      (cond (ltb k 4) (Regs.flags_word r.flags) 0
+        + cond (eqb (k % 2) 1 && Regs.privileged r) r.exception 0)
+      (cond (eqb k 20) (control_word r view)
+        (cond (not (Regs.privileged r) || (is_other k && not r.secure)) 0
+          (cond (eqb n 8) st.main.val
+          (cond (eqb n 9) st.process.val
+          (cond (eqb n 10) st.main_limit.val
+          (cond (eqb n 11) st.process_limit.val
+          (cond (eqb n 16) (b2n m.primask 1)
+          (cond (eqb n 17 || eqb n 18) m.basepri
+          (cond (eqb n 19) (b2n m.faultmask 1)
+          (cond (eqb n 20) (control_word r view) (Regs.sp_of r false).val))))))))))
+
+unfoldable pub read_special : Reg → ℕ → Sem Unit
+read_special rd k = do
+  i ← implementation
+  r ← regs
+  when (not (exists_ i.arch k)) (stuck Unknown.unpredictable_instruction)
+  set rd (Bits.word (value_of i.arch r k))
+
+abbrev real_priority : Arch → ℕ → ℕ
+real_priority a p = let g : ℕ = 2 ^ (8 - a.priority_bits) in p % 256 / g * g
+
+-- FAULTMASK can be set only below the priority of HardFault.
+abbrev may_mask_faults : Implementation → Core → Bool
+may_mask_faults i s = not (Priority.is_negative i.arch s.system s.regs)
+
+abbrev with_masks : (secure : Bool) → (Masks → Masks) → Sem Unit
+with_masks view f = change_regs λ r.
+    record r { masks = Banked.put r.masks view (f (Banked.at r.masks view)) }
+
+abbrev with_stacks : (secure : Bool) → (Stacks → Stacks) → Sem Unit
+with_stacks view f = change_regs λ r.
+    record r { stacks = Banked.put r.stacks view (f (Banked.at r.stacks view)) }
+
+-- Unprivileged code may change only whether its floats are Secure.
+unfoldable pub write_control : (view : Bool) → Word → Sem Unit
+write_control view x = do
+  i ← implementation
+  s ← core
+  let r : Regs = s.regs
+  let c : Control = Banked.at r.control view
+  let fpu : Bool = has_floats i.arch
+  let may_count : Bool = r.secure && view || not i.arch.security
+      || List.has s.system.nonsecure_coprocessors 10
+  when (fpu && r.secure && view) (change_regs λ q. record q { sfpa = Bits.bit x 3 })
+  when (Regs.privileged r) do
+    -- Handlers of Armv6-M and Armv7-M can't select a stack.
+    change_regs λ q. record q {
+      control = Banked.put q.control view (record {
+        npriv = i.arch.unprivileged && Bits.bit x 0;
+        spsel = cond (is_v8 i.arch || not (Regs.handler_mode r)) (Bits.bit x 1) c.spsel;
+      });
+    }
+    when (fpu && may_count) (change_regs λ q. record q { fpca = Bits.bit x 2 })
+
+unfoldable pub write_special : (which mask : ℕ) → Reg → Sem Unit
+write_special k mask rn = do
+  i ← implementation
+  s ← core
+  x ← get rn
+  let r : Regs = s.regs
+  let n : ℕ = k % 0x80
+  let view : Bool = r.secure && not (is_other k)
+  let aligned : ℕ → Word = λ g. Bits.word (x.val / g * g)
+  when (not (exists_ i.arch k)) (stuck Unknown.unpredictable_instruction)
+  cond (ltb k 8)
+    (when (ltb k 4) (change_regs λ q.
+      let new : Flags = Regs.word_flags x in
+      let some_flags : Flags = cond (List.has mask 1) (record new { ge = q.flags.ge }) q.flags in
+      record q {
+        flags = cond (List.has mask 0 && i.arch.dsp) (record some_flags { ge = new.ge }) some_flags;
+      }))
+    (cond (eqb k 20) (write_control view x)
+      (when (Regs.privileged r && (not (is_other k) || r.secure))
+        (cond (eqb n 8) (with_stacks view λ t. record t { main = aligned 4 })
+        (cond (eqb n 9) (with_stacks view λ t. record t { process = aligned 4 })
+        (cond (eqb n 10) (with_stacks view λ t. record t { main_limit = aligned 8 })
+        (cond (eqb n 11) (with_stacks view λ t. record t { process_limit = aligned 8 })
+        (cond (eqb n 16) (with_masks view λ m. record m { primask = Bits.bit x 0 })
+        (cond (eqb n 17) (with_masks view λ m. record m { basepri = real_priority i.arch x.val })
+        -- BASEPRI_MAX only raises the priority.
+        (cond (eqb n 18) (with_masks view λ m.
+          let p : ℕ = real_priority i.arch x.val in
+          cond (not (eqb p 0) && (eqb m.basepri 0 || ltb p m.basepri)) (record m { basepri = p }) m)
+        (cond (eqb n 19) (when (not (Bits.bit x 0) || may_mask_faults i s)
+          (with_masks view λ m. record m { faultmask = Bits.bit x 0 }))
+        (cond (eqb n 20) (write_control view x) do
+          -- SP_NS, which is checked like any change of SP.
+          when (is_v8 i.arch && ltb (aligned 4).val (Regs.limit_of r false).val)
+            (fail Fault.stack_limit)
+          change_regs λ q. Regs.set_sp_of q false x)))))))))))
+
+unfoldable pub change_masks : (disables primask faultmask : Bool) → Sem Unit
+change_masks disables primask faultmask = do
+  i ← implementation
+  s ← core
+  let r : Regs = s.regs
+  when (Regs.privileged r) do
+    when primask (with_masks r.secure λ m. record m { primask = disables })
+    when (faultmask && is_mainline i.arch && (not disables || may_mask_faults i s))
+      (with_masks r.secure λ m. record m { faultmask = disables })
+
+-- ## Hints and barriers
+
+unfoldable pub hint : Hint → Sem After
+hint h = elim h [
+  | Hint.wfe ↦ do
+    s ← core
+    cond s.event (finish (change λ c. record c { event = false })) (pure (After.waits true))
+  | Hint.wfi ↦ pure (After.waits false)
+  | Hint.sev ↦ finish do
+    change λ c. record c { event = true }
+    call Request.send_event
+  | _ ↦ pure After.goes_on
+]
+
+unfoldable pub barrier : Barrier → ℕ → Sem Unit
+barrier which option = do call (Request.barrier which option); skip
+
+-- ## Security
+
+-- Non-secure code that has reached a gateway becomes Secure. Elsewhere SG does nothing.
+unfoldable pub secure_gateway : Sem Unit
+secure_gateway = do
+  i ← implementation
+  s ← core
+  let found : Attribution = Protection.attribute i s.system true s.regs.secure s.regs.pc
+  when (not s.regs.secure && found.to_secure) (change_regs λ r. record r {
+    secure = true; sfpa = false; block = 0; lr = Bits.word (r.lr.val / 2 * 2);
+  })
+
+-- What an address allows, for TT and its variants. `alternate` asks about Non-secure code.
+unfoldable pub test_target : (rd rn : Reg) → (alternate unprivileged : Bool) → Sem Unit
+test_target rd rn alternate unprivileged = do
+  i ← implementation
+  s ← core
+  x ← get rn
+  let r : Regs = s.regs
+  when (alternate && not r.secure) (fail Fault.undefined_instruction)
+  let view : Bool = r.secure && not alternate
+  let shows : Bool = Regs.privileged r || alternate
+  let ask : Bool → Permission = λ writes. Protection.protect i.arch s.system
+      (Priority.wants_negative i.arch s.system r view) view false (record {
+        writes = writes; fetches = false; privileged = not unprivileged && Regs.privileged_in r view;
+      }) x
+  let p : Permission = ask false
+  let reads : Bool = shows && p.allowed
+  let both : Bool = shows && (ask true).allowed
+  let found : Attribution = Protection.attribute i s.system false view x
+  let free : Bool = r.secure && not found.to_secure
+  let number : Option ℕ → ℕ → ℕ → ℕ = λ region place valid.
+      elim region [ none ↦ 0 | some n ↦ n * place + valid ]
+  set rd (Bits.word (
+    cond shows (number p.region 1 0x10000) 0
+    + cond r.secure (number found.region 0x100 0x20000 + number (i.region x) 0x1000000 0x800000) 0
+    + b2n reads 0x40000 + b2n both 0x80000
+    + b2n (free && reads) 0x100000 + b2n (free && both) 0x200000
+    + b2n (r.secure && found.to_secure) 0x400000))

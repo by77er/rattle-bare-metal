@@ -1,0 +1,32 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- What the chip fixes about the security of addresses. The SAU can only add to it.
+--
+-- The ROM's part follows Raspberry Pi's published boot ROM, whose comments explain it. The rest is
+-- how the datasheet's table is remembered, and has not been compared with it (`docs/COVERAGE.md`).
+from Prim.Native.Nat use ℕ
+from ArmM.Base.Bits use Word
+from ArmM.Machine.Sem use Fixed
+use ArmM.World.Device
+from std.Bool use Bool, cond, false, true
+from std.Option use Option, none, some
+
+abbrev within : (low high : ℕ) → ℕ → Bool
+within = Device.within
+
+abbrev gateways : ℕ → Bool
+gateways = within 0x7e00 0x7fff
+
+-- Fetches from the middle of the ROM are treated in another way than data there.
+unfoldable pub fixed : (fetches : Bool) → Word → Fixed
+fixed fetches address =
+    let x : ℕ = address.val in
+    cond (gateways x) (Fixed.secure true)
+      (cond (within 0 0x42ff x) Fixed.exempt
+        (cond (within 0x4300 0x7dff x) (cond fetches Fixed.nonsecure Fixed.exempt)
+          (cond (within 0x10000000 0x3fffffff x) Fixed.nonsecure
+            (cond (within 0x40000000 0x5fffffff x) Fixed.exempt
+              (cond (within 0xd0000000 0xdfffffff x) Fixed.exempt (Fixed.secure false))))))
+
+-- The number that TT gives. Only the one of the gateways is known.
+unfoldable pub region : Word → Option ℕ
+region address = cond (gateways address.val) (some 2) none

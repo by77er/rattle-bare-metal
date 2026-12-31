@@ -1,0 +1,393 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Data processing on the integer registers.
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+use ArmM.Arith
+from ArmM.Arith use Saturated, Sum
+use ArmM.Base.Bits
+from ArmM.Base.Bits use Bits, Half, Word, ◌⊞◌, ◌⊟◌
+use ArmM.Base.Int
+from ArmM.Base.Int use Int, nat
+use ArmM.Base.List
+from ArmM.Exec.Common use
+    branch_plain, check_limit, is_pc, is_sp, operand, set_arithmetic, set_logical, set_nz
+from ArmM.Machine.Prog use Fault
+from ArmM.Machine.Sem use
+    Sem, core, fail, flags, get, pure, saturated, set, set_flags, skip, when, ◌>>=◌, ◌>>◌
+use ArmM.State.Banked
+from ArmM.Syntax.Instr use Alu, Lanes, Operand, Part, Reversal, Shift, Style, Test
+from ArmM.Syntax.Reg use Reg
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, true, not, ◌&&◌, ◌||◌
+from std.Option use Option, none, some
+
+-- A write to the PC is a branch.
+abbrev set_or_branch : Reg → Word → Sem Unit
+set_or_branch rd x = cond (is_pc rd) (branch_plain x) (set rd x)
+
+-- ## Two operands
+
+unfoldable pub logical : Alu → Word → Word → Option Word
+logical op x y = elim op [
+  | Alu.and ↦ some (Bits.and x y)
+  | Alu.bic ↦ some (Bits.and x (Bits.invert y))
+  | Alu.orr ↦ some (Bits.or x y)
+  | Alu.orn ↦ some (Bits.or x (Bits.invert y))
+  | Alu.eor ↦ some (Bits.eor x y)
+  | _ ↦ none
+]
+
+unfoldable pub arithmetic : Alu → Word → Word → (carry : Bool) → Sum
+arithmetic op x y c = elim op [
+  | Alu.adc ↦ Arith.add_with_carry x y c
+  | Alu.sub ↦ Arith.add_with_carry x (Bits.invert y) true
+  | Alu.sbc ↦ Arith.add_with_carry x (Bits.invert y) c
+  | Alu.rsb ↦ Arith.add_with_carry (Bits.invert x) y true
+  | _ ↦ Arith.add_with_carry x y false
+]
+
+unfoldable pub alu : Alu → (sets : Bool) → (rd rn : Reg) → Operand → Sem Unit
+alu op sets rd rn o = do
+  x ← get rn
+  y ← operand o
+  f ← flags
+  elim (logical op x y.result) [
+    | some z ↦ do
+      set_or_branch rd z
+      when sets (set_logical z y.carry)
+    | none ↦ do
+      let a : Sum = arithmetic op x y.result f.c
+      when (is_sp rd && is_sp rn) (check_limit a.result)
+      set_or_branch rd a.result
+      when sets (set_arithmetic a)
+  ]
+
+unfoldable pub move : (inverted sets : Bool) → Reg → Operand → Sem Unit
+move inverted sets rd o = do
+  y ← operand o
+  let z : Word = cond inverted (Bits.invert y.result) y.result
+  set_or_branch rd z
+  when sets (set_logical z y.carry)
+
+unfoldable pub test : Test → Reg → Operand → Sem Unit
+test op rn o = do
+  x ← get rn
+  y ← operand o
+  elim op [
+    | Test.tst ↦ set_logical (Bits.and x y.result) y.carry
+    | Test.teq ↦ set_logical (Bits.eor x y.result) y.carry
+    | Test.cmn ↦ set_arithmetic (Arith.add_with_carry x y.result false)
+    | Test.cmp ↦ set_arithmetic (Arith.add_with_carry x (Bits.invert y.result) true)
+  ]
+
+unfoldable pub move_top : Reg → ℕ → Sem Unit
+move_top rd k = do x ← get rd; set rd (Bits.word (x.val % 65536 + k * 65536))
+
+unfoldable pub address : Reg → (up : Bool) → ℕ → Sem Unit
+address rd up k = do
+  p ← get Reg.pc
+  let base : Word = Bits.word (p.val / 4 * 4)
+  set rd (cond up (base ⊞ Bits.word k) (base ⊟ Bits.word k))
+
+-- ## Fields and bits
+
+extended : (is_signed : Bool) → Part → Word → Word
+extended is_signed part x = elim part [
+  | Part.a_byte ↦ widen (Bits.slice x 0 8)
+  | Part.a_half ↦ widen (Bits.slice x 0 16)
+  | Part.two_bytes ↦ Bits.word (to_half (Bits.slice x 0 8) + to_half (Bits.slice x 16 8) * 65536)
+]
+  where
+    widen : {n : ℕ} → Bits n → Word
+    widen b = cond is_signed (Bits.sign_extend 32 b) (Bits.zero_extend 32 b)
+    to_half : Bits 8 → ℕ
+    to_half b = (widen b).val % 65536
+
+abbrev plus : Option Reg → Word → Sem Word
+plus r x = elim r [ none ↦ pure x | some a ↦ do y ← get a; pure (y ⊞ x) ]
+
+-- With an addition, bytes in halves are added half by half.
+unfoldable pub extend : (is_signed : Bool) → Part → (rd rm : Reg) → ℕ → Option Reg → Sem Unit
+unfolding extended
+extend is_signed part rd rm rotate a = do
+  x ← get rm
+  let y : Word = extended is_signed part (Arith.rotate_right x rotate)
+  elim a [
+    | none ↦ set rd y
+    | some ra ↦ do
+      z ← get ra
+      set rd (elim part [
+        | Part.two_bytes ↦ Bits.join (Arith.high z ⊞ Arith.high y) (Arith.low z ⊞ Arith.low y)
+        | _ ↦ z ⊞ y
+      ])
+  ]
+
+unfoldable pub extract : (is_signed : Bool) → (rd rn : Reg) → (low width : ℕ) → Sem Unit
+extract is_signed rd rn lo width = do
+  x ← get rn
+  let b : Bits width = Bits.slice x lo width
+  set rd (cond is_signed (Bits.sign_extend 32 b) (Bits.zero_extend 32 b))
+
+unfoldable pub insert : Reg → Option Reg → (low width : ℕ) → Sem Unit
+insert rd rn lo width = do
+  old ← get rd
+  new ← elim rn [ none ↦ pure (Bits.word 0) | some r ↦ get r ]
+  set rd (Bits.insert old lo width new.val)
+
+unfoldable pub reverse : Reversal → (rd rm : Reg) → Sem Unit
+reverse how rd rm = do
+  x ← get rm
+  set rd (elim how [
+    | Reversal.bytes ↦ Arith.reverse_bytes x
+    | Reversal.bytes_in_halves ↦ Arith.reverse_in_halves x
+    | Reversal.signed_half ↦ Arith.reverse_signed_half x
+    | Reversal.bits ↦ Arith.reverse_bits x
+  ])
+
+unfoldable pub count_zeros : (rd rm : Reg) → Sem Unit
+count_zeros rd rm = do x ← get rm; set rd (Bits.word (Arith.leading_zeros x))
+
+unfoldable pub pack : (top_first : Bool) → (rd rn rm : Reg) → ℕ → Sem Unit
+pack top_first rd rn rm k = do
+  x ← get rn
+  y ← get rm
+  let z : Word = (Arith.shift (cond top_first Shift.asr Shift.lsl) k y false).result
+  set rd (cond top_first
+    (Bits.join (Arith.high x) (Arith.low z)) (Bits.join (Arith.high z) (Arith.low x)))
+
+unfoldable pub select : (rd rn rm : Reg) → Sem Unit
+select rd rn rm = do
+  x ← get rn
+  y ← get rm
+  f ← flags
+  let pick : ℕ → ℕ = λ k. Arith.lane (cond (Bits.bit f.ge k) x y) k
+  set rd (Bits.word (pick 0 + 256 * (pick 1 + 256 * (pick 2 + 256 * pick 3))))
+
+-- ## Saturation
+
+unfoldable pub saturate :
+    (is_signed : Bool) (width : ℕ) (rd rn : Reg) (by : Shift) (amount : ℕ) → Sem Unit
+saturate is_signed width rd rn by k = do
+  x ← get rn
+  let i : Int = Int.signed (Arith.shift by (cond (eqb k 0) (is_asr by) k) x false).result
+  let s : Saturated =
+      cond is_signed (Arith.saturate_signed width i) (Arith.saturate_unsigned width i)
+  set rd s.result
+  saturated s.clamped
+  where
+    -- An arithmetic shift by 0 stands for 32.
+    is_asr : Shift → ℕ
+    is_asr b = elim b [ Shift.asr ↦ 32 | _ ↦ 0 ]
+
+unfoldable pub saturate16 : (is_signed : Bool) (width : ℕ) (rd rn : Reg) → Sem Unit
+saturate16 is_signed width rd rn = do
+  x ← get rn
+  let one : Half → Saturated = λ h.
+      cond is_signed (Arith.saturate_signed width (Int.signed h))
+        (Arith.saturate_unsigned width (Int.signed h))
+  let hi : Saturated = one (Arith.high x)
+  let lo : Saturated = one (Arith.low x)
+  set rd (Bits.join (Arith.low hi.result) (Arith.low lo.result))
+  saturated (hi.clamped || lo.clamped)
+
+unfoldable pub saturating_add : (subtracts doubles : Bool) → (rd rm rn : Reg) → Sem Unit
+saturating_add subtracts doubles rd rm rn = do
+  x ← get rm
+  y ← get rn
+  let i : Int = Int.signed y
+  let d : Saturated = cond doubles (Arith.saturate_signed 32 (Int.add i i))
+      (record { result = y; clamped = false })
+  let j : Int = Int.signed d.result
+  let s : Saturated =
+      Arith.saturate_signed 32 (cond subtracts (Int.sub (Int.signed x) j) (Int.add (Int.signed x) j))
+  set rd s.result
+  saturated (d.clamped || s.clamped)
+
+-- ## Lanes
+
+abbrev read_as : {n : ℕ} → (is_signed : Bool) → Bits n → Int
+read_as is_signed b = cond is_signed (Int.signed b) (Int.unsigned b)
+
+-- One lane's exact result, as the style asks for it, and the flag for SEL.
+lane_result : (width : ℕ) → (is_signed : Bool) → Style → Int → ℕ
+lane_result width is_signed style i = elim style [
+  | Style.wraps ↦ (Int.to_bits width i).val
+  | Style.saturates ↦
+    (cond is_signed (Arith.saturate_signed width i) (Arith.saturate_unsigned width i)).result.val
+      % 2 ^ width
+  | Style.halves ↦ (Int.to_bits width (Int.shift_down i 1)).val
+]
+
+-- Signed lanes set the flag if the result isn't negative. Unsigned ones set it for a carry, or for
+-- a difference that isn't negative.
+lane_flag : (width : ℕ) → (is_signed subtracts : Bool) → Int → Bool
+lane_flag width is_signed subtracts i =
+    cond (is_signed || subtracts) (not (Int.lt i (nat 0))) (not (Int.lt i (nat (2 ^ width))))
+
+unfoldable pub lanes : Lanes → (is_signed : Bool) → Style → (rd rn rm : Reg) → Sem Unit
+unfolding lane_result lane_flag
+lanes op is_signed style rd rn rm = do
+  x ← get rn
+  y ← get rm
+  let x0 : Int = read_as is_signed (Arith.low x)
+  let x1 : Int = read_as is_signed (Arith.high x)
+  let y0 : Int = read_as is_signed (Arith.low y)
+  let y1 : Int = read_as is_signed (Arith.high y)
+  let two : (sub0 sub1 : Bool) → (lo hi : Int) → Sem Unit = λ s0 s1 lo hi. do
+      set rd (Bits.word (lane_result 16 is_signed style lo + 65536 * lane_result 16 is_signed style hi))
+      let g0 : ℕ = cond (lane_flag 16 is_signed s0 lo) 3 0
+      let g1 : ℕ = cond (lane_flag 16 is_signed s1 hi) 12 0
+      with_flags (Bits.of 4 (g0 + g1))
+  let four : (subtracts : Bool) → Sem Unit = λ subtracts. do
+      let r : ℕ → Int = λ k.
+          let u : Int = read_as is_signed (Bits.slice x (8 * k) 8) in
+          let v : Int = read_as is_signed (Bits.slice y (8 * k) 8) in
+          cond subtracts (Int.sub u v) (Int.add u v)
+      let b : ℕ → ℕ = λ k. lane_result 8 is_signed style (r k)
+      let g : ℕ → ℕ = λ k. cond (lane_flag 8 is_signed subtracts (r k)) (2 ^ k) 0
+      set rd (Bits.word (b 0 + 256 * (b 1 + 256 * (b 2 + 256 * b 3))))
+      with_flags (Bits.of 4 (g 0 + g 1 + g 2 + g 3))
+  elim op [
+    | Lanes.add16 ↦ two false false (Int.add x0 y0) (Int.add x1 y1)
+    | Lanes.asx ↦ two true false (Int.sub x0 y1) (Int.add x1 y0)
+    | Lanes.sax ↦ two false true (Int.add x0 y1) (Int.sub x1 y0)
+    | Lanes.sub16 ↦ two true true (Int.sub x0 y0) (Int.sub x1 y1)
+    | Lanes.add8 ↦ four false
+    | Lanes.sub8 ↦ four true
+  ]
+  where
+    -- Only results that wrap set the flags.
+    with_flags : Bits 4 → Sem Unit
+    with_flags g = elim style [ Style.wraps ↦ set_flags λ f. record f { ge = g } | _ ↦ skip ]
+
+unfoldable pub sum_differences : (rd rn rm : Reg) → Option Reg → Sem Unit
+sum_differences rd rn rm ra = do
+  x ← get rn
+  y ← get rm
+  let d : ℕ → ℕ = λ k.
+      let u : ℕ = Arith.lane x k in let v : ℕ = Arith.lane y k in (u - v) + (v - u)
+  z ← plus ra (Bits.word (d 0 + d 1 + d 2 + d 3))
+  set rd z
+
+-- ## Products
+
+unfoldable pub multiply : (sets : Bool) → (rd rn rm : Reg) → Sem Unit
+multiply sets rd rn rm = do
+  x ← get rn
+  y ← get rm
+  let z : Word = Bits.times x y
+  set rd z
+  when sets (set_nz z)
+
+unfoldable pub multiply_add : (subtracts : Bool) → (rd rn rm ra : Reg) → Sem Unit
+multiply_add subtracts rd rn rm ra = do
+  x ← get rn
+  y ← get rm
+  z ← get ra
+  set rd (cond subtracts (z ⊟ Bits.times x y) (z ⊞ Bits.times x y))
+
+-- Write a number of 64 bits to two registers.
+abbrev set_two : (low high : Reg) → Bits 64 → Sem Unit
+set_two lo hi x = do set lo (Bits.slice x 0 32); set hi (Bits.slice x 32 32)
+
+abbrev get_two : (low high : Reg) → Sem (Bits 64)
+get_two lo hi = do x ← get lo; y ← get hi; pure (Bits.join {m = 32} {n = 32} y x)
+
+abbrev as_64 : Int → Bits 64
+as_64 i = Int.to_bits 64 i
+
+unfoldable pub multiply_long : (is_signed accumulates : Bool) → (low high rn rm : Reg) → Sem Unit
+multiply_long is_signed accumulates lo hi rn rm = do
+  x ← get rn
+  y ← get rm
+  old ← get_two lo hi
+  let value : Word → Int = λ b. cond is_signed (Int.signed b) (Int.unsigned b)
+  let p : Bits 64 = as_64 (Int.mul (value x) (value y))
+  set_two lo hi (cond accumulates (old ⊞ p) p)
+
+unfoldable pub multiply_add_add : (low high rn rm : Reg) → Sem Unit
+multiply_add_add lo hi rn rm = do
+  x ← get rn
+  y ← get rm
+  a ← get lo
+  b ← get hi
+  set_two lo hi (Bits.of 64 (x.val * y.val + a.val + b.val))
+
+abbrev half_of : (is_top : Bool) → Word → Int
+half_of t x = Int.signed (Arith.half t x)
+
+-- A sum with a register that may not fit in a word. The result wraps, and Q records it.
+sticky_sum : Reg → Int → Option Reg → Sem Unit
+sticky_sum rd p ra = do
+  a ← elim ra [ none ↦ pure (nat 0) | some r ↦ do x ← get r; pure (Int.signed x) ]
+  let total : Int = Int.add p a
+  set rd (Int.to_bits 32 total)
+  saturated (Arith.saturate_signed 32 total).clamped
+
+unfoldable pub multiply_halves :
+    (n_top m_top : Bool) (rd rn rm : Reg) (plus : Option Reg) → Sem Unit
+unfolding sticky_sum
+multiply_halves nt mt rd rn rm ra = do
+  x ← get rn
+  y ← get rm
+  sticky_sum rd (Int.mul (half_of nt x) (half_of mt y)) ra
+
+unfoldable pub multiply_halves_long : (n_top m_top : Bool) (low high rn rm : Reg) → Sem Unit
+multiply_halves_long nt mt lo hi rn rm = do
+  x ← get rn
+  y ← get rm
+  old ← get_two lo hi
+  set_two lo hi (old ⊞ as_64 (Int.mul (half_of nt x) (half_of mt y)))
+
+unfoldable pub multiply_by_half : (m_top : Bool) (rd rn rm : Reg) (plus : Option Reg) → Sem Unit
+unfolding sticky_sum
+multiply_by_half mt rd rn rm ra = do
+  x ← get rn
+  y ← get rm
+  sticky_sum rd (Int.shift_down (Int.mul (Int.signed x) (half_of mt y)) 16) ra
+
+-- The two products of halves, added or subtracted.
+dual : (subtracts exchanges : Bool) → Word → Word → Int
+dual subtracts exchanges x y =
+    let p : Int = Int.mul (half_of false x) (half_of exchanges y) in
+    let q : Int = Int.mul (half_of true x) (half_of (not exchanges) y) in
+    cond subtracts (Int.sub p q) (Int.add p q)
+
+unfoldable pub multiply_dual :
+    (subtracts exchanges : Bool) (rd rn rm : Reg) (plus : Option Reg) → Sem Unit
+unfolding sticky_sum dual
+multiply_dual subtracts exchanges rd rn rm ra = do
+  x ← get rn
+  y ← get rm
+  sticky_sum rd (dual subtracts exchanges x y) ra
+
+unfoldable pub multiply_dual_long :
+    (subtracts exchanges : Bool) (low high rn rm : Reg) → Sem Unit
+unfolding dual
+multiply_dual_long subtracts exchanges lo hi rn rm = do
+  x ← get rn
+  y ← get rm
+  old ← get_two lo hi
+  set_two lo hi (old ⊞ as_64 (dual subtracts exchanges x y))
+
+-- The upper word of a product, after an addition to it and perhaps rounding.
+unfoldable pub multiply_top :
+    (subtracts rounds : Bool) (rd rn rm : Reg) (plus : Option Reg) → Sem Unit
+multiply_top subtracts rounds rd rn rm ra = do
+  x ← get rn
+  y ← get rm
+  a ← elim ra [ none ↦ pure (Bits.word 0) | some r ↦ get r ]
+  let base : Bits 64 = Bits.of 64 (a.val * 0x100000000 + cond rounds 0x80000000 0)
+  let p : Bits 64 = as_64 (Int.mul (Int.signed x) (Int.signed y))
+  set rd (Bits.slice (cond subtracts (base ⊟ p) (base ⊞ p)) 32 32)
+
+-- Dividing by zero gives zero, or a fault if the system asks for one.
+unfoldable pub divide : (is_signed : Bool) → (rd rn rm : Reg) → Sem Unit
+divide is_signed rd rn rm = do
+  x ← get rn
+  y ← get rm
+  s ← core
+  when (eqb y.val 0 && List.has (Banked.at s.system.configuration s.regs.secure) 4)
+    (fail Fault.divide_by_zero)
+  set rd (cond is_signed
+    (Int.to_bits 32 (Int.quot (Int.signed x) (Int.signed y)))
+    (Bits.word (x.val / y.val)))

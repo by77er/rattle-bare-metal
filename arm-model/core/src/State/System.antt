@@ -1,0 +1,75 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- The system registers, as far as they hold state. `Machine/Control` maps them to addresses.
+from Prim.Native.Nat use ℕ
+from ArmM.Base.Bits use Word
+from ArmM.State.Banked use Banked
+from std.Bool use Bool
+from std.List use List
+
+-- A region of the MPU or the SAU, as its two registers hold it.
+pub record Region : Type 0 where
+  pub base : Word
+  pub limit : Word
+
+pub record Mpu : Type 0 where
+  pub control : ℕ  -- bits: enabled, enabled at negative priority, default map for privileged code
+  pub number : ℕ
+  pub regions : List Region
+  pub attributes : List ℕ  -- the eight bytes of MAIR0 and MAIR1
+
+pub record Sau : Type 0 where
+  pub enabled : Bool
+  pub all_nonsecure : Bool
+  pub number : ℕ
+  pub regions : List Region
+
+pub record Tick : Type 0 where
+  pub enabled : Bool
+  pub interrupts : Bool
+  pub source : Bool
+  pub flagged : Bool
+  pub reload : ℕ
+  pub count : ℕ
+
+-- Interrupts, by number from 0. Sets are masks, with bit `i` for interrupt `i`.
+pub record Interrupts : Type 0 where
+  pub enabled : ℕ
+  pub pending : ℕ
+  pub active : ℕ
+  pub nonsecure : ℕ
+  pub priorities : List ℕ
+
+-- Exceptions 1 to 15, as masks by number, and the priorities of 4 to 15. One that isn't banked is
+-- kept in the Secure copy, if there is security, whatever state it belongs to.
+pub record Faults : Type 0 where
+  pub pending : ℕ
+  pub active : ℕ
+  pub enabled : ℕ  -- the configurable faults
+  pub priorities : List ℕ
+
+pub record System : Type 0 where
+  pub vectors : Banked Word  -- VTOR
+  pub faults : Banked Faults
+  pub interrupts : Interrupts
+  pub group : Banked ℕ  -- AIRCR.PRIGROUP
+  pub prioritize_secure : Bool  -- AIRCR.PRIS
+  pub faults_nonsecure : Bool  -- AIRCR.BFHFNMINS
+  pub reset_secure_only : Bool  -- AIRCR.SYSRESETREQS
+  pub sleep : Banked ℕ  -- SCR
+  pub configuration : Banked ℕ  -- CCR
+  pub fault_status : Banked ℕ  -- CFSR, but for BFSR in its second byte
+  pub bus_status : ℕ  -- BFSR
+  pub hard_status : ℕ  -- HFSR
+  pub memory_fault : Banked Word  -- MMFAR
+  pub bus_fault : Word  -- BFAR
+  pub secure_status : ℕ  -- SFSR
+  pub secure_fault : Word  -- SFAR
+  pub auxiliary : ℕ  -- ACTLR
+  pub ticks : Banked Tick
+  pub mpu : Banked Mpu
+  pub sau : Sau
+  pub coprocessors : Banked ℕ  -- CPACR
+  pub nonsecure_coprocessors : ℕ  -- NSACR
+  pub float_context : Banked ℕ  -- FPCCR. Bits that aren't banked are in the Secure copy
+  pub float_address : Banked Word  -- FPCAR
+  pub float_defaults : Banked ℕ  -- FPDSCR

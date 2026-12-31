@@ -1,0 +1,115 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- The adder gives the sum, and its flags say what the manual says they do: the carry that the word
+-- has no room for, and whether the sum of the signed values fits.
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+use ArmM.Arith
+use ArmM.Base.Bits
+from ArmM.Base.Bits use Word
+from native.Bool use leb, leb-eq-false_iff, leb-eq-true_iff
+from std.Bool use Bool, beq, cond, false, true, not, ◌&&◌
+from std.Path use refl, sym, ◌∙◌, ◌≡◌
+
+abbrev one_if : Bool → ℕ
+one_if c = cond c 1 0
+
+small : (b : Bool) → one_if b ≤ 1
+small true = omega
+small false = omega
+
+pub sum-value : (x y : Word) (c : Bool)
+    → (Arith.add_with_carry x y c).result.val ≡ (x.val + y.val + one_if c) % 2 ^ 32
+unfolding Arith.add_with_carry Bits.of
+sum-value x y c = refl
+
+-- The result and the carry together are the whole sum.
+pub sum-exact : (x y : Word) (c : Bool)
+    → (let s = Arith.add_with_carry x y c in
+        s.result.val + cond s.carry 0x100000000 0)
+      ≡ x.val + y.val + one_if c
+unfolding Arith.add_with_carry Bits.of
+sum-exact x y c = go (one_if c) (small c) (leb 0x100000000 (x.val + y.val + one_if c)) refl
+  where
+    go : (k : ℕ) → k ≤ 1 → (b : Bool) → leb 0x100000000 (x.val + y.val + k) ≡ b
+        → (x.val + y.val + k) % 0x100000000 + cond b 0x100000000 0 ≡ x.val + y.val + k
+    go k h true e = omega ((leb-eq-true_iff _ _).0 e)
+    go k h false e = omega ((leb-eq-false_iff _ _).0 e)
+
+-- ## Signed numbers
+
+-- The signed value of a word, plus 2 ^ 31, which keeps it a natural number.
+abbrev pub raised : Word → ℕ
+raised x = (x.val + 0x80000000) % 0x100000000
+
+top-true : (x : Word) → Bits.top x ≡ true → 0x80000000 ≤ x.val
+unfolding Bits.top
+top-true x h = omega (Bits.val-lt x, (leb-eq-true_iff _ _).0 h)
+
+top-false : (x : Word) → Bits.top x ≡ false → x.val < 0x80000000
+unfolding Bits.top
+top-false x h = omega (Bits.val-lt x, (leb-eq-false_iff _ _).0 h)
+
+-- Without overflow, the result is the sum of the signed values.
+pub signed-sum : (x y : Word) (c : Bool)
+    → (Arith.add_with_carry x y c).overflow ≡ false
+    → raised (Arith.add_with_carry x y c).result + 0x80000000 ≡ raised x + raised y + one_if c
+unfolding Arith.add_with_carry Bits.of
+signed-sum x y c h =
+    go (Bits.top x) (Bits.top y) (Bits.top (Bits.word (x.val + y.val + one_if c))) refl refl refl h
+  where
+    k : ℕ
+    k = one_if c
+    go : (a b r : Bool) → Bits.top x ≡ a → Bits.top y ≡ b → Bits.top (Bits.word (x.val + y.val + k)) ≡ r
+        → (beq a b && not (beq r a)) ≡ false
+        → raised (Bits.word (x.val + y.val + k)) + 0x80000000 ≡ raised x + raised y + k
+    go true true true p q e h' =
+        omega (top-true x p, top-true y q, top-true _ e, Bits.val-lt x, Bits.val-lt y, small c)
+    go true true false p q e h' = absurd (cc only h')
+    go true false r p q e h' =
+        omega (top-true x p, top-false y q, Bits.val-lt x, Bits.val-lt y, small c)
+    go false true r p q e h' =
+        omega (top-false x p, top-true y q, Bits.val-lt x, Bits.val-lt y, small c)
+    go false false true p q e h' = absurd (cc only h')
+    go false false false p q e h' =
+        omega (top-false x p, top-false y q, top-false _ e, small c)
+
+-- With overflow, that sum is none that a word can hold.
+pub signed-overflow : (x y : Word) (c : Bool)
+    → (Arith.add_with_carry x y c).overflow ≡ true
+    → ¬ ((0x80000000 ≤ raised x + raised y + one_if c)
+        × (raised x + raised y + one_if c < 0x180000000))
+unfolding Arith.add_with_carry Bits.of
+signed-overflow x y c h =
+    go (Bits.top x) (Bits.top y) (Bits.top (Bits.word (x.val + y.val + one_if c))) refl refl refl h
+  where
+    k : ℕ
+    k = one_if c
+    go : (a b r : Bool) → Bits.top x ≡ a → Bits.top y ≡ b → Bits.top (Bits.word (x.val + y.val + k)) ≡ r
+        → (beq a b && not (beq r a)) ≡ true
+        → ¬ ((0x80000000 ≤ raised x + raised y + k) × (raised x + raised y + k < 0x180000000))
+    go true true true p q e h' = absurd (cc only h')
+    go true true false p q e h' = λ fits.
+        omega (top-true x p, top-true y q, top-false _ e, Bits.val-lt x, Bits.val-lt y, small c, fits.0, fits.1)
+    go true false r p q e h' = absurd (cc only h')
+    go false true r p q e h' = absurd (cc only h')
+    go false false true p q e h' = λ fits.
+        omega (top-false x p, top-false y q, top-true _ e, small c, fits.0, fits.1)
+    go false false false p q e h' = absurd (cc only h')
+
+-- ## Subtraction, which is an addition too
+
+pub difference : (x y : Word)
+    → (Arith.add_with_carry x (Bits.invert y) true).result ≡ x Bits.⊟ y
+unfolding Arith.add_with_carry Bits.of Bits.invert Bits.◌⊟◌
+difference x y = Bits.ext (omega (Bits.val-lt x, Bits.val-lt y))
+
+-- The carry says that nothing was borrowed.
+pub difference-carry : (x y : Word)
+    → (Arith.add_with_carry x (Bits.invert y) true).carry ≡ leb y.val x.val
+unfolding Arith.add_with_carry Bits.of Bits.invert
+difference-carry x y = go (leb y.val x.val) refl
+  where
+    total : ℕ
+    total = x.val + (0xffffffff - y.val) % 0x100000000 + 1
+    go : (b : Bool) → leb y.val x.val ≡ b → leb 0x100000000 total ≡ leb y.val x.val
+    go true e = (leb-eq-true_iff _ _).1 (omega ((leb-eq-true_iff _ _).0 e, Bits.val-lt y)) ∙ sym e
+    go false e = (leb-eq-false_iff _ _).1 (omega ((leb-eq-false_iff _ _).0 e, Bits.val-lt x)) ∙ sym e

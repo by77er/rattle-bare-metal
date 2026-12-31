@@ -1,0 +1,111 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- What differs between M-profile processors. Some settings add an instruction or a register. Others
+-- choose between rules, since the versions of the architecture are not subsets of each other.
+from Prim.Native.Nat use ℕ, ◌%◌
+from native.Bool use eqb, leb
+from std.Bool use Bool, false, true, not, ◌&&◌, ◌||◌
+from std.Path use ◌≡◌
+
+pub data Version : Type 0 where
+  v6 : Version  -- Armv6-M: Cortex-M0, M0+
+  v7 : Version  -- Armv7-M: Cortex-M3, M4, M7
+  v8_base : Version  -- Armv8-M without the Main Extension: Cortex-M23
+  v8_main : Version  -- Armv8-M with it: Cortex-M33
+
+pub data Floats : Type 0 where
+  no_floats : Floats
+  single : (v5 : Bool) → Floats  -- FPv4-SP, or FPv5 with its extra instructions
+  double : Floats  -- FPv5 with double precision
+
+-- Memory protection, with the number of regions.
+pub data Protection : Type 0 where
+  unprotected : Protection
+  -- Regions of a power of two in size, each with eight subregions. The highest that matches wins.
+  by_size : (regions : ℕ) → Protection
+  -- Regions with a base and a limit, which must not overlap where they are used.
+  by_limit : (secure nonsecure : ℕ) → Protection
+
+pub record Arch : Type 0 where
+  pub version : Version
+  pub dsp : Bool
+  pub floats : Floats
+  pub protection : Protection
+  -- The Security Extension, and the regions of its attribution unit.
+  pub security : Bool
+  pub attribution : ℕ
+  -- Whether there is unprivileged execution. Always so but in some v6-M processors.
+  pub unprivileged : Bool
+  -- Whether VTOR can be written. Always so but in some v6-M and v8-M Baseline processors.
+  pub movable_vectors : Bool
+  -- How many of a priority's eight bits exist, from the top.
+  pub priority_bits : ℕ
+  pub interrupts : ℕ
+  pub ticks : ℕ  -- SysTick timers: 0, 1, or 2 with security
+  pub cpuid : ℕ
+
+module _ (a : Arch) where
+  abbrev pub is_v6 : Bool
+  is_v6 = elim a.version [ v6 ↦ true | _ ↦ false ]
+
+  abbrev pub is_v7 : Bool
+  is_v7 = elim a.version [ v7 ↦ true | _ ↦ false ]
+
+  abbrev pub is_v8 : Bool
+  is_v8 = elim a.version [ v8_base ↦ true | v8_main ↦ true | _ ↦ false ]
+
+  -- The large instruction set, configurable faults, BASEPRI and FAULTMASK.
+  abbrev pub is_mainline : Bool
+  is_mainline = elim a.version [ v7 ↦ true | v8_main ↦ true | _ ↦ false ]
+
+  abbrev pub has_floats : Bool
+  has_floats = elim a.floats [ no_floats ↦ false | _ ↦ true ]
+
+  abbrev pub has_floats_v5 : Bool
+  has_floats_v5 = elim a.floats [ no_floats ↦ false | single v5 ↦ v5 | double ↦ true ]
+
+  abbrev pub has_double : Bool
+  has_double = elim a.floats [ double ↦ true | _ ↦ false ]
+
+  -- Stack limit registers: Mainline has them in both states, Baseline in Secure state only.
+  abbrev pub has_stack_limits : (secure : Bool) → Bool
+  has_stack_limits secure = elim a.version [
+    | v8_main ↦ true
+    | v8_base ↦ secure && a.security
+    | _ ↦ false
+  ]
+
+  -- The combinations that the architecture allows.
+  abbrev pub is_valid : Bool
+  is_valid =
+      -- Security, attribution and protection by limits belong to Armv8-M.
+      (is_v8 || not a.security)
+      && (a.security || eqb a.attribution 0)
+      && leb a.attribution 8
+      && elim a.protection [
+        | unprotected ↦ true
+        | by_size n ↦ not is_v8 && (eqb n 8 || (is_v7 && eqb n 16))
+        | by_limit s ns ↦ is_v8 && allowed s && allowed ns && (a.security || eqb s 0)
+      ]
+      -- DSP and floats need the Main Extension.
+      && (is_mainline || not a.dsp)
+      && (is_mainline || not has_floats)
+      && (not has_floats || not is_v7 || a.dsp)
+      && (is_v6 || a.unprivileged)
+      && (not is_mainline || a.movable_vectors)
+      && elim a.version [
+        | v6 ↦ eqb a.priority_bits 2 && leb a.interrupts 32
+        | v8_base ↦ eqb a.priority_bits 2 && leb a.interrupts 240
+        | _ ↦ leb 3 a.priority_bits && leb a.priority_bits 8 && leb a.interrupts 480
+      ]
+      && elim a.version [
+        | v6 ↦ leb a.ticks 1
+        | v7 ↦ eqb a.ticks 1
+        | v8_base ↦ leb a.ticks 2 && (a.security || leb a.ticks 1)
+        | v8_main ↦ (a.security && eqb a.ticks 2) || (not a.security && eqb a.ticks 1)
+      ]
+    where
+      allowed : ℕ → Bool
+      allowed n = eqb (n % 4) 0 && leb n 16
+
+pub record Valid (a : Arch) : Type 0 where
+  pub holds : is_valid a ≡ true

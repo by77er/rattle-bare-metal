@@ -1,0 +1,68 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- What a processor asks of the world outside it while it runs an instruction. Each request is one
+-- step of the machine, so that other processors and devices can act between any two.
+from Prim.Native.Nat use ℕ
+from ArmM.Base.Bits use Word
+from ArmM.Syntax.Instr use Barrier, CoprocessorOp
+from ArmM.Syntax.Reg use Reg
+from std.Bool use Bool
+from std.List use List
+from std.Option use Option
+
+pub data Purpose : Type 0 where
+  fetching data_access stacking vector_read : Purpose
+
+-- What memory is like at an address, as far as programs can tell.
+pub data MemoryType : Type 0 where
+  normal : (shareable : Bool) → MemoryType
+  device : MemoryType  -- accesses are neither repeated nor merged, and must be aligned
+
+-- One access of `size` bytes, which is 1, 2 or 4, at a multiple of its size.
+pub record Access : Type 0 where
+  pub address : Word
+  pub size : ℕ
+  pub to_secure : Bool  -- whether it goes out as a Secure access
+  pub privileged : Bool
+  pub purpose : Purpose
+  pub kind : MemoryType
+  pub ordered : Bool  -- an acquire or a release
+
+pub data Request : Type 0 where
+  read : (a : Access) → Request
+  write : (a : Access) (value : ℕ) → Request
+  -- As above, and marks the address outside this processor, or tests such a mark.
+  read_exclusive : (a : Access) → Request
+  write_exclusive : (a : Access) (value : ℕ) → Request
+  clear_exclusive : Request
+  barrier : (which : Barrier) (option : ℕ) → Request
+  send_event : Request
+  -- A number up to `bound` that the architecture leaves open.
+  any : (bound : ℕ) → Request
+  -- What a register holds where the architecture doesn't say. Any word may come back. `usual` is what
+  -- processors tend to leave there. The PC stands for the flags.
+  unknown : (register : Reg) (usual : Word) → Request
+  -- The same for a float register, of which number 32 is FPSCR.
+  unknown_float : (register : ℕ) (usual : Word) → Request
+  -- `secure`: the state of the code.
+  coprocessor : (secure : Bool) (op : CoprocessorOp) (crd : ℕ) → Request
+  to_coprocessor : (secure : Bool) (op : CoprocessorOp) (values : List Word) → Request
+  from_coprocessor : (secure : Bool) (op : CoprocessorOp) (count : ℕ) → Request
+
+-- What comes back. `none` is an error of the bus, or a coprocessor that refuses.
+abbrev pub Answer : Request → Type 0
+Answer = elim [
+  | read _ ↦ Option ℕ
+  | write _ _ ↦ Bool
+  | read_exclusive _ ↦ Option ℕ
+  -- Whether it was stored, if there was no error.
+  | write_exclusive _ _ ↦ Option Bool
+  | clear_exclusive ↦ Unit
+  | barrier _ _ ↦ Unit
+  | send_event ↦ Unit
+  | any _ ↦ ℕ
+  | unknown _ _ ↦ ℕ
+  | unknown_float _ _ ↦ ℕ
+  | coprocessor _ _ _ ↦ Bool
+  | to_coprocessor _ _ _ ↦ Bool
+  | from_coprocessor _ _ _ ↦ Option (List Word)
+]

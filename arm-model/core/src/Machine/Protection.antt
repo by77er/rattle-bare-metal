@@ -1,0 +1,189 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- What an address allows: its security attribution, and the memory protection unit.
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+use ArmM.Base.Bits
+from ArmM.Base.Bits use Word
+use ArmM.Base.List
+from ArmM.Config.Arch use Arch, Protection
+from ArmM.Machine.Request use MemoryType
+from ArmM.Machine.Sem use Fixed, Implementation
+use ArmM.State.Banked
+from ArmM.State.System use Mpu, Region, Sau, System
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, cond, false, true, not, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+
+abbrev pub within : (low high x : ℕ) → Bool
+within low high x = leb low x && leb x high
+
+-- ## Secure or Non-secure
+
+pub record Attribution : Type 0 where
+  pub to_secure : Bool
+  pub callable : Bool  -- Non-secure code may enter by SG
+  pub region : Option ℕ  -- the one SAU region that matches
+  pub from_chip : Bool  -- whether the chip's own attribution has a say
+
+plainly_secure : Attribution
+plainly_secure =
+    record { to_secure = true; callable = false; region = none; from_chip = false }
+
+-- Addresses in the private peripheral bus that each state sees as its own.
+abbrev pub always_exempt : ℕ → Bool
+always_exempt x =
+    within 0xe0000000 0xe0002fff x || within 0xe000e000 0xe000efff x
+    || within 0xe002e000 0xe002efff x || within 0xe0040000 0xe0041fff x
+    || within 0xe00ff000 0xe00fffff x
+
+-- The SAU alone. An address in two regions is Secure, and belongs to none.
+unfoldable pub attribute_by_regions : Sau → ℕ → Attribution
+unfolding plainly_secure
+attribute_by_regions sau x = go sau.regions 0 none
+  where
+    found : Option (ℕ × Bool) → Attribution
+    found none = plainly_secure
+    found (some (n, callable)) = record {
+      to_secure = callable; callable = callable; region = some n; from_chip = false;
+    }
+    -- The number of the region that has matched so far, and whether it is callable.
+    go : List Region → ℕ → Option (ℕ × Bool) → Attribution
+    go [] n hit = found hit
+    go (r ∷ rest) n hit =
+        cond (Bits.bit r.limit 0
+            && within (r.base.val / 32 * 32) (r.limit.val / 32 * 32 + 31) x)
+          (elim hit [ none ↦ go rest (suc n) (some (n, Bits.bit r.limit 1)) | some _ ↦ plainly_secure ])
+          (go rest (suc n) hit)
+
+-- The SAU and the chip together: the more secure answer counts.
+unfoldable pub attribute :
+    Implementation → System → (fetching from_secure : Bool) → Word → Attribution
+unfolding plainly_secure
+attribute i s fetching from_secure address =
+    let x : ℕ = address.val in
+    cond (not i.arch.security)
+      (record { to_secure = false; callable = false; region = none; from_chip = false })
+      (cond (fetching && leb 0xf0000000 x)
+        plainly_secure
+        (cond (always_exempt x) own (elim (i.fixed fetching address) [
+          | Fixed.exempt ↦ own
+          | Fixed.nonsecure ↦ by_sau
+          | Fixed.secure callable ↦ record by_sau {
+            to_secure = true;
+            callable = cond (not by_sau.to_secure) callable (by_sau.callable && callable);
+            from_chip = true;
+          }
+        ])))
+  where
+    own : Attribution
+    own = record { to_secure = from_secure; callable = false; region = none; from_chip = false }
+    by_sau : Attribution
+    by_sau = cond s.sau.enabled
+        (attribute_by_regions s.sau address.val)
+        (record plainly_secure { to_secure = not s.sau.all_nonsecure })
+
+-- ## Memory protection
+
+pub record Permission : Type 0 where
+  pub allowed : Bool
+  pub kind : MemoryType
+  pub region : Option ℕ
+
+pub record Wish : Type 0 where
+  pub writes : Bool
+  pub fetches : Bool
+  pub privileged : Bool
+
+-- The architecture's own map, which has no permissions but for running code.
+unfoldable pub default_kind : ℕ → MemoryType
+default_kind x =
+    cond (ltb x 0x20000000) (MemoryType.normal false)
+      (cond (ltb x 0x40000000) (MemoryType.normal false)
+        (cond (ltb x 0x60000000) MemoryType.device
+          (cond (ltb x 0xa0000000) (MemoryType.normal false) MemoryType.device)))
+
+abbrev pub default_runs : ℕ → Bool
+default_runs x = ltb x 0x40000000 || within 0x60000000 0x9fffffff x
+
+unfoldable pub by_default : Wish → ℕ → Permission
+by_default w x = record {
+  allowed = not w.fetches || default_runs x; kind = default_kind x; region = none;
+}
+
+abbrev refused : ℕ → Permission
+refused x = record { allowed = false; kind = default_kind x; region = none }
+
+-- Armv8-M: a base and a limit. Bits 2 and 1 of the base say read-only and unprivileged.
+unfoldable pub by_limit_rule : Mpu → Wish → ℕ → Permission
+by_limit_rule m w x = go m.regions 0 none
+  where
+    -- An attribute byte whose upper half is 0 means device memory.
+    kind_of : Region → MemoryType
+    kind_of r = cond (ltb (List.nth m.attributes (Bits.field r.limit 1 3) 0) 16)
+        MemoryType.device (MemoryType.normal (Bits.bit r.base 4))
+    grant : ℕ → Region → Permission
+    grant n r = record {
+      allowed =
+          (not w.writes || not (Bits.bit r.base 2))
+          && (w.privileged || Bits.bit r.base 1)
+          && (not w.fetches || (not (Bits.bit r.base 0) && default_runs x));
+      kind = kind_of r;
+      region = some n;
+    }
+    go : List Region → ℕ → Option Permission → Permission
+    go [] n (some p) = p
+    go [] n none =
+        cond (List.has m.control 2 && w.privileged) (by_default w x) (refused x)
+    go (r ∷ rest) n hit =
+        cond (Bits.bit r.limit 0
+            && within (r.base.val / 32 * 32) (r.limit.val / 32 * 32 + 31) x)
+          (elim hit [ none ↦ go rest (suc n) (some (grant n r)) | some _ ↦ refused x ])
+          (go rest (suc n) hit)
+
+-- Armv6-M and Armv7-M: a power of two in size, with eight subregions. The last match wins. `limit`
+-- holds the attribute and size register.
+unfoldable pub by_size_rule : Mpu → Wish → ℕ → Permission
+by_size_rule m w x =
+    go m.regions 0
+      (cond (List.has m.control 2 && w.privileged) (by_default w x) (refused x))
+  where
+    grant : ℕ → Region → Permission
+    grant n r =
+        let ap : ℕ = Bits.field r.limit 24 3 in
+        let reads : Bool = cond w.privileged (not (eqb ap 0)) (eqb ap 2 || eqb ap 3 || leb 6 ap) in
+        let writes : Bool = cond w.privileged (within 1 3 ap) (eqb ap 3) in
+        record {
+          allowed =
+              cond w.writes writes reads
+              && (not w.fetches || (not (Bits.bit r.limit 28) && default_runs x));
+          -- TEX and B, C: memory is normal if any of TEX's low bit and C is set.
+          kind = cond (Bits.bit r.limit 17 || (Bits.bit r.limit 19 && not (Bits.bit r.limit 16)))
+              (MemoryType.normal (Bits.bit r.limit 18)) MemoryType.device;
+          region = some n;
+        }
+    matches : Region → Bool
+    matches r =
+        let bits : ℕ = Bits.field r.limit 1 5 + 1 in
+        Bits.bit r.limit 0
+          && eqb (x / 2 ^ bits) (r.base.val / 2 ^ bits)
+          && (ltb bits 8 || not (Bits.bit r.limit (8 + x / 2 ^ (bits - 3) % 8)))
+    go : List Region → ℕ → Permission → Permission
+    go [] n best = best
+    go (r ∷ rest) n best = go rest (suc n) (cond (matches r) (grant n r) best)
+
+-- The answer for code in the state `from_secure`. `vector` is a read of the vector table, which the
+-- MPU doesn't check. `negative` says that the priority is that of HardFault or NMI.
+unfoldable pub protect :
+    Arch → System → (negative from_secure vector : Bool) → Wish → Word → Permission
+protect a s negative from_secure vector w address =
+    let x : ℕ = address.val in
+    let m : Mpu = Banked.at s.mpu from_secure in
+    -- The MPU can be set to stand aside for handlers of HardFault and NMI.
+    let aside : Bool = not (List.has m.control 1) && negative in
+    cond (vector || within 0xe0000000 0xe00fffff x || not (List.has m.control 0) || aside)
+      (by_default w x)
+      (elim a.protection [
+        | Protection.unprotected ↦ by_default w x
+        | Protection.by_size n ↦ by_size_rule m w x
+        | Protection.by_limit n k ↦ by_limit_rule m w x
+      ])

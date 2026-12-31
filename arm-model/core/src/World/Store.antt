@@ -1,0 +1,55 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Memory that holds what was last written, as a tree with a word at each end. The path to a word
+-- follows the binary digits of its number, from the lowest.
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌^◌
+from native.Bool use eqb
+from std.Bool use cond
+from std.List use List, [], ◌∷◌
+
+pub data Tree : Type 0 where
+  blank : Tree  -- zeros
+  word : (value : ℕ) → Tree
+  fork : (even odd : Tree) → Tree
+
+unfoldable pub get : (depth : ℕ) → Tree → ℕ → ℕ
+get zero (Tree.word v) n = v
+get zero (Tree.fork l r) n = 0
+get (suc d) (Tree.fork l r) n = cond (eqb (n % 2) 0) (get d l (n / 2)) (get d r (n / 2))
+get (suc d) (Tree.word v) n = 0
+get d Tree.blank n = 0
+
+abbrev pub left : Tree → Tree
+left t = elim t [ Tree.fork l r ↦ l | _ ↦ Tree.blank ]
+
+abbrev pub right : Tree → Tree
+right t = elim t [ Tree.fork l r ↦ r | _ ↦ Tree.blank ]
+
+unfoldable pub set : (depth : ℕ) → Tree → ℕ → ℕ → Tree
+set zero t n v = Tree.word v
+set (suc d) t n v = cond (eqb (n % 2) 0)
+    (Tree.fork (set d (left t) (n / 2) v) (right t))
+    (Tree.fork (left t) (set d (right t) (n / 2) v))
+
+-- 2 ^ 30 words, so the whole space of addresses.
+abbrev pub depth : ℕ
+depth = 30
+
+-- `size` bytes at a multiple of `size`, which is 1, 2 or 4.
+abbrev pub part : (word address size : ℕ) → ℕ
+part w at size = w / 256 ^ (at % 4) % 256 ^ size
+
+abbrev pub with_part : (word address size value : ℕ) → ℕ
+with_part w at size v =
+    let below : ℕ = 256 ^ (at % 4) in
+    w % below + v % 256 ^ size * below + w / (below * 256 ^ size) * (below * 256 ^ size)
+
+unfoldable pub read : Tree → (address size : ℕ) → ℕ
+read t at size = part (get depth t (at / 4)) at size
+
+unfoldable pub write : Tree → (address size value : ℕ) → Tree
+write t at size v = set depth t (at / 4) (with_part (get depth t (at / 4)) at size v)
+
+-- Words from `address` on.
+unfoldable pub load : Tree → (address : ℕ) → List ℕ → Tree
+load t at [] = t
+load t at (v ∷ rest) = load (set depth t (at / 4) v) (at + 4) rest

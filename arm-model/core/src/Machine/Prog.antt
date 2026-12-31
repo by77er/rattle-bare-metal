@@ -1,0 +1,52 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- A computation that makes requests: a tree with a branch for each answer. It may end early.
+from ArmM.Base.Bits use Word
+from ArmM.Machine.Request use Answer, Request
+from ArmM.State.Core use Core
+from std.Bool use Bool
+
+pub data MemoryFault : Type 0 where
+  on_fetch on_data on_stacking on_unstacking on_lazy : MemoryFault
+
+pub data SecurityFault : Type 0 where
+  bad_entry bad_signature bad_return bad_access bad_transition lazy_access bad_lazy_state : SecurityFault
+
+-- Why an instruction can't be completed.
+pub data Fault : Type 0 where
+  -- UsageFault
+  undefined_instruction invalid_state unaligned divide_by_zero stack_limit : Fault
+  -- `to_secure`: Secure state takes the fault, whatever code caused it.
+  no_coprocessor : (to_secure : Bool) → Fault
+  invalid_return : (to_secure : Bool) → Fault
+  -- MemManage and BusFault, with the address if there is one to report
+  protection : (why : MemoryFault) (address : Word) → Fault
+  bus : (why : MemoryFault) (address : Word) → Fault
+  security : (why : SecurityFault) (address : Word) → Fault
+  vector_table : Fault  -- HardFault
+  breakpoint : Fault
+  already_pending : Fault  -- an exception that is pending by now, from an earlier access
+
+-- Where the architecture promises nothing, or the model says nothing.
+pub data Unknown : Type 0 where
+  unpredictable_instruction : Unknown
+  unpredictable_register : Unknown  -- a system register in a way that the manual rules out
+  unpredictable_return : Unknown
+  not_modelled : Unknown
+
+pub data Exit : Type 0 where
+  -- The processor's state holds what survives, such as a write to a system register.
+  fault : (f : Fault) (kept : Core) → Exit
+  stuck : (why : Unknown) → Exit
+
+pub data Prog (A : Type 0) : Type 0 where
+  done : (a : A) → Prog A
+  ends : (e : Exit) → Prog A
+  ask : (q : Request) (go_on : Answer q → Prog A) → Prog A
+
+unfoldable pub bind : {A B : Type 0} → Prog A → (A → Prog B) → Prog B
+bind (done a) f = f a
+bind (ends e) f = ends e
+bind (ask q k) f = ask q λ a. bind (k a) f
+
+unfoldable pub request : (q : Request) → Prog (Answer q)
+request q = ask q done
