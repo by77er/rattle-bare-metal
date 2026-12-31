@@ -1,0 +1,93 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- One step from a state made of a few numbers, and what comes of it as numbers. AnTT and the compiled
+-- model both compute it, so that agree.py can compare them.
+from Prim.Native.Nat use suc, zero, ℕ, bit_xor, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌^◌
+use ArmM.Base.Bits
+from ArmM.Base.Bits use Word
+use ArmM.Base.List
+use ArmM.Machine.Prog
+from ArmM.Machine.Prog use Exit, Prog, ask, done, ends
+from ArmM.Machine.Request use Answer, Request
+use ArmM.Reset
+use ArmM.State.Banked
+from ArmM.State.Core use Core
+use ArmM.State.Regs
+from ArmM.State.Regs use General, Regs
+use Tests.Running
+from native.Bool use eqb
+from std.Bool use cond, false, true
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Option use none, some
+
+mix : (seed k : ℕ) → ℕ
+mix seed k = (seed * 0x9e3779b1 + k * 0x85ebca6b + seed / 65536 * (k + 77)) % 0x100000000
+
+-- A third of the registers point into the memory below, and some are small.
+value : ℕ → ℕ → Word
+value seed k = let x : ℕ = mix seed k in
+    Bits.word (cond (eqb (x % 3) 0) (0x20000000 + x / 256 % 1024 * 4) (cond (eqb (x % 3) 1) x (x % 300)))
+
+start : (seed : ℕ) → Core
+start seed =
+    let g : ℕ → Word = value seed in
+    let c : Core = Running.m33.initial in
+    let r : Regs = c.regs in
+    let general : General = record {
+        g0 = g 0; g1 = g 1; g2 = g 2; g3 = g 3; g4 = g 4; g5 = g 5; g6 = g 6; g7 = g 7; g8 = g 8;
+        g9 = g 9; g10 = g 10; g11 = g 11; g12 = g 12;
+      } in
+    record c {
+      regs = record (Regs.set_sp_of r true (Bits.word (0x20000800 + mix seed 13 % 64 * 4))) {
+        general = general; lr = g 14; pc = Bits.word 0x1000;
+        flags = Regs.word_flags (Bits.word (mix seed 15));
+        floats = List.over 32 0 0xffffffff (λ k l. Bits.word (mix seed (100 + k)) ∷ l) [];
+      };
+      system = record c.system { coprocessors = Banked.both 0xf00000 };
+    }
+
+-- Reads at the PC give the code, and other places give a number that depends on the address.
+answer : (seed code : ℕ) → (q : Request) → Answer q
+answer seed code (Request.read a) = some (cond (eqb (a.address.val / 4) 0x400)
+    (cond (eqb (a.address.val % 4) 0) (code / 65536) (code % 65536))
+    (mix seed (a.address.val % 4096) % 256 ^ a.size))
+answer seed code (Request.write a v) = true
+answer seed code (Request.read_exclusive a) = some (mix seed 9 % 256 ^ a.size)
+answer seed code (Request.write_exclusive a v) = some true
+answer seed code Request.clear_exclusive = tt
+answer seed code (Request.barrier w o) = tt
+answer seed code Request.send_event = tt
+answer seed code (Request.any bound) = 0
+answer seed code (Request.unknown r usual) = usual.val
+answer seed code (Request.unknown_float r usual) = usual.val
+answer seed code (Request.coprocessor s op crd) = false
+answer seed code (Request.to_coprocessor s op values) = false
+answer seed code (Request.from_coprocessor s op count) = none
+
+shown : Core → List ℕ
+shown c =
+    let r : Regs = c.regs in let g : General = r.general in
+    [
+      g.g0.val, g.g1.val, g.g2.val, g.g3.val, g.g4.val, g.g5.val, g.g6.val, g.g7.val, g.g8.val,
+      g.g9.val, g.g10.val, g.g11.val, g.g12.val, (Regs.sp_of r true).val, r.lr.val, r.pc.val,
+      Regs.status_word r, c.system.faults.secure.pending, c.system.fault_status.secure, r.fpscr.val
+    ] ++ List.over 32 0 0xffffffff (λ k l. (List.nth r.floats k (Bits.word 0)).val ∷ l) []
+
+-- The requests as numbers, and then the state. Each program has at most `fuel` requests.
+follow : (fuel seed code : ℕ) → Prog (Unit × Core) → List ℕ
+follow zero seed code p = []
+follow (suc k) seed code (done r) = shown r.1
+follow (suc k) seed code (ends (Exit.fault f kept)) = [ 1 ]
+follow (suc k) seed code (ends (Exit.stuck why)) = [ 2 ]
+follow (suc k) seed code (ask q go) = seen q ∷ follow k seed code (go (answer seed code q))
+  where
+    seen : Request → ℕ
+    seen = elim [
+      | Request.read a ↦ a.address.val * 8 + a.size
+      | Request.write a v ↦ (a.address.val * 8 + a.size) * 0x100000000 + v
+      | Request.read_exclusive a ↦ a.address.val * 8 + a.size
+      | Request.write_exclusive a v ↦ (a.address.val * 8 + a.size) * 0x100000000 + v
+      | _ ↦ 0
+    ]
+
+pub sample : (seed code : ℕ) → List ℕ
+sample seed code = follow 60 seed code (Running.m33.step (start seed))

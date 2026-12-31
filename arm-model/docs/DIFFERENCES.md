@@ -9,6 +9,7 @@ No real processor was at hand. Three tools stood in: LLVM 18 for encodings, Unic
 | `single.py` | one instruction or IT block from a random state, with Unicorn | over 200,000 for Cortex-M33, 42,000 of floats, and samples for M0, M3, M4 and M7: none unexplained |
 | `lockstep.py` | every register after every step of random programs with faults, interrupts and changes of security state, with QEMU's `mps2-an505` | over 3,000 programs of about 150 steps: none unexplained |
 | `one.py` | a compiled C program with two threads, supervisor calls and faults, with QEMU | Cortex-M0, M3, M4, M7 and M33, each at four levels of optimization: all results the same |
+| `agree.py` | the compiled model, which the other tests run, with AnTT's own evaluation of single steps | 1,500 steps: all the same |
 | `board.py` | a C program for both processors of the RP2350, in random orders, with the results that it should have | 30 orders: all right |
 
 A test leaves a case out where the model stops, and accepts the simulator's value where the architecture leaves one open.
@@ -25,7 +26,6 @@ QEMU:
 - makes SecureFault less urgent under PRIS, as if it were Non-secure
 - answers 0 to a read of a part of a system register that only takes words. The model stops, as this is UNPREDICTABLE.
 - loses the last value of a register if a trapped division should have overwritten it, unless it runs one instruction at a time
-- sets the NS flags of a failed save in another order, in one case of the 3,000 programs
 
 Unicorn:
 
