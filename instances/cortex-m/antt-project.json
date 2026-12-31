@@ -1,0 +1,10 @@
+{
+  "name": "BareCortexM",
+  "src": "src",
+  "mounts": {
+    "Bare": "../../shared",
+    "std": "../../.deps/antt-lib",
+    "native": "../../.deps/antt-lib/native"
+  },
+  "native-extensions": ["nat"]
+}

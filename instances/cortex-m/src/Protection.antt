@@ -1,0 +1,227 @@
+-- A memory map as MPU regions, and that the MPU then enforces it.
+
+from Bare.Map use Region, apart, apart_from_all, contains, disjoint, look_up
+from Bare.View use Access, Enforces, Kind, Rights, allows, executing, permits, reading, writing
+from BareCortexM.Hardware use
+    RegionRegisters, is_unchecked, matches, matching, protection, region_allows
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌
+from native.Bool use eqb, leb, ltb
+from native.List use replicate
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- What an MPU region can say: whole blocks of 32 bytes, at least one, that can be read. It has no
+-- way to forbid reads alone.
+pub record IsRegion (region : Region Rights) : Type 0 where
+  pub starts_a_block : region.start % 32 ≡ 0
+  pub is_blocks : region.size % 32 ≡ 0
+  pub is_some : 0 < region.size
+  pub is_readable : region.what.reads ≡ true
+
+abbrev pub AreRegions : List (Region Rights) → Type 0
+AreRegions [] = Unit {0}
+AreRegions (r ∷ regions) = IsRegion r × AreRegions regions
+
+-- 1 if the bit is set.
+abbrev pub bit : Bool → ℕ
+bit b = cond b 1 0
+
+bit-lt : (b : Bool) → bit b < 2
+bit-lt true = omega
+bit-lt false = omega
+
+is_set : (b : Bool) → eqb (bit b) 1 ≡ b
+is_set true = refl
+is_set false = refl
+
+is_clear : (b : Bool) → eqb (bit (not b)) 0 ≡ b
+is_clear true = refl
+is_clear false = refl
+
+-- `attributes` is the index of the memory type, below 8.
+unfoldable pub registers_for : (attributes : ℕ) → Region Rights → RegionRegisters
+registers_for attributes r = record {
+  rbar =
+      r.start
+      + (4 * bit (not r.what.writes) + (2 * bit r.what.is_shared + bit (not r.what.executes)));
+  rlar = r.start + r.size - 32 + (2 * attributes + 1);
+}
+
+unfoldable pub off : RegionRegisters
+off = record { rbar = 0; rlar = 0 }
+
+-- The regions of the map, and the rest of the MPU's turned off.
+unfoldable pub settings :
+    (attributes : Rights → ℕ) → List (Region Rights) → (unused : ℕ) → List RegionRegisters
+settings attributes [] unused = replicate unused off
+settings attributes (r ∷ regions) unused =
+    registers_for (attributes r.what) r ∷ settings attributes regions unused
+
+abbrev allowed_kind : Kind → (reads writes runs : Bool) → Bool
+allowed_kind kind reads writes runs = elim kind [
+  | reading ↦ reads
+  | writing ↦ writes
+  | executing ↦ runs
+]
+
+-- ## Reading them back
+
+base_bits : (start x y z : ℕ)
+    → start % 32 ≡ 0
+    → x < 2
+    → y < 2
+    → z < 2
+    → let word : ℕ = start + (4 * x + (2 * y + z)) in
+      (word / 32 * 32 ≡ start) × (word / 4 % 2 ≡ x) × (word / 2 % 2 ≡ y) × (word % 2 ≡ z)
+base_bits start x y z even hx hy hz = (omega, omega, omega, omega)
+
+limit_bits : (start size k : ℕ)
+    → start % 32 ≡ 0
+    → size % 32 ≡ 0
+    → 0 < size
+    → k < 8
+    → let word : ℕ = start + size - 32 + (2 * k + 1) in
+      (word % 2 ≡ 1) × (word / 32 * 32 + 31 ≡ start + size - 1)
+limit_bits start size k even whole filled small = (omega, omega)
+
+last_or_end : (a start size : ℕ) → 0 < size → leb a (start + size - 1) ≡ ltb a (start + size)
+last_or_end a start size filled = grind only filled
+
+matches_region : (k : ℕ)
+    → k < 8
+    → (r : Region Rights) → IsRegion r
+    → (a : ℕ) → matches (registers_for k r) a ≡ contains r a
+unfolding registers_for
+matches_region k small r is a =
+    let low =
+      base_bits r.start (bit (not r.what.writes)) (bit r.what.is_shared) (bit (not r.what.executes))
+        is.starts_a_block (bit-lt _) (bit-lt _) (bit-lt _) in
+    let high = limit_bits r.start r.size k is.starts_a_block is.is_blocks is.is_some small in
+    ap
+      (λ x.
+        eqb x 1
+        && leb ((registers_for k r).rbar / 32 * 32) a
+        && leb a ((registers_for k r).rlar / 32 * 32 + 31))
+      high.0
+    ∙ ap (λ x. leb x a && leb a ((registers_for k r).rlar / 32 * 32 + 31)) low.0
+    ∙ ap (λ x. leb r.start a && leb a x) high.1
+    ∙ ap (λ x. leb r.start a && x) (last_or_end a r.start r.size is.is_some)
+
+allows_same : (k : ℕ) (r : Region Rights)
+    → IsRegion r
+    → (access : Access) → region_allows (registers_for k r) access ≡ allows r.what access
+unfolding registers_for
+allows_same k r is access =
+    let low =
+      base_bits r.start (bit (not r.what.writes)) (bit r.what.is_shared) (bit (not r.what.executes))
+        is.starts_a_block (bit-lt _) (bit-lt _) (bit-lt _) in
+    let reaches : eqb ((registers_for k r).rbar / 2 % 2) 1 ≡ r.what.is_shared =
+      ap (λ x. eqb x 1) low.2 ∙ is_set r.what.is_shared in
+    let writes : eqb ((registers_for k r).rbar / 4 % 2) 0 ≡ r.what.writes =
+      ap (λ x. eqb x 0) low.1 ∙ is_clear r.what.writes in
+    let runs : eqb ((registers_for k r).rbar % 2) 0 ≡ r.what.executes =
+      ap (λ x. eqb x 0) low.3 ∙ is_clear r.what.executes in
+    ap
+      (λ x.
+        (access.is_privileged || x)
+        && allowed_kind access.kind true (eqb ((registers_for k r).rbar / 4 % 2) 0)
+            (eqb ((registers_for k r).rbar % 2) 0))
+      reaches
+    ∙ λ i.
+        (access.is_privileged || r.what.is_shared)
+        && allowed_kind access.kind (sym is.is_readable i) (writes i) (runs i)
+
+none_off : (unused a : ℕ) → matching (replicate unused off) a ≡ []
+unfolding replicate off
+none_off zero a = refl
+none_off (suc n) a = none_off n a
+
+-- ## One region at most matches
+
+no_match :
+    (attributes : Rights → ℕ) (r : Region Rights) (regions : List (Region Rights)) (unused a : ℕ)
+    → ((x : Rights) → attributes x < 8)
+    → AreRegions regions
+    → apart_from_all r regions ≡ true
+    → contains r a ≡ true
+    → matching (settings attributes regions unused) a ≡ []
+unfolding settings
+no_match attributes r [] unused a small _ _ _ = none_off unused a
+no_match attributes r (s ∷ regions) unused a small (is, are) far here =
+    let first : apart r s ≡ true = grind_qf only far in
+    let rest : apart_from_all r regions ≡ true = grind_qf only far in
+    let elsewhere : contains s a ≡ false = grind only (first, here) in
+    let miss : matches (registers_for (attributes s.what) s) a ≡ false =
+      matches_region (attributes s.what) (small s.what) s is a ∙ elsewhere in
+    ap
+      (λ b.
+        cond b
+          (registers_for (attributes s.what) s ∷ matching (settings attributes regions unused) a)
+          (matching (settings attributes regions unused) a))
+      miss
+    ∙ no_match attributes r regions unused a small are rest here
+
+abbrev decide : List RegionRegisters → Access → (address : ℕ) → Option ℕ
+decide found access a = elim found [
+  | [] ↦ none
+  | [ r ] ↦ cond (region_allows r access) (some a) none
+  | _ ∷ _ ∷ _ ↦ none
+]
+
+checks_map : (attributes : Rights → ℕ)
+    → ((x : Rights) → attributes x < 8)
+    → (regions : List (Region Rights)) (unused : ℕ) → disjoint regions ≡ true
+    → AreRegions regions
+    → (access : Access) (a : ℕ)
+    → decide (matching (settings attributes regions unused) a) access a
+      ≡ cond (permits regions access a) (some a) none
+unfolding settings
+checks_map attributes small [] unused _ _ access a = ap (λ l. decide l access a) (none_off unused a)
+checks_map attributes small (r ∷ regions) unused apart (is, are) access a =
+    go (checks_map attributes small regions unused (grind_qf only apart) are access a)
+      (contains r a) refl
+  where
+    k : ℕ
+    k = attributes r.what
+
+    rest : List RegionRegisters
+    rest = settings attributes regions unused
+
+    Goal : (matched inside : Bool) → Type 0
+    Goal matched inside =
+        decide (cond matched (registers_for k r ∷ matching rest a) (matching rest a)) access a
+        ≡ cond
+            (elim (cond inside (some r.what) (look_up regions a)) as (λ _. Bool) [
+              | none ↦ false
+              | some rights ↦ allows rights access
+            ])
+            (some a) none
+
+    same : matches (registers_for k r) a ≡ contains r a
+    same = matches_region k (small r.what) r is a
+
+    go :
+        Goal false false
+        → (b : Bool) → contains r a ≡ b
+        → Goal (matches (registers_for k r) a) (contains r a)
+    go _ true here =
+        let alone : matching rest a ≡ [] =
+          no_match attributes r regions unused a small are (grind_qf only apart) here in
+        rw (same ∙ here, here, alone)
+          (ap (λ (b : Bool). cond b (some a) none) (allows_same k r is access))
+    go others false away = rw (same ∙ away, away) others
+
+-- The MPU enforces the map, on all addresses that it checks. `unused` regions are off, so that a
+-- setting left by earlier code can't add to the map.
+pub enforces_map : (attributes : Rights → ℕ)
+    → ((x : Rights) → attributes x < 8)
+    → (regions : List (Region Rights)) (unused : ℕ) → disjoint regions ≡ true
+    → AreRegions regions
+    → Enforces
+        (λ a. is_unchecked a ≡ false)
+        (protection (settings attributes regions unused))
+        regions
+enforces_map attributes small regions unused apart are access a _ =
+    checks_map attributes small regions unused apart are access a

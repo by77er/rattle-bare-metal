@@ -1,0 +1,148 @@
+-- The vector table: 4 bytes for each exception number. Entry 0 isn't a handler, but the first stack
+-- pointer.
+
+from Bare.Codec use Codec, from-to_bytes, from_bytes, length-to_bytes, to_bytes, to_bytes-are_bytes
+from Bare.Handlers use Dispatch, Installs
+from Bare.Table use HoldsTable, Memory, entry_bytes, read
+from BareCortexM.Hardware use first_stack, table_address, thumb_target, vector
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from native.Bool use eqb, ltb
+from native.Bridge use le_prop
+from native.List use get_or, length
+from native.Nat use add-suc, add-zero, le_of_suc-le-suc, not-suc-le-zero, suc-add
+from std.Bool use Bool, cond, false, true
+from std.HLevel use is_prop→PathP
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+pub record Word : Type 0 where
+  pub value : ℕ
+  pub fits : value < 2 ^ 32
+
+same_word : (v w : Word) → v.value ≡ w.value → v ≡ w
+same_word v w e = λ i. record {
+  value = e i;
+  fits = is_prop→PathP (λ j. e j < 2 ^ 32) (λ _. le_prop) v.fits w.fits i;
+}
+
+word_if : (n : ℕ) (b : Bool) → ltb n (2 ^ 32) ≡ b → Option Word
+word_if n true h = some (record { value = n; fits = grind only h })
+word_if n false _ = none
+
+word_again : (w : Word) (b : Bool) (h : ltb w.value (2 ^ 32) ≡ b) → word_if w.value b h ≡ some w
+unfolding word_if
+word_again w true h = ap some (same_word _ w refl)
+word_again w false h = absurd (grind only (h, w.fits))
+
+pub word_codec : Codec Word
+word_codec = record {
+  size = 4;
+  encode = λ w. to_bytes 4 w.value;
+  decode = λ bytes. word_if (from_bytes bytes) (ltb (from_bytes bytes) (2 ^ 32)) refl;
+  is_positive = omega;
+  has_size = λ w. length-to_bytes 4 w.value;
+  has_bytes = λ w. to_bytes-are_bytes 4 w.value;
+  round_trip = λ w.
+      ap (λ n. word_if n (ltb n (2 ^ 32)) refl) (from-to_bytes 4 w.value w.fits)
+      ∙ word_again w (ltb w.value (2 ^ 32)) refl;
+}
+
+-- ## The table
+
+-- Where each handler is, for the exceptions from 1 to `last`.
+pub record Vectors : Type 0 where
+  pub last : ℕ
+  pub stack : Word
+  pub stack_is_aligned : stack.value % 4 ≡ 0
+  pub handler : (number : ℕ) → ℕ
+  -- Its address is even, and the vector adds the mark for Thumb code.
+  pub is_even : (number : ℕ) → handler number % 2 ≡ 0
+  pub is_address : (number : ℕ) → suc (handler number) < 2 ^ 32
+
+pub record Exception (last : ℕ) : Type 0 where
+  pub number : ℕ
+  pub is_handled : 0 < number
+  pub is_listed : number ≤ last
+
+mod _ (vectors : Vectors) where
+  abbrev handler_word : (number : ℕ) → Word
+  handler_word n = record { value = suc (vectors.handler n); fits = vectors.is_address n }
+
+  handlers_from : (number count : ℕ) → List Word
+  handlers_from n zero = []
+  handlers_from n (suc k) = handler_word n ∷ handlers_from (suc n) k
+
+  unfoldable pub entries : List Word
+  unfolding handlers_from
+  entries = vectors.stack ∷ handlers_from 1 vectors.last
+
+  length-handlers : (n k : ℕ) → length (handlers_from n k) ≡ k
+  unfolding handlers_from
+  length-handlers n zero = refl
+  length-handlers n (suc k) = ap suc (length-handlers (suc n) k)
+
+  handler_listed :
+      (n k i : ℕ) → i < k → get_or (handlers_from n k) i vectors.stack ≡ handler_word (n + i)
+  unfolding handlers_from
+  handler_listed n zero i never = absurd (not-suc-le-zero never)
+  handler_listed n (suc k) zero _ = ap handler_word (sym (add-zero n))
+  handler_listed n (suc k) (suc i) less =
+      handler_listed (suc n) k i (le_of_suc-le-suc less)
+      ∙ ap handler_word (suc-add n i ∙ sym (add-suc n i))
+
+  marked : (n : ℕ) → thumb_target (suc (vectors.handler n)) ≡ some (vectors.handler n)
+  marked n =
+      let odd : suc (vectors.handler n) % 2 ≡ 1 = omega (vectors.is_even n) in
+      ap (λ x. cond (eqb x 1) (some (suc (vectors.handler n) - 1)) none) odd ∙ ap some omega
+
+  pub dispatch : Dispatch (Exception vectors.last) Word
+  dispatch = record {
+    codec = word_codec;
+    entry_of = λ e. e.number;
+    target = λ w. thumb_target w.value;
+  }
+
+  entry_for :
+      (e : Exception vectors.last) → get_or entries e.number vectors.stack ≡ handler_word e.number
+  unfolding entries
+  entry_for e = go e.number e.is_handled e.is_listed
+    where
+      go : (n : ℕ) → 0 < n → n ≤ vectors.last → get_or entries n vectors.stack ≡ handler_word n
+      go zero never _ = absurd omega
+      go (suc n) _ listed = handler_listed 1 vectors.last n listed ∙ ap handler_word omega
+
+  pub installs : Installs dispatch (λ e. vectors.handler e.number) entries vectors.stack
+  unfolding dispatch entries
+  installs = record {
+    has_entry = λ e. omega (e.is_listed, length-handlers 1 vectors.last);
+    leads_to = λ e. ap (λ (w : Word). thumb_target w.value) (entry_for e) ∙ marked e.number;
+  }
+
+  -- ## What the processor does with it
+
+  mod _ (m : Memory) (base : ℕ) (holds : HoldsTable word_codec m base entries)
+      (is_aligned : base % 128 ≡ 0) where
+    place : table_address base ≡ base
+    place = omega is_aligned
+
+    vector_is :
+        (n : ℕ) → n < length entries → vector m base n ≡ (get_or entries n vectors.stack).value
+    unfolding word_codec
+    vector_is n less =
+        let w : Word = get_or entries n vectors.stack in
+        ap (λ a. from_bytes (read m (a + 4 * n) 4)) place
+        ∙ ap from_bytes (entry_bytes word_codec m base entries holds n vectors.stack less)
+        ∙ from-to_bytes 4 w.value w.fits
+
+    -- With the table's address in the register, each exception starts its handler.
+    pub enters_handler : (e : Exception vectors.last)
+        → thumb_target (vector m base e.number) ≡ some (vectors.handler e.number)
+    unfolding installs
+    enters_handler e =
+        ap thumb_target (vector_is e.number (installs.has_entry e)) ∙ installs.leads_to e
+
+    -- And a reset sets the stack pointer.
+    pub starts_on_stack : first_stack m base ≡ vectors.stack.value
+    unfolding entries
+    starts_on_stack = ap (λ x. x / 4 * 4) (vector_is 0 omega) ∙ omega vectors.stack_is_aligned

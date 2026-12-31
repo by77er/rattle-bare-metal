@@ -1,0 +1,30 @@
+-- The two ways to hold interrupts back.
+
+from Bare.Masking use Masking
+from BareCortexM.Hardware use basepri_lets, basepri_max, primask_lets
+from Prim.Native.Nat use ℕ, ◌<◌
+from native.Bool use leb
+from std.Bool use Bool, true, ◌&&◌
+
+-- PRIMASK holds back all but reset, NMI and HardFault. A fault in the section becomes a HardFault.
+pub primask : Masking ℕ
+primask = record {
+  Mask = Bool;
+  lets = primask_lets;
+  maskable = λ number. leb 4 number;
+  raised = λ _. true;
+  holds_back = λ _ number can. grind only can;
+  never_opens = λ mask number closed. grind only closed;
+}
+
+-- BASEPRI at `level` holds back the exceptions that are no more urgent than that. So handlers above
+-- the level keep running, and must not touch what the section protects.
+pub basepri : (priority : ℕ → ℕ) (level : ℕ) → 0 < level → Masking ℕ
+basepri priority level positive = record {
+  Mask = ℕ;
+  lets = basepri_lets priority;
+  maskable = λ number. leb 4 number && leb level (priority number);
+  raised = λ mask. basepri_max mask level;
+  holds_back = λ mask number can. grind only (can, positive);
+  never_opens = λ mask number closed. grind only (closed, positive);
+}

@@ -1,0 +1,6 @@
+-- The shared definitions for Cortex-M (Armv8-M Mainline). `Hardware` is assumed. The rest is proved.
+
+pub mod Hardware
+pub mod Vectors
+pub mod Protection
+pub mod Priorities

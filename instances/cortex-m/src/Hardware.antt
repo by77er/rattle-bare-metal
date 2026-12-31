@@ -1,0 +1,85 @@
+-- What the processor does, as far as the proofs here need it. ALL OF THIS IS ASSUMED: it is written
+-- from the Armv8-M Architecture Reference Manual (Arm DDI 0553), in words of its own, and is to be
+-- replaced by imports from `arm-model`. Bit positions agree with Arm's CMSIS headers.
+
+from Bare.Codec use from_bytes
+from Bare.Table use Memory, read
+from Bare.View use Access, View, executing, reading, writing
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, cond, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+
+-- ## Exception entry
+
+-- Exceptions have numbers. 1 is reset, 2 is NMI, 3 is HardFault, and interrupts start at 16.
+-- The vector table register keeps bits 7 to 31 of the table's address.
+abbrev pub table_address : (vtor : ℕ) → ℕ
+table_address vtor = vtor / 128 * 128
+
+abbrev pub vector : Memory → (vtor number : ℕ) → ℕ
+vector m vtor number = from_bytes (read m (table_address vtor + 4 * number) 4)
+
+-- Bit 0 of a vector says that the handler is Thumb code, and isn't part of its address. Without it
+-- the processor faults, since it has no other instruction set.
+abbrev pub thumb_target : (vector : ℕ) → Option ℕ
+thumb_target vector = cond (eqb (vector % 2) 1) (some (vector - 1)) none
+
+-- At reset the main stack pointer comes from entry 0, less its two lowest bits.
+abbrev pub first_stack : Memory → (vtor : ℕ) → ℕ
+first_stack m vtor = vector m vtor 0 / 4 * 4
+
+-- ## The memory protection unit
+
+-- The two registers of a region.
+pub record RegionRegisters : Type 0 where
+  pub rbar : ℕ
+  pub rlar : ℕ
+
+-- The region is on (bit 0 of RLAR), and the address is from its base to its limit. Both registers
+-- keep bits 5 to 31 of an address, and the limit's lower bits count as ones.
+abbrev pub matches : RegionRegisters → (address : ℕ) → Bool
+matches r a = eqb (r.rlar % 2) 1 && leb (r.rbar / 32 * 32) a && leb a (r.rlar / 32 * 32 + 31)
+
+-- Bit 0 of RBAR forbids execution. Bit 1 lets unprivileged code in, and bit 2 forbids writes.
+abbrev pub region_allows : RegionRegisters → Access → Bool
+region_allows r access = (access.is_privileged || eqb (r.rbar / 2 % 2) 1) && elim access.kind [
+  | reading ↦ true
+  | writing ↦ eqb (r.rbar / 4 % 2) 0
+  | executing ↦ eqb (r.rbar % 2) 0
+]
+
+abbrev pub matching : List RegionRegisters → (address : ℕ) → List RegionRegisters
+matching [] a = []
+matching (r ∷ regions) a = cond (matches r a) (r ∷ matching regions a) (matching regions a)
+
+-- The MPU is on, with no default map for privileged code (PRIVDEFENA is 0). An address in no region
+-- faults, and so does one in two.
+abbrev pub protection : List RegionRegisters → View
+protection regions access a = elim (matching regions a) [
+  | [] ↦ none
+  | [ r ] ↦ cond (region_allows r access) (some a) none
+  | _ ∷ _ ∷ _ ↦ none
+]
+
+-- The MPU doesn't check this range, where the system registers are.
+abbrev pub is_unchecked : (address : ℕ) → Bool
+is_unchecked a = leb 0xE0000000 a && ltb a 0xE0100000
+
+-- ## Priorities
+
+-- A lower number is more urgent. Reset, NMI and HardFault have fixed priorities, more urgent than
+-- any that software can set. PRIMASK holds back all the others. BASEPRI holds back those whose
+-- number is at least its own, and 0 turns it off.
+abbrev pub primask_lets : (primask : Bool) (number : ℕ) → Bool
+primask_lets primask number = ltb number 4 || not primask
+
+abbrev pub basepri_lets : (priority : ℕ → ℕ) (basepri number : ℕ) → Bool
+basepri_lets priority basepri number =
+    ltb number 4 || eqb basepri 0 || ltb (priority number) basepri
+
+-- Writing BASEPRI_MAX changes BASEPRI only if that holds more back.
+abbrev pub basepri_max : (basepri new : ℕ) → ℕ
+basepri_max basepri new =
+    cond (eqb new 0) basepri (cond (eqb basepri 0 || ltb new basepri) new basepri)
