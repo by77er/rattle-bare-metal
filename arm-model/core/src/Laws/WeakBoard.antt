@@ -10,9 +10,9 @@ use ArmM.World.Store
 from ArmM.Machine.Request use Access
 use ArmM.World.Weak
 use ArmM.World.WeakBoard
-from ArmM.World.Board use Chip
+from ArmM.World.Board use Chip, Choice
 use ArmM.World.Board
-from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌, true≢false
 from std.Option use Option, some
 from std.Path use ap, refl, ◌∙◌, ◌≡◌
 
@@ -63,6 +63,39 @@ module _ {S : Type 0} (chip : Chip S) (answers : ℕ → Bool) where
   settled-writes m p luck value x ha all below pinned =
       settled-writes_part m.memory (WeakBoard.view chip answers m p) p x.address.val x.size value luck
         x.ordered ha all below pinned
+  -- ## Moves
+
+  -- Only a processor's own move reaches this memory. Every other kind of move is the board's alone and
+  -- leaves the memory, and every processor's view of it, exactly as they were. It is what carries the
+  -- simulation through the moves that are not accesses, and it is worth stating rather than assuming,
+  -- since `Choice.transfer` is a device reaching memory and does *not* reach this one -- which is the
+  -- gap `docs/SCOPE.md` records, not a fact about the architecture.
+  pub move-keeps_memory : (m : WeakBoard.Machine chip answers) (x : Choice)
+      → WeakBoard.by_processor chip answers x ≡ false
+      → (WeakBoard.move chip answers x m).memory ≡ m.memory
+  unfolding WeakBoard.move
+  move-keeps_memory m (Choice.run p luck) its_own = absurd (true≢false its_own)
+  move-keeps_memory m (Choice.tick p secure) its_own = refl
+  move-keeps_memory m (Choice.advance n) its_own = refl
+  move-keeps_memory m (Choice.transfer n) its_own = refl
+  move-keeps_memory m (Choice.inspect n luck) its_own = refl
+  move-keeps_memory m (Choice.restart p luck) its_own = refl
+  move-keeps_memory m (Choice.event p) its_own = refl
+  move-keeps_memory m (Choice.lose p) its_own = refl
+
+  pub move-keeps_views : (m : WeakBoard.Machine chip answers) (x : Choice)
+      → WeakBoard.by_processor chip answers x ≡ false
+      → (WeakBoard.move chip answers x m).views ≡ m.views
+  unfolding WeakBoard.move
+  move-keeps_views m (Choice.run p luck) its_own = absurd (true≢false its_own)
+  move-keeps_views m (Choice.tick p secure) its_own = refl
+  move-keeps_views m (Choice.advance n) its_own = refl
+  move-keeps_views m (Choice.transfer n) its_own = refl
+  move-keeps_views m (Choice.inspect n luck) its_own = refl
+  move-keeps_views m (Choice.restart p luck) its_own = refl
+  move-keeps_views m (Choice.event p) its_own = refl
+  move-keeps_views m (Choice.lose p) its_own = refl
+
   -- ## Exclusives
   -- An exclusive load answers what a plain load of the same place would: only the mark tells them
   -- apart, and the mark is the board's, not this memory's.

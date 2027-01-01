@@ -14,15 +14,20 @@
 -- What is not served here yet, and must not be taken for served: accesses that a device makes itself,
 -- which have a `Requester` but no view. `docs/SCOPE.md` says what is left.
 from Prim.Native.Nat use ℕ
+from ArmM.Machine.Prog use Prog, Unknown, ask, done, ends
 from ArmM.Machine.Request use Access, Answer, Request
+from ArmM.Machine.Sem use Implementation
+from ArmM.State.Core use Core
 from ArmM.Syntax.Instr use Barrier
 use ArmM.Base.List
+use ArmM.Exception.Priority
+use ArmM.Step
 use ArmM.World.Board
-from ArmM.World.Board use Chip
+from ArmM.World.Board use Chip, Choice, Running
 use ArmM.World.Weak
 from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
-from std.List use List
-from std.Option use Option, some
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
 
 module _ {S : Type 0} (chip : Chip S) (answers : ℕ → Bool) where
   -- The ordinary machine, and beside it one memory as weak as the architecture allows with a view for
@@ -167,3 +172,81 @@ module _ {S : Type 0} (chip : Chip S) (answers : ℕ → Bool) where
       beside m (Board.serve chip p luck (Request.to_coprocessor secure op values) m.board)
   serve p luck (Request.from_coprocessor secure op count) m =
       beside m (Board.serve chip p luck (Request.from_coprocessor secure op count) m.board)
+
+  -- ## Moves
+  --
+  -- `go_on` and `run_processor` follow `ArmM.World.Board`'s of the same names line for line, and the
+  -- only difference is the `serve` they call. They are the one part of that machine written twice:
+  -- the board's serving is not a parameter of it, so there is nothing to instantiate, and until there
+  -- is, these two have to be kept in step by hand. Everything else a move can be belongs to the board
+  -- alone and is handed to `Board.move`, which is also what puts `listen` round every move.
+
+  abbrev pub on_board : (p : ℕ) → (Board.Processor → Board.Processor) → Machine → Machine
+  on_board p f m = record m { board = Board.update chip p f m.board }
+
+  unfoldable pub go_on : (p luck : ℕ) → (start : Core) → Prog (Unit × Core) → Machine → Machine
+  unfolding serve
+  go_on p luck start (ask q k) m = elim (serve p luck q m) [
+    | Served.answer a after ↦
+      on_board p (λ x. record x { running = Board.settle chip start (k a) }) after
+    | Served.again after ↦ after
+    | Served.abandoned after ↦ on_board p (λ x. record x { running = Running.waiting start }) after
+    | Served.unknown ↦
+      on_board p (λ x. record x { running = Running.stopped Unknown.not_modelled }) m
+  ]
+  go_on p luck start (done r) m = on_board p (λ x. record x { running = Running.between r.1 }) m
+  go_on p luck start (ends e) m =
+      on_board p (λ x. record x { running = Board.settle chip start (ends e) }) m
+
+  unfoldable pub run_processor : (p luck : ℕ) → Machine → Machine
+  unfolding go_on
+  run_processor p luck m =
+      let q : Board.Processor = Board.processor m.board p in
+      let i : Implementation = chip.processor p in
+      elim q.running [
+        | Running.off ↦ m
+        | Running.held _ ↦ m
+        | Running.stopped _ ↦ m
+        | Running.within start rest ↦ go_on p luck start rest m
+        | Running.between c0 ↦
+          let c : Core = Board.deliver chip i.arch q c0 in
+          on_board p (λ x. record (Board.received chip x) { running = Board.settle chip c (Step.step i c) })
+            m
+        | Running.waiting start ↦
+          let c : Core = Board.deliver chip i.arch q start in
+          let now : ℕ = Priority.execution_priority i.arch c.system c.regs in
+          elim (Priority.preempts i.arch c.system now) [
+            | none ↦
+              on_board p (λ x. record (Board.received chip x) { running = Running.waiting c }) m
+            | some _ ↦
+              on_board p (λ x. record (Board.received chip x) { running = Running.between c })
+                (record m { board = record m.board {
+                  world = chip.coprocessors.abandoned p m.board.world } })
+          ]
+      ]
+
+  -- Whether a move is a processor's own, which is the only kind that reaches this memory.
+  abbrev pub by_processor : Choice → Bool
+  by_processor x = elim x [ Choice.run _ _ ↦ true | _ ↦ false ]
+
+  -- One move of the machine. Only a processor's own move reaches this memory; the rest is the board's,
+  -- `Choice.transfer` included, which is why a device's access to an address this memory holds is
+  -- still a gap (`docs/SCOPE.md`).
+  unfoldable pub move : Choice → Machine → Machine
+  unfolding run_processor
+  move (Choice.run p luck) m =
+      let after : Machine = run_processor p luck m in
+      record after { board = Board.listen chip after.board }
+  move (Choice.tick p secure) m = record m { board = Board.move chip (Choice.tick p secure) m.board }
+  move (Choice.advance n) m = record m { board = Board.move chip (Choice.advance n) m.board }
+  move (Choice.transfer n) m = record m { board = Board.move chip (Choice.transfer n) m.board }
+  move (Choice.inspect n luck) m =
+      record m { board = Board.move chip (Choice.inspect n luck) m.board }
+  move (Choice.restart p luck) m =
+      record m { board = Board.move chip (Choice.restart p luck) m.board }
+  move (Choice.event p) m = record m { board = Board.move chip (Choice.event p) m.board }
+  move (Choice.lose p) m = record m { board = Board.move chip (Choice.lose p) m.board }
+
+  unfoldable pub moves : List Choice → Machine → Machine
+  moves [] m = m
+  moves (x ∷ rest) m = moves rest (move x m)
