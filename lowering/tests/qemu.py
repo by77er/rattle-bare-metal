@@ -139,6 +139,11 @@ class Run:
             if n >= 256 ** s[2] or signed(self.type_of(s[4]), n) < 0: raise Fault
             self.memory[at:at + s[2]] = n.to_bytes(s[2], 'little'); self.locals[s[1]] = 0
         elif kind == 'if': self.body(s[2] if self.read(s[1]) else s[3])
+        elif kind == 'switch':
+            ty, bits = self.type_of(s[1]), self.read(s[1])
+            if ty in ('bool', 'ptr'): raise Fault  # `as_bits` gives a number for integers alone
+            for keys, arm in s[2]:  # the first arm whose keys hold the bits, or the last arm
+                if keys is None or bits in keys: self.body(arm); break
         elif kind == 'block':
             try: self.body(s[1])
             except Exit as e:
@@ -258,10 +263,20 @@ def fill(f, functions, word):
             return [('poke', r.choice(have), width, at, what)]
         if k < .75: before, p = place(); return before + [('store', p, operand(p[2]))]
         if depth == 0: return []
-        if k < .86:
+        if k < .80:
             yes, no = some(depth - 1, around), some(depth - 1, around)
             if r.random() < .5: r.choice([yes, no]).append(leave(around))
             return [('if', operand('bool'), yes, no)]
+        if k < .86:
+            # A key too large for the type is never it, and an arm may have no keys at all.
+            ty = r.choice(INTS); o = operand(ty)
+            key = lambda: r.choice([r.randrange(4), r.randrange(4), value(ty), (1 << bits(ty)) + r.randrange(4)])
+            def arm():
+                b = some(depth - 1, around)
+                if r.random() < .3: b.append(leave(around))
+                return b
+            keys = lambda: [key() for _ in range(r.randrange(4))] + ([o[2]] if o[0] == 'constant' and r.random() < .4 else [])
+            return [('switch', o, [(keys(), arm()) for _ in range(r.randrange(1, 4))] + [(None, arm())])]
         if k < .92 or loops[0] == 2: return [('block', some(depth - 1, ['block'] + around))]
         i = counters + 2 * loops[0]; loops[0] += 1
         return [('set', i, ('constant', 'u32', r.randrange(1, 5))), ('block', [('loop', [
@@ -316,6 +331,10 @@ def place(p):
     at = ('(unaligned %s)' if p[3] else '%s') % f'(Place.deref (Operand.copy {p[1]}) {f"(Ty.array {ty(p[2])} {p[4][1]})" if p[4] and p[4][0] == "element" else ty(p[2])})'
     return f'(Place.{"element_of" if p[4][0] == "element" else "further"} {at} {operand(p[4][2])})' if p[4] else at
 def body(b, types): return '(' + ' ⨾ '.join([statement(s, types) for s in b] + ['Body.skip']) + ')'
+def arms(a, types):
+    keys, b = a[0]
+    if keys is None: return f'(Arms.otherwise {body(b, types)})'
+    return f'(Arms.arm {listed([str(k) for k in keys])} {body(b, types)} {arms(a[1:], types)})'
 def listed(l): return '[ ' + ', '.join(l) + ' ]' if l else '[]'
 TERMS = INTS + ['bool']
 
@@ -345,6 +364,7 @@ def statement(s, types):
         name = f'{"read" if kind == "peek" else "write"}_register_{8 * s[2]}'
         return f'assign {s[1]} (Rvalue.intrinsic (RattleLanguage.Syntax.system_call "{name}") [ {", ".join(map(operand, s[3:]))} ])'
     if kind == 'if': return f'Statement.cond {operand(s[1])} {body(s[2], types)} {body(s[3], types)}'
+    if kind == 'switch': return f'Statement.switch {operand(s[1])} {arms(s[2], types)}'
     if kind in ('block', 'loop'): return f'Statement.{kind} {body(s[1], types)}'
     if kind == 'exit': return f'Statement.exit {s[1]}'
     if kind == 'return': return f'Statement.return {operand(s[1])}'
@@ -369,7 +389,7 @@ text = '''from Prim.Native.Nat use ℕ, ◌+◌
 from RattleDenotation.Context use Context
 from RattleLanguage.Options use bind, traverse
 use RattleLanguage.Syntax
-from RattleLanguage.Syntax use Body, Function, FunctionId, Operand, Place, Statement, Ty, assign, binary, known, load, raw_pointer, strict, type_term, unaligned, wrapping, ◌⨾◌,
+from RattleLanguage.Syntax use Arms, Body, Function, FunctionId, Operand, Place, Statement, Ty, assign, binary, known, load, raw_pointer, strict, type_term, unaligned, wrapping, ◌⨾◌,
     heap_overflow, stack_overflow, table_overflow, type_overflow, user_abort
 from RattleLanguage.Syntax use AbortKind, Rvalue
 from RattleLanguage.Target use Target, bits64

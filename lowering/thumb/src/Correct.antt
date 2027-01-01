@@ -6,7 +6,7 @@ from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
 from RattleDenotation.Context use Context, concrete, has_type, have_types
 from RattleDenotation.Denotation use
     Flow, aborting, and_then, check_result, context_of, exiting, goes_on, normally, or_fault,
-    reserving, returned_value, returning, run_body, run_function, run_statement
+    reserving, returned_value, returning, run_arms, run_body, run_function, run_statement
 from RattleDenotation.Expressions use Locals, holds_of
 from RattleDenotation.Operations use call, for_frame, for_tables
 from RattleDenotation.Program use enter, tree_for
@@ -16,7 +16,9 @@ from RattleLanguage.Layout.Scalars use Layout
 from RattleLanguage.Options use all, bind, is_some, only_if
 from RattleLanguage.Proofs.Bytes use same_type_iff
 from RattleLanguage.Proofs.Options use bind_found
-from RattleLanguage.Syntax use AbortKind, Body, Intrinsic, Rvalue, Statement, Ty, local_types
+from RattleLanguage.Syntax use
+    AbortKind, Arms, Body, IntTy, Intrinsic, Operand, Rvalue, Statement, Ty, arm, local_types,
+    otherwise
 from RattleLanguage.Types use Concrete, same_type
 from RattleLanguage.Value use Callee, Value
 from RattleMachine.Thread use Caller, Computation
@@ -29,7 +31,7 @@ from ThumbLowering.Bytes use same_read
 from ThumbLowering.Calling use call_right
 from ThumbLowering.Commands use code_of
 from ThumbLowering.Compile use
-    Labels, Piece, body_code, both, finished, fixed, statement_code, tested
+    Labels, Piece, arms_code, body_code, both, finished, fixed, statement_code, tested
 from ThumbLowering.Devices use seen, seen_join
 from ThumbLowering.Evaluating use code
 from ThumbLowering.Frames use leaving, returns
@@ -37,10 +39,12 @@ from ThumbLowering.Ground use Here
 from ThumbLowering.Homes use at_home
 from ThumbLowering.Instances use Found, Instance, never_late_call, static_callee, whole
 from ThumbLowering.Matching use Setting, Taken, plan
+from ThumbLowering.Numbers use Span, int_span
 from ThumbLowering.Paths use Stage, at_fault, gets_at_once
 from ThumbLowering.Pieces use
-    Flows, Right, abort_right, block_right, both_right, exit_right, goes_round, nothing_right,
-    register_right, return_right, straight_piece, test_right
+    Flows, Right, abort_right, arm_right, block_right, both_right, condition_right, exit_right,
+    goes_round, nothing_right, otherwise_right, register_right, return_right, straight_piece,
+    switched
 from ThumbLowering.Putting use put
 from ThumbLowering.Reaches use begins
 from ThumbLowering.Reaching use covered, covering
@@ -111,10 +115,40 @@ mod _ (g : Running) (first : Instance) (top : Frame g first) (home : ℕ) (it : 
             subst
               (λ p. Does p (run_statement s.context s.types (Statement.cond o on_true on_false)))
               (some-injective _ _ same)
-              (test_right g first top home it fr o wide one other
+              (condition_right g first top home it fr o wide one other
                 (run_body s.context s.types on_true) (run_body s.context s.types on_false) o_is
                 one_right other_right)
         by_type _ _ _ _ _ _ _ never = absurd (none-ne-some _ never)
+    statement_right (Statement.switch o arms) piece compiled =
+        let ((ty, wide), o_is, more) = bind_found (operand_number s.context s.homes o) _ compiled in
+        by_type ty wide o_is more λ own w span own_is span_is code_is.
+          arms_right o own w span arms piece own_is span_is code_is
+      where
+        -- `arms_right` belongs to the same `mutual` block, so the clause itself passes it in.
+        By_arms : Type 0
+        By_arms =
+            (own : IntTy) (w : Wide) (span : Span)
+            → operand_number s.context s.homes o ≡ some (Ty.int own, w)
+            → int_span own ≡ some span
+            → arms_code s.context s.homes (whole it) g.linked span w arms ≡ some piece
+            → Does piece (run_statement s.context s.types (Statement.switch o arms))
+
+        by_type : (ty : Ty) (wide : Wide)
+            → operand_number s.context s.homes o ≡ some (ty, wide)
+            → elim ty [
+              | Ty.int own ↦
+                  bind
+                    (int_span own)
+                    λ span. arms_code s.context s.homes (whole it) g.linked span wide arms
+              | _ ↦ none
+            ]
+              ≡ some piece
+            → By_arms
+            → Does piece (run_statement s.context s.types (Statement.switch o arms))
+        by_type (Ty.int own) wide o_is same go =
+            let (span, span_is, code_is) = bind_found (int_span own) _ same in
+            go own wide span o_is span_is code_is
+        by_type _ _ _ never _ = absurd (none-ne-some _ never)
     statement_right (Statement.assign x (Rvalue.intrinsic (Intrinsic.system_call name) operands))
           piece compiled =
         let (ops, ops_are, same) =
@@ -164,6 +198,31 @@ mod _ (g : Running) (first : Instance) (top : Frame g first) (home : ℕ) (it : 
             compiled in
         subst (λ p. Does p (run_statement s.context s.types statement)) (some-injective _ _ same)
           (straight_piece g first top home it fr statement c c_is)
+
+    -- Each arm in turn, and the last one whatever the value is. A switch with no value faults.
+    pub arms_right :
+        (o : Operand) (own : IntTy) (wide : Wide) (span : Span) (arms : Arms) (piece : Piece)
+        → operand_number s.context s.homes o ≡ some (Ty.int own, wide)
+        → int_span own ≡ some span
+        → arms_code s.context s.homes (whole it) g.linked span wide arms ≡ some piece
+        → Does piece (switched g first top home it fr o (run_arms s.context s.types arms))
+    arms_right o own wide span (arm keys body rest) piece o_is span_is compiled =
+        let (one, one_is, more) =
+          bind_found (body_code s.context s.homes (whole it) g.linked body) _ compiled in
+        let (others, others_is, same) =
+          bind_found (arms_code s.context s.homes (whole it) g.linked span wide rest) _ more in
+        subst
+          (λ p.
+            Does p
+              (switched g first top home it fr o (run_arms s.context s.types (arm keys body rest))))
+          (some-injective _ _ same)
+          (arm_right g first top home it fr o own wide span keys one others
+            (run_body s.context s.types body) (run_arms s.context s.types rest) o_is span_is
+            (body_right body one one_is)
+            (arms_right o own wide span rest others o_is span_is others_is))
+    arms_right o own wide span (otherwise body) piece o_is span_is compiled =
+        otherwise_right g first top home it fr o own wide piece (run_body s.context s.types body)
+          o_is (body_right body piece compiled)
 
     pub body_right : (body : Body) (piece : Piece)
         → body_code s.context s.homes (whole it) g.linked body ≡ some piece

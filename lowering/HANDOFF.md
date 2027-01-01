@@ -1,6 +1,6 @@
 # Handoff
 
-For whoever continues `lowering` with nothing but this repository. Written on 1 January 2027, after commit `a6ef677`. The [README](README.md) says what is proved and tested today, and [the design](docs/DESIGN.md) says why things are as they are. This says where the work stopped, what comes next, and how to go on.
+For whoever continues `lowering` with nothing but this repository. Written on 1 January 2027, after `switch` landed. The [README](README.md) says what is proved and tested today, and [the design](docs/DESIGN.md) says why things are as they are. This says where the work stopped, what comes next, and how to go on.
 
 ## What the owner has decided
 
@@ -15,26 +15,21 @@ Other work happens in the same repository at the same time, mostly in `arm-model
 
 ## Where it stands
 
-`main` checks whole, with no hole and no axiom: 59 modules in `thumb` and 13 in `rp2350`.
+`main` checks whole, with no hole and no axiom: 60 modules in `thumb` and 13 in `rp2350`.
 
 | | State |
 |---|---|
 | Functions, calls, blocks, loops, conditions, aborts | proved and tested on QEMU |
+| `switch`, on an integer | proved; in the generator of `tests/qemu.py`, but no run has included it yet |
 | Integers of up to 64 bits: adding, subtracting, multiplying, bitwise, shifts, minimum, maximum, comparing, `neg`, `not`, `abs`; division up to 32 bits; casts between integers and from `bool` | proved and tested on QEMU |
 | Places: `deref`, `field_of`, `element_of`, `further`, `unaligned` | proved; all but `field_of` tested on QEMU |
 | Device registers, a whole chip with devices that act, startup and an image for the RP2350 | proved, and run on the chip model |
 
-**In progress, on the branch [`lowering-switch-wip`](https://github.com/by77er/rattle-bare-metal/tree/lowering-switch-wip):** `switch`. The branch does **not** check as a whole.
-
-- `thumb/src/Switching.antt` is finished. `key_test` is a term that is 1 if the number is one of an arm's keys, and `keys_right` proves it.
-- `thumb/src/Pieces.antt` is being changed. The old `test_right` became three things: `test_right` for any term that decides, by `Tests`; `condition_right` for a `cond`; and `arm_right` for one arm of a switch. Left there: a few names to import (`Term`, `value`, `value_number`, `Span`, `span_of`, `is_some`, `find`, `eqb`, `as_bits`), another name for `chosen`, which clashes with one from `Paths`, and three holes. Two of the holes are the case where MIR has no value and faults (see how the old `test_right` did it). The third is the case with a value, by `keys_right`.
-- Then `Compile.antt`: a third function in the `mutual` block, `arms_code : Span → Wide → Arms → Option Piece`. An arm is `tested (code t0 (key_test span wide keys)) body rest`, and `otherwise` is its body.
-- Then `Correct.antt`: `condition_right` in place of `test_right` for `cond`, and an `arms_right` in the `mutual` block. For the last arm, show that a switch whose value isn't there faults, and otherwise is its body.
+**How a `switch` is done.** `Switching.key_test` is a term that is 1 if the number is one of an arm's keys, and `keys_right` proves it. `Compile.arms_code` makes one `tested` piece for each arm, with the rest of the arms as its other side, so the last arm's body is what the tests fall through to. In `Pieces`, the old `test_right` became three things: `test_right`, for any term that decides, by `Tests`; `condition_right`, for a `cond`; and `arm_right`, for one arm of a switch, with `otherwise_right` for the last one. `Correct.arms_right` puts them together, over `Arms`. Only an integer can be switched on, since `as_bits` gives nothing for a `bool` or a pointer: MIR itself faults there, so `statement_code` gives `none`. `Numbers.int_few` is the small lemma that an integer's bits lie within its type's bytes.
 
 ## What comes next, in order
 
-1. **Finish `switch`,** as above, and add it to the generator in `tests/qemu.py`.
-2. **Structs, enums and arrays as values:** `extract`, `variant_of`, `variant_at` and `construct`. A local already has the bytes of its layout in the frame, so `extract` is a copy from `home + offset`, `variant_of` reads the tag and turns it into an index, and `construct` writes each field and then the tag.
+1. **Structs, enums and arrays as values:** `extract`, `variant_of`, `variant_at` and `construct`. A local already has the bytes of its layout in the frame, so `extract` is a copy from `home + offset`, `variant_of` reads the tag and turns it into an index, and `construct` writes each field and then the tag.
    - `Addressing.field_found` gives a field's offset and type.
    - A field's layout in `shape_of` comes from `layout_within` at one level less than `layout_of`. So first prove that `layout_within` gives the same layout at any greater depth.
    - Rattle has most of the rest proved, in `rattle/logic/semantics/language/src/Proofs`: `Layout.shape_is_good` and `GoodShape` (fields lie apart, inside, and clear of the tag), `EveryLayout.arranged`, and `Copying.ignores_nans`.
@@ -42,23 +37,23 @@ Other work happens in the same repository at the same time, mostly in `arm-model
    - `construct` must not read a field from the home it writes. Refuse that first, and use a temporary once there are some.
    - A term for the variant from its tag: add up, for each tag, whether it is equal, times the difference of the indices. Nested to the left, this stays shallow.
    - To test fields, the context in `tests/qemu.py` needs type definitions.
-3. **Temporaries and a counted loop in `Commands`.** Terms have at most 6 registers, and there is no name for a part that is used twice. Two additions open up most of what is left: a few words of each frame for temporaries, and a command `repeat`, which runs a command so many times with its counter in a register that terms don't use (R8 or R10). With them come:
+2. **Temporaries and a counted loop in `Commands`.** Terms have at most 6 registers, and there is no name for a part that is used twice. Two additions open up most of what is left: a few words of each frame for temporaries, and a command `repeat`, which runs a command so many times with its counter in a register that terms don't use (R8 or R10). With them come:
    - rotations, saturating operators and casts, `overflowing_*`, `widening_mul`, funnel shifts
    - counting bits. CLZ, RBIT and REV are ready as terms (`zeros`, `mirrored`, `swapped`), but nothing relates them to Rattle's `count_bits`, `bits_reversed` and `bytes_swapped` yet
    - 64-bit division, `bit_deposit`, `bit_extract`, carryless products, and 128-bit integers
    - `copy_bytes`, `fill_bytes` and `compare_bytes`
    - `f64` in software
-4. **The small rvalues:** `size_of`, `align_of`, `const_value`, `is_same`, `address_of` (the high word is missing for 64-bit pointers), `transmute`, `select`, `offset`, `distance`, and the address intrinsics.
-5. **Memory that MIR makes:** `with_storage` on the stack, statics with their first values in flash, and thread locals.
-6. **Calls through pointers and tables:** `function_pointer`, `indirect`, `method`, `table_pointer`, `read_constant`, `with_witness`. `never_late` in `Correct` rules out tables that are made while the program runs, and has to go or be extended.
-7. **Vectors,** lane by lane.
-8. **Whole programs:** carry the claim of Rattle's verdict, `IsVerified`, to the chip. Prove `Beacon` never at fault, which its theorem still asks for.
-9. **Floats:** `f32` by the processor's FPU, which the Arm model has. Startup has to turn it on. `f64` by routines, or by the RP2350's coprocessor, which the Arm model has a test for (`arm-model/tests/dcp.py`).
-10. **Interrupts:** what a handler may touch, and that the code it interrupts can't tell. SP is unused by compiled code for this reason.
-11. **Both cores and atomics:** first as a load and a store on one core without interrupts, then LDREX and STREX or hardware locks. Threads only if the design gives them a meaning on a bare chip.
-12. **The clock:** `clk_sys` from the PLL, in `rp2350/src/Setup.antt`. And registers that only take writes, such as those that set GPIO bits: `platform` has one list for reads and writes, so that needs a change there.
-13. **The patch to Rattle's compiler.** [The design](docs/DESIGN.md#the-width-of-a-pointer) names the places. Begin with `BuildTarget` in `rattle/compiler/resolve/src/collect/options.rt`.
-14. **A version and a changelog entry** for `lowering`, by the rules in the top [README](../README.md), whose table still says "later" for `lowering`. Then faster code.
+3. **The small rvalues:** `size_of`, `align_of`, `const_value`, `is_same`, `address_of` (the high word is missing for 64-bit pointers), `transmute`, `select`, `offset`, `distance`, and the address intrinsics.
+4. **Memory that MIR makes:** `with_storage` on the stack, statics with their first values in flash, and thread locals.
+5. **Calls through pointers and tables:** `function_pointer`, `indirect`, `method`, `table_pointer`, `read_constant`, `with_witness`. `never_late` in `Correct` rules out tables that are made while the program runs, and has to go or be extended.
+6. **Vectors,** lane by lane.
+7. **Whole programs:** carry the claim of Rattle's verdict, `IsVerified`, to the chip. Prove `Beacon` never at fault, which its theorem still asks for.
+8. **Floats:** `f32` by the processor's FPU, which the Arm model has. Startup has to turn it on. `f64` by routines, or by the RP2350's coprocessor, which the Arm model has a test for (`arm-model/tests/dcp.py`).
+9. **Interrupts:** what a handler may touch, and that the code it interrupts can't tell. SP is unused by compiled code for this reason.
+10. **Both cores and atomics:** first as a load and a store on one core without interrupts, then LDREX and STREX or hardware locks. Threads only if the design gives them a meaning on a bare chip.
+11. **The clock:** `clk_sys` from the PLL, in `rp2350/src/Setup.antt`. And registers that only take writes, such as those that set GPIO bits: `platform` has one list for reads and writes, so that needs a change there.
+12. **The patch to Rattle's compiler.** [The design](docs/DESIGN.md#the-width-of-a-pointer) names the places. Begin with `BuildTarget` in `rattle/compiler/resolve/src/collect/options.rt`.
+13. **A version and a changelog entry** for `lowering`, by the rules in the top [README](../README.md), whose table still says "later" for `lowering`. Then faster code.
 
 ## How the proof is organised
 
@@ -125,7 +120,7 @@ antt fmt src/Further.antt
 - **AnTT trusts its cache.** Only `--no-cache` is a verdict.
 - A hole is `?`, and AnTT prints its goal. Write the whole proof with holes first. A file in `src` has to be named in `src/Lib.antt`.
 - Tuples are flat: of `(a, b, c)` the parts are `.0`, `.1` and `.2`. A type `A × (B × C)` with its own brackets is another type, and `antt fmt` may take such brackets away.
-- `where` can't hold `unfolding` or `abbrev`, and can't call the function it belongs to. A definition that others compute with has to be `abbrev`.
+- `where` can't hold `unfolding` or `abbrev`, and can't call the function it belongs to, nor any other function of its `mutual` block. Make that call in the clause's own right-hand side and pass it in, as the `switch` case of `Correct.statement_right` passes `arms_right`. A definition that others compute with has to be `abbrev`.
 - To use what a test came to, pass it on with its equation: `by_test (ltb a b) refl`.
 - Implicit arguments that `omega` or a path should decide have to be written out, such as `{bytes = bytes}`. Most of the errors "was not determined" are this.
 - `omega` wants numbers, so make the cases of a type or a span first. With `omega only (…)` it reads nothing else, which helps when it finds too much. It treats a product of two unknowns as one unknown.

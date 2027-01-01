@@ -75,6 +75,7 @@ Either way an address that exists is below 2^32, because the blocks of MIR's mem
 | An abort | a jump to one address for each kind |
 
 - **A call:** the caller checks that the next frame ends below R9, writes the arguments into their homes in that frame, and the return address before them. It adds its own frame's size to R11 and jumps. The function leaves its result in its home and jumps back. The caller then takes R11 back and copies the result.
+- **A `switch`:** one arm after another, each a test of the value against that arm's keys and the next arm as its other side, so the last arm's body is what the tests fall through to. A key that is too large for the operand's type is never it. Only an integer can be switched on: `as_bits` gives nothing for a `bool` or a pointer, so MIR itself faults there and the compiler gives no code.
 - A frame is smaller than 16 MB, and the room for frames ends 32 MB or more below the top of the address space, so that no sum of addresses wraps round.
 - Locals in memory make the slow part of the code. Keeping them in registers is a later pass, and doesn't change the theorem.
 - No access is checked at run time. Verified MIR makes no wrong one, and the theorem says nothing where MIR faults.
@@ -88,7 +89,7 @@ The aim is all of MIR that a bare chip can run, on both Arm cores. Each step com
 2. **Device registers,** one load or store each, and the list of them in the theorem. Done.
 3. **Functions:** calls, arguments, results, frames and the check for room, and generic functions by copies. Done.
 4. **The chip's premises:** that the RP2350 with its memory map and devices meets what the theorem asks of a processor (`Ground`) and of its devices (`Host`). Done for its flash, SRAM and first registers.
-5. **The rest of the values:** structs, enums and arrays, which are bytes too, the other operators, `switch`, storage on the stack, statics and tables, calls through pointers and `dyn`, and 128-bit integers and vectors as routines.
+5. **The rest of the values:** structs, enums and arrays, which are bytes too, the other operators, storage on the stack, statics and tables, calls through pointers and `dyn`, and 128-bit integers and vectors as routines. `switch` is done.
 6. **Whole programs:** the claim of Rattle's verdict, `IsVerified`, carried to the chip.
 7. **A bootable image:** startup code, and the block that the RP2350's boot ROM looks for. Done for a first example, which runs on the modelled chip. Next to come is `clk_sys` from the PLL.
 8. **Floats:** `f32` with the processor's own instructions. `f64` by routines, or by the RP2350's coprocessor once the Arm model has it.

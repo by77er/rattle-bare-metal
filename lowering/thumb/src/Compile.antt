@@ -6,7 +6,7 @@ from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌^◌
 from RattleDenotation.Context use Context
 from RattleLanguage.Options use bind, only_if
 from RattleLanguage.Syntax use
-    AbortKind, Body, Intrinsic, Local, Operand, Rvalue, Statement, Ty, seq
+    AbortKind, Arms, Body, Intrinsic, Local, Operand, Rvalue, Statement, Ty, arm, otherwise, seq
 from RattleLanguage.Types use Declarations, same_type
 from RattleLanguage.Value use Callee
 use ThumbLowering.Assembly
@@ -17,14 +17,17 @@ from ThumbLowering.Evaluating use code, long_constant
 from ThumbLowering.Frames use checking, leaving, marking, moving
 from ThumbLowering.Homes use Home, at_home
 from ThumbLowering.Instances use Instance, context_in, static_callee, whole
+from ThumbLowering.Numbers use Span, int_span
 from ThumbLowering.Ops use Op, jump, near, sized, skip
 from ThumbLowering.Passing use beyond, pass
 from ThumbLowering.Putting use put
 from ThumbLowering.Reading use operand_number
 from ThumbLowering.Straight use straight
+from ThumbLowering.Switching use key_test
 use ThumbLowering.Terms
 from ThumbLowering.Touching use register_code
 from ThumbLowering.Walking use all_bytes, bytes_joined
+from ThumbLowering.Wides use Wide
 from native.Bool use ltb
 from native.List use get_elem?
 from std.Bool use false, ◌&&◌
@@ -188,6 +191,8 @@ mod _ (context : Context) (homes : List Home) (by : ℕ) (linked : Callee → Op
             | Ty.bool ↦ some (tested (code Assembly.t0 w.low) one other)
             | _ ↦ none
           ]
+    statement_code (Statement.switch o arms) = bind (operand_number context homes o) λ (ty, w).
+        elim ty [ Ty.int own ↦ bind (int_span own) λ span. arms_code span w arms | _ ↦ none ]
     statement_code (Statement.call x name arguments) =
         bind (static_callee context name)
           λ callee. bind (linked callee) λ it. called x callee it arguments it.homes
@@ -205,6 +210,13 @@ mod _ (context : Context) (homes : List Home) (by : ℕ) (linked : Callee → Op
     body_code Body.skip = some nothing_at_all
     body_code (seq first rest) =
         bind (statement_code first) λ one. bind (body_code rest) λ others. some (both one others)
+
+    -- Each arm tests the value against its keys, and what follows it is the rest of the arms.
+    pub arms_code : Span → Wide → Arms → Option Piece
+    arms_code span w (arm keys body rest) = bind (body_code body) λ one.
+        bind (arms_code span w rest)
+          λ others. some (tested (code Assembly.t0 (key_test span w keys)) one others)
+    arms_code span w (otherwise body) = body_code body
 
 -- The code of one function of a program.
 abbrev pub function_code :
