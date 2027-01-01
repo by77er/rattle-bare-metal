@@ -83,7 +83,7 @@ Both SPI blocks are Arm's [PL022](../../../peripherals/src/Pl022/Port.antt): all
 
 [`hello.s`](examples/hello.s) is 90 instructions long. It switches the crystal on, brings the processor to 150 MHz through the PLL, sets up the timer, UART 0 on GPIO 0 and the LED on GPIO 25, sends `Hello, RP2350`, and then changes the LED every 500000 ticks of the timer.
 
-**Proved**, in [`Theorem.keeps`](hello/src/Theorem.antt): start processor 0 with this program in flash, with anything in the registers that a reset leaves alone, and anything in the ROM, in the SRAM and in the rest of the flash. Then let the processor, the devices and the world outside make any number of moves in any order. Afterwards:
+**Proved**, in [`Theorem.keeps`](hello/src/Theorem.antt): start processor 0 with this program in flash, with anything in the registers that a reset leaves alone but those for debugging, which no debugger may have touched since power-up, and anything in the ROM, in the SRAM and in the rest of the flash. Then let the processor, the devices and the world outside make any number of moves in any order. Afterwards:
 
 - The processor is still running the program. It has met no fault, taken no exception and reached nothing that the model leaves open.
 - What a listener on GPIO 0 has heard is a beginning of the message, and no character was garbled.
