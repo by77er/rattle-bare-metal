@@ -1,0 +1,377 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Where each clock comes from, whether it runs, and how fast.
+--
+-- The model has no common time. Each clock makes its cycles by itself, and `hertz` says how often, if
+-- that is known. The ring oscillator and the low-power one run always, at a speed that isn't known.
+use ArmM.Base.List
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from RP2350.Registers use Way
+use RP2350Devices.Block
+from RP2350Devices.Block use Gate, Read, Write, flag
+use RP2350Devices.Crystal
+from RP2350Devices.Crystal use Crystal
+use RP2350Devices.Pll
+from RP2350Devices.Pll use Pll
+from native.Bool use eqb, ltb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use [], ◌∷◌
+from std.Option use Option, none, some
+
+-- A clock with a switch that makes no glitches: clk_ref and clk_sys.
+pub record Switched : Type 0 where
+  pub source : ℕ  -- the one that was asked for
+  pub other : ℕ  -- which of the other sources, where `source` is 1
+  pub divider : ℕ
+  pub now : Option ℕ  -- the one that comes through. It follows by itself.
+
+-- A clock that can be stopped: clk_peri, clk_hstx, clk_usb and clk_adc.
+pub record Gated : Type 0 where
+  pub enabled : Bool
+  pub control : ℕ  -- CTRL but for that, and for the bits that show the state
+  pub divider : ℕ
+  pub on : Bool  -- follows by itself
+
+pub record Clocks : Type 0 where
+  pub crystal : Crystal
+  pub pll_sys : Pll
+  pub pll_usb : Pll
+  pub reference : Switched
+  pub system : Switched
+  pub peripheral : Gated
+  pub stream : Gated  -- clk_hstx
+  pub usb : Gated
+  pub adc : Gated
+  pub timeout : ℕ  -- of the unused guard over clk_sys
+  pub gate : Gate
+
+abbrev off : Gated
+off = record { enabled = false; control = 0; divider = 0x10000; on = false }
+
+abbrev pub initial : Clocks
+initial = record {
+  crystal = Crystal.initial;
+  pll_sys = Pll.initial;
+  pll_usb = Pll.initial;
+  reference = record { source = 0; other = 0; divider = 0x10000; now = some 0 };
+  system = record { source = 1; other = 2; divider = 0x10000; now = some 0 };
+  peripheral = off;
+  stream = off;
+  usb = off;
+  adc = off;
+  timeout = 0xff;
+  gate = Block.shut;
+}
+
+-- ## Sources
+
+pub data Source : Type 0 where
+  ring crystal low_power pll_sys pll_usb reference system : Source
+  outside : Source  -- from a pin, which isn't covered
+
+abbrev pub source_of_reference : Switched → ℕ → Source
+source_of_reference s n = cond (eqb n 0) Source.ring (
+    cond (eqb n 2) Source.crystal
+      (cond (eqb n 3) Source.low_power (cond (eqb s.other 0) Source.pll_usb Source.outside)))
+
+abbrev pub source_of_system : Switched → ℕ → Source
+source_of_system s n = cond (eqb n 0) Source.reference (
+    cond (eqb s.other 0) Source.pll_sys (
+      cond (eqb s.other 1) Source.pll_usb
+        (cond (eqb s.other 2) Source.ring (cond (eqb s.other 3) Source.crystal Source.outside))))
+
+-- `AUXSRC` of a clock that can be stopped.
+abbrev chosen : Gated → ℕ
+chosen g = g.control / 0x20 % 8
+
+abbrev pub source_of_peripheral : Gated → Source
+source_of_peripheral g =
+    let n : ℕ = chosen g in
+    cond (eqb n 0) Source.system (
+      cond (eqb n 1) Source.pll_sys (
+        cond (eqb n 2) Source.pll_usb
+          (cond (eqb n 3) Source.ring (cond (eqb n 4) Source.crystal Source.outside))))
+
+abbrev pub source_of_stream : Gated → Source
+source_of_stream g =
+    let n : ℕ = chosen g in
+    cond (eqb n 0) Source.system
+      (cond (eqb n 1) Source.pll_sys (cond (eqb n 2) Source.pll_usb Source.outside))
+
+-- Also for clk_adc.
+abbrev pub source_of_usb : Gated → Source
+source_of_usb g =
+    let n : ℕ = chosen g in
+    cond (eqb n 0) Source.pll_usb (
+      cond (eqb n 1) Source.pll_sys
+        (cond (eqb n 2) Source.ring (cond (eqb n 3) Source.crystal Source.outside)))
+
+-- In Hz, as a fraction.
+pub record Rate : Type 0 where
+  pub over : ℕ
+  pub under : ℕ
+
+module _ (crystal_hertz : ℕ) where
+  -- ## Whether a clock runs
+
+  abbrev root_runs : Clocks → Source → Bool
+  root_runs c = elim [
+    | Source.ring ↦ true
+    | Source.low_power ↦ true
+    | Source.crystal ↦ Crystal.stable c.crystal
+    | Source.pll_sys ↦ Crystal.stable c.crystal && Pll.usable crystal_hertz c.pll_sys
+    | Source.pll_usb ↦ Crystal.stable c.crystal && Pll.usable crystal_hertz c.pll_usb
+    | _ ↦ false
+  ]
+
+  unfoldable pub reference_runs : Clocks → Bool
+  reference_runs c = elim c.reference.now [
+    | none ↦ false
+    | some n ↦ root_runs c (source_of_reference c.reference n)
+  ]
+
+  abbrev branch_runs : Clocks → Source → Bool
+  branch_runs c s = elim s [ Source.reference ↦ reference_runs c | other ↦ root_runs c other ]
+
+  unfoldable pub system_runs : Clocks → Bool
+  unfolding reference_runs
+  system_runs c = elim c.system.now [
+    | none ↦ false
+    | some n ↦ branch_runs c (source_of_system c.system n)
+  ]
+
+  abbrev gated_runs : Clocks → Source → Bool
+  gated_runs c s = elim s [ Source.system ↦ system_runs c | other ↦ branch_runs c other ]
+
+  unfoldable pub peripheral_runs : Clocks → Bool
+  unfolding system_runs
+  peripheral_runs c = c.peripheral.on && gated_runs c (source_of_peripheral c.peripheral)
+
+  -- No clock that is in use has lost its source. A write that would break this stops the model.
+  unfoldable pub sound : Clocks → Bool
+  unfolding system_runs
+  sound c =
+      elim c.reference.now [ none ↦ true | some _ ↦ reference_runs c ]
+      && elim c.system.now [
+        | none ↦ true
+        | some n ↦ elim (source_of_system c.system n) [
+          | Source.reference ↦ true
+          | s ↦ root_runs c s
+        ]
+      ]
+      && steady c.peripheral (source_of_peripheral c.peripheral)
+      && steady c.stream (source_of_stream c.stream)
+      && steady c.usb (source_of_usb c.usb)
+      && steady c.adc (source_of_usb c.adc)
+    where
+      steady : Gated → Source → Bool
+      steady g s = not g.on || elim s [ Source.system ↦ true | other ↦ branch_runs c other ]
+
+  -- ## How fast
+
+  abbrev divided : Option Rate → (over under : ℕ) → Option Rate
+  divided r over under = elim r [
+    | none ↦ none
+    | some x ↦ some (record { over = x.over * under; under = x.under * over })
+  ]
+
+  -- A whole number in `bits` bits from bit 16 on, where 0 stands for the number after the largest.
+  abbrev pub whole : (bits divider : ℕ) → ℕ
+  whole bits d = let n : ℕ = d / 0x10000 % 2 ^ bits in cond (eqb n 0) (2 ^ bits) n
+
+  -- The same with a fraction of 16 bits below it, in units of 2 ^ -16.
+  abbrev pub fine : (divider : ℕ) → ℕ
+  fine d = whole 16 d * 0x10000 + d % 0x10000
+
+  abbrev root_hertz : Clocks → Source → Option Rate
+  root_hertz c = elim [
+    | Source.crystal ↦ some (record { over = crystal_hertz; under = 1 })
+    | Source.pll_sys ↦
+        some (record { over = crystal_hertz * Pll.over c.pll_sys; under = Pll.under c.pll_sys })
+    | Source.pll_usb ↦
+        some (record { over = crystal_hertz * Pll.over c.pll_usb; under = Pll.under c.pll_usb })
+    | _ ↦ none
+  ]
+
+  unfoldable pub reference_hertz : Clocks → Option Rate
+  reference_hertz c = elim c.reference.now [
+    | none ↦ none
+    | some n ↦
+        divided (root_hertz c (source_of_reference c.reference n)) (whole 8 c.reference.divider) 1
+  ]
+
+  abbrev branch_hertz : Clocks → Source → Option Rate
+  branch_hertz c s = elim s [ Source.reference ↦ reference_hertz c | other ↦ root_hertz c other ]
+
+  unfoldable pub system_hertz : Clocks → Option Rate
+  unfolding reference_hertz
+  system_hertz c = elim c.system.now [
+    | none ↦ none
+    | some n ↦
+        divided (branch_hertz c (source_of_system c.system n)) (fine c.system.divider) 0x10000
+  ]
+
+  unfoldable pub peripheral_hertz : Clocks → Option Rate
+  unfolding system_hertz
+  peripheral_hertz c =
+      divided
+        (elim (source_of_peripheral c.peripheral) [
+          | Source.system ↦ system_hertz c
+          | s ↦ branch_hertz c s
+        ])
+        (whole 2 c.peripheral.divider) 1
+
+  -- ## What happens by itself
+
+  -- One more step of a switch: first nothing comes through, and then the source that was asked for,
+  -- if it runs.
+  abbrev follow : (runs : ℕ → Bool) → Switched → Switched
+  follow runs s = elim s.now [
+    | none ↦ cond (runs s.source) (record s { now = some s.source }) s
+    | some n ↦ cond (eqb n s.source) s (record s { now = none })
+  ]
+
+  unfoldable pub follow_reference : Clocks → Clocks
+  follow_reference c = record c {
+    reference = follow (λ n. root_runs c (source_of_reference c.reference n)) c.reference;
+  }
+
+  unfoldable pub follow_system : Clocks → Clocks
+  unfolding reference_runs
+  follow_system c = record c {
+    system = follow (λ n. branch_runs c (source_of_system c.system n)) c.system;
+  }
+
+  abbrev settled : Bool → Gated → Gated
+  settled runs g = record g { on = g.enabled && runs }
+
+  -- Clock `n` of the four that can be stopped.
+  unfoldable pub settle : ℕ → Clocks → Clocks
+  unfolding system_runs
+  settle n c =
+      cond (eqb n 0)
+        (record c {
+          peripheral = settled (gated_runs c (source_of_peripheral c.peripheral)) c.peripheral;
+        })
+        (cond (eqb n 1)
+          (record c { stream = settled (gated_runs c (source_of_stream c.stream)) c.stream })
+          (cond (eqb n 2) (record c { usb = settled (gated_runs c (source_of_usb c.usb)) c.usb })
+            (record c { adc = settled (gated_runs c (source_of_usb c.adc)) c.adc })))
+
+  -- ## The registers of the clocks
+
+  abbrev shown_now : Switched → ℕ
+  shown_now s = elim s.now [ none ↦ 0 | some n ↦ 2 ^ n ]
+
+  abbrev shown : Gated → ℕ
+  shown g = g.control + flag g.enabled 0x800 + flag g.on 0x10000000
+
+  unfoldable pub read : (offset : ℕ) → Clocks → Read Clocks
+  read o c = Block.at o [
+    (0x30, gives (c.reference.source + c.reference.other * 0x20)),
+    (0x34, gives c.reference.divider),
+    (0x38, gives (shown_now c.reference)),
+    (0x3c, gives (c.system.source + c.system.other * 0x20)),
+    (0x40, gives c.system.divider),
+    (0x44, gives (shown_now c.system)),
+    (0x48, gives (shown c.peripheral)),
+    (0x4c, gives c.peripheral.divider),
+    (0x50, gives 1),
+    (0x54, gives (shown c.stream)),
+    (0x58, gives c.stream.divider),
+    (0x5c, gives 1),
+    (0x60, gives (shown c.usb)),
+    (0x64, gives c.usb.divider),
+    (0x68, gives 1),
+    (0x6c, gives (shown c.adc)),
+    (0x70, gives c.adc.divider),
+    (0x74, gives 1),
+    (0x84, gives c.timeout),
+    (0x88, gives 0),
+    (0xc4, gives 0),
+    (0xc8, gives c.gate.enabled),
+    (0xcc, gives c.gate.forced),
+    (0xd0, gives (Block.passed c.gate 0)),
+  ]
+    where
+      gives : ℕ → Read Clocks
+      gives v = some (v, c)
+
+  -- The choice among the other sources isn't free of glitches, so it changes only while none of them
+  -- is in use or asked for.
+  abbrev switch : Way → (others value sources : ℕ) → Switched → Option Switched
+  switch w others v sources s =
+      let new : ℕ =
+        Block.stored w ((others - 1) * 0x20 + (sources - 1)) (s.source + s.other * 0x20) v in
+      let source : ℕ = new % 0x20 in
+      let other : ℕ = new / 0x20 in
+      let free : Bool =
+        not (eqb s.source 1)
+        && not (eqb source 1)
+        && elim s.now [ none ↦ false | some n ↦ not (eqb n 1) ] in
+      Block.only_if (eqb other s.other || free) (some (record s { source = source; other = other }))
+
+  -- The same for a clock that can be stopped. It has to be off, and so has its kill switch, which
+  -- isn't covered.
+  abbrev change : Way → (mask value : ℕ) → Gated → Option Gated
+  change w mask v g =
+      let new : ℕ = Block.stored w (mask + 0xc00) (g.control + flag g.enabled 0x800) v in
+      let enabled : Bool = List.has new 11 in
+      let control : ℕ = new - flag enabled 0x800 in
+      Block.only_if
+        (not (List.has new 10)
+          && (eqb (control / 0x20 % 8) (chosen g) || not (g.enabled || g.on || enabled)))
+        (some (record g { enabled = enabled; control = control }))
+
+  unfoldable pub write : Way → (offset value : ℕ) → Clocks → Write Clocks
+  write w o v c = Block.at o (
+      (0x30, to_reference (switch w 4 v 4 c.reference))
+      ∷ (0x34, to_reference (some (divide 0xff0000 c.reference)))
+      ∷ (0x3c, to_system (switch w 8 v 2 c.system))
+      ∷ (0x40, to_system (some (divide 0xffffffff c.system)))
+      ∷ (0x48, to_peripheral (change w 0xe0 v c.peripheral))
+      ∷ (0x4c, to_peripheral (some (divide_gated 0x30000 c.peripheral)))
+      ∷ (0x54, to_stream (change w 0x1300e0 v c.stream))
+      ∷ (0x58, to_stream (some (divide_gated 0x30000 c.stream)))
+      ∷ (0x60, to_usb (change w 0x1300e0 v c.usb))
+      ∷ (0x64, to_usb (some (divide_gated 0xf0000 c.usb)))
+      ∷ (0x6c, to_adc (change w 0x1300e0 v c.adc))
+      ∷ (0x70, to_adc (some (divide_gated 0xf0000 c.adc)))
+      -- The guard that brings clk_sys back isn't covered, so it has to stay off.
+      ∷ (0x84,
+          let new : ℕ = Block.stored w 0x111ff c.timeout v in
+            Block.only_if (ltb new 0x100) (some (record c { timeout = new })))
+      ∷ (0xc8,
+          some (record c { gate = record c.gate { enabled = Block.stored w 1 c.gate.enabled v } }))
+      ∷ (0xcc,
+          some (record c { gate = record c.gate { forced = Block.stored w 1 c.gate.forced v } }))
+      ∷ [])
+    where
+      divide : (mask : ℕ) → Switched → Switched
+      divide mask s = record s { divider = Block.stored w mask s.divider v }
+
+      divide_gated : (mask : ℕ) → Gated → Gated
+      divide_gated mask g = record g { divider = Block.stored w mask g.divider v }
+
+      into : {A : Type 0} → (A → Clocks) → Option A → Write Clocks
+      into f x = elim x [ none ↦ none | some a ↦ some (f a) ]
+
+      to_reference : Option Switched → Write Clocks
+      to_reference = into λ s. record c { reference = s }
+
+      to_system : Option Switched → Write Clocks
+      to_system = into λ s. record c { system = s }
+
+      to_peripheral : Option Gated → Write Clocks
+      to_peripheral = into λ s. record c { peripheral = s }
+
+      to_stream : Option Gated → Write Clocks
+      to_stream = into λ s. record c { stream = s }
+
+      to_usb : Option Gated → Write Clocks
+      to_usb = into λ s. record c { usb = s }
+
+      to_adc : Option Gated → Write Clocks
+      to_adc = into λ s. record c { adc = s }
+
+abbrev pub asks : Clocks → Bool
+asks c = not (eqb (Block.passed c.gate 0) 0)

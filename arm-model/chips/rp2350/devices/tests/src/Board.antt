@@ -1,0 +1,69 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Entry points for running the chip with its devices.
+use ArmM.Base.Bits
+from ArmM.Base.Bits use Word
+use ArmM.Base.List
+from ArmM.State.Regs use General
+use ArmM.World.Board
+from ArmM.World.Board use Choice, Machine
+use ArmM.World.Store
+from ArmM.World.Store use Tree
+from Prim.Native.Nat use ℕ
+from RP2350.Bus use World
+use RP2350Devices.Chip
+use RP2350Devices.Devices
+from RP2350Devices.Devices use Devices
+use RP2350Devices.Pins
+
+pub record Entry : Type 0 where
+  pub blank : Tree
+  pub load : Tree → (address value : ℕ) → Tree
+  pub start_at : (vectors : ℕ) (rom flash sram : Tree) → Machine (World Devices)
+  pub move : Choice → Machine (World Devices) → Machine (World Devices)
+  pub run : ℕ → ℕ → Choice
+  pub advance : ℕ → Choice
+  pub shows : World Devices → ℕ → ℕ
+
+zeros : General
+zeros =
+    let z : Word = Bits.word 0 in
+    record {
+      g0 = z;
+      g1 = z;
+      g2 = z;
+      g3 = z;
+      g4 = z;
+      g5 = z;
+      g6 = z;
+      g7 = z;
+      g8 = z;
+      g9 = z;
+      g10 = z;
+      g11 = z;
+      g12 = z;
+    }
+
+crystal : ℕ
+crystal = 12000000
+
+-- 0 and 1 for low and high, 2 if nobody drives it, and 3 if that isn't known.
+number : Pins.Level → ℕ
+number = elim [
+  | Pins.Level.low ↦ 0
+  | Pins.Level.high ↦ 1
+  | Pins.Level.free ↦ 2
+  | Pins.Level.unsure ↦ 3
+]
+
+pub chip : Entry
+chip = record {
+  blank = Tree.blank;
+  load = λ t at v. Store.write t at 4 v;
+  start_at = λ vectors rom flash sram.
+      Chip.start_at crystal (Bits.word vectors) (Chip.world crystal rom flash sram) zeros
+        (List.repeat 32 (Bits.word 0));
+  move = Board.move (Chip.chip crystal);
+  run = Choice.run;
+  advance = Choice.advance;
+  shows = λ s k. number (Devices.shows s k);
+}

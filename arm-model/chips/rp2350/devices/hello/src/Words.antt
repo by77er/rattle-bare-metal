@@ -1,0 +1,197 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- What the flags of the processor tell about a register that it has read.
+use ArmM.Base.Bits
+use ArmM.Base.List
+from Prim.Native.Nat use bit_and, bit_or, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+use RP2350Devices.Block
+use RP2350Devices.Uart
+from native.Bits use
+    bit_and-le_left, bit_not, test_bit, test_bit-bit_and, test_bit-bit_not, test_bit-bit_or,
+    test_bit-mod-two-pow, test_bit-mul-two-pow, test_bit-two-pow, test_bit_def,
+    test_bit_of_lt-two-pow, zero-test_bit
+from native.Bool use
+    eqb, eqb-eq-false_iff, eqb-eq-true_iff, leb, leb-eq-false_iff, leb-eq-true_iff, ltb,
+    ltb-eq-false_iff, ltb-eq-true_iff
+from native.Nat use div-one, mod-eq_of_lt, mod-mod
+from std.Bool use Bool, cond, false, not, true, ◌||◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+same : (a b : Bool) → (a ≡ true → b ≡ true) → (b ≡ true → a ≡ true) → a ≡ b
+same true b f g = sym (f refl)
+same false true f g = g refl
+same false false f g = refl
+
+top_is : (x : ℕ) → Bits.top (Bits.of 32 x) ≡ test_bit x 31
+unfolding Bits.top Bits.of
+top_is x =
+    same (leb 2147483648 (x % 4294967296)) _
+      (λ e. rw (test_bit_def x 31) (
+        (eqb-eq-true_iff (x / 2147483648 % 2) 1).1
+          let h = (leb-eq-true_iff 2147483648 (x % 4294967296)).0 e in omega h))
+      λ e.
+        let h = (eqb-eq-true_iff (x / 2147483648 % 2) 1).0 (sym (test_bit_def x 31) ∙ e) in
+        (leb-eq-true_iff 2147483648 (x % 4294967296)).1 (omega h)
+
+-- The sign after a shift to the left is the bit that came there.
+pub sign_after : (n k : ℕ)
+    → k ≤ 31
+    → Bits.top (Bits.of 32 (n / 1 % 2 ^ 32 % 2 ^ 32 % 2 ^ 32 * 2 ^ k)) ≡ List.has n (31 - k)
+unfolding List.has
+sign_after n k small =
+    top_is _
+    ∙ test_bit-mul-two-pow k (n / 1 % 2 ^ 32 % 2 ^ 32 % 2 ^ 32) 31
+    ∙ rw ((leb-eq-true_iff k 31).1 small, mod-mod (n / 1 % 2 ^ 32) (2 ^ 32),
+          mod-mod (n / 1) (2 ^ 32), div-one n, test_bit-mod-two-pow 32 n (31 - k),
+          (ltb-eq-true_iff (31 - k) 32).1 omega)
+        (test_bit_def n (31 - k))
+
+pub all_out : (n known : ℕ)
+    → Bits.is_zero (Bits.and (Bits.word known) (Bits.invert (Bits.word (n / 1 % 2 ^ 32 % 2 ^ 32))))
+      ≡ true
+    → known < 2 ^ 32
+    → (i : ℕ) → List.has known i ≡ true
+    → List.has n i ≡ true
+unfolding Bits.is_zero Bits.and Bits.invert Bits.of List.has
+all_out n known e fits i k = sym (test_bit_def n i) ∙ go (test_bit n i) refl
+  where
+    inside : (b : Bool) → ltb i 32 ≡ b → i < 32
+    inside true h = (ltb-eq-true_iff i 32).0 h
+    inside false h = absurd (
+        cc (k, test_bit_def known i,
+          test_bit_of_lt-two-pow 32 known i fits ((ltb-eq-false_iff i 32).0 h)))
+
+    small : i < 32
+    small = inside _ refl
+
+    both : ℕ
+    both = bit_and (known % 2 ^ 32) (bit_not 32 n)
+
+    there : test_bit both i ≡ not (test_bit n i)
+    there =
+        test_bit-bit_and _ _ i
+        ∙ rw (test_bit-mod-two-pow 32 known i, test_bit-bit_not 32 n i,
+              (ltb-eq-true_iff i 32).1 small, test_bit_def known i, k)
+            refl
+
+    none : both ≡ 0
+    none =
+        sym (mod-eq_of_lt below)
+        ∙ ap (λ x. bit_and (known % 2 ^ 32) x % 2 ^ 32) (sym inverted)
+        ∙ (eqb-eq-true_iff _ 0).0 e
+      where
+        below : both < 2 ^ 32
+        below = omega (bit_and-le_left (known % 2 ^ 32) (bit_not 32 n))
+
+        inverted : (2 ^ 32 - 1 - n / 1 % 2 ^ 32 % 2 ^ 32 % 2 ^ 32) % 2 ^ 32 ≡ bit_not 32 n
+        inverted =
+            rw (div-one n, mod-mod (n % 2 ^ 32) (2 ^ 32), mod-mod n (2 ^ 32)) (mod-eq_of_lt omega)
+
+    go : (b : Bool) → test_bit n i ≡ b → b ≡ true
+    go true _ = refl
+    go false f = absurd (cc (ap not f, there, none, zero-test_bit i))
+
+-- One more of a set.
+pub one_more : (n known k : ℕ)
+    → ((i : ℕ) → List.has known i ≡ true → List.has n i ≡ true)
+    → List.has n k ≡ true
+    → (i : ℕ) → List.has (bit_or known (2 ^ k)) i ≡ true
+    → List.has n i ≡ true
+unfolding List.has test_bit
+one_more n known k old here i h = go (test_bit known i) refl (eqb i k) refl (
+    sym (
+      sym (test_bit_def (bit_or known (2 ^ k)) i)
+      ∙ test_bit-bit_or known (2 ^ k) i
+      ∙ ap (λ b. test_bit known i || b) (test_bit-two-pow k i))
+    ∙ sym (test_bit_def (bit_or known (2 ^ k)) i)
+    ∙ h)
+  where
+    go : (a : Bool)
+        → test_bit known i ≡ a
+        → (b : Bool) → eqb i k ≡ b
+        → (test_bit known i || eqb i k) ≡ true
+        → List.has n i ≡ true
+    go true e _ _ _ = old i (sym (test_bit_def known i) ∙ e)
+    go false _ true e _ = subst (λ j. List.has n j ≡ true) (sym ((eqb-eq-true_iff i k).0 e)) here
+    go false a false b both = absurd (cc (a, b, both))
+
+at_most : (b : Bool) (w : ℕ) → Block.flag b w ≤ w
+at_most true w = omega
+at_most false w = omega
+
+-- The flag register of a UART has `a queue is full` at bit 5, whatever the modem's lines show.
+shown_is : (lines : ℕ) → (q : ℕ) × (r : ℕ) × (Uart.shown lines ≡ 256 * q + r) × (r < 8)
+unfolding Uart.shown
+shown_is lines = go (List.has lines 0) (List.has lines 1) (List.has lines 2) (List.has lines 8)
+  where
+    go : (a b c e : Bool)
+        → (q : ℕ) × (r : ℕ) × (Block.flag a 1 + Block.flag b 2 + Block.flag c 4 + Block.flag e 0x100
+            ≡ 256 * q + r)
+          × (r < 8)
+    go a b c e = (cond e 1 0, Block.flag a 1 + Block.flag b 2 + Block.flag c 4,
+        top e (Block.flag a 1 + Block.flag b 2 + Block.flag c 4),
+        let low : Block.flag a 1 + Block.flag b 2 + Block.flag c 4 ≤ 7 =
+            omega (at_most a 1, at_most b 2, at_most c 4) in
+          omega low)
+      where
+        top : (e : Bool) (p : ℕ) → p + Block.flag e 0x100 ≡ 256 * cond e 1 0 + p
+        top true p = omega
+        top false p = omega
+
+one_bit : (b : Bool) (n : ℕ) → (x : ℕ) × (Block.flag b n ≡ n * x) × (x ≤ 1)
+one_bit true n = (1, omega, omega)
+one_bit false n = (0, omega, omega)
+
+pub full_at : (a b c e g : Bool) (lines : ℕ)
+    → List.has
+        (Block.flag a 0x80
+          + Block.flag b 0x40
+          + Block.flag c 0x20
+          + Block.flag e 0x10
+          + Block.flag g 8
+          + Uart.shown lines)
+        5
+      ≡ c
+unfolding List.has
+full_at a b c e g lines =
+    let (q, r, shown, small) = shown_is lines in
+    let (x, xe, x1) = one_bit a 0x80 in
+    let (y, ye, y1) = one_bit b 0x40 in
+    let (u, ue, u1) = one_bit e 0x10 in
+    let (w, we, w1) = one_bit g 8 in rw (shown, xe, ye, ue, we) (go c q r x y u w small x1 y1 u1 w1)
+  where
+    go : (c : Bool) (q r x y u w : ℕ)
+        → r < 8
+        → x ≤ 1
+        → y ≤ 1
+        → u ≤ 1
+        → w ≤ 1
+        → eqb
+            ((0x80 * x + 0x40 * y + Block.flag c 0x20 + 0x10 * u + 8 * w + (256 * q + r))
+              / 2 ^ 5
+              % 2)
+            1
+          ≡ c
+    go true q r x y u w a b c e f = (eqb-eq-true_iff _ 1).1 (omega (a, b, c, e, f))
+    go false q r x y u w a b c e f = (eqb-eq-false_iff _ 1).1 (omega (a, b, c, e, f))
+
+-- Where the sign of a difference of times is 0, the later one is not before the other, if it can't be more than
+-- half a second ahead of it.
+pub not_early : (total target t time : ℕ)
+    → time ≡ total % 2 ^ 64
+    → t % 4294967296 ≡ target % 4294967296
+    → target ≤ total + 500000
+    → Bits.top (Bits.word (
+        (time % 4294967296 / 1 % 4294967296) % 4294967296 % 4294967296
+        + (4294967295 - t % 4294967296) % 4294967296
+        + 1))
+      ≡ false
+    → target ≤ total + 0
+unfolding Bits.top Bits.of
+not_early total target t time shown same near flag =
+    let x : ℕ =
+      (time % 4294967296 / 1 % 4294967296) % 4294967296 % 4294967296
+      + (4294967295 - t % 4294967296) % 4294967296
+      + 1 in
+    let small : x % 4294967296 < 2147483648 =
+      (leb-eq-false_iff 2147483648 (x % 4294967296)).0 flag in
+    omega (shown, same, near, small)

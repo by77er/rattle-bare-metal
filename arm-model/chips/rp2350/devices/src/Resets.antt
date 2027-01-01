@@ -1,0 +1,66 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- The reset controller. A block that it holds is as after a reset. Once let go, it is ready at some
+-- later time, and only then can its registers be used.
+use ArmM.Base.List
+from Prim.Native.Nat use bit_or, ℕ, ◌^◌
+from RP2350.Registers use Way
+use RP2350Devices.Block
+from RP2350Devices.Block use Read, Write
+from native.Bool use ltb
+from std.Bool use Bool, cond, not, ◌&&◌
+from std.List use [], ◌∷◌
+from std.Option use some
+
+pub record Resets : Type 0 where
+  pub held : ℕ  -- as a mask of blocks
+  pub watched : ℕ  -- the blocks that the watchdog resets too
+  pub ready : ℕ  -- comes by itself
+
+pub data Name : Type 0 where
+  dma io_bank pads pio0 pio1 pio2 pll_sys pll_usb timer0 timer1 uart0 uart1 : Name
+
+abbrev pub number : Name → ℕ
+number = elim [
+  | dma ↦ 2
+  | io_bank ↦ 6
+  | pads ↦ 9
+  | pio0 ↦ 11
+  | pio1 ↦ 12
+  | pio2 ↦ 13
+  | pll_sys ↦ 14
+  | pll_usb ↦ 15
+  | timer0 ↦ 23
+  | timer1 ↦ 24
+  | uart0 ↦ 26
+  | uart1 ↦ 27
+]
+
+abbrev pub all : ℕ
+all = 0x1fffffff
+
+-- After the chip's own reset. The boot ROM lets some blocks go before a program starts.
+abbrev pub initial : Resets
+initial = record { held = all; watched = 0; ready = 0 }
+
+abbrev pub is_held : Name → Resets → Bool
+is_held n s = List.has s.held (number n)
+
+abbrev pub is_ready : Name → Resets → Bool
+is_ready n s = List.has s.ready (number n)
+
+unfoldable pub read : (offset : ℕ) → Resets → Read Resets
+read o s = Block.at o [ (0, some (s.held, s)), (4, some (s.watched, s)), (8, some (s.ready, s)) ]
+
+unfoldable pub write : Way → (offset value : ℕ) → Resets → Write Resets
+write w o v s = Block.at o [
+  (0,
+      let held : ℕ = Block.stored w all s.held v in
+        some (record s { held = held; ready = Block.clear s.ready held })),
+  (4, some (record s { watched = Block.stored w all s.watched v })),
+  (8, some s),
+]
+
+-- Block `n` has come out of its reset.
+unfoldable pub release : ℕ → Resets → Resets
+release n s =
+    cond (ltb n 29 && not (List.has s.held n)) (record s { ready = bit_or s.ready (2 ^ n) }) s

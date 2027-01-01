@@ -1,0 +1,454 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- How to prove that one processor's program keeps a promise, whatever happens beside it.
+--
+-- Interrupts are never asked for, and the other processor is off. In between, a fact about the world
+-- has to survive everything that the devices do by themselves. Then the processor can be run by
+-- computing, up to the next time that it asks the world for more than its code.
+use ArmM.Base.List
+from ArmM.Config.Arch use Arch
+from ArmM.Machine.Prog use Prog, ask, done, ends
+from ArmM.Machine.Request use Access, Request
+use ArmM.Outside
+use ArmM.State.Banked
+from ArmM.State.Core use Activity, Core
+use ArmM.Step
+use ArmM.World.Board
+from ArmM.World.Board use Chip, Choice, Machine, Running
+from ArmM.World.Device use Reply, Requester
+from Prim.Native.Nat use bit_or, suc, zero, ℕ, ◌^◌
+from native.Bits use bit_or-zero, zero-bit_and
+from native.Bool use eqb, eqb-eq-true_iff
+from native.Nat use zero-mod
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use refl, ◌≡◌
+
+pub parts : (a b : Bool) → (a && b) ≡ true → (a ≡ true) × (b ≡ true)
+parts true b h = (refl, h)
+parts false b h = absurd (cc only h)
+
+pub off : (b : Bool) → not b ≡ true → b ≡ false
+off false h = refl
+off true h = absurd (cc only h)
+
+pub same : (n : ℕ) → eqb n n ≡ true
+same n = (eqb-eq-true_iff n n).1 refl
+
+before : Bool → (ℕ → Bool) → ℕ → Bool
+before b pokes zero = b
+before b pokes (suc n) = pokes n
+
+-- ## Running through the code
+
+-- Whether nothing from outside moves this state but an event.
+abbrev pub calm : Core → Bool
+calm c =
+    eqb c.regs.exception 0
+    && elim c.activity [ Activity.running ↦ true | _ ↦ false ]
+    && not (Banked.at c.system.ticks true).enabled
+    && not (Banked.at c.system.ticks false).enabled
+
+-- Whether a processor goes on without an exception.
+abbrev pub fine : Running → Bool
+fine r = elim r [ Running.between c ↦ calm c | Running.within c _ ↦ calm c | _ ↦ false ]
+
+abbrev pub poked : Bool → Core → Core
+poked b c = record c { event = b || c.event }
+
+-- Whether a move is one that the devices make by themselves.
+abbrev pub is_own : Choice → Bool
+is_own x = elim x [ Choice.advance _ ↦ true | _ ↦ false ]
+
+module _ {S : Type 0} (chip : Chip S) where
+  abbrev start : Core → Running
+  start c = Board.settle chip c (Step.step (chip.processor 0) c)
+
+  -- `code`: what the processor finds where its code is. `pokes`: whether an event arrives before each
+  -- instruction. The first part tells whether all states on the way were calm.
+  unfoldable pub quiet :
+      (code : Access → Option ℕ) (fuel : ℕ) (pokes : ℕ → Bool) → Running → Bool × Running
+  quiet code zero pokes r = (true, r)
+  quiet code (suc k) pokes (Running.between c) =
+      let rest = quiet code k (λ n. pokes (suc n)) (start (poked (pokes 0) c)) in
+      (calm c && rest.0, rest.1)
+  quiet code (suc k) pokes (Running.within c (ask (Request.read x) go)) = elim (code x) [
+    | none ↦ (true, Running.within c (ask (Request.read x) go))
+    | some v ↦
+        let rest = quiet code k pokes (Board.settle chip c (go (some v))) in
+        (calm c && rest.0, rest.1)
+  ]
+  quiet code (suc k) pokes r = (true, r)
+
+-- ## What is promised of a state, for so many moves
+
+module _ {S O : Type 0} (chip : Chip S) where
+  abbrev pub Scene : Type 0
+  Scene = Machine S × O
+
+  abbrev pub scene : Running → (woken : Bool) (arrived : ℕ) (other : Bool) → S → O → Scene
+  scene r b a k w o =
+      (record {
+        world = w;
+        processors = [
+          record { running = r; mark = none; asked = 0; arrived = 0; woken = b },
+          record { running = Running.off; mark = none; asked = 0; arrived = a; woken = k },
+        ];
+      },
+        o)
+
+  -- `observe` keeps a record for the theorem: it sees each move, with the world before and after it.
+  -- `allowed` rules out some of what the devices could do.
+  module _ (observe : Choice → S → S → O → O) (allowed : ℕ → Bool) (good : S → O → Type 0) where
+    abbrev pub move : Choice → Scene → Scene
+    move x s = let m : Machine S = Board.move chip x s.0 in (m, observe x s.0.world m.world s.1)
+
+    abbrev pub may : Choice → Bool
+    may x = elim x [ Choice.advance n ↦ allowed n | _ ↦ true ]
+
+    abbrev pub Good : Scene → Type 0
+    Good s = (fine (Board.processor s.0 0).running ≡ true) × good s.0.world s.1
+
+    unfoldable pub Always : ℕ → Scene → Type 0
+    Always zero s = Good s
+    Always (suc n) s = Good s × ((x : Choice) → may x ≡ true → Always n (move x s))
+
+    -- From this state on, whether or not an event is waiting.
+    abbrev pub Live : ℕ → Running → S → O → Type 0
+    Live n r w o = (b : Bool) (a : ℕ) (k : Bool) → Always n (scene r b a k w o)
+
+    pub record Steady (code : Access → Option ℕ) (P : S → O → Type 0) : Type 0 where
+      pub promised : {w : S} {o : O} → P w o → good w o
+      pub silent : {w : S} {o : O} → P w o → (p : ℕ) → chip.device.lines p w ≡ 0
+      pub easy : {w : S} {o : O} → P w o → (p : ℕ) → chip.urgent p w ≡ false
+      pub alone : {w : S} {o : O} → P w o → (n : ℕ) → chip.device.wants n w ≡ none
+      pub reads : {w : S} {o : O}
+          → P w o
+          → (x : Access) (v : ℕ) → code x ≡ some v
+          → chip.device.read (Requester.processor 0) x w ≡ (Reply.answers v, w)
+      pub rests : {w : S} {o : O} → P w o → (x : Choice) → is_own x ≡ false → observe x w w o ≡ o
+      pub goes : {w : S} {o : O}
+          → P w o
+          → (n : ℕ) → allowed n ≡ true
+          → P (chip.device.advance n w) (observe (Choice.advance n) w (chip.device.advance n w) o)
+
+    heard : (w : S) (r : Running) (b k : Bool) (a : ℕ)
+        → ((p : ℕ) → chip.device.lines p w ≡ 0)
+        → ((p : ℕ) → chip.urgent p w ≡ false)
+        → (o : O) → (Board.listen chip (scene r b a k w o).0, o) ≡ scene r b (bit_or a 0) k w o
+    unfolding Board.listen Board.hear
+    heard w r b k a l u o = rw (l 0, l 1, u 0, u 1) refl
+
+    less : (n : ℕ) (s : Scene) → Always (suc n) s → Always n s
+    unfolding Always
+    less zero s h = h.0
+    less (suc n) s h = (h.0, λ x e. less n _ (h.1 x e))
+
+    abbrev pub Hold : (P : S → O → Type 0) → Running → ℕ → Type 0
+    Hold P r n = (w : S) (o : O) → P w o → Live n r w o
+
+    module _ {code : Access → Option ℕ} {P : S → O → Type 0} (steady : Steady code P)
+        (r : Running) where
+      -- What the processor's own move leads to.
+      abbrev Turn : ℕ → Type 0
+      Turn n =
+          (w : S) (o : O)
+          → P w o
+          → (b : Bool) (a : ℕ) (k : Bool) (luck : ℕ)
+          → Always n (move (Choice.run 0 luck) (scene r b a k w o))
+
+      -- A move that leaves the world alone.
+      idle : (n : ℕ) (w : S) (o : O)
+          → P w o
+          → Hold P r n
+          → (x : Choice) → is_own x ≡ false
+          → (b : Bool) (a : ℕ) (k : Bool)
+          → Always n (Board.listen chip (scene r b a k w o).0, observe x w w o)
+      idle n w o p lives x e b a k =
+          rw (steady.rests p x e, heard w r b k a (steady.silent p) (steady.easy p) o)
+            (lives w o p b (bit_or a 0) k)
+
+      ticks : (secure : Bool)
+          → fine r ≡ true
+          → Board.tick_once chip (chip.processor 0).arch secure r ≡ r
+      unfolding Board.tick_once Outside.tick
+      ticks = go r
+        where
+          go : (q : Running) (secure : Bool)
+              → fine q ≡ true
+              → Board.tick_once chip (chip.processor 0).arch secure q ≡ q
+          go (Running.between c) true f =
+              rw (off c.system.ticks.secure.enabled (parts _ _ (parts _ _ f).0).1) refl
+          go (Running.between c) false f =
+              rw (off c.system.ticks.nonsecure.enabled (parts _ _ f).1) refl
+          go (Running.within c p) secure f = refl
+          go (Running.waiting c) secure f = absurd (cc only f)
+          go (Running.stopped why) secure f = absurd (cc only f)
+          go Running.off secure f = absurd (cc only f)
+
+      others : (n : ℕ)
+          → fine r ≡ true
+          → Hold P r n
+          → Turn n
+          → (w : S) (o : O) → P w o
+          → (b : Bool) (a : ℕ) (k : Bool) (x : Choice) → may x ≡ true
+          → Always n (move x (scene r b a k w o))
+      unfolding Board.move Board.listen Board.run_processor Board.serve_device Board.tick_once
+          List.nth List.replace
+      others n f lives turn w o p b a k (Choice.run zero luck) e = turn w o p b a k luck
+      others n f lives turn w o p b a k (Choice.run (suc zero) luck) e =
+          idle n w o p lives (Choice.run (suc zero) luck) refl b a k
+      others n f lives turn w o p b a k (Choice.run (suc (suc q)) luck) e =
+          idle n w o p lives (Choice.run (suc (suc q)) luck) refl b a k
+      others n f lives turn w o p b a k (Choice.tick zero secure) e =
+          rw (ticks secure f) (idle n w o p lives (Choice.tick zero secure) refl b a k)
+      others n f lives turn w o p b a k (Choice.tick (suc zero) secure) e =
+          idle n w o p lives (Choice.tick (suc zero) secure) refl b a k
+      others n f lives turn w o p b a k (Choice.tick (suc (suc q)) secure) e =
+          idle n w o p lives (Choice.tick (suc (suc q)) secure) refl b a k
+      others n f lives turn w o p b a k (Choice.advance q) e =
+          let after = steady.goes p q e in
+          rw
+            (heard _ r b k a (steady.silent after) (steady.easy after)
+              (observe (Choice.advance q) w (chip.device.advance q w) o))
+            (lives _ _ after b (bit_or a 0) k)
+      others n f lives turn w o p b a k (Choice.transfer q) e =
+          rw (steady.alone p q) (idle n w o p lives (Choice.transfer q) refl b a k)
+      others n f lives turn w o p b a k (Choice.event zero) e =
+          idle n w o p lives (Choice.event zero) refl true a k
+      others n f lives turn w o p b a k (Choice.event (suc zero)) e =
+          idle n w o p lives (Choice.event (suc zero)) refl b a true
+      others n f lives turn w o p b a k (Choice.event (suc (suc q))) e =
+          idle n w o p lives (Choice.event (suc (suc q))) refl b a k
+      others n f lives turn w o p b a k (Choice.lose zero) e =
+          idle n w o p lives (Choice.lose zero) refl b a k
+      others n f lives turn w o p b a k (Choice.lose (suc zero)) e =
+          idle n w o p lives (Choice.lose (suc zero)) refl b a k
+      others n f lives turn w o p b a k (Choice.lose (suc (suc q))) e =
+          idle n w o p lives (Choice.lose (suc (suc q))) refl b a k
+
+      -- So the processor's own move decides.
+      wait : (n : ℕ) → fine r ≡ true → Turn n → Hold P r (suc n)
+      unfolding Always List.nth
+      wait zero f turn w o p b a k = ((f, steady.promised p), others zero f now turn w o p b a k)
+        where
+          now : Hold P r zero
+          now w o p b a k = (f, steady.promised p)
+      wait (suc n) f turn w o p b a k =
+          ((f, steady.promised p), others (suc n) f (wait n f sooner) turn w o p b a k)
+        where
+          sooner : Turn n
+          sooner w o p b a k luck = less n _ (turn w o p b a k luck)
+
+      pub stop : fine r ≡ true → Hold P r zero
+      unfolding Always List.nth
+      stop f w o p b a k = (f, steady.promised p)
+
+      pub weaker : (n : ℕ) → Hold P r (suc n) → Hold P r n
+      weaker n h w o p b a k = less n _ (h w o p b a k)
+
+    -- ## The processor's own moves
+
+    handed : (a : Arch) (b : Bool) (r : Running) (c : Core)
+        → Board.deliver chip a
+            (record { running = r; mark = none; asked = 0; arrived = 0; woken = b })
+            c
+          ≡ poked b c
+    unfolding Board.deliver Outside.interrupt_lines
+    handed a b r c =
+        rw (zero-bit_and c.system.interrupts.active, zero-mod (2 ^ a.interrupts),
+            bit_or-zero c.system.interrupts.pending, same c.system.interrupts.pending)
+          (go b)
+      where
+        go : (b : Bool) → cond b (Outside.event c) c ≡ poked b c
+        go true = refl
+        go false = refl
+
+    module _ {code : Access → Option ℕ} {P : S → O → Type 0} (steady : Steady code P) where
+      -- At the start of an instruction, it comes to the first request of that.
+      thinks : (n : ℕ) (c : Core)
+          → ((b : Bool) → Hold P (start chip (poked b c)) n)
+          → Turn steady (Running.between c) n
+      unfolding Always Board.listen Board.move Board.run_processor List.nth List.replace
+      thinks n c next w o p b a k luck =
+          rw (handed (chip.processor 0).arch b (Running.between c) c,
+              steady.rests p (Choice.run 0 luck) refl,
+              heard w (start chip (poked b c)) false k a (steady.silent p) (steady.easy p) o)
+            (next b w o p false (bit_or a 0) k)
+
+      -- Its code answers at once, and stays as it is.
+      fetches : (n : ℕ) (c : Core) (x : Access) (v : ℕ) (go : Option ℕ → Prog (Unit × Core))
+          → code x ≡ some v
+          → Hold P (Board.settle chip c (go (some v))) n
+          → Turn steady (Running.within c (ask (Request.read x) go)) n
+      unfolding Always Board.from_device Board.go_on Board.listen Board.move Board.run_processor
+          Board.serve Board.serve_read List.nth List.replace
+      fetches n c x v go found next w o p b a k luck =
+          rw (steady.reads p x v found, steady.rests p (Choice.run 0 luck) refl,
+              heard w (Board.settle chip c (go (some v))) b k a (steady.silent p) (steady.easy p) o)
+            (next w o p b (bit_or a 0) k)
+
+      -- After an access to a device, the world may be another one, about which other things are known.
+      abbrev pub Goes : ℕ → Running → S → O → Type 0
+      Goes n r w o =
+          ((p : ℕ) → chip.device.lines p w ≡ 0) × ((p : ℕ) → chip.urgent p w ≡ false) × Live n r w o
+
+      abbrev pub Reads : ℕ → Core → Access → (Option ℕ → Prog (Unit × Core)) → Type 0
+      Reads n c x go =
+          (w : S) (o : O)
+          → P w o
+          → (luck : ℕ)
+          → (v : ℕ) × (after : S) × (chip.device.read (Requester.processor 0) x w
+              ≡ (Reply.answers v, after))
+            × Goes n (Board.settle chip c (go (some v))) after
+                (observe (Choice.run 0 luck) w after o)
+
+      abbrev pub Writes : ℕ → Core → Access → ℕ → (Bool → Prog (Unit × Core)) → Type 0
+      Writes n c x v go =
+          (w : S) (o : O)
+          → P w o
+          → (luck : ℕ)
+          → (after : S) × (chip.device.write (Requester.processor 0) x v w
+              ≡ (Reply.answers tt, after))
+            × Goes n (Board.settle chip c (go true)) after (observe (Choice.run 0 luck) w after o)
+
+      loads : (n : ℕ) (c : Core) (x : Access) (go : Option ℕ → Prog (Unit × Core))
+          → Reads n c x go
+          → Turn steady (Running.within c (ask (Request.read x) go)) n
+      unfolding Always Board.from_device Board.go_on Board.listen Board.move Board.run_processor
+          Board.serve Board.serve_read List.nth List.replace
+      loads n c x go next w o p b a k luck =
+          let (v, after, found, (still, easy, live)) = next w o p luck in
+          rw (found,
+              heard after (Board.settle chip c (go (some v))) b k a still easy
+                (observe (Choice.run 0 luck) w after o))
+            (live b (bit_or a 0) k)
+
+      stores : (n : ℕ) (c : Core) (x : Access) (v : ℕ) (go : Bool → Prog (Unit × Core))
+          → Writes n c x v go
+          → Turn steady (Running.within c (ask (Request.write x v) go)) n
+      unfolding Always Board.each_other Board.from_device Board.go_on Board.listen Board.move
+          Board.run_processor Board.serve Board.serve_write List.nth List.replace
+      stores n c x v go next w o p b a k luck =
+          let (after, found, (still, easy, live)) = next w o p luck in
+          rw (found,
+              heard after (Board.settle chip c (go true)) b k a still easy
+                (observe (Choice.run 0 luck) w after o))
+            (live b (bit_or a 0) k)
+
+      -- So it is enough to know what holds where its code has led it, whenever events arrive.
+      pub through : (k : ℕ) (r : Running)
+          → ((pokes : ℕ → Bool) → (quiet chip code k pokes r).0 ≡ true)
+          → (n : ℕ) → ((pokes : ℕ → Bool) → Hold P (quiet chip code k pokes r).1 n)
+          → Hold P r n
+      unfolding before quiet
+      through zero r check n next = next λ _. false
+      through (suc k) (Running.between c) check n next =
+          let f : calm c ≡ true = (parts _ _ (check λ _. false)).0 in
+          weaker steady _ n (
+            wait steady _ n f (
+              thinks n c λ b.
+                through k (start chip (poked b c))
+                  (λ pokes. (parts (calm c) _ (check (before b pokes))).1) n
+                  λ pokes. next (before b pokes)))
+      through (suc k) (Running.within c (ask (Request.read x) go)) check n next =
+          at (through k) (code x) refl check next
+        where
+          here : Running
+          here = Running.within c (ask (Request.read x) go)
+
+          after : Option ℕ → (ℕ → Bool) → Bool × Running
+          after y pokes = elim y [
+            | none ↦ (true, here)
+            | some v ↦
+                let rest = quiet chip code k pokes (Board.settle chip c (go (some v))) in
+                (calm c && rest.0, rest.1)
+          ]
+
+          at :
+              ((r : Running)
+                → ((pokes : ℕ → Bool) → (quiet chip code k pokes r).0 ≡ true)
+                → (n : ℕ) → ((pokes : ℕ → Bool) → Hold P (quiet chip code k pokes r).1 n)
+                → Hold P r n)
+              → (y : Option ℕ) → code x ≡ y
+              → ((pokes : ℕ → Bool) → (after y pokes).0 ≡ true)
+              → ((pokes : ℕ → Bool) → Hold P (after y pokes).1 n)
+              → Hold P here n
+          at on none e check next = next λ _. false
+          at on (some v) e check next = weaker steady here n (
+              wait steady here n (parts _ _ (check λ _. false)).0 (
+                fetches n c x v go e (
+                  on (Board.settle chip c (go (some v)))
+                    (λ pokes. (parts (calm c) _ (check pokes)).1) n next)))
+      through (suc k) (Running.within c (done a)) check n next = next λ _. false
+      through (suc k) (Running.within c (ends e)) check n next = next λ _. false
+      through (suc k) (Running.within c (ask (Request.write x v) go)) check n next = next λ _. false
+      through (suc k) (Running.within c (ask (Request.read_exclusive x) go)) check n next =
+          next λ _. false
+      through (suc k) (Running.within c (ask (Request.write_exclusive x v) go)) check n next =
+          next λ _. false
+      through (suc k) (Running.within c (ask Request.clear_exclusive go)) check n next =
+          next λ _. false
+      through (suc k) (Running.within c (ask (Request.barrier w o) go)) check n next =
+          next λ _. false
+      through (suc k) (Running.within c (ask Request.send_event go)) check n next = next λ _. false
+      through (suc k) (Running.within c (ask (Request.any b) go)) check n next = next λ _. false
+      through (suc k) (Running.within c (ask (Request.unknown r u) go)) check n next =
+          next λ _. false
+      through (suc k) (Running.within c (ask (Request.unknown_float r u) go)) check n next =
+          next λ _. false
+      through (suc k) (Running.within c (ask (Request.coprocessor t op d) go)) check n next =
+          next λ _. false
+      through (suc k) (Running.within c (ask (Request.to_coprocessor t op vs) go)) check n next =
+          next λ _. false
+      through (suc k) (Running.within c (ask (Request.from_coprocessor t op m) go)) check n next =
+          next λ _. false
+      through (suc k) (Running.waiting c) check n next = next λ _. false
+      through (suc k) (Running.stopped why) check n next = next λ _. false
+      through (suc k) Running.off check n next = next λ _. false
+
+      -- What has to be known where the processor has come to an access of a device.
+      unfoldable pub Reach : ℕ → Running → Type 0
+      Reach n (Running.within c (ask (Request.read x) go)) = (calm c ≡ true) × Reads n c x go
+      Reach n (Running.within c (ask (Request.write x v) go)) = (calm c ≡ true) × Writes n c x v go
+      Reach n _ = ⊥
+
+      reach : (n : ℕ) (r : Running) → Reach n r → Hold P r (suc n)
+      unfolding Reach
+      reach n (Running.within c (ask (Request.read x) go)) (f, next) =
+          wait steady _ n f (loads n c x go next)
+      reach n (Running.within c (ask (Request.write x v) go)) (f, next) =
+          wait steady _ n f (stores n c x v go next)
+      reach n (Running.between c) h = absurd h
+      reach n (Running.within c (done a)) h = absurd h
+      reach n (Running.within c (ends e)) h = absurd h
+      reach n (Running.within c (ask (Request.read_exclusive x) go)) h = absurd h
+      reach n (Running.within c (ask (Request.write_exclusive x v) go)) h = absurd h
+      reach n (Running.within c (ask Request.clear_exclusive go)) h = absurd h
+      reach n (Running.within c (ask (Request.barrier w o) go)) h = absurd h
+      reach n (Running.within c (ask Request.send_event go)) h = absurd h
+      reach n (Running.within c (ask (Request.any b) go)) h = absurd h
+      reach n (Running.within c (ask (Request.unknown r u) go)) h = absurd h
+      reach n (Running.within c (ask (Request.unknown_float r u) go)) h = absurd h
+      reach n (Running.within c (ask (Request.coprocessor t op d) go)) h = absurd h
+      reach n (Running.within c (ask (Request.to_coprocessor t op vs) go)) h = absurd h
+      reach n (Running.within c (ask (Request.from_coprocessor t op m) go)) h = absurd h
+      reach n (Running.waiting c) h = absurd h
+      reach n (Running.stopped why) h = absurd h
+      reach n Running.off h = absurd h
+
+      -- From `r` on, `k` steps of the code lead to an access of a device. What holds after that for `n`
+      -- moves holds here for one more.
+      pub onward : (k : ℕ) (r : Running)
+          → ((pokes : ℕ → Bool) → (quiet chip code k pokes r).0 ≡ true)
+          → (n : ℕ) → ((pokes : ℕ → Bool) → Reach n (quiet chip code k pokes r).1)
+          → Hold P r (suc n)
+      onward k r check n next = through k r check (suc n) λ pokes. reach n _ (next pokes)
+
+      pub segment : (k : ℕ) (r : Running)
+          → fine r ≡ true
+          → ((pokes : ℕ → Bool) → (quiet chip code k pokes r).0 ≡ true)
+          → ((n : ℕ) (pokes : ℕ → Bool) → Reach n (quiet chip code k pokes r).1)
+          → (n : ℕ) → Hold P r n
+      segment k r f check next zero = stop steady r f
+      segment k r f check next (suc n) = onward k r check n (next n)

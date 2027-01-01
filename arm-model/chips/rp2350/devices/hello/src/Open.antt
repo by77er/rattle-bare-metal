@@ -1,0 +1,124 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Written by open.py: all that the model lets its users unfold.
+use ArmM.Arith as M0
+use ArmM.Base.Bits as M1
+use ArmM.Base.Int as M2
+use ArmM.Base.List as M3
+use ArmM.Decode.Floats as M4
+use ArmM.Decode.Narrow as M5
+use ArmM.Decode.Rows as M6
+use ArmM.Decode.Wide as M7
+use ArmM.Exception.Entry as M8
+use ArmM.Exception.Faults as M9
+use ArmM.Exception.Frames as M10
+use ArmM.Exception.Priority as M11
+use ArmM.Exception.Return as M12
+use ArmM.Exec.Common as M13
+use ArmM.Exec.Coprocessor as M14
+use ArmM.Exec.Floats as M15
+use ArmM.Exec.Integer as M16
+use ArmM.Exec.Provided as M17
+use ArmM.Exec.Run as M18
+use ArmM.Exec.Special as M19
+use ArmM.Exec.Transfer as M20
+use ArmM.Float as M21
+use ArmM.Machine.Control as M22
+use ArmM.Machine.Memory as M23
+use ArmM.Machine.Prog as M24
+use ArmM.Machine.Protection as M25
+use ArmM.Machine.Sem as M26
+use ArmM.Outside as M27
+use ArmM.Reset as M28
+use ArmM.State.Regs as M29
+use ArmM.Step as M30
+use ArmM.Syntax.Reg as M31
+use ArmM.World.Board as M32
+use ArmM.World.Device as M33
+use ArmM.World.Store as M34
+use RP2350.Attribution as M35
+use RP2350.Bus as M36
+use RP2350.Chip as M37
+use RP2350.Gpioc as M38
+use RP2350.Private as M39
+use RP2350.Rcp as M40
+use RP2350.Registers as M41
+use RP2350.Sio as M42
+use RP2350Devices.Block as M43
+use RP2350Devices.Chip as M44
+use RP2350Devices.Clocks as M45
+use RP2350Devices.Crystal as M46
+use RP2350Devices.Devices as M47
+use RP2350Devices.Pins as M48
+use RP2350Devices.Pll as M49
+use RP2350Devices.Resets as M50
+use RP2350Devices.Ticks as M51
+use RP2350Devices.Timer as M52
+use RP2350Devices.Uart as M53
+
+pub unfolding Model = (M0.add_with_carry, M0.rotate_right, M0.shift, M0.saturate_signed,
+    M0.saturate_unsigned, M0.leading_zeros, M0.reverse_bits, M0.reverse_bytes, M0.reverse_in_halves,
+    M0.reverse_signed_half, M1.of, M1.◌⊞◌, M1.◌⊟◌, M1.times, M1.and, M1.or, M1.eor, M1.invert,
+    M1.shl, M1.shr, M1.bit, M1.top, M1.is_zero, M1.field, M1.slice, M1.insert, M1.set_bit,
+    M1.zero_extend, M1.sign_extend, M1.join, M1.to_bytes, M1.of_bytes, M2.diff, M2.neg, M2.add,
+    M2.sub, M2.mul, M2.lt, M2.quot, M2.shift_down, M2.unsigned, M2.signed, M2.to_bits, M3.nth,
+    M3.replace, M3.repeat, M3.length, M3.has, M3.with, M3.without, M3.over, M4.expand, M4.table,
+    M5.decode, M5.starts_wide, M6.fits, M6.first_of, M6.all_plain, M6.listed, M6.count_ones,
+    M6.condition, M7.group, M7.decode, M8.link_word, M8.word_link, M8.read_vector,
+    M8.blur_registers, M8.enter, M8.enter_handler, M8.late, M8.take_after, M8.link_of, M8.interrupt,
+    M9.record_fault, M9.exception_of, M9.signals, M9.derive, M9.pend_derived, M9.lock_up, M9.settle,
+    M9.pend_now, M9.note, M9.pend_fault, M9.pend_lazy, M10.caught, M10.raised, M10.merge,
+    M10.push_words, M10.pop_words, M10.values, M10.floats_open, M10.save_floats, M10.open_from,
+    M10.open_low, M10.open_all, M10.blur_floats, M10.cleared_low, M10.restore_floats,
+    M10.postpone_floats, M10.below_limit_of, M10.push_frame, M10.push_saved, M11.configured,
+    M11.priority, M11.active_priority, M11.masked_priority, M11.execution_priority,
+    M11.wants_negative, M11.before, M11.due, M11.preempts, M12.ending, M12.fail_return,
+    M12.exception_return, M13.operand, M13.holds, M13.below_limit, M13.check_limit, M13.check_base,
+    M13.check_span, M13.check_store, M13.function_return, M13.branch_exchange, M14.check_access,
+    M14.operate, M14.send, M14.receive, M14.transfer, M15.save_now, M15.enter, M15.binary,
+    M15.accumulate, M15.unary, M15.compare, M15.select, M15.convert_half, M15.fixed_to_float,
+    M15.float_to_fixed, M15.transfer, M15.transfer_many, M15.lazy_store, M15.lazy_load,
+    M15.is_double, M15.is_v5, M15.run, M16.logical, M16.arithmetic, M16.alu, M16.move, M16.test,
+    M16.move_top, M16.address, M16.extend, M16.extract, M16.insert, M16.reverse, M16.count_zeros,
+    M16.pack, M16.select, M16.saturate, M16.saturate16, M16.saturating_add, M16.lanes,
+    M16.sum_differences, M16.multiply, M16.multiply_add, M16.multiply_long, M16.multiply_add_add,
+    M16.multiply_halves, M16.multiply_halves_long, M16.multiply_by_half, M16.multiply_dual,
+    M16.multiply_dual_long, M16.multiply_top, M16.divide, M17.is_dsp, M17.is_new, M17.provides,
+    M18.run, M19.exists_, M19.control_word, M19.value_of, M19.read_special, M19.write_control,
+    M19.write_nonsecure_sp, M19.write_special, M19.change_masks, M19.hint, M19.barrier,
+    M19.secure_gateway, M19.test_target, M20.locate, M20.load, M20.store, M20.load_two,
+    M20.store_two, M20.load_many, M20.store_many, M20.load_exclusive, M20.store_exclusive,
+    M20.clear_exclusive, M20.load_acquire, M20.store_release, M20.branch, M20.call_function,
+    M20.call_nonsecure, M20.branch_to, M20.branch_if_zero, M20.branch_table, M21.read,
+    M21.rounds_up, M21.to_units, M21.round, M21.first_nan, M21.first_nan_of_three, M21.sum_finite,
+    M21.add_values, M21.add, M21.subtract, M21.multiply, M21.divide, M21.multiply_add, M21.root,
+    M21.square_root, M21.order, M21.compare, M21.choose, M21.to_whole, M21.to_fixed, M21.convert,
+    M22.read, M22.open_bits, M22.after_read, M22.write, M23.usual, M23.judge, M23.check,
+    M23.space_of, M23.may_enter, M23.system_read, M23.system_write, M23.bus_error, M23.read_one,
+    M23.write_one, M23.read_aligned, M23.write_aligned, M23.refuses_unaligned, M23.read, M23.write,
+    M23.read_exclusive, M23.write_exclusive, M24.bind, M24.request, M25.attribute_by_regions,
+    M25.attribute, M25.default_kind, M25.by_default, M25.by_limit_rule, M25.by_size_rule,
+    M25.protect, M26.each, M26.attempt, M26.on_fault, M27.interrupt_line, M27.interrupt_lines,
+    M27.nmi_line, M27.tick, M28.initial_system, M28.initial, M28.warm, M28.start, M29.set_sp_of,
+    M29.get_general, M29.set_general, M29.get, M29.set, M29.flags_word, M29.word_flags,
+    M29.status_word, M29.block_of_status, M30.fetch_half, M30.fetch, M30.run_decoded,
+    M30.instruction, M30.wakes, M30.sleep, M30.run_one, M30.step, M31.named, M32.each_other,
+    M32.serve_read, M32.serve_write, M32.serve_read_exclusive, M32.serve_write_exclusive, M32.serve,
+    M32.hear, M32.listen, M32.deliver, M32.settle, M32.go_on, M32.run_processor, M32.serve_device,
+    M32.tick_once, M32.move, M32.moves, M32.reset, M33.both, M33.filtered, M34.get, M34.set,
+    M34.read, M34.write, M34.load, M35.fixed, M35.region, M36.place, M36.lines, M36.bus,
+    M37.processor, M37.chip, M37.power_on, M37.start_at, M38.take, M38.give, M39.read, M39.write,
+    M40.canary, M40.stir, M40.random, M40.take, M40.set_salt, M40.give, M40.operate,
+    M40.take_outside, M40.give_outside, M41.way_of, M41.apply, M42.fifo_status, M42.change_pins,
+    M42.change_half, M42.read_word, M42.write_word, M42.lines, M42.read, M42.write, M43.at,
+    M43.mask_of, M44.chip, M44.start_at, M44.start_after, M45.reference_runs, M45.system_runs,
+    M45.peripheral_runs, M45.sound, M45.reference_hertz, M45.system_hertz, M45.peripheral_hertz,
+    M45.follow_reference, M45.follow_system, M45.settle, M45.read, M45.write, M46.cycle, M46.read,
+    M46.write, M47.restart, M47.signals, M47.shows, M47.place, M47.admits, M47.happening,
+    M47.read_place, M47.write_place, M47.read, M47.write, M47.after_reference, M47.after_system,
+    M47.after_baud, M47.happens, M47.lines, M47.bus, M48.reset_pads, M48.out, M48.together,
+    M48.pulled, M48.wire, M48.into, M48.levels, M48.gathered, M48.cycle, M48.raised, M48.read_bank,
+    M48.write_bank, M48.read_pads, M48.write_pads, M49.fits, M49.lock, M49.slip, M49.read,
+    M49.write, M50.read, M50.write, M50.release, M51.cycle, M51.settle, M51.read, M51.write,
+    M52.ring, M52.tick, M52.read, M52.write, M53.is_odd, M53.bits_of, M53.frame, M53.line, M53.rts,
+    M53.send_step, M53.any_high, M53.number_of, M53.reversed, M53.first, M53.nth, M53.take_in,
+    M53.receive_step, M53.shown, M53.new_modem, M53.step, M53.flags, M53.read, M53.write)

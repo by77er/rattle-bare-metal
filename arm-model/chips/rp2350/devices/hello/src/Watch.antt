@@ -1,0 +1,132 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- What a listener on GPIO 0 hears, and what somebody who looks at the LED on GPIO 25 sees.
+use ArmM.Base.List
+from ArmM.World.Board use Choice
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌
+from RP2350.Bus use World
+use RP2350Devices.Devices
+from RP2350Devices.Devices use Devices, Happening
+from RP2350Devices.Pins use Level
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+
+-- A listener for 8 bits, no parity and 1 stop bit, which counts in the sender's sixteenths of a bit.
+pub data Ear : Type 0 where
+  deaf : Ear  -- until the line is high for the first time
+  rests : Ear
+  -- It has heard `bits`, the last one first, and the last one has to hold for `left` more steps. Then
+  -- `more` come.
+  takes : (bits : List Bool) (more left : ℕ) → Ear
+
+pub record Log : Type 0 where
+  pub ear : Ear
+  pub heard : List ℕ
+  pub garbled : Bool
+  pub changes : ℕ  -- how often the LED has changed
+  pub cycles : ℕ  -- of clk_ref
+
+abbrev pub empty : Log
+empty = record { ear = Ear.deaf; heard = []; garbled = false; changes = 0; cycles = 0 }
+
+-- The number that the bits stand for, from the highest one on. The one before them all has to be 0.
+unfoldable pub number : (so_far : ℕ) → List Bool → Option ℕ
+number n [] = none
+number n [ b ] = cond b none (some n)
+number n (b ∷ c ∷ rest) = number (n * 2 + cond b 1 0) (c ∷ rest)
+
+-- The bits that came after one another, with the last first, which has to be 1.
+unfoldable pub character : List Bool → Option ℕ
+unfolding number
+character [] = none
+character (b ∷ rest) = cond b (number 0 rest) none
+
+abbrev pub garbles : Log → Log
+garbles s = record s { garbled = true }
+
+unfoldable pub finish : List Bool → Log → Log
+unfolding character
+finish bits s = elim (character bits) [
+  | none ↦ garbles s
+  | some v ↦ record s { ear = Ear.rests; heard = s.heard ++ [ v ] }
+]
+
+-- One step, in which the line showed `b`.
+unfoldable pub hears : Bool → Log → Log
+unfolding finish
+hears b s = elim s.ear [
+  | Ear.deaf ↦ s
+  | Ear.rests ↦ cond b s (record s { ear = Ear.takes [ false ] 9 15 })
+  | Ear.takes bits more left ↦ elim left [
+    | zero ↦ elim more [ zero ↦ garbles s | suc m ↦ record s { ear = Ear.takes (b ∷ bits) m 15 } ]
+    | suc k ↦ elim bits [
+      | [] ↦ garbles s
+      | last ∷ before ↦
+          cond (cond b last (not last))
+            (cond (eqb k 0 && eqb more 0) (finish (last ∷ before) s)
+              (record s { ear = Ear.takes (last ∷ before) more k }))
+            (garbles s)
+    ]
+  ]
+]
+
+-- A line that nobody drives, or several do, is no good.
+unfoldable pub listens : Level → Log → Log
+unfolding hears
+listens l s = elim l [ Level.low ↦ hears false s | Level.high ↦ hears true s | _ ↦ garbles s ]
+
+abbrev is_high : Level → Bool
+is_high l = elim l [ Level.high ↦ true | _ ↦ false ]
+
+unfoldable pub wakes : Level → Log → Log
+wakes l s = elim s.ear [ Ear.deaf ↦ cond (is_high l) (record s { ear = Ear.rests }) s | _ ↦ s ]
+
+abbrev is_deaf : Log → Bool
+is_deaf s = elim s.ear [ Ear.deaf ↦ true | _ ↦ false ]
+
+-- `beats`: whether UART 0 makes a step.
+unfoldable pub listener : (beats : Bool) → Level → Log → Log
+unfolding listens wakes
+listener beats l s = cond (is_deaf s) (wakes l s) (cond beats (listens l s) s)
+
+unfoldable pub alike : Level → Level → Bool
+alike l k = elim l [
+  | Level.low ↦ elim k [ Level.low ↦ true | _ ↦ false ]
+  | Level.high ↦ elim k [ Level.high ↦ true | _ ↦ false ]
+  | Level.free ↦ elim k [ Level.free ↦ true | _ ↦ false ]
+  | Level.unsure ↦ elim k [ Level.unsure ↦ true | _ ↦ false ]
+]
+
+-- What is noted of the LED, from its level before and after a move.
+unfoldable pub looks : (ticks : Bool) (before after : Level) → Log → Log
+unfolding alike
+looks ticks l k s = record s {
+  changes = s.changes + cond (alike l k) 0 1;
+  cycles = s.cycles + cond ticks 1 0;
+}
+
+unfoldable pub note : (beats ticks : Bool) (line before after : Level) → Log → Log
+unfolding listener looks
+note beats ticks line l k s = looks ticks l k (listener beats line s)
+
+abbrev pub beats : Happening → Bool
+beats h = elim h [ Happening.baud u _ ↦ eqb (u % 2) 0 | _ ↦ false ]
+
+abbrev pub ticks : Happening → Bool
+ticks h = elim h [ Happening.reference_cycle ↦ true | _ ↦ false ]
+
+-- Whether the outside world leaves these two pins to the chip.
+abbrev pub fair : Happening → Bool
+fair h = elim h [
+  | Happening.outside driven _ ↦ not (List.has driven 0) && not (List.has driven 25)
+  | _ ↦ true
+]
+
+abbrev pub own : (Happening → Bool) → Choice → Bool
+own f x = elim x [ Choice.advance n ↦ f (Devices.happening n) | _ ↦ false ]
+
+unfoldable pub observe : Choice → (before after : World Devices) → Log → Log
+unfolding note
+observe x w v s =
+    note (own beats x) (own ticks x) (Devices.shows v 0) (Devices.shows w 25) (Devices.shows v 25) s

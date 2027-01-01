@@ -1,0 +1,895 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Each thing that the devices do by themselves, and what is known after it.
+use ArmM.Base.List
+from Prim.Native.Nat use bit_or, suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from RP2350.Bus use World
+use RP2350Devices.Clocks
+use RP2350Devices.Devices
+from RP2350Devices.Devices use Happening
+use RP2350Devices.Pins
+from RP2350Devices.Pins use Level
+use RP2350Devices.Ticks
+use RP2350Devices.Uart
+from RP2350Devices.Uart use Sending, Uart
+use RP2350Hello.Engine
+from RP2350Hello.Facts use
+    Base, Few, Flight, Known, Line, Mute, Sane, Seen, Talk, Time, Wired, hertz
+from RP2350Hello.Open use Model
+from RP2350Hello.Phase use Memory, Moving, Settings, build
+use RP2350Hello.Serial
+use RP2350Hello.Watch
+from RP2350Hello.Watch use Ear, Log
+from native.Bits use test_bit-bit_or, test_bit-two-pow, test_bit_def
+from native.Bool use eqb, eqb-eq-false_iff, eqb-eq-true_iff, leb, ltb, ltb-eq-false_iff
+from native.Nat use add-zero, mod-add-mod, mod-lt
+from std.Bool use Bool, and-false, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub either : (n a b : ℕ) → (eqb n a || eqb n b) ≡ true → (n ≡ a) ⊎ (n ≡ b)
+either n a b e = go (eqb n a) refl e
+  where
+    go : (c : Bool) → eqb n a ≡ c → (c || eqb n b) ≡ true → (n ≡ a) ⊎ (n ≡ b)
+    go true h _ = inl ((eqb-eq-true_iff n a).0 h)
+    go false _ h = inr ((eqb-eq-true_iff n b).0 h)
+
+-- ## What the two pins show
+
+module _ (m : Memory) (s : Settings) where
+  abbrev uart : Moving → Uart
+  uart d = (build m s d).devices.uart0
+
+  silent : (d : Moving)
+      → s.first_pad ≡ 0x116
+      → List.has d.driven 0 ≡ false
+      → Devices.shows (build m s d) 0 ≡ Level.low
+  unfolding Model
+  silent d pad low = rw (pad, low) refl
+
+  pub speaks : (d : Moving)
+      → s.first ≡ 2
+      → s.first_pad ≡ 0x56
+      → List.has d.driven 0 ≡ false
+      → Devices.shows (build m s d) 0 ≡ cond (Uart.line (uart d)) Level.high Level.low
+  unfolding Model
+  speaks d first pad low = rw (first, pad, low) (go (Uart.line (uart d)))
+    where
+      go : (b : Bool)
+          → (elim (Pins.together (cond b Level.high Level.low) Level.free) [
+            | Level.free ↦ Pins.pulled 0x56
+            | l ↦ l
+          ])
+            ≡ cond b Level.high Level.low
+      go true = refl
+      go false = refl
+
+  pub lamp : (d e : Moving)
+      → (eqb s.last 5 || eqb s.last 31) ≡ true
+      → List.has d.driven 25 ≡ false
+      → List.has e.driven 25 ≡ false
+      → Devices.shows (build m s d) 25 ≡ Devices.shows (build m s e) 25
+  unfolding Model
+  lamp d e last dark dark' = elim (either s.last 5 31 last) [
+    | inl e5 ↦ rw (e5, dark, dark') refl
+    | inr e31 ↦ rw (e31, dark, dark') refl
+  ]
+
+pub same_level : (l : Level) → Watch.alike l l ≡ true
+unfolding Watch.alike
+same_level Level.low = refl
+same_level Level.high = refl
+same_level Level.free = refl
+same_level Level.unsure = refl
+
+-- While the line is mute nobody hears it, and while it talks the listener is awake.
+awake :
+    {text : List ℕ} {room : Bool} {rest queue : List ℕ} {sending : Option Sending} {ear : Ear}
+    {heard : List ℕ}
+    → Talk text room rest queue sending ear heard
+    → (elim ear [ Ear.deaf ↦ true | _ ↦ false ]) ≡ false
+awake t = go t.flight
+  where
+    go : {sending : Option Sending} {ear : Ear} {heard whole : List ℕ}
+        → Flight sending ear heard whole
+        → (elim ear [ Ear.deaf ↦ true | _ ↦ false ]) ≡ false
+    go (Flight.still h) = refl
+    go (Flight.ends h b) = refl
+    go (Flight.flies h b rest before left v e n) = refl
+
+differs : (n k : ℕ) → eqb n k ≡ false → ¬ (some n ≡ some k)
+differs n k e h = (eqb-eq-false_iff n k).0 e (cc only h)
+
+pub and : {a b : Bool} → a ≡ true → b ≡ true → (a && b) ≡ true
+and {a} {b} p q = rw (p, q) refl
+
+pub clash : ¬ (true ≡ false)
+clash e = cc only e
+
+has_or : (a b i : ℕ) → List.has (bit_or a b) i ≡ (List.has a i || List.has b i)
+unfolding List.has
+has_or a b i =
+    rw (← test_bit_def (bit_or a b) i, ← test_bit_def a i, ← test_bit_def b i)
+      (test_bit-bit_or a b i)
+
+has_power : (n i : ℕ) → List.has (2 ^ n) i ≡ eqb i n
+unfolding List.has
+has_power n i = rw (← test_bit_def (2 ^ n) i) (test_bit-two-pow n i)
+
+lt-suc : {n m : ℕ} → n < suc m → n ≤ m
+lt-suc h = omega h
+
+-- One cycle of clk_ref. `ticks`: whether the timer counts in it.
+tick_time : {f : Seen} {s : Settings} {time left changes cycles : ℕ} {ticking : Bool}
+    → Time f s time left ticking changes cycles
+    → (s.counts ≡ true → s.cycles ≡ 12)
+    → (r ticks on : Bool) → (r && (ticking && eqb left 0)) ≡ ticks
+    → ticking ≡ on
+    → Time f s
+        (cond ticks ((time + 1) % 2 ^ 64) time)
+        (cond on (cond (eqb left 0) (s.cycles - 1) (left - 1)) left)
+        ticking changes
+        (cycles + 1)
+tick_time {f} {s} {time} {left} {changes} {cycles} {ticking} t twelve r ticks false e h =
+    go ticks refl
+  where
+    go : (b : Bool)
+        → ticks ≡ b
+        → Time f s (cond ticks ((time + 1) % 2 ^ 64) time) left ticking changes (cycles + 1)
+    go true now = absurd (clash (sym now ∙ sym e ∙ rw (h, and-false r) refl))
+    go false now = rw now (record {
+      total = t.total;
+      shown = t.shown;
+      slow = omega t.slow;
+      near = t.near;
+      before = t.before;
+      waits = t.waits;
+      changed = t.changed;
+      due = t.due;
+    })
+tick_time {f} {s} {time} {left} {changes} {cycles} {ticking} t twelve r ticks true e h =
+    go (eqb left 0) refl ticks refl
+  where
+    counting : (b : Bool) → s.counts ≡ b → s.cycles ≡ 12
+    counting true c = twelve c
+    counting false c = absurd (clash (sym h ∙ t.waits c))
+
+    go : (z : Bool)
+        → eqb left 0 ≡ z
+        → (b : Bool) → ticks ≡ b
+        → Time f s
+            (cond ticks ((time + 1) % 2 ^ 64) time)
+            (cond (eqb left 0) (s.cycles - 1) (left - 1))
+            ticking changes
+            (cycles + 1)
+    go true zeroth true now =
+        let at : left ≡ 0 = (eqb-eq-true_iff left 0).0 zeroth in
+        rw (now, zeroth, counting s.counts refl)
+          (record {
+            total = t.total + 1;
+            shown = rw (t.shown, mod-add-mod t.total (2 ^ 64) 1) refl;
+            slow = omega (t.slow, at);
+            near = omega;
+            before = λ e. absurd (clash (sym h ∙ e));
+            waits = t.waits;
+            changed = t.changed;
+            due = omega t.due;
+          })
+    go true zeroth false now =
+        let at : left ≡ 0 = (eqb-eq-true_iff left 0).0 zeroth in
+        rw (now, zeroth, counting s.counts refl)
+          (record {
+            total = t.total;
+            shown = t.shown;
+            slow = omega (t.slow, at);
+            near = omega;
+            before = t.before;
+            waits = t.waits;
+            changed = t.changed;
+            due = t.due;
+          })
+    go false other true now = absurd (clash (sym now ∙ sym e ∙ rw (h, other, and-false r) refl))
+    go false other false now =
+        let at : ¬ (left ≡ 0) = (eqb-eq-false_iff left 0).0 other in
+        rw (now, other)
+          (record {
+            total = t.total;
+            shown = t.shown;
+            slow = omega (t.slow, at);
+            near = omega t.near;
+            before = t.before;
+            waits = t.waits;
+            changed = t.changed;
+            due = t.due;
+          })
+
+listens : (b : Bool) (o : Log) → Watch.listens (cond b Level.high Level.low) o ≡ Watch.hears b o
+unfolding Watch.listens
+listens true o = refl
+listens false o = refl
+
+no_more :
+    {q : List ℕ} {x : Option Sending} {n : ℕ} → Serial.Sent n [] none q x → (q ≡ []) × (x ≡ none)
+no_more (Serial.Sent.waits _) = (refl, refl)
+
+pub line_is : (s : Settings) (q : List ℕ) (x : Option Sending) (h : Bool × Bool) (r m : ℕ)
+    → s.format ≡ 0x70
+    → Uart.line (Serial.unit s q x h r m) ≡ Serial.line x
+unfolding Model
+line_is s q none h r m format = rw format refl
+line_is s q (some y) h r m format = refl
+
+module _ (m : Memory) (text : List ℕ) (f : Seen) (s : Settings) (sane : Sane f s) (d : Moving)
+    (o : Log) (k : Known text f s d o) where
+  -- The world after a move, and what is known then.
+  abbrev pub Next : (beats ticks : Bool) → World Devices.Devices → Type 0
+  Next beats ticks w =
+      (e : Moving) × (w ≡ build m s e)
+      × Known text f s e (
+          Watch.note beats ticks (Devices.shows (build m s e) 0) (Devices.shows (build m s d) 25)
+            (Devices.shows (build m s e) 25) o)
+
+  abbrev pub Based : Moving → Type 0
+  Based e = Base f s e.driven e.starting e.reference e.system e.locked e.ready e.fed
+
+  abbrev Timed : Moving → (cycles : ℕ) → Type 0
+  Timed e cycles = Time f s e.time e.left e.ticking o.changes cycles
+
+  -- Where the UART makes no step.
+  pub unheard : (e : Moving)
+      → Based e
+      → Line text f.talks f.room f.rest e.queue e.sending o.ear o.heard
+      → Watch.listener false (Devices.shows (build m s e) 0) o ≡ o
+  unfolding Watch.listener Watch.wakes
+  unheard e base line = go f.talks refl line sane.wired
+    where
+      go : (b : Bool)
+          → f.talks ≡ b
+          → Line text b f.room f.rest e.queue e.sending o.ear o.heard
+          → cond b (Wired f s) (s.first_pad ≡ 0x116)
+          → Watch.listener false (Devices.shows (build m s e) 0) o ≡ o
+      go true _ talk wired = rw (awake talk) refl
+      go false _ mute pad = rw (silent m s e pad base.low, mute.not_yet) refl
+
+  -- And where the LED stays as it is.
+  plain : (ticks : Bool) (w : World Devices.Devices) (e : Moving)
+      → w ≡ build m s e
+      → Based e
+      → Timed e (o.cycles + cond ticks 1 0)
+      → Line text f.talks f.room f.rest e.queue e.sending o.ear o.heard
+      → Next false ticks w
+  unfolding Watch.note Watch.looks
+  plain ticks w e same base time line = (e, same,
+      rw (unheard e base line, lamp m s d e sane.lamp k.base.dark base.dark,
+          same_level (Devices.shows (build m s e) 25), add-zero o.changes)
+        (record { base = base; time = time; line = line; clean = k.clean }))
+
+  timed : Timed d (o.cycles + cond false 1 0)
+  timed = rw (add-zero o.cycles) k.time
+
+  -- A move that may do one of two things.
+  split : {A : Type 0} (into : A → World Devices.Devices) (beats ticks b : Bool) (x y : A)
+      → (b ≡ true → Next beats ticks (into x))
+      → (b ≡ false → Next beats ticks (into y))
+      → Next beats ticks (into (cond b x y))
+  split into beats ticks true x y h _ = h refl
+  split into beats ticks false x y _ h = h refl
+
+  -- Nothing that matters happens.
+  kept : Next false false (build m s d)
+  kept = plain false _ d refl k.base timed k.line
+
+  abbrev with_clocks : Clocks.Clocks → World Devices.Devices
+  with_clocks c = record (build m s d) { devices = record (build m s d).devices { clocks = c } }
+
+  abbrev clocks : Clocks.Clocks
+  clocks = (build m s d).devices.clocks
+
+  crystal : Next false false (Devices.happens hertz Happening.crystal_cycle (build m s d))
+  unfolding Model
+  crystal =
+      split (λ c. with_clocks (record clocks { crystal = c })) false false s.on _ _
+        (λ _.
+          plain false _
+            (record d {
+              starting = d.starting - 1;
+              counting = cond (s.on && eqb d.starting 0) (d.counting - 1) d.counting;
+            })
+            refl
+            (record {
+              low = k.base.low;
+              dark = k.base.dark;
+              stable = λ e. rw (k.base.stable e) refl;
+              reference = k.base.reference;
+              system = k.base.system;
+              few = k.base.few;
+              few' = k.base.few';
+              locked = k.base.locked;
+              ready = k.base.ready;
+              down = k.base.down;
+              fed = k.base.fed;
+              unfed = k.base.unfed;
+            })
+            timed k.line)
+        λ _. kept
+
+  reference_follows :
+      Next false false (Devices.happens hertz Happening.reference_follows (build m s d))
+  unfolding Model
+  reference_follows = go d.reference refl
+    where
+      with_now : Option ℕ → World Devices.Devices
+      with_now x = with_clocks (record clocks { reference = record clocks.reference { now = x } })
+
+      to : (x : Option ℕ)
+          → Few x
+          → (f.reference ≡ true → x ≡ some s.reference)
+          → Next false false (with_now x)
+      to x few known =
+          plain false _ (record d { reference = x }) refl
+            (record {
+              low = k.base.low;
+              dark = k.base.dark;
+              stable = k.base.stable;
+              reference = known;
+              system = k.base.system;
+              few = k.base.few;
+              few' = few;
+              locked = k.base.locked;
+              ready = k.base.ready;
+              down = k.base.down;
+              fed = k.base.fed;
+              unfed = k.base.unfed;
+            })
+            timed k.line
+
+      go : (x : Option ℕ)
+          → d.reference ≡ x
+          → Next false false (Devices.happens hertz Happening.reference_follows (with_now x))
+      go none e =
+          split (λ r. with_clocks (record clocks { reference = r })) false false _ _ _
+            (λ _. to (some s.reference) sane.source' λ _. refl)
+            λ _. to none Few.nothing λ t. sym e ∙ k.base.reference t
+      go (some n) e =
+          split (λ r. with_clocks (record clocks { reference = r })) false false (eqb n s.reference)
+            _ _ (λ _. to (some n) (subst Few e k.base.few') λ t. sym e ∙ k.base.reference t)
+            λ other.
+              to none Few.nothing
+                λ t. absurd (differs n s.reference other (sym e ∙ k.base.reference t))
+
+  system_follows : Next false false (Devices.happens hertz Happening.system_follows (build m s d))
+  unfolding Model
+  system_follows = go d.system refl
+    where
+      with_now : Option ℕ → World Devices.Devices
+      with_now x = with_clocks (record clocks { system = record clocks.system { now = x } })
+
+      to : (x : Option ℕ)
+          → Few x
+          → (f.system ≡ true → x ≡ some s.system)
+          → Next false false (with_now x)
+      to x few known =
+          plain false _ (record d { system = x }) refl
+            (record {
+              low = k.base.low;
+              dark = k.base.dark;
+              stable = k.base.stable;
+              reference = k.base.reference;
+              system = known;
+              few = few;
+              few' = k.base.few';
+              locked = k.base.locked;
+              ready = k.base.ready;
+              down = k.base.down;
+              fed = k.base.fed;
+              unfed = k.base.unfed;
+            })
+            timed k.line
+
+      go : (x : Option ℕ)
+          → d.system ≡ x
+          → Next false false (Devices.happens hertz Happening.system_follows (with_now x))
+      go none e =
+          split (λ r. with_clocks (record clocks { system = r })) false false _ _ _
+            (λ _. to (some s.system) sane.source λ _. refl)
+            λ _. to none Few.nothing λ t. sym e ∙ k.base.system t
+      go (some n) e =
+          split (λ r. with_clocks (record clocks { system = r })) false false (eqb n s.system) _ _
+            (λ _. to (some n) (subst Few e k.base.few) λ t. sym e ∙ k.base.system t)
+            λ other.
+              to none Few.nothing λ t. absurd (differs n s.system other (sym e ∙ k.base.system t))
+
+  pll_locks :
+      (n : ℕ) → Next false false (Devices.happens hertz (Happening.pll_locks n) (build m s d))
+  unfolding Model
+  pll_locks n =
+      split (λ w. w) false false _ _ _ (λ _. kept)
+        λ _.
+          split (λ c. with_clocks c) false false (eqb n 0) _ _
+            (λ _.
+              split (λ p. with_clocks (record clocks { pll_sys = p })) false false _ _ _
+                (λ _.
+                  plain false _ (record d { locked = true }) refl
+                    (record {
+                      low = k.base.low;
+                      dark = k.base.dark;
+                      stable = k.base.stable;
+                      reference = k.base.reference;
+                      system = k.base.system;
+                      few = k.base.few;
+                      few' = k.base.few';
+                      locked = λ _. refl;
+                      ready = k.base.ready;
+                      down = k.base.down;
+                      fed = k.base.fed;
+                      unfed = k.base.unfed;
+                    })
+                    timed k.line)
+                λ _. kept)
+            λ _. kept
+
+  pll_slips : (n notes : ℕ)
+      → Next false false (Devices.happens hertz (Happening.pll_slips n notes) (build m s d))
+  unfolding Model
+  pll_slips n notes =
+      split (λ c. with_clocks c) false false (eqb n 0) _ _
+        (λ _.
+          split (λ p. with_clocks (record clocks { pll_sys = p })) false false d.locked _ _
+            (λ _. kept) λ _. plain false _ (record d { slipped = _ }) refl k.base timed k.line)
+        λ _.
+          split (λ p. with_clocks (record clocks { pll_usb = p })) false false d.usb_locked _ _
+            (λ _. kept) λ _. plain false _ (record d { usb_slipped = _ }) refl k.base timed k.line
+
+  noise : (n : ℕ) → Next false false (Devices.happens hertz (Happening.noise n) (build m s d))
+  unfolding Model
+  noise n = plain false _ (record d { noise = n }) refl k.base timed k.line
+
+  outside : (driven high : ℕ)
+      → Watch.fair (Happening.outside driven high) ≡ true
+      → Next false false (Devices.happens hertz (Happening.outside driven high) (build m s d))
+  unfolding Model
+  outside driven high fair =
+      plain false _ (record d { driven = driven; driven_high = high }) refl
+        (record {
+          low = Engine.off _ (Engine.parts _ _ fair).0;
+          dark = Engine.off _ (Engine.parts _ _ fair).1;
+          stable = k.base.stable;
+          reference = k.base.reference;
+          system = k.base.system;
+          few = k.base.few;
+          few' = k.base.few';
+          locked = k.base.locked;
+          ready = k.base.ready;
+          down = k.base.down;
+          fed = k.base.fed;
+          unfed = k.base.unfed;
+        })
+        timed k.line
+
+  alarm_rings :
+      (n : ℕ) → Next false false (Devices.happens hertz (Happening.alarm_rings n) (build m s d))
+  unfolding Model
+  alarm_rings n =
+      split (λ x. record (build m s d) { devices = x }) false false (eqb n 0) _ _ (λ _. kept)
+        λ _. kept
+
+  -- clk_sys runs from the PLL once the program has seen to it, and clk_peri from that.
+  flows : s.feeds ≡ true → Clocks.system_runs hertz clocks ≡ true
+  unfolding Model
+  flows feeds =
+      let seen = Engine.parts (f.stable && f.system) f.locked (sane.runs feeds) in
+      let both = Engine.parts f.stable f.system seen.0 in
+      let pll =
+        Engine.parts (eqb s.system 1 && eqb s.other 0) (not (List.has s.power 3))
+          (sane.from_pll feeds) in
+      let source = Engine.parts (eqb s.system 1) (eqb s.other 0) pll.0 in
+      rw (k.base.system both.1, (eqb-eq-true_iff s.system 1).0 source.0,
+          (eqb-eq-true_iff s.other 0).0 source.1, sane.on both.0, k.base.stable both.0,
+          k.base.locked seen.1)
+        (and (and (and (and (sane.fits feeds) (sane.powered seen.1)) pll.1) refl) refl)
+
+  abbrev fed_runs : Bool
+  fed_runs = Clocks.peripheral_runs hertz clocks
+
+  released : (n : ℕ) → Next false false (Devices.happens hertz (Happening.released n) (build m s d))
+  unfolding Model
+  released n =
+      split (λ w. w) false false (not (eqb n 26 || eqb n 27) || fed_runs) _ _
+        (λ may.
+          split
+            (λ r. record (build m s d) { devices = record (build m s d).devices { resets = r } })
+            false false (ltb n 29 && not (List.has s.held n)) _ _
+            (λ free.
+              plain false _ (record d { ready = bit_or d.ready (2 ^ n) }) refl
+                (record {
+                  low = k.base.low;
+                  dark = k.base.dark;
+                  stable = k.base.stable;
+                  reference = k.base.reference;
+                  system = k.base.system;
+                  few = k.base.few;
+                  few' = k.base.few';
+                  locked = k.base.locked;
+                  ready = λ i e. rw (has_or d.ready (2 ^ n) i, k.base.ready i e) refl;
+                  down = λ held.
+                      rw (has_or d.ready (2 ^ n) 26, k.base.down held, has_power n 26)
+                        (other free held);
+                  fed = λ feeds on. now may feeds on (List.has d.ready 26) refl;
+                  unfed = k.base.unfed;
+                })
+                timed k.line)
+            λ _. kept)
+        λ _. kept
+    where
+      other :
+          (ltb n 29 && not (List.has s.held n)) ≡ true
+          → List.has s.held 26 ≡ true
+          → eqb 26 n ≡ false
+      other free held = go (eqb 26 n) refl
+        where
+          go : (b : Bool) → eqb 26 n ≡ b → b ≡ false
+          go false _ = refl
+          go true e = absurd (clash (
+                sym held
+                ∙ ap (λ i. List.has s.held i) ((eqb-eq-true_iff 26 n).0 e)
+                ∙ Engine.off _ (Engine.parts (ltb n 29) (not (List.has s.held n)) free).1))
+
+      now :
+          (not (eqb n 26 || eqb n 27) || fed_runs) ≡ true
+          → s.feeds ≡ true
+          → List.has (bit_or d.ready (2 ^ n)) 26 ≡ true
+          → (b : Bool) → List.has d.ready 26 ≡ b
+          → d.fed ≡ true
+      now may feeds on true e = k.base.fed feeds e
+      now may feeds on false e =
+          let it : eqb 26 n ≡ true =
+            rw (← has_power n 26) (rw (has_or d.ready (2 ^ n) 26, e) at on) in
+          let same : n ≡ 26 = sym ((eqb-eq-true_iff 26 n).0 it) in
+          (Engine.parts d.fed _
+            (subst (λ i. (not (eqb i 26 || eqb i 27) || fed_runs) ≡ true) same may)).0
+
+  clock_follows :
+      (n : ℕ) → Next false false (Devices.happens hertz (Happening.clock_follows n) (build m s d))
+  unfolding Model
+  clock_follows n =
+      split (λ c. with_clocks c) false false (eqb n 0) _ _
+        (λ _.
+          plain false _ (record d { fed = s.feeds && Clocks.system_runs hertz clocks }) refl
+            (record {
+              low = k.base.low;
+              dark = k.base.dark;
+              stable = k.base.stable;
+              reference = k.base.reference;
+              system = k.base.system;
+              few = k.base.few;
+              few' = k.base.few';
+              locked = k.base.locked;
+              ready = k.base.ready;
+              down = k.base.down;
+              fed = λ feeds _. and feeds (flows feeds);
+              unfed = λ e. rw e refl;
+            })
+            timed k.line)
+        λ _.
+          split (λ c. with_clocks c) false false (eqb n 1) _ _ (λ _. kept)
+            λ _. split (λ c. with_clocks c) false false (eqb n 2) _ _ (λ _. kept) λ _. kept
+
+  system_cycle : Next false false (Devices.happens hertz Happening.system_cycle (build m s d))
+  unfolding Model
+  system_cycle =
+      split (λ w. w) false false (not (Clocks.system_runs hertz clocks)) _ _ (λ _. kept)
+        λ _.
+          rw (and-false (List.has d.ready 23), and-false (List.has d.ready 24))
+            (plain false _ (record d { stage = _; seen = _; edges = _; inputs = _ }) refl k.base
+              timed k.line)
+
+  -- `first`: whether it is the UART that the program uses.
+  new_modem : (first : Bool) (lines : ℕ)
+      → Next false false (record (build m s d) {
+        devices =
+            cond first
+              (record (build m s d).devices {
+                uart0 = Uart.new_modem lines (build m s d).devices.uart0;
+              })
+              (record (build m s d).devices {
+                uart1 = Uart.new_modem lines (build m s d).devices.uart1;
+              });
+      })
+  unfolding Model
+  new_modem true lines =
+      plain false _ (record d { raised = _; modem = lines }) refl k.base timed k.line
+  new_modem false lines =
+      plain false _ (record d { raised1 = _; modem1 = lines }) refl k.base timed k.line
+
+  modem : (u lines : ℕ)
+      → Next false false (Devices.happens hertz (Happening.modem u lines) (build m s d))
+  unfolding Model
+  modem u lines = go (eqb (u % 2) 0) _
+    where
+      go : (first : Bool) (lines : ℕ)
+          → Next false false (record (build m s d) {
+            devices =
+                cond first
+                  (record (build m s d).devices {
+                    uart0 =
+                        Uart.new_modem lines
+                          (cond first (build m s d).devices.uart0 (build m s d).devices.uart1);
+                  })
+                  (record (build m s d).devices {
+                    uart1 =
+                        Uart.new_modem lines
+                          (cond first (build m s d).devices.uart0 (build m s d).devices.uart1);
+                  });
+          })
+      go true lines = new_modem true lines
+      go false lines = new_modem false lines
+
+  abbrev with_ticks : Ticks.Ticks → World Devices.Devices
+  with_ticks t = record (build m s d) { devices = record (build m s d).devices { ticks = t } }
+
+  generator_follows : (n phase : ℕ)
+      → Next false false (Devices.happens hertz (Happening.generator_follows n phase) (build m s d))
+  unfolding Model
+  generator_follows zero phase = kept
+  generator_follows (suc zero) phase = kept
+  generator_follows (suc (suc zero)) phase =
+      split (λ t. with_ticks t) false false s.counts _ _
+        (λ counts.
+          split (λ t. with_ticks t) false false d.ticking _ _ (λ _. kept)
+            λ stands.
+              plain false _ (record d { ticking = true; left = phase % s.cycles }) refl k.base
+                (record {
+                  total = k.time.total;
+                  shown = k.time.shown;
+                  slow = rw (k.time.before stands) omega;
+                  near = rw (sane.twelve counts) (lt-suc (mod-lt phase omega));
+                  before = λ e. absurd (clash e);
+                  waits = λ e. absurd (clash (sym counts ∙ e));
+                  changed = k.time.changed;
+                  due = k.time.due;
+                })
+                k.line)
+        λ still.
+          plain false _ (record d { ticking = false }) refl k.base
+            (record {
+              total = k.time.total;
+              shown = k.time.shown;
+              slow = omega k.time.slow;
+              near = k.time.near;
+              before = λ _. k.time.before (k.time.waits still);
+              waits = λ _. refl;
+              changed = k.time.changed;
+              due = k.time.due;
+            })
+            k.line
+  generator_follows (suc (suc (suc zero))) phase = kept
+  generator_follows (suc (suc (suc (suc zero)))) phase = kept
+  generator_follows (suc (suc (suc (suc (suc zero))))) phase = kept
+  generator_follows (suc (suc (suc (suc (suc (suc n)))))) phase =
+      rw ((ltb-eq-false_iff (suc (suc (suc (suc (suc (suc n)))))) 6).1 omega) kept
+
+  reference_cycle : Next false true (Devices.happens hertz Happening.reference_cycle (build m s d))
+  unfolding Model
+  reference_cycle =
+      split (λ x. record (build m s d) { devices = x }) false true
+        (not (Clocks.reference_runs hertz clocks)) _ _
+        (λ _.
+          plain true _ d refl k.base
+            (record {
+              total = k.time.total;
+              shown = k.time.shown;
+              slow = omega k.time.slow;
+              near = k.time.near;
+              before = k.time.before;
+              waits = k.time.waits;
+              changed = k.time.changed;
+              due = k.time.due;
+            })
+            k.line)
+        λ _. rw (and-false (List.has d.ready 24 && true)) (
+          split
+            (λ t. record (build m s d) {
+              devices = record (build m s d).devices {
+                timer0 = t;
+                ticks = Ticks.cycle (build m s d).devices.ticks;
+              };
+            })
+            false true ((List.has d.ready 23 && true) && (d.ticking && eqb d.left 0)) _ _
+            (λ ticks. go true ticks) λ ticks. go false ticks)
+    where
+      go : (b : Bool)
+          → ((List.has d.ready 23 && true) && (d.ticking && eqb d.left 0)) ≡ b
+          → Next false true (record (build m s d) {
+            devices = record (build m s d).devices {
+              timer0 = record (build m s d).devices.timer0 {
+                time = cond b ((d.time + 1) % 2 ^ 64) d.time;
+              };
+              ticks = Ticks.cycle (build m s d).devices.ticks;
+            };
+          })
+      go b ticks =
+          split
+            (λ g. record (build m s d) {
+              devices = record (build m s d).devices {
+                timer0 = record (build m s d).devices.timer0 {
+                  time = cond b ((d.time + 1) % 2 ^ 64) d.time;
+                };
+                ticks = record (build m s d).devices.ticks { timer0 = g };
+              };
+            })
+            false true d.ticking _ _
+            (λ on.
+              plain true _ (record d { time = _; left = _ }) refl k.base
+                (tick_time k.time sane.twelve _ b true ticks on) k.line)
+            λ on.
+              plain true _ (record d { time = _; left = _ }) refl k.base
+                (tick_time k.time sane.twelve _ b false ticks on) k.line
+
+  -- A step of the UART, which the listener hears.
+  Hears : Moving → Type 0
+  Hears e =
+      let after : Log = Watch.listener true (Devices.shows (build m s e) 0) o in
+      Line text f.talks f.room f.rest e.queue e.sending after.ear after.heard
+      × (after.garbled ≡ false)
+      × (after.changes ≡ o.changes)
+      × (after.cycles ≡ o.cycles)
+
+  sounds : (w : World Devices.Devices) (e : Moving)
+      → w ≡ build m s e
+      → Based e
+      → Timed e (o.cycles + cond false 1 0)
+      → Hears e
+      → Next true false w
+  unfolding Watch.note Watch.looks Hears
+  sounds w e same base time (line, clean, changes, cycles) = (e, same,
+      rw (lamp m s d e sane.lamp k.base.dark base.dark, same_level (Devices.shows (build m s e) 25))
+        (record {
+          base = base;
+          time = rw (changes, cycles, add-zero o.changes) time;
+          line = line;
+          clean = clean;
+        }))
+
+  wire : f.talks ≡ true → Wired f s
+  wire t = subst (λ b. cond b (Wired f s) (s.first_pad ≡ 0x116)) t sane.wired
+
+  talk : f.talks ≡ true → Talk text f.room f.rest d.queue d.sending o.ear o.heard
+  talk t = subst (λ b. Line text b f.room f.rest d.queue d.sending o.ear o.heard) t k.line
+
+  mutes : f.talks ≡ false → Mute d.queue d.sending o.ear o.heard
+  mutes t = subst (λ b. Line text b f.room f.rest d.queue d.sending o.ear o.heard) t k.line
+
+  -- What the listener makes of it, if the UART's state is now that of `e`.
+  hears : (e : Moving)
+      → List.has e.driven 0 ≡ false
+      → (f.talks ≡ true → Serial.Sent 0x70 d.queue d.sending e.queue e.sending)
+      → (f.talks ≡ false → (e.queue ≡ []) × (e.sending ≡ none))
+      → Hears e
+  unfolding Hears Watch.listener
+  hears e low sends mute = go f.talks refl
+    where
+      go : (b : Bool)
+          → f.talks ≡ b
+          → let after : Log = Watch.listener true (Devices.shows (build m s e) 0) o in
+            Line text f.talks f.room f.rest e.queue e.sending after.ear after.heard
+            × (after.garbled ≡ false)
+            × (after.changes ≡ o.changes)
+            × (after.cycles ≡ o.cycles)
+      go true t =
+          let w = wire t in
+          let g = Serial.goes o.changes o.cycles (sends t) (talk t).flight (talk t).plain in
+          let o_is : o ≡ Serial.log o.ear o.heard o.changes o.cycles =
+            ap (λ b. record o { garbled = b }) k.clean in
+          let level : Devices.shows (build m s e) 0
+              ≡ cond (Serial.line e.sending) Level.high Level.low =
+            speaks m s e w.first w.pad low
+            ∙ ap (λ b. cond b Level.high Level.low)
+                (line_is s e.queue e.sending e.heard e.raised (Uart.shown e.modem) w.format) in
+          rw (t, level, awake (talk t), listens (Serial.line e.sending) o, o_is)
+            (record {
+              whole = g.whole';
+              flight = g.flight;
+              plain = g.plain;
+              space = λ r. Serial.shorter (sends t) ((talk t).space r);
+              all =
+                  sym (Serial.append_assoc g.whole' e.queue f.rest)
+                  ∙ ap (λ l. l ++ f.rest) g.all
+                  ∙ Serial.append_assoc (talk t).whole d.queue f.rest
+                  ∙ (talk t).all;
+            },
+              g.clean, g.changes, g.cycles)
+      go false t =
+          let q = mutes t in
+          let pad : s.first_pad ≡ 0x116 =
+            subst (λ b. cond b (Wired f s) (s.first_pad ≡ 0x116)) t sane.wired in
+          let empty = mute t in
+          rw (t, silent m s e pad low, q.not_yet)
+            (record { empty = empty.0; idle = empty.1; not_yet = refl; nothing = q.nothing },
+              k.clean, refl, refl)
+
+  beats : (starts b : Bool) (lines : ℕ)
+      → Next true false (record (build m s d) {
+        devices =
+            cond
+              (List.has d.ready 26 && fed_runs && leb 64 s.divisor)
+              (record (build m s d).devices {
+                uart0 = Uart.step starts b (Uart.new_modem lines (build m s d).devices.uart0);
+              })
+              (build m s d).devices;
+      })
+  unfolding Model
+  beats starts b lines = go _ refl
+    where
+      runs : f.talks ≡ true → (List.has d.ready 26 && fed_runs && leb 64 s.divisor) ≡ true
+      runs t =
+          let w = wire t in
+          let out : List.has d.ready 26 ≡ true = k.base.ready 26 w.ready in
+          and (and out (and (k.base.fed w.feeds out) (flows w.feeds))) w.divisor
+
+      nothing : {q q' : List ℕ} {x x' : Option Sending} {n : ℕ}
+          → q ≡ []
+          → x ≡ none
+          → Serial.Sent n q x q' x'
+          → (q' ≡ []) × (x' ≡ none)
+      nothing {q'} {x = x} {x'} {n} e h t =
+          no_more
+            (subst (λ y. Serial.Sent n [] y q' x') h (subst (λ l. Serial.Sent n l x q' x') e t))
+
+      go : (c : Bool)
+          → (List.has d.ready 26 && fed_runs && leb 64 s.divisor) ≡ c
+          → Next true false (record (build m s d) {
+            devices =
+                cond c
+                  (record (build m s d).devices {
+                    uart0 = Uart.step starts b (Uart.new_modem lines (build m s d).devices.uart0);
+                  })
+                  (build m s d).devices;
+          })
+      go true _ =
+          let (q, x, h, r, same, sent) =
+            Serial.steps s starts b d.queue d.sending d.heard _ _ sane.deaf in
+          sounds _ (record d { queue = q; sending = x; heard = h; raised = r; modem = lines })
+            (ap (λ v. record (build m s d) { devices = record (build m s d).devices { uart0 = v } })
+              same)
+            k.base timed
+            (hears _ k.base.low
+              (λ t. subst (λ f. Serial.Sent f d.queue d.sending q x) (wire t).format sent)
+              λ t. nothing (mutes t).empty (mutes t).idle sent)
+      go false idle = sounds _ d refl k.base timed (
+          hears d k.base.low (λ t. absurd (clash (sym (runs t) ∙ idle)))
+            λ t. ((mutes t).empty, (mutes t).idle))
+
+  baud : (u : ℕ) (starts : Bool)
+      → Next (eqb (u % 2) 0) false (Devices.happens hertz (Happening.baud u starts) (build m s d))
+  unfolding Model
+  baud u starts = go (eqb (u % 2) 0) refl
+    where
+      go : (first : Bool)
+          → eqb (u % 2) 0 ≡ first
+          → Next
+              (eqb (u % 2) 0)
+              false
+              (Devices.happens hertz (Happening.baud u starts) (build m s d))
+      go true e = rw e (beats starts _ _)
+      go false e = rw (e, and-false (List.has d.ready 27 && fed_runs)) kept
+
+  -- All of them.
+  pub after : (h : Happening)
+      → Watch.fair h ≡ true
+      → Next (Watch.beats h) (Watch.ticks h) (Devices.happens hertz h (build m s d))
+  after Happening.crystal_cycle _ = crystal
+  after Happening.reference_cycle _ = reference_cycle
+  after Happening.system_cycle _ = system_cycle
+  after (Happening.baud u starts) _ = baud u starts
+  after (Happening.released n) _ = released n
+  after Happening.reference_follows _ = reference_follows
+  after Happening.system_follows _ = system_follows
+  after (Happening.clock_follows n) _ = clock_follows n
+  after (Happening.pll_locks n) _ = pll_locks n
+  after (Happening.pll_slips n notes) _ = pll_slips n notes
+  after (Happening.generator_follows n phase) _ = generator_follows n phase
+  after (Happening.alarm_rings n) _ = alarm_rings n
+  after (Happening.modem u lines) _ = modem u lines
+  after (Happening.noise n) _ = noise n
+  after (Happening.outside driven high) fair = outside driven high fair

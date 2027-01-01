@@ -1,0 +1,130 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- A PLL, which multiplies the crystal's frequency. It locks at some time after it was powered up.
+use ArmM.Base.List
+from Prim.Native.Nat use bit_and, bit_or, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌
+from RP2350.Registers use Way
+use RP2350Devices.Block
+from RP2350Devices.Block use Gate, Read, Write, flag
+from native.Bool use eqb, leb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use [], ◌∷◌
+from std.Option use some
+
+pub record Pll : Type 0 where
+  pub reference_divider : ℕ
+  pub bypass : Bool
+  pub power : ℕ  -- PWR, where a 1 switches a part off
+  pub feedback : ℕ
+  pub dividers : ℕ  -- PRIM, with the two dividers of the output
+  pub gate : Gate
+  pub locked : Bool
+  -- Whether it was seen unlocked, as CS (bit 0) and INTR (bit 1) remember it.
+  pub slipped : ℕ
+
+abbrev pub initial : Pll
+initial = record {
+  reference_divider = 1;
+  bypass = false;
+  power = 0x2d;
+  feedback = 0;
+  dividers = 0x77000;
+  gate = Block.shut;
+  locked = false;
+  slipped = 0;
+}
+
+-- The PLL as a whole, the oscillator in it, and the dividers after that.
+abbrev pub runs : Pll → Bool
+runs s = not (List.has s.power 0) && not (List.has s.power 5)
+
+abbrev pub first_divider : Pll → ℕ
+first_divider s = s.dividers / 0x10000 % 8
+
+abbrev pub second_divider : Pll → ℕ
+second_divider s = s.dividers / 0x1000 % 8
+
+-- Whether the settings are within the limits that the chip's makers give, for a crystal of so many Hz.
+unfoldable pub fits : (crystal : ℕ) → Pll → Bool
+fits crystal s =
+    not (eqb s.reference_divider 0)
+    && leb (5000000 * s.reference_divider) crystal
+    && leb 16 s.feedback
+    && leb s.feedback 320
+    && leb (750000000 * s.reference_divider) (crystal * s.feedback)
+    && leb (crystal * s.feedback) (1600000000 * s.reference_divider)
+    && not (eqb (first_divider s) 0)
+    && not (eqb (second_divider s) 0)
+
+-- Whether there is a clock at the output that the model says something about.
+abbrev pub usable : (crystal : ℕ) → Pll → Bool
+usable crystal s = fits crystal s && runs s && not (List.has s.power 3) && s.locked && not s.bypass
+
+-- The output's frequency is the crystal's times the first over the second.
+abbrev pub over : Pll → ℕ
+over s = s.feedback
+
+abbrev pub under : Pll → ℕ
+under s = s.reference_divider * (first_divider s * second_divider s)
+
+unfoldable pub lock : Pll → Pll
+lock s = cond (runs s) (record s { locked = true }) s
+
+-- `which` is a mask of the two notes.
+unfoldable pub slip : (which : ℕ) → Pll → Pll
+slip which s = cond s.locked s (record s { slipped = bit_or s.slipped (which % 4) })
+
+abbrev raised : Pll → ℕ
+raised s = s.slipped / 2
+
+abbrev pub asks : Pll → Bool
+asks s = not (eqb (Block.passed s.gate (s.slipped / 2)) 0)
+
+unfoldable pub read : (offset : ℕ) → Pll → Read Pll
+read o s = Block.at o [
+  (0x00,
+      some
+        (flag s.locked 0x80000000
+            + flag (List.has s.slipped 0) 0x40000000
+            + flag s.bypass 0x100
+            + s.reference_divider,
+          s)),
+  (0x04, some (s.power, s)),
+  (0x08, some (s.feedback, s)),
+  (0x0c, some (s.dividers, s)),
+  (0x10, some (raised s, s)),
+  (0x14, some (s.gate.enabled, s)),
+  (0x18, some (s.gate.forced, s)),
+  (0x1c, some (Block.passed s.gate (raised s), s)),
+]
+
+-- The dividers that the oscillator depends on change only while it is off, and those after it only
+-- while they are off.
+unfoldable pub write : Way → (offset value : ℕ) → Pll → Write Pll
+write w o v s = Block.at o [
+  (0x00,
+      let old : ℕ = flag s.bypass 0x100 + s.reference_divider in
+        let new : ℕ = Block.stored w 0x13f old v in
+        let after : Pll = record s {
+          reference_divider = new % 0x40;
+          bypass = eqb (new / 0x100) 1;
+        } in
+        let forgets : Bool = List.has v 30 in
+        Block.only_if (eqb new old || not (runs s)) (
+          cond forgets (Block.plainly w (some (record after { slipped = bit_and s.slipped 2 })))
+            (some after))),
+  (0x04,
+      let after : Pll = record s { power = Block.stored w 0x2d s.power v } in
+        some (cond (runs after) after (record after { locked = false }))),
+  (0x08,
+      let new : ℕ = Block.stored w 0xfff s.feedback v in
+        Block.only_if (eqb new s.feedback || not (runs s)) (some (record s { feedback = new }))),
+  (0x0c,
+      let new : ℕ = Block.stored w 0x77000 s.dividers v in
+        Block.only_if (eqb new s.dividers || List.has s.power 3)
+          (some (record s { dividers = new }))),
+  (0x10,
+      Block.plainly w (some (cond (List.has v 0) (record s { slipped = bit_and s.slipped 1 }) s))),
+  (0x14, some (record s { gate = record s.gate { enabled = Block.stored w 1 s.gate.enabled v } })),
+  (0x18, some (record s { gate = record s.gate { forced = Block.stored w 1 s.gate.forced v } })),
+  (0x1c, some s),
+]

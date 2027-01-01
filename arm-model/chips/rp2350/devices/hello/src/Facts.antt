@@ -1,0 +1,163 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- What is known in a phase of the program, beside what it has set, and that it survives whatever the
+-- devices do by themselves.
+use ArmM.Base.List
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌^◌, ◌≤◌
+use RP2350Devices.Pll
+use RP2350Devices.Uart
+from RP2350Devices.Uart use Sending
+from RP2350Hello.Phase use Moving, Settings
+use RP2350Hello.Watch
+from RP2350Hello.Watch use Ear, Log
+from native.Bool use eqb, leb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+abbrev pub hertz : ℕ
+hertz = 12000000
+
+-- What the program has seen so far, so that it holds from there on.
+pub record Seen : Type 0 where
+  pub stable : Bool  -- the crystal
+  pub reference : Bool  -- whether clk_ref has followed
+  pub system : Bool
+  pub locked : Bool
+  pub ready : ℕ
+  -- The LED's changes are not ahead of this time, and this time not ahead of the timer but for `slack`.
+  pub target : ℕ
+  pub slack : ℕ
+  -- Whether the UART's line is on the pin, and what of the text is still to be sent.
+  pub talks : Bool
+  pub room : Bool  -- whether the UART can take another character
+  pub rest : List ℕ
+
+-- ## The clocks and resets
+
+-- What a switch may let through on the way.
+pub data Few : Option ℕ → Type 0 where
+  nothing : Few none
+  zeroth : Few (some 0)
+  first : Few (some 1)
+  second : Few (some 2)
+
+pub record Base (f : Seen) (s : Settings) (driven starting : ℕ)
+    (reference_now system_now : Option ℕ) (locked_now : Bool) (ready_now : ℕ) (fed_now : Bool)
+    : Type 0 where
+  pub low : List.has driven 0 ≡ false
+  pub dark : List.has driven 25 ≡ false
+  pub stable : f.stable ≡ true → starting ≡ 0
+  pub reference : f.reference ≡ true → reference_now ≡ some s.reference
+  pub system : f.system ≡ true → system_now ≡ some s.system
+  pub few : Few system_now
+  pub few' : Few reference_now
+  pub locked : f.locked ≡ true → locked_now ≡ true
+  pub ready : (i : ℕ) → List.has f.ready i ≡ true → List.has ready_now i ≡ true
+  pub down : List.has s.held 26 ≡ true → List.has ready_now 26 ≡ false
+  pub fed : s.feeds ≡ true → List.has ready_now 26 ≡ true → fed_now ≡ true
+  pub unfed : s.feeds ≡ false → fed_now ≡ false
+
+-- ## Time
+
+-- `total`: how often the timer has ticked.
+pub record Time (f : Seen) (s : Settings) (time left : ℕ) (ticking : Bool) (changes cycles : ℕ)
+    : Type 0 where
+  pub total : ℕ
+  pub shown : time ≡ total % 2 ^ 64
+  pub slow : 12 * total ≤ cycles + left
+  pub near : left ≤ 11
+  pub before : ticking ≡ false → total ≡ 0
+  pub waits : s.counts ≡ false → ticking ≡ false
+  pub changed : 500000 * changes ≤ f.target
+  pub due : f.target ≤ total + f.slack
+
+-- ## The line
+
+-- The bits that are still to come, put before those that came.
+unfoldable pub onto : (rest before : List Bool) → List Bool
+onto [] before = before
+onto (b ∷ rest) before = onto rest (b ∷ before)
+
+-- How far the listener is with the character that is being sent. `whole` is what it will have heard
+-- after that.
+pub data Flight : Option Sending → Ear → (heard whole : List ℕ) → Type 0 where
+  still : (h : List ℕ) → Flight none Ear.rests h h
+  ends : (h : List ℕ) (b : Bool) → Flight (some (record { bits = [ b ]; left = 0 })) Ear.rests h h
+  flies : (h : List ℕ) (b : Bool) (rest before : List Bool) (left v : ℕ)
+      → Watch.character (onto rest (b ∷ before)) ≡ some v
+      → (eqb left 0 && eqb (List.length rest) 0) ≡ false
+      → Flight
+          (some (record { bits = b ∷ rest; left = left }))
+          (Ear.takes (b ∷ before) (List.length rest) left)
+          h
+          (h ++ [ v ])
+
+-- Whether the UART sends a character in a way that the listener understands.
+abbrev pub Plain : ℕ → Type 0
+Plain v = Watch.character (onto [ true ] (onto (Uart.bits_of 8 v) [ false ])) ≡ some v
+
+pub data Each (P : ℕ → Type 0) : List ℕ → Type 0 where
+  empty : Each P []
+  more : (v : ℕ) (rest : List ℕ) → P v → Each P rest → Each P (v ∷ rest)
+
+pub record Talk (text : List ℕ) (room : Bool) (rest queue : List ℕ) (sending : Option Sending)
+    (ear : Ear) (heard : List ℕ) : Type 0 where
+  pub whole : List ℕ
+  pub flight : Flight sending ear heard whole
+  pub plain : Each Plain queue
+  pub all : whole ++ (queue ++ rest) ≡ text
+  pub space : room ≡ true → leb 32 (List.length queue) ≡ false
+
+pub record Mute (queue : List ℕ) (sending : Option Sending) (ear : Ear) (heard : List ℕ)
+    : Type 0 where
+  pub empty : queue ≡ []
+  pub idle : sending ≡ none
+  pub not_yet : ear ≡ Ear.deaf
+  pub nothing : heard ≡ []
+
+abbrev pub Line : (text : List ℕ) (talks room : Bool) (rest queue : List ℕ)
+    → Option Sending
+    → Ear
+    → List ℕ
+    → Type 0
+Line text talks room rest queue sending ear heard =
+    cond talks (Talk text room rest queue sending ear heard) (Mute queue sending ear heard)
+
+-- ## Together
+
+pub record Known (text : List ℕ) (f : Seen) (s : Settings) (d : Moving) (o : Log) : Type 0 where
+  pub base : Base f s d.driven d.starting d.reference d.system d.locked d.ready d.fed
+  pub time : Time f s d.time d.left d.ticking o.changes o.cycles
+  pub line : Line text f.talks f.room f.rest d.queue d.sending o.ear o.heard
+  pub clean : o.garbled ≡ false
+
+-- What the settings have to be for that to last.
+-- The UART sends at 8 bits, no parity and 1 stop bit, and GPIO 0 shows its line.
+pub record Wired (f : Seen) (s : Settings) : Type 0 where
+  pub first : s.first ≡ 2
+  pub pad : s.first_pad ≡ 0x56
+  pub format : s.format ≡ 0x70
+  pub control : s.control ≡ 0x101
+  pub divisor : leb 64 s.divisor ≡ true
+  pub feeds : s.feeds ≡ true
+  pub ready : List.has f.ready 26 ≡ true
+
+pub record Sane (f : Seen) (s : Settings) : Type 0 where
+  pub on : f.stable ≡ true → s.on ≡ true
+  pub source : Few (some s.system)
+  pub source' : Few (some s.reference)
+  pub runs : s.feeds ≡ true → (f.stable && f.system && f.locked) ≡ true
+  pub from_pll :
+      s.feeds ≡ true → (eqb s.system 1 && eqb s.other 0 && not (List.has s.power 3)) ≡ true
+  pub fits :
+      s.feeds ≡ true
+      → Pll.fits hertz
+          (record Pll.initial { power = s.power; feedback = s.feedback; dividers = s.dividers })
+        ≡ true
+  pub powered : f.locked ≡ true → (not (List.has s.power 0) && not (List.has s.power 5)) ≡ true
+  pub twelve : s.counts ≡ true → s.cycles ≡ 12
+  pub lamp : (eqb s.last 5 || eqb s.last 31) ≡ true
+  pub slack : f.slack ≤ 500000
+  pub deaf : (List.has s.control 0 && List.has s.control 9) ≡ false
+  pub wired : cond f.talks (Wired f s) (s.first_pad ≡ 0x116)

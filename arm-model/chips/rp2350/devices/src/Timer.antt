@@ -1,0 +1,143 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- A timer: a clock of 64 bits that counts ticks, and four alarms on its lower half.
+use ArmM.Base.List
+from Prim.Native.Nat use bit_or, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌^◌
+from RP2350.Registers use Way
+use RP2350Devices.Block
+from RP2350Devices.Block use Gate, Read, Write, flag
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, not, ◌&&◌
+from std.List use [], ◌∷◌
+from std.Option use Option, none, some
+
+-- One for each alarm.
+pub record Four : Type 0 where
+  pub a0 : ℕ
+  pub a1 : ℕ
+  pub a2 : ℕ
+  pub a3 : ℕ
+
+abbrev pub alarm_of : Four → ℕ → ℕ
+alarm_of s k = cond (eqb k 0) s.a0 (cond (eqb k 1) s.a1 (cond (eqb k 2) s.a2 s.a3))
+
+abbrev pub with_alarm : Four → (k value : ℕ) → Four
+with_alarm s k v =
+    cond (eqb k 0) (record s { a0 = v })
+      (cond (eqb k 1) (record s { a1 = v })
+        (cond (eqb k 2) (record s { a2 = v }) (record s { a3 = v })))
+
+pub record Timer : Type 0 where
+  pub time : ℕ
+  pub paused : Bool
+  pub locked : Bool
+  pub counts_system : Bool  -- cycles of clk_sys in place of ticks
+  pub debug_pause : ℕ  -- which debuggers pause it. None is ever there.
+  -- Reading the lower half keeps the upper half for one read, and writing it waits for the other.
+  pub upper : Option ℕ
+  pub lower : Option ℕ
+  pub alarms : Four
+  pub armed : ℕ  -- as a mask
+  pub raised : ℕ
+  pub gate : Gate
+
+abbrev pub initial : Timer
+initial = record {
+  time = 0;
+  paused = false;
+  locked = false;
+  counts_system = false;
+  debug_pause = 7;
+  upper = none;
+  lower = none;
+  alarms = record { a0 = 0; a1 = 0; a2 = 0; a3 = 0 };
+  armed = 0;
+  raised = 0;
+  gate = Block.shut;
+}
+
+abbrev pub low : Timer → ℕ
+low s = s.time % 0x100000000
+
+abbrev pub high : Timer → ℕ
+high s = s.time / 0x100000000
+
+-- The alarms whose time is now.
+abbrev pub due : Timer → ℕ
+due s = Block.mask_of 4 0 λ k. List.has s.armed k && eqb (alarm_of s.alarms k) (low s)
+
+-- An alarm goes off while the clock shows its time, at the latest when that ends.
+unfoldable pub ring : Timer → Timer
+ring s = record s { raised = bit_or s.raised (due s); armed = Block.clear s.armed (due s) }
+
+unfoldable pub tick : Timer → Timer
+unfolding ring
+tick s = cond s.paused s (record (ring s) { time = (s.time + 1) % 0x10000000000000000 })
+
+-- The four interrupts, as a mask.
+abbrev pub lines : Timer → ℕ
+lines s = Block.passed s.gate s.raised
+
+unfoldable pub read : (offset : ℕ) → Timer → Read Timer
+read o s = Block.at o [
+  (0x08, elim s.upper [ none ↦ none | some h ↦ some (h, record s { upper = none }) ]),
+  (0x0c, some (low s, record s { upper = some (high s) })),
+  (0x10, alarm 0),
+  (0x14, alarm 1),
+  (0x18, alarm 2),
+  (0x1c, alarm 3),
+  (0x20, gives s.armed),
+  (0x24, gives (high s)),
+  (0x28, gives (low s)),
+  (0x2c, gives s.debug_pause),
+  (0x30, gives (flag s.paused 1)),
+  (0x34, gives (flag s.locked 1)),
+  (0x38, gives (flag s.counts_system 1)),
+  (0x3c, gives s.raised),
+  (0x40, gives s.gate.enabled),
+  (0x44, gives s.gate.forced),
+  (0x48, gives (lines s)),
+]
+  where
+    gives : ℕ → Read Timer
+    gives v = some (v, s)
+
+    alarm : ℕ → Read Timer
+    alarm k = gives (alarm_of s.alarms k)
+
+-- What a locked timer still takes isn't covered.
+unfoldable pub write : Way → (offset value : ℕ) → Timer → Write Timer
+write w o v s = Block.only_if (not s.locked) (
+    Block.at o [
+      (0x00,
+          Block.plainly w (elim s.lower [
+            | none ↦ none
+            | some l ↦ some (record s { time = v * 0x100000000 + l; lower = none })
+          ])),
+      (0x04, Block.plainly w (some (record s { lower = some v }))),
+      (0x08, some s),
+      (0x0c, some s),
+      (0x10, alarm 0),
+      (0x14, alarm 1),
+      (0x18, alarm 2),
+      (0x1c, alarm 3),
+      (0x20, Block.plainly w (some (record s { armed = Block.clear s.armed (v % 16) }))),
+      (0x24, some s),
+      (0x28, some s),
+      (0x2c, some (record s { debug_pause = Block.stored w 6 s.debug_pause v })),
+      (0x30, some (record s { paused = eqb (Block.stored w 1 (flag s.paused 1) v) 1 })),
+      (0x34, some (record s { locked = eqb (Block.stored w 1 0 v) 1 })),
+      (0x38,
+          some (record s { counts_system = eqb (Block.stored w 1 (flag s.counts_system 1) v) 1 })),
+      (0x3c, Block.plainly w (some (record s { raised = Block.clear s.raised (v % 16) }))),
+      (0x40,
+          some
+            (record s { gate = record s.gate { enabled = Block.stored w 15 s.gate.enabled v } })),
+      (0x44,
+          some (record s { gate = record s.gate { forced = Block.stored w 15 s.gate.forced v } })),
+      (0x48, some s),
+    ])
+  where
+    alarm : ℕ → Write Timer
+    alarm k =
+        Block.plainly w
+          (some (record s { alarms = with_alarm s.alarms k v; armed = bit_or s.armed (2 ^ k) }))

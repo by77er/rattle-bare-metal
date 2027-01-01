@@ -1,0 +1,415 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- A UART, which is Arm's PL011. It works in steps of a sixteenth of a bit: `step` is one of them, and
+-- `divisor` says how many cycles of clk_peri each takes.
+--
+-- Infrared is left out. What the modem's lines do is not said, but for CTS and RTS.
+use ArmM.Base.List
+from Prim.Native.Nat use bit_or, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from RP2350.Registers use Way
+use RP2350Devices.Block
+from RP2350Devices.Block use Read, Write, flag
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+
+-- What the line will show, where the first is what it shows now, for `left` more steps after this.
+pub record Sending : Type 0 where
+  pub bits : List Bool
+  pub left : ℕ
+
+pub data Receiving : Type 0 where
+  quiet : Receiving
+  held : Receiving  -- after a break, until the line is high again
+  starting : (left : ℕ) → Receiving
+  -- The bits that came so far, with the last one first.
+  taking : (bits : List Bool) (more left : ℕ) → Receiving
+
+pub record Uart : Type 0 where
+  pub whole : ℕ  -- IBRD
+  pub part : ℕ  -- FBRD, in 64ths
+  pub divisor : ℕ  -- both, in 64ths, as the last write to LCR_H took them over
+  pub format : ℕ  -- LCR_H
+  pub control : ℕ  -- CR
+  pub levels : ℕ  -- IFLS
+  pub mask : ℕ  -- IMSC
+  pub requests : ℕ  -- DMACR
+  pub low_power : ℕ  -- ILPR
+  pub queue : List ℕ  -- to be sent
+  pub sending : Option Sending
+  pub received : List ℕ  -- each with its errors from bit 8 on
+  pub receiving : Receiving
+  pub heard : Bool × Bool  -- what RXD showed in the last step and in the one before
+  pub lost : Bool  -- whether something came while `received` was full, which the next one tells
+  pub errors : ℕ  -- RSR
+  pub silence : ℕ  -- steps since something came
+  pub raised : ℕ
+  pub modem : ℕ  -- as the flag register shows it: CTS, DSR, DCD, and RI at bit 8
+
+abbrev pub initial : Uart
+initial = record {
+  whole = 0;
+  part = 0;
+  divisor = 0;
+  format = 0;
+  control = 0x300;
+  levels = 0x12;
+  mask = 0;
+  requests = 0;
+  low_power = 0;
+  queue = [];
+  sending = none;
+  received = [];
+  receiving = Receiving.quiet;
+  heard = (true, true);
+  lost = false;
+  errors = 0;
+  silence = 0;
+  raised = 0;
+  modem = 0;
+}
+
+-- ## Settings
+
+abbrev pub has_queues : Uart → Bool
+has_queues s = List.has s.format 4
+
+abbrev pub depth : Uart → ℕ
+depth s = cond (has_queues s) 32 1
+
+abbrev pub enabled : Uart → Bool
+enabled s = List.has s.control 0
+
+abbrev pub sends : Uart → Bool
+sends s = enabled s && List.has s.control 8
+
+abbrev pub receives : Uart → Bool
+receives s = enabled s && List.has s.control 9
+
+abbrev pub loops : Uart → Bool
+loops s = List.has s.control 7
+
+abbrev pub data_bits : (format : ℕ) → ℕ
+data_bits f = 5 + f / 0x20 % 4
+
+-- Whether an odd number of them are 1.
+unfoldable pub is_odd : List Bool → Bool
+is_odd [] = false
+is_odd (b ∷ rest) = cond b (not (is_odd rest)) (is_odd rest)
+
+abbrev pub parity : (format : ℕ) → List Bool → Bool
+parity f bits =
+    let even : Bool = List.has f 2 in
+    cond (List.has f 7) (not even) (cond even (is_odd bits) (not (is_odd bits)))
+
+-- The lowest bit first.
+unfoldable pub bits_of : (count value : ℕ) → List Bool
+bits_of zero v = []
+bits_of (suc k) v = eqb (v % 2) 1 ∷ bits_of k (v / 2)
+
+-- What the line shows for one character: a 0, the character, the parity if there is one, and 1 or 2
+-- times a 1.
+unfoldable pub frame : (format value : ℕ) → List Bool
+unfolding bits_of is_odd
+frame f v =
+    let bits : List Bool = bits_of (data_bits f) v in
+    false ∷ bits
+    ++ cond (List.has f 1) [ parity f bits ] []
+    ++ cond (List.has f 3) [ true, true ] [ true ]
+
+-- ## Outputs
+
+-- TXD. Between characters it is high, or low for a break.
+unfoldable pub line : Uart → Bool
+line s = elim s.sending [
+  | none ↦ not (List.has s.format 0)
+  | some x ↦ elim x.bits [ [] ↦ true | b ∷ _ ↦ b ]
+]
+
+-- After how many entries the interrupts come.
+abbrev pub mark : (code : ℕ) → ℕ
+mark c = cond (eqb c 0) 4 (cond (eqb c 1) 8 (cond (eqb c 2) 16 (cond (eqb c 3) 24 28)))
+
+abbrev receive_mark : Uart → ℕ
+receive_mark s = cond (has_queues s) (mark (s.levels / 8)) 1
+
+abbrev send_mark : Uart → ℕ
+send_mark s = cond (has_queues s) (mark (s.levels % 8)) 0
+
+-- RTS as the pin shows it, where low asks the other side to go on.
+unfoldable pub rts : Uart → Bool
+rts s = not (
+    cond (List.has s.control 14) (ltb (List.length s.received) (receive_mark s))
+      (List.has s.control 11))
+
+abbrev pub asks : Uart → Bool
+asks s = not (eqb (Block.passed (record { enabled = s.mask; forced = 0 }) s.raised) 0)
+
+-- ## Queues, and the interrupts that depend on them
+
+-- The interrupt for sending comes when the queue falls to its mark, and goes when it grows past it.
+abbrev pub sent_queue : List ℕ → Uart → Uart
+sent_queue after s =
+    let old : ℕ = List.length s.queue in
+    let new : ℕ = List.length after in
+    record s {
+      queue = after;
+      raised =
+          cond (ltb (send_mark s) new) (Block.clear s.raised 0x20)
+            (cond (ltb (send_mark s) old) (bit_or s.raised 0x20) s.raised);
+    }
+
+abbrev pub received_queue : List ℕ → Uart → Uart
+received_queue after s =
+    let old : ℕ = List.length s.received in
+    let new : ℕ = List.length after in
+    let raised : ℕ =
+      cond (ltb new (receive_mark s)) (Block.clear s.raised 0x10)
+        (cond (ltb old (receive_mark s)) (bit_or s.raised 0x10) s.raised) in
+    record s { received = after; raised = cond (eqb new 0) (Block.clear raised 0x40) raised }
+
+-- ## A sixteenth of a bit
+
+-- `starts`: whether the next character starts now, if one may.
+unfoldable pub send_step : (starts : Bool) → Uart → Uart
+unfolding frame
+send_step starts s = elim s.sending [
+  | some x ↦
+      cond (eqb x.left 0)
+        (elim x.bits [
+          | [] ↦ record s { sending = none }
+          | _ ∷ rest ↦ elim rest [
+            | [] ↦ record s { sending = none }
+            | b ∷ more ↦ record s { sending = some (record { bits = b ∷ more; left = 15 }) }
+          ]
+        ])
+        (record s { sending = some (record x { left = x.left - 1 }) })
+  | none ↦
+      cond (starts && sends s && (not (List.has s.control 15) || List.has s.modem 0))
+        (elim s.queue [
+          | [] ↦ s
+          | v ∷ rest ↦ record (sent_queue rest s) {
+            sending = some (record { bits = frame s.format v; left = 15 });
+          }
+        ])
+        s
+]
+
+unfoldable pub any_high : List Bool → Bool
+any_high [] = false
+any_high (b ∷ rest) = b || any_high rest
+
+unfoldable pub number_of : List Bool → ℕ
+number_of [] = 0
+number_of (b ∷ rest) = flag b 1 + 2 * number_of rest
+
+unfoldable pub reversed : List Bool → List Bool → List Bool
+reversed [] done = done
+reversed (b ∷ rest) done = reversed rest (b ∷ done)
+
+unfoldable pub first : ℕ → List Bool → List Bool
+first zero l = []
+first (suc k) [] = []
+first (suc k) (b ∷ rest) = b ∷ first k rest
+
+unfoldable pub nth : List Bool → ℕ → Bool
+nth [] k = false
+nth (b ∷ rest) zero = b
+nth (b ∷ rest) (suc k) = nth rest k
+
+-- A whole character has come: its bits, its parity and the first bit after it, with the last first.
+unfoldable pub take_in : List Bool → Uart → Uart
+unfolding any_high number_of reversed first nth is_odd
+take_in backward s =
+    let bits : List Bool = reversed backward [] in
+    let n : ℕ = data_bits s.format in
+    let value : List Bool = first n bits in
+    let has_parity : Bool = List.has s.format 1 in
+    let wrong_parity : Bool = has_parity && not (same (nth bits n) (parity s.format value)) in
+    let no_end : Bool = not (nth bits (cond has_parity (suc n) n)) in
+    let is_break : Bool = not (any_high bits) in
+    let errors : ℕ = flag no_end 1 + flag wrong_parity 2 + flag is_break 4 in
+    let full : Bool = leb (depth s) (List.length s.received) in
+    let after : Uart =
+      cond full (record s { lost = true; errors = bit_or s.errors 8 })
+        (record (received_queue
+          (s.received ++ [ number_of value + errors * 0x100 + flag s.lost 0x800 ]) s) {
+            lost = false;
+          }) in
+    record after {
+      receiving = cond is_break Receiving.held Receiving.quiet;
+      silence = 0;
+      raised = bit_or after.raised (cond full 0x400 (errors * 0x80));
+    }
+  where
+    same : Bool → Bool → Bool
+    same a b = cond a b (not b)
+
+-- `input`: what the line shows. A bit is what the line showed twice or more in the three steps around
+-- its middle, and is known one step after that.
+unfoldable pub receive_step : (input : Bool) → Uart → Uart
+unfolding take_in
+receive_step input s =
+    let bit : Bool = most input s.heard.0 s.heard.1 in
+    elim s.receiving [
+      | Receiving.quiet ↦
+          cond (receives s && not input) (record s { receiving = Receiving.starting 7 }) s
+      | Receiving.held ↦ cond input (record s { receiving = Receiving.quiet }) s
+      -- In the middle of the first bit the line has to be low still.
+      | Receiving.starting left ↦ elim left [
+        | suc k ↦ record s { receiving = Receiving.starting k }
+        | zero ↦
+            cond input (record s { receiving = Receiving.quiet })
+              (record s {
+                receiving =
+                    Receiving.taking [] (data_bits s.format + flag (List.has s.format 1) 1) 16;
+              })
+      ]
+      | Receiving.taking bits more left ↦ elim left [
+        | suc k ↦ record s { receiving = Receiving.taking bits more k }
+        | zero ↦ elim more [
+          | zero ↦ take_in (bit ∷ bits) s
+          | suc m ↦ record s { receiving = Receiving.taking (bit ∷ bits) m 15 }
+        ]
+      ]
+    ]
+  where
+    most : Bool → Bool → Bool → Bool
+    most a b c = cond a (b || c) (b && c)
+
+-- After 32 bits of silence, what has come is announced though it is little.
+abbrev pub patience : ℕ
+patience = 512
+
+abbrev wait_step : Uart → Uart
+wait_step s =
+    cond (eqb (List.length s.received) 0) (record s { silence = 0 })
+      (record s {
+        silence = s.silence + 1;
+        raised = cond (eqb (s.silence + 1) patience) (bit_or s.raised 0x40) s.raised;
+      })
+
+-- The flag register's view of the modem's lines.
+unfoldable pub shown : ℕ → ℕ
+shown lines =
+    flag (List.has lines 0) 1
+    + flag (List.has lines 1) 2
+    + flag (List.has lines 2) 4
+    + flag (List.has lines 8) 0x100
+
+-- A change of the modem's lines. The interrupts number them RI, CTS, DCD and DSR.
+unfoldable pub new_modem : ℕ → Uart → Uart
+unfolding shown
+new_modem lines s =
+    let changed : ℕ → ℕ → ℕ =
+      λ bit weight. flag (not (eqb (lines / 2 ^ bit % 2) (s.modem / 2 ^ bit % 2))) weight in
+    record s {
+      modem = shown lines;
+      raised = bit_or s.raised (changed 8 1 + changed 0 2 + changed 2 4 + changed 1 8);
+    }
+
+unfoldable pub step : (starts input : Bool) → Uart → Uart
+unfolding send_step receive_step line
+step starts input s =
+    let b : Bool = cond (loops s) (line s) input in
+    send_step starts (wait_step (record (receive_step b s) { heard = (b, s.heard.0) }))
+
+-- ## Registers
+
+abbrev pub is_busy : Uart → Bool
+is_busy s = elim s.sending [ some _ ↦ true | none ↦ not (eqb (List.length s.queue) 0) ]
+
+abbrev pub is_full : Uart → Bool
+is_full s = leb (depth s) (List.length s.queue)
+
+unfoldable pub flags : Uart → ℕ
+flags s =
+    flag (eqb (List.length s.queue) 0) 0x80
+    + flag (leb (depth s) (List.length s.received)) 0x40
+    + flag (is_full s) 0x20
+    + flag (eqb (List.length s.received) 0) 0x10
+    + flag (is_busy s) 8
+    + s.modem
+
+unfoldable pub read : (offset : ℕ) → Uart → Read Uart
+unfolding flags
+read o s =
+    Block.at o
+      (
+        -- What an empty queue gives isn't documented.
+        [
+          (0x00,
+              elim s.received [
+                | [] ↦ none
+                | v ∷ rest ↦ some (v,
+                    record (received_queue rest s) {
+                      errors = v / 0x100 % 8 + flag (List.has s.errors 3) 8;
+                    })
+              ]),
+          (0x04, gives s.errors),
+          (0x18, gives (flags s)),
+          (0x20, gives s.low_power),
+          (0x24, gives s.whole),
+          (0x28, gives s.part),
+          (0x2c, gives s.format),
+          (0x30, gives s.control),
+          (0x34, gives s.levels),
+          (0x38, gives s.mask),
+          (0x3c, gives s.raised),
+          (0x40, gives (Block.passed (record { enabled = s.mask; forced = 0 }) s.raised)),
+          (0x48, gives s.requests),
+          (0xfe0, gives 0x11),
+          (0xfe4, gives 0x10),
+          (0xfe8, gives 0x34),
+          (0xfec, gives 0),
+          (0xff0, gives 0x0d),
+          (0xff4, gives 0xf0),
+          (0xff8, gives 0x05),
+          (0xffc, gives 0xb1),
+        ])
+  where
+    gives : ℕ → Read Uart
+    gives v = some (v, s)
+
+abbrev is_idle : Uart → Bool
+is_idle s = not (is_busy s) && elim s.receiving [ Receiving.quiet ↦ true | _ ↦ false ]
+
+unfoldable pub write : Way → (offset value : ℕ) → Uart → Write Uart
+write w o v s = Block.at o (
+    -- What happens to a character that a full queue gets isn't documented.
+    (0x00,
+      Block.plainly w
+        (Block.only_if (not (is_full s)) (some (sent_queue (s.queue ++ (v % 0x100 ∷ [])) s))))
+    ∷ (0x04, some (record s { errors = 0 }))
+    ∷ (0x18, some s)
+    ∷ (0x20, some (record s { low_power = Block.stored w 0xff s.low_power v }))
+    ∷ (0x24, some (record s { whole = Block.stored w 0xffff s.whole v }))
+    ∷ (0x28, some (record s { part = Block.stored w 0x3f s.part v }))
+    -- A new format, or a new speed, which needs this write too, wants a UART that is switched off and
+    -- idle. Without queues there is room for one character, and what was in them is gone.
+    ∷ (0x2c,
+        let format : ℕ = Block.stored w 0xff s.format v in
+          let divisor : ℕ = s.whole * 64 + s.part in
+          Block.only_if (not (enabled s) && is_idle s) (
+            some (record s {
+              format = format;
+              divisor = divisor;
+              received = cond (eqb (format / 0x10 % 2) (s.format / 0x10 % 2)) s.received [];
+            })))
+    ∷ (0x30,
+        let control : ℕ = Block.stored w 0xff87 s.control v in
+          Block.only_if
+            (not (List.has control 1)
+              && not (List.has control 2)
+              && (not (List.has control 0) || (leb 64 s.divisor && leb s.divisor (0xffff * 64))))
+            (some (record s { control = control })))
+    ∷ (0x34,
+        let levels : ℕ = Block.stored w 0x3f s.levels v in
+          Block.only_if (ltb (levels % 8) 5 && ltb (levels / 8) 5)
+            (some (record s { levels = levels })))
+    ∷ (0x38, some (record s { mask = Block.stored w 0x7ff s.mask v }))
+    ∷ (0x3c, some s)
+    ∷ (0x40, some s)
+    ∷ (0x44, Block.plainly w (some (record s { raised = Block.clear s.raised (v % 0x800) })))
+    ∷ (0x48, some (record s { requests = Block.stored w 7 s.requests v }))
+    ∷ [])

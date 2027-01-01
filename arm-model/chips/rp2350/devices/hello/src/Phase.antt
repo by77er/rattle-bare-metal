@@ -1,0 +1,163 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- The world as the program leaves it: what it has set so far, and what moves by itself.
+from ArmM.World.Store use Tree
+from Prim.Native.Nat use ℕ
+from RP2350.Bus use World
+use RP2350.Private
+use RP2350.Rcp
+use RP2350.Sio
+use RP2350Devices.Block
+use RP2350Devices.Clocks
+from RP2350Devices.Devices use Devices
+use RP2350Devices.Pll
+use RP2350Devices.Ticks
+use RP2350Devices.Timer
+use RP2350Devices.Uart
+from RP2350Devices.Uart use Sending
+from std.Bool use Bool, cond, false
+from std.List use List, [], ◌∷◌
+from std.Option use Option
+
+pub record Memory : Type 0 where
+  pub rom : Tree
+  pub flash : Tree
+  pub sram : Tree
+
+-- What the program has set.
+pub record Settings : Type 0 where
+  pub startup : Option ℕ  -- of the crystal
+  pub on : Bool  -- the crystal
+  pub reference : ℕ  -- the source of clk_ref
+  pub system : ℕ  -- and of clk_sys
+  pub other : ℕ
+  pub held : ℕ  -- in reset
+  pub power : ℕ  -- of PLL_SYS
+  pub feedback : ℕ
+  pub dividers : ℕ
+  pub feeds : Bool  -- whether clk_peri is to run
+  pub cycles : ℕ  -- of clk_ref for a tick of TIMER0
+  pub counts : Bool
+  pub whole : ℕ  -- of UART 0
+  pub part : ℕ
+  pub divisor : ℕ
+  pub format : ℕ
+  pub control : ℕ
+  pub first : ℕ  -- the function of GPIO 0
+  pub last : ℕ  -- and of GPIO 25
+  pub first_pad : ℕ
+  pub last_pad : ℕ
+  pub outputs : ℕ
+  pub enables : ℕ
+
+-- What moves by itself.
+pub record Moving : Type 0 where
+  pub ready : ℕ
+  pub starting : ℕ
+  pub counting : ℕ
+  pub locked : Bool
+  pub usb_locked : Bool
+  pub slipped : ℕ
+  pub usb_slipped : ℕ
+  pub reference : Option ℕ
+  pub system : Option ℕ
+  pub fed : Bool
+  pub ticking : Bool
+  pub left : ℕ
+  pub time : ℕ
+  pub driven : ℕ
+  pub driven_high : ℕ
+  pub noise : ℕ
+  pub stage : ℕ
+  pub seen : ℕ
+  pub edges : ℕ
+  pub inputs : ℕ
+  pub queue : List ℕ
+  pub sending : Option Sending
+  pub heard : Bool × Bool
+  pub raised : ℕ
+  pub modem : ℕ
+  pub heard1 : Bool × Bool  -- by UART 1, which is never used
+  pub raised1 : ℕ
+  pub modem1 : ℕ
+
+abbrev controls : (first last : ℕ) → List ℕ
+controls a b = [ a, 31, 31, 31, 31, 31, 31, 31, 31, 31, 31, 31, 31, 31, 31, 31, 31, 31, 31, 31, 31,
+    31, 31, 31, 31, b, 31, 31, 31, 31, 31, 31, 31, 31, 31, 31, 31, 31, 31, 31, 31, 31, 31, 31, 31,
+    31, 31, 31 ]
+
+abbrev pads : (first last : ℕ) → List ℕ
+pads a b = [ a, 0x116, 0x116, 0x116, 0x116, 0x116, 0x116, 0x116, 0x116, 0x116, 0x116, 0x116, 0x116,
+    0x116, 0x116, 0x116, 0x116, 0x116, 0x116, 0x116, 0x116, 0x116, 0x116, 0x116, 0x116, b, 0x116,
+    0x116, 0x116, 0x116, 0x116, 0x116, 0x116, 0x116, 0x116, 0x116, 0x116, 0x116, 0x116, 0x116,
+    0x116, 0x116, 0x116, 0x116, 0x116, 0x116, 0x116, 0x116 ]
+
+abbrev pub build : Memory → Settings → Moving → World Devices
+build m s d = record {
+  rom = m.rom;
+  flash = m.flash;
+  sram = m.sram;
+  sio = record Sio.initial { outputs = s.outputs; enables = s.enables; inputs = d.inputs };
+  private = record { first = Private.initial; second = Private.initial };
+  rcp = record { first = Rcp.initial; second = Rcp.initial };
+  devices = record {
+    resets = record { held = s.held; watched = 0; ready = d.ready };
+    clocks = record Clocks.initial {
+      crystal = record {
+        control = cond s.on 0xfabaa0 0;
+        on = s.on;
+        range = 0;
+        bad_write = false;
+        startup = s.startup;
+        starting = d.starting;
+        counting = d.counting;
+      };
+      pll_sys = record Pll.initial {
+        power = s.power;
+        feedback = s.feedback;
+        dividers = s.dividers;
+        locked = d.locked;
+        slipped = d.slipped;
+      };
+      pll_usb = record Pll.initial { locked = d.usb_locked; slipped = d.usb_slipped };
+      reference = record { source = s.reference; other = 0; divider = 0x10000; now = d.reference };
+      system = record { source = s.system; other = s.other; divider = 0x10000; now = d.system };
+      peripheral = record { enabled = s.feeds; control = 0; divider = 0x10000; on = d.fed };
+    };
+    ticks = record Ticks.initial {
+      timer0 = record { enabled = s.counts; cycles = s.cycles; running = d.ticking; left = d.left };
+    };
+    pins = record {
+      controls = controls s.first s.last;
+      pads = pads s.first_pad s.last_pad;
+      debug_pads = 0x5a005a;
+      voltage = 0;
+      first = Block.shut;
+      second = Block.shut;
+      driven = d.driven;
+      driven_high = d.driven_high;
+      noise = d.noise;
+      stage = d.stage;
+      seen = d.seen;
+      edges = d.edges;
+    };
+    timer0 = record Timer.initial { time = d.time };
+    timer1 = Timer.initial;
+    uart0 = record Uart.initial {
+      whole = s.whole;
+      part = s.part;
+      divisor = s.divisor;
+      format = s.format;
+      control = s.control;
+      queue = d.queue;
+      sending = d.sending;
+      heard = d.heard;
+      raised = d.raised;
+      modem = Uart.shown d.modem;
+    };
+    uart1 = record Uart.initial {
+      heard = d.heard1;
+      raised = d.raised1;
+      modem = Uart.shown d.modem1;
+    };
+  };
+}

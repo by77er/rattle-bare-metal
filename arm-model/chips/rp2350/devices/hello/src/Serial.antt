@@ -1,0 +1,232 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- The UART's sender and the listener go through each character side by side.
+use ArmM.Base.List
+from Prim.Native.Nat use suc, zero, ℕ, ◌-◌, ◌<◌
+use RP2350Devices.Uart
+from RP2350Devices.Uart use Sending, Uart
+use RP2350Hello.Engine
+from RP2350Hello.Facts use Each, Flight, Plain, onto
+from RP2350Hello.Open use Model
+from RP2350Hello.Phase use Settings
+use RP2350Hello.Watch
+from RP2350Hello.Watch use Ear, Log
+from native.Bool use eqb, eqb-eq-false_iff, eqb-eq-true_iff, leb, leb-eq-false_iff
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, ◌≡◌
+
+-- What one step does to what is sent and to what still waits.
+pub data Sent (format : ℕ)
+    : (queue : List ℕ) → Option Sending → (queue' : List ℕ) → Option Sending → Type 0 where
+  waits : (q : List ℕ) → Sent format q none q none
+  begins : (v : ℕ) (q : List ℕ)
+      → Sent format (v ∷ q) none q (some (record { bits = Uart.frame format v; left = 15 }))
+  holds : (q : List ℕ) (bits : List Bool) (k : ℕ)
+      → Sent format q
+          (some (record { bits = bits; left = suc k }))
+          q
+          (some (record { bits = bits; left = k }))
+  turns : (q : List ℕ) (b c : Bool) (more : List Bool)
+      → Sent format q
+          (some (record { bits = b ∷ c ∷ more; left = 0 }))
+          q
+          (some (record { bits = c ∷ more; left = 15 }))
+  stops : (q : List ℕ) (b : Bool) → Sent format q (some (record { bits = [ b ]; left = 0 })) q none
+  blank : (q : List ℕ) → Sent format q (some (record { bits = []; left = 0 })) q none
+
+-- The queue only shrinks.
+pub shorter : {format : ℕ} {q q' : List ℕ} {x x' : Option Sending}
+    → Sent format q x q' x'
+    → leb 32 (List.length q) ≡ false
+    → leb 32 (List.length q') ≡ false
+unfolding List.length
+shorter (Sent.waits q) h = h
+shorter (Sent.begins v q) h =
+    let long : suc (List.length q) < 32 = (leb-eq-false_iff 32 (List.length (v ∷ q))).0 h in
+    (leb-eq-false_iff 32 (List.length q)).1 (omega long)
+shorter (Sent.holds q _ _) h = h
+shorter (Sent.turns q _ _ _) h = h
+shorter (Sent.stops q _) h = h
+shorter (Sent.blank q) h = h
+
+abbrev pub line : Option Sending → Bool
+line x = elim x [ none ↦ true | some y ↦ elim y.bits [ [] ↦ true | b ∷ _ ↦ b ] ]
+
+abbrev pub log : Ear → List ℕ → (changes cycles : ℕ) → Log
+log e h n c = record { ear = e; heard = h; garbled = false; changes = n; cycles = c }
+
+pub record Goes (queue whole queue' : List ℕ) (sending : Option Sending) (before after : Log)
+    : Type 0 where
+  pub whole' : List ℕ
+  pub flight : Flight sending after.ear after.heard whole'
+  pub all : whole' ++ queue' ≡ whole ++ queue
+  pub plain : Each Plain queue'
+  pub clean : after.garbled ≡ false
+  pub changes : after.changes ≡ before.changes
+  pub cycles : after.cycles ≡ before.cycles
+
+pub append_assoc : (a b c : List ℕ) → (a ++ b) ++ c ≡ a ++ (b ++ c)
+append_assoc [] b c = refl
+append_assoc (x ∷ a) b c = ap (λ l. x ∷ l) (append_assoc a b c)
+
+alike : (b : Bool) → cond b b (not b) ≡ true
+alike true = refl
+alike false = refl
+
+-- In the last step of its last bit the listener knows the character.
+hold : (n c : ℕ) (q h : List ℕ) (b : Bool) (rest before : List Bool) (k v : ℕ)
+    → Watch.character (onto rest (b ∷ before)) ≡ some v
+    → Each Plain q
+    → (last : Bool) → (eqb k 0 && eqb (List.length rest) 0) ≡ last
+    → let was : Log = log (Ear.takes (b ∷ before) (List.length rest) (suc k)) h n c in
+      Goes q (h ++ [ v ]) q (some (record { bits = b ∷ rest; left = k })) was (
+        cond last
+          (Watch.finish (b ∷ before) was)
+          (log (Ear.takes (b ∷ before) (List.length rest) k) h n c))
+unfolding Watch.finish onto List.length
+hold n c q h b [] before k v e plain true at =
+    rw (e, (eqb-eq-true_iff k 0).0 (Engine.parts (eqb k 0) true at).0)
+      (record {
+        whole' = h ++ [ v ];
+        flight = Flight.ends (h ++ [ v ]) b;
+        all = refl;
+        plain = plain;
+        clean = refl;
+        changes = refl;
+        cycles = refl;
+      })
+hold n c q h b (r ∷ rest) before k v e plain true at = absurd (
+    not_zero (List.length rest) (
+      (eqb-eq-true_iff (suc (List.length rest)) 0).0
+        (Engine.parts (eqb k 0) (eqb (suc (List.length rest)) 0) at).1))
+  where
+    not_zero : (m : ℕ) → ¬ (suc m ≡ 0)
+    not_zero m = omega
+hold n c q h b rest before k v e plain false at = record {
+  whole' = h ++ [ v ];
+  flight = Flight.flies h b rest before k v e at;
+  all = refl;
+  plain = plain;
+  clean = refl;
+  changes = refl;
+  cycles = refl;
+}
+
+pub goes :
+    {queue queue' : List ℕ} {sending sending' : Option Sending} {ear : Ear} {heard whole : List ℕ}
+    (n c : ℕ)
+    → Sent 0x70 queue sending queue' sending'
+    → Flight sending ear heard whole
+    → Each Plain queue
+    → Goes queue whole queue' sending'
+        (log ear heard n c)
+        (Watch.hears (line sending') (log ear heard n c))
+unfolding Watch.hears Watch.finish onto Uart.frame Uart.bits_of Uart.is_odd List.has List.length
+    Watch.character Watch.number
+goes n c (Sent.waits q) (Flight.still h) plain = record {
+  whole' = h;
+  flight = Flight.still h;
+  all = refl;
+  plain = plain;
+  clean = refl;
+  changes = refl;
+  cycles = refl;
+}
+goes n c (Sent.begins v q) (Flight.still h) (Each.more _ _ p plain) = record {
+  whole' = h ++ [ v ];
+  flight = Flight.flies h false _ [] 15 v p refl;
+  all = append_assoc h [ v ] q;
+  plain = plain;
+  clean = refl;
+  changes = refl;
+  cycles = refl;
+}
+goes n c (Sent.stops q _) (Flight.ends h b) plain = record {
+  whole' = h;
+  flight = Flight.still h;
+  all = refl;
+  plain = plain;
+  clean = refl;
+  changes = refl;
+  cycles = refl;
+}
+goes n c (Sent.holds q _ k) (Flight.flies h b rest before _ v e m) plain =
+    rw (alike b) (hold n c q h b rest before k v e plain _ refl)
+goes n c (Sent.turns q _ b' more) (Flight.flies h b _ before _ v e m) plain = record {
+  whole' = h ++ [ v ];
+  flight = Flight.flies h b' more (b ∷ before) 15 v e refl;
+  all = refl;
+  plain = plain;
+  clean = refl;
+  changes = refl;
+  cycles = refl;
+}
+goes n c (Sent.stops q _) (Flight.flies h b _ before _ v e m) plain = absurd (cc only m)
+goes n c (Sent.blank q) flight plain = elim flight [ ]
+
+-- ## A step of the UART
+
+abbrev pub unit : Settings → List ℕ → Option Sending → Bool × Bool → (raised modem : ℕ) → Uart
+unit s q x h r m = record Uart.initial {
+  whole = s.whole;
+  part = s.part;
+  divisor = s.divisor;
+  format = s.format;
+  control = s.control;
+  queue = q;
+  sending = x;
+  heard = h;
+  raised = r;
+  modem = m;
+}
+
+abbrev pub Stepped : Settings → (queue : List ℕ) → Option Sending → (modem : ℕ) → Uart → Type 0
+Stepped s q x m u =
+    (q' : List ℕ) × (x' : Option Sending) × (h' : Bool × Bool) × (r' : ℕ) × (u ≡ unit s q' x' h' r'
+        m)
+    × Sent s.format q x q' x'
+
+sends : (s : Settings) (starts : Bool) (q : List ℕ) (x : Option Sending) (h : Bool × Bool) (r m : ℕ)
+    → Stepped s q x m (Uart.send_step starts (unit s q x h r m))
+unfolding Model
+sends s starts q (some y) h r m = go y.bits y.left
+  where
+    go : (bits : List Bool) (left : ℕ)
+        → Stepped s q
+            (some (record { bits = bits; left = left }))
+            m
+            (Uart.send_step starts (unit s q (some (record { bits = bits; left = left })) h r m))
+    go bits (suc k) = (q, some (record { bits = bits; left = k }), h, r,
+        rw ((eqb-eq-false_iff (suc k) 0).1 omega, sub_one k) refl, Sent.holds q bits k)
+      where
+        sub_one : (k : ℕ) → suc k - 1 ≡ k
+        sub_one k = omega
+    go [] zero = (q, none, h, r, refl, Sent.blank q)
+    go [ b ] zero = (q, none, h, r, refl, Sent.stops q b)
+    go (b ∷ c ∷ more) zero =
+        (q, some (record { bits = c ∷ more; left = 15 }), h, r, refl, Sent.turns q b c more)
+sends s starts q none h r m = go _ q
+  where
+    go : (may : Bool) (q : List ℕ)
+        → Stepped s q none m (
+            cond may
+              (elim q as (λ _. Uart) [
+                | [] ↦ unit s q none h r m
+                | v ∷ rest ↦ record (Uart.sent_queue rest (unit s q none h r m)) {
+                  sending = some (record { bits = Uart.frame s.format v; left = 15 });
+                }
+              ])
+              (unit s q none h r m))
+    go false q = (q, none, h, r, refl, Sent.waits q)
+    go true [] = ([], none, h, r, refl, Sent.waits [])
+    go true (v ∷ rest) = (rest, some (record { bits = Uart.frame s.format v; left = 15 }), h, _,
+        refl, Sent.begins v rest)
+
+-- While it doesn't receive, a step only sends.
+pub steps :
+    (s : Settings) (starts b : Bool) (q : List ℕ) (x : Option Sending) (h : Bool × Bool) (r m : ℕ)
+    → (List.has s.control 0 && List.has s.control 9) ≡ false
+    → Stepped s q x m (Uart.step starts b (unit s q x h r m))
+unfolding Model
+steps s starts b q x h r m deaf = rw deaf (sends s starts q x _ r m)

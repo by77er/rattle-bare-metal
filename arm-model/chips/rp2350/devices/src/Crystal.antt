@@ -1,0 +1,96 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- The crystal oscillator. Once switched on, it is stable after the start delay that was set.
+from Prim.Native.Nat use max, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌
+from RP2350.Registers use Way
+use RP2350Devices.Block
+from RP2350Devices.Block use Read, Write, flag
+from native.Bool use eqb, leb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use [], ◌∷◌
+from std.Option use Option, none, some
+
+pub record Crystal : Type 0 where
+  pub control : ℕ  -- CTRL, as last written
+  pub on : Bool
+  pub range : ℕ
+  pub bad_write : Bool
+  pub startup : Option ℕ  -- STARTUP, whose value after a reset the chip fixes
+  -- What is left of the start, and of the pause that COUNT makes, in the crystal's cycles.
+  pub starting : ℕ
+  pub counting : ℕ
+
+abbrev pub initial : Crystal
+initial = record {
+  control = 0;
+  on = false;
+  range = 0;
+  bad_write = false;
+  startup = none;
+  starting = 0;
+  counting = 0;
+}
+
+abbrev pub stable : Crystal → Bool
+stable s = s.on && eqb s.starting 0
+
+-- In units of 256 cycles, or four times that.
+abbrev pub delay : (startup : ℕ) → ℕ
+delay v = v % 0x4000 * 256 * cond (eqb (v / 0x100000 % 2) 1) 4 1
+
+unfoldable pub cycle : Crystal → Crystal
+cycle s =
+    cond s.on
+      (record s {
+        starting = s.starting - 1;
+        counting = cond (stable s) (s.counting - 1) s.counting;
+      })
+      s
+
+unfoldable pub read : (offset : ℕ) → Crystal → Read Crystal
+read o s = Block.at o [
+  (0x00, some (s.control, s)),
+  (0x04,
+      some
+        (flag (stable s) 0x80000000 + flag s.bad_write 0x1000000 + flag s.on 0x1000 + s.range, s)),
+  (0x0c, elim s.startup [ none ↦ none | some v ↦ some (v, s) ]),
+  (0x10, some (flag (not (eqb s.counting 0)) 1, s)),
+]
+
+-- A field that gets none of its codes keeps its value.
+unfoldable pub write : Way → (offset value : ℕ) → Crystal → Write Crystal
+write w o v s = Block.at o (
+    (
+      0x00,
+      let c : ℕ = Block.stored w 0xffffff s.control v in
+          let power : ℕ = c / 0x1000 in
+          let speed : ℕ = c % 0x1000 in
+          let on : Bool = cond (eqb power 0xfab) true (cond (eqb power 0xd1e) false s.on) in
+          let fits : Bool = leb 0xaa0 speed && leb speed 0xaa3 in
+          let range : ℕ = cond fits (speed - 0xaa0) s.range in
+          let after : Crystal = record s {
+            control = c;
+            on = on;
+            range = range;
+            bad_write = s.bad_write || not fits || not (eqb power 0xfab || eqb power 0xd1e);
+          } in
+          -- Another range while it runs isn't covered, nor a start with an unknown delay.
+          cond (s.on && on) (Block.only_if (eqb range s.range) (some after)) (
+            cond on
+              (elim s.startup [ none ↦ none | some d ↦ some (record after { starting = delay d }) ])
+              (some (record after { starting = 0; counting = 0 }))),
+    )
+    ∷ (0x04,
+        Block.plainly w
+          (some (cond (eqb (v / 0x1000000 % 2) 1) (record s { bad_write = false }) s)))
+    -- Waking what is awake does nothing. Its deep sleep isn't covered.
+    ∷ (0x08, Block.plainly w (Block.only_if (eqb v 0x77616b65) (some s)))
+    ∷ (0x0c,
+        Block.only_if (not s.on) (
+          some (record s {
+            startup = some (Block.stored w 0x103fff (elim s.startup [ none ↦ 0 | some d ↦ d ]) v);
+          })))
+    ∷ (0x10,
+        Block.plainly w (
+          Block.only_if (stable s && not (eqb (v % 0x10000) 0))
+            (some (record s { counting = max 4 (v % 0x10000) }))))
+    ∷ [])

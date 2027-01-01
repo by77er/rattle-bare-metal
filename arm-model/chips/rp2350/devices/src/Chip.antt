@@ -1,0 +1,58 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- The chip with its devices, as a machine.
+from ArmM.Base.Bits use Word
+use ArmM.Reset
+from ArmM.State.Core use Core
+from ArmM.State.Regs use General
+use ArmM.World.Board
+from ArmM.World.Board use Chip, Machine
+use ArmM.World.Device
+from ArmM.World.Device use Device, Reply
+from ArmM.World.Store use Tree
+from Prim.Native.Nat use ℕ
+use RP2350.Bus
+from RP2350.Bus use World
+use RP2350.Chip as Bare
+use RP2350.Private
+use RP2350Devices.Devices
+from RP2350Devices.Devices use Devices
+from std.Bool use ◌||◌
+from std.List use List, [], ◌∷◌
+
+-- The place that the chip without devices keeps for them. The bus here goes round it.
+abbrev unused : Device Devices
+unused = Device.passive (λ _ _ d. (Reply.unmodelled, d)) λ _ _ _ d. (Reply.unmodelled, d)
+
+module _ (crystal_hertz : ℕ) where
+  unfoldable pub chip : Chip (World Devices)
+  chip = record (Bare.chip unused) {
+    device = Devices.bus crystal_hertz;
+    urgent = λ p s.
+        (Bus.of s.rcp p).alarm
+        || Private.urgent (Devices.lines crystal_hertz p s) (Bus.of s.private p);
+  }
+
+  abbrev pub world : (rom flash sram : Tree) → World Devices
+  world rom flash sram = Bare.world unused rom flash sram Devices.initial
+
+  -- Processor 0 starts from a vector table, and processor 1 is off, as in `RP2350.Chip.start_at`. The
+  -- devices are as after the chip's reset: what the boot ROM does to them isn't modelled.
+  unfoldable pub start_at :
+      (vectors : Word) → World Devices → General → List Word → Machine (World Devices)
+  start_at vectors w general floats = record {
+    world = w;
+    processors = [ Board.reset chip 0 vectors general floats, Board.fresh Board.Running.off ];
+  }
+
+  -- The same after an earlier run, which leaves `old` in the registers that a reset doesn't touch. A
+  -- theorem for every `old` holds whatever they start with.
+  unfoldable pub start_after :
+      (vectors : Word) → World Devices → (old : Core) → Machine (World Devices)
+  start_after vectors w old = record {
+    world = w;
+    processors =
+        [ Board.fresh
+            let c : Core = Reset.warm Bare.arch vectors old in
+              Board.settle chip c (Reset.start Bare.processor c),
+          Board.fresh Board.Running.off ];
+  }

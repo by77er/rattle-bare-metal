@@ -2,6 +2,10 @@
 
 Each library has its own version. See [Versioning](README.md#versioning) for what counts as a breaking change. All were checked with AnTT from Rattle's commit `3237c1496`.
 
+## rp2350-devices 0.1.0
+
+First release. Needs `arm-model` 0.2.0. Clocks, resets, GPIO, timers and UARTs of the RP2350, [read against its datasheet](arm-model/chips/rp2350/devices/docs/COVERAGE.md), and a program in machine code that boots, prints a line and blinks an LED, with [a proof](arm-model/chips/rp2350/devices/README.md#the-program-and-what-is-proved-of-it) about every run of it.
+
 ## cortex-m 0.2.0
 
 Needs `arm-model` 0.2.0, and is proved against it. Breaking:

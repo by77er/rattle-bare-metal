@@ -1,0 +1,3103 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- The program, from one access of a device to the next. `at_12` is about the state in which processor 0 is
+-- at 0x10000012, and so on: whatever happens from there on, the promise holds. So the last part of the
+-- program comes first.
+use ArmM.Base.Bits
+from ArmM.Base.Bits use Word
+use ArmM.Base.List
+from ArmM.Machine.Request use Access, MemoryType, Purpose
+use ArmM.Reset
+from ArmM.State.Core use Core
+from ArmM.State.Regs use Flags, General
+use ArmM.World.Board
+from ArmM.World.Board use Running
+from ArmM.World.Device use Reply, Requester
+from Prim.Native.Nat use bit_or, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌
+use RP2350.Chip as Bare
+use RP2350Devices.Block
+use RP2350Devices.Devices
+from RP2350Devices.Pins use Level
+use RP2350Devices.Uart
+use RP2350Hello.Engine
+use RP2350Hello.Facts
+from RP2350Hello.Facts use Each, Few, Flight, Known, Mute, Plain, Seen
+use RP2350Hello.Image
+from RP2350Hello.Open use Model
+from RP2350Hello.Phase use Memory, Moving, Settings, build
+use RP2350Hello.Promise
+from RP2350Hello.Promise use Stored, text
+use RP2350Hello.Serial
+use RP2350Hello.Stays
+use RP2350Hello.Steps
+use RP2350Hello.Watch
+from RP2350Hello.Watch use Log
+use RP2350Hello.Words
+from native.Bool use eqb, eqb-eq-true_iff, leb
+from native.Nat use add-zero
+from std.Bool use Bool, cond, false, not, or-true, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## What the program sets, step by step
+
+pub s0 : Settings
+s0 = record {
+  startup = none;
+  on = false;
+  reference = 0;
+  system = 1;
+  other = 2;
+  held = 0x1fffffff;
+  power = 0x2d;
+  feedback = 0;
+  dividers = 0x77000;
+  feeds = false;
+  cycles = 0;
+  counts = false;
+  whole = 0;
+  part = 0;
+  divisor = 0;
+  format = 0;
+  control = 0x300;
+  first = 31;
+  last = 31;
+  first_pad = 0x116;
+  last_pad = 0x116;
+  outputs = 0;
+  enables = 0;
+}
+
+s1 : Settings
+unfolding s0
+s1 = record s0 { startup = some 47 }
+
+s2 : Settings
+unfolding s1
+s2 = record s1 { on = true }
+
+s3 : Settings
+unfolding s2
+s3 = record s2 { system = 0 }
+
+s4 : Settings
+unfolding s3
+s4 = record s3 { reference = 2 }
+
+s5 : Settings
+unfolding s4
+s5 = record s4 { held = 0x1f7fbdbf }
+
+s6 : Settings
+unfolding s5
+s6 = record s5 { feedback = 125 }
+
+s7 : Settings
+unfolding s6
+s7 = record s6 { power = 0x0c }
+
+s8 : Settings
+unfolding s7
+s8 = record s7 { dividers = 0x52000 }
+
+s9 : Settings
+unfolding s8
+s9 = record s8 { power = 0x04 }
+
+s10 : Settings
+unfolding s9
+s10 = record s9 { other = 0 }
+
+s11 : Settings
+unfolding s10
+s11 = record s10 { system = 1 }
+
+s12 : Settings
+unfolding s11
+s12 = record s11 { feeds = true }
+
+s13 : Settings
+unfolding s12
+s13 = record s12 { cycles = 12 }
+
+s14 : Settings
+unfolding s13
+s14 = record s13 { counts = true }
+
+s15 : Settings
+unfolding s14
+s15 = record s14 { held = 0x1b7fbdbf }
+
+s16 : Settings
+unfolding s15
+s16 = record s15 { whole = 81 }
+
+s17 : Settings
+unfolding s16
+s17 = record s16 { part = 24 }
+
+s18 : Settings
+unfolding s17
+s18 = record s17 { format = 0x70; divisor = 5208 }
+
+s19 : Settings
+unfolding s18
+s19 = record s18 { control = 0x101 }
+
+s20 : Settings
+unfolding s19
+s20 = record s19 { enables = 0x2000000 }
+
+s21 : Settings
+unfolding s20
+s21 = record s20 { first = 2 }
+
+s22 : Settings
+unfolding s21
+s22 = record s21 { last = 5 }
+
+s23 : Settings
+unfolding s22
+s23 = record s22 { first_pad = 0x56 }
+
+s24 : Settings
+unfolding s23
+s24 = record s23 { last_pad = 0x56 }
+
+-- ## What it has seen
+
+pub f0 : Seen
+f0 = record {
+  stable = false;
+  reference = true;
+  system = false;
+  locked = false;
+  ready = 0;
+  target = 0;
+  slack = 0;
+  talks = false;
+  room = false;
+  rest = [];
+}
+
+f1 : Seen
+unfolding f0
+f1 = record f0 { stable = true }
+
+f2 : Seen
+unfolding f1
+f2 = record f1 { system = true }
+
+f3 : Seen
+unfolding f2
+f3 = record f2 { reference = false }
+
+f4 : Seen
+unfolding f3
+f4 = record f3 { reference = true }
+
+f5 : Seen
+unfolding f4
+f5 = record f4 { ready = 0x804240 }
+
+f6 : Seen
+unfolding f5
+f6 = record f5 { locked = true }
+
+f7 : Seen
+unfolding f6
+f7 = record f6 { system = false }
+
+f8 : Seen
+unfolding f7
+f8 = record f7 { system = true }
+
+f9 : Seen
+unfolding f8
+f9 = record f8 { ready = 0x4804240 }
+
+f10 : Seen
+unfolding f9
+f10 = record f9 { talks = true; rest = text }
+
+pub unfolding Run = (Model, s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, s12, s13, s14, s15,
+    s16, s17, s18, s19, s20, s21, s22, s23, s24, f0, f1, f2, f3, f4, f5, f6, f7, f8, f9, f10,
+    Engine.quiet, Engine.Reach, Promise.code, Image.words, Image.image, Steps.all, Steps.imp,
+    Steps.led)
+
+-- An access of the program to a register.
+abbrev word_at : ℕ → Access
+word_at a = record {
+  address = Bits.word a;
+  size = 4;
+  to_secure = true;
+  privileged = true;
+  purpose = Purpose.data_access;
+  kind = MemoryType.device;
+  ordered = false;
+}
+
+-- Where clk_sys comes from may still be open.
+few : (P : Option ℕ → Type 0)
+    → P none
+    → P (some 0)
+    → P (some 1)
+    → P (some 2)
+    → (x : Option ℕ) → Few x
+    → P x
+few P a b c e _ Few.nothing = a
+few P a b c e _ Few.zeroth = b
+few P a b c e _ Few.first = c
+few P a b c e _ Few.second = e
+
+module _ (m : Memory) (stored : Stored m.flash) (old : Core) where
+  reset : Core
+  unfolding Model
+  reset = Reset.warm Bare.arch (Bits.word 0x10000000) old
+
+  at : (pc : ℕ) → General → Flags → Bool → Running
+  unfolding Model reset
+  at pc g fl ev = Running.between (record reset {
+    regs = record reset.regs {
+      general = g;
+      flags = fl;
+      pc = Bits.word pc;
+      next = Bits.word pc;
+      stacks = record reset.regs.stacks {
+        secure = record reset.regs.stacks.secure { main = Bits.word 0x20001000 };
+      };
+    };
+    event = ev;
+  })
+
+  abbrev Hold : Seen → Settings → Running → ℕ → Type 0
+  Hold = Steps.Hold m stored
+
+  abbrev Writes : (address value : ℕ) (s s' : Settings) (d d' : Moving) → Type 0
+  Writes a v s s' d d' =
+      (Promise.chip m stored).device.write (Requester.processor 0) (word_at a) v (build m s d)
+      ≡ (Reply.answers tt, build m s' d')
+
+  w1 : (d : Moving) (o : Log) → Known text f0 s0 d o → Writes 0x4004800c 0x2f s0 s1 d d
+  unfolding Run
+  w1 d o k =
+      rw (k.base.reference refl, k.base.unfed refl)
+        (few
+          (λ x.
+            Writes 0x4004800c 0x2f s0 s1 (record d { reference = some 0; fed = false; system = x })
+              (record d { reference = some 0; fed = false; system = x }))
+          refl refl refl refl d.system k.base.few)
+
+  w2 : (d : Moving) (o : Log)
+      → Known text f0 s1 d o
+      → Writes 0x40048000 0xfabaa0 s1 s2 d (record d { starting = 12032 })
+  unfolding Run
+  w2 d o k =
+      rw (k.base.reference refl, k.base.unfed refl)
+        (few
+          (λ x.
+            Writes 0x40048000 0xfabaa0 s1 s2
+              (record d { reference = some 0; fed = false; system = x })
+              (record (record d { reference = some 0; fed = false; system = x }) {
+                starting = 12032;
+              }))
+          refl refl refl refl d.system k.base.few)
+
+  w3 : (d : Moving) (o : Log) → Known text f1 s2 d o → Writes 0x4001003c 0x40 s2 s3 d d
+  unfolding Run
+  w3 d o k =
+      rw (k.base.reference refl, k.base.unfed refl, k.base.stable refl)
+        (few
+          (λ x.
+            Writes 0x4001003c 0x40 s2 s3
+              (record d { reference = some 0; fed = false; starting = 0; system = x })
+              (record d { reference = some 0; fed = false; starting = 0; system = x }))
+          refl refl refl refl d.system k.base.few)
+
+  w4 : (d : Moving) (o : Log) → Known text f2 s3 d o → Writes 0x40010030 0x2 s3 s4 d d
+  unfolding Run
+  w4 d o k =
+      rw (k.base.reference refl, k.base.system refl, k.base.stable refl, k.base.unfed refl) refl
+
+  w6 : (d : Moving) (o : Log) → Known text f5 s5 d o → Writes 0x40050008 0x7d s5 s6 d d
+  unfolding Run
+  w6 d o k =
+      rw (k.base.ready 14 refl, k.base.reference refl, k.base.system refl, k.base.stable refl,
+          k.base.unfed refl)
+        refl
+
+  w7 : (d : Moving) (o : Log) → Known text f5 s6 d o → Writes 0x40050004 0xc s6 s7 d d
+  unfolding Run
+  w7 d o k =
+      rw (k.base.ready 14 refl, k.base.reference refl, k.base.system refl, k.base.stable refl,
+          k.base.unfed refl)
+        refl
+
+  w8 : (d : Moving) (o : Log) → Known text f6 s7 d o → Writes 0x4005000c 0x52000 s7 s8 d d
+  unfolding Run
+  w8 d o k =
+      rw (k.base.ready 14 refl, k.base.reference refl, k.base.system refl, k.base.stable refl,
+          k.base.unfed refl)
+        refl
+
+  w9 : (d : Moving) (o : Log) → Known text f6 s8 d o → Writes 0x40050004 0x4 s8 s9 d d
+  unfolding Run
+  w9 d o k =
+      rw (k.base.ready 14 refl, k.base.reference refl, k.base.system refl, k.base.stable refl,
+          k.base.unfed refl)
+        refl
+
+  w10 : (d : Moving) (o : Log) → Known text f6 s9 d o → Writes 0x4001003c 0x0 s9 s10 d d
+  unfolding Run
+  w10 d o k =
+      rw (k.base.reference refl, k.base.system refl, k.base.stable refl, k.base.unfed refl) refl
+
+  w11 : (d : Moving) (o : Log) → Known text f6 s10 d o → Writes 0x4001003c 0x1 s10 s11 d d
+  unfolding Run
+  w11 d o k =
+      rw (k.base.reference refl, k.base.system refl, k.base.stable refl, k.base.unfed refl) refl
+
+  w12 : (d : Moving) (o : Log) → Known text f8 s11 d o → Writes 0x40010048 0x800 s11 s12 d d
+  unfolding Run
+  w12 d o k =
+      rw (k.base.reference refl, k.base.system refl, k.base.stable refl, k.base.locked refl,
+          k.base.unfed refl)
+        refl
+
+  w13 : (d : Moving) (o : Log) → Known text f8 s12 d o → Writes 0x4010801c 0xc s12 s13 d d
+  unfolding Run
+  w13 d o k = rw (k.time.waits refl) refl
+
+  w14 : (d : Moving) (o : Log) → Known text f8 s13 d o → Writes 0x40108018 0x1 s13 s14 d d
+  unfolding Run
+  w14 d o k = refl
+
+  w16 : (d : Moving) (o : Log) → Known text f9 s15 d o → Writes 0x40070024 0x51 s15 s16 d d
+  unfolding Run
+  w16 d o k = rw (k.base.ready 26 refl) refl
+
+  w17 : (d : Moving) (o : Log) → Known text f9 s16 d o → Writes 0x40070028 0x18 s16 s17 d d
+  unfolding Run
+  w17 d o k = rw (k.base.ready 26 refl) refl
+
+  w18 : (d : Moving) (o : Log) → Known text f9 s17 d o → Writes 0x4007002c 0x70 s17 s18 d d
+  unfolding Run
+  w18 d o k = rw (k.base.ready 26 refl, k.line.empty, k.line.idle) refl
+
+  w19 : (d : Moving) (o : Log) → Known text f9 s18 d o → Writes 0x40070030 0x101 s18 s19 d d
+  unfolding Run
+  w19 d o k = rw (k.base.ready 26 refl) refl
+
+  w20 : (d : Moving) (o : Log) → Known text f9 s19 d o → Writes 0xd0000038 0x2000000 s19 s20 d d
+  unfolding Run
+  w20 d o k = refl
+
+  w21 : (d : Moving) (o : Log) → Known text f9 s20 d o → Writes 0x40028004 0x2 s20 s21 d d
+  unfolding Run
+  w21 d o k = rw (k.base.ready 6 refl) refl
+
+  w22 : (d : Moving) (o : Log) → Known text f9 s21 d o → Writes 0x400280cc 0x5 s21 s22 d d
+  unfolding Run
+  w22 d o k = rw (k.base.ready 6 refl) refl
+
+  w23 : (d : Moving) (o : Log) → Known text f9 s22 d o → Writes 0x40038004 0x56 s22 s23 d d
+  unfolding Run
+  w23 d o k = rw (k.base.ready 9 refl) refl
+
+  w24 : (d : Moving) (o : Log) → Known text f10 s23 d o → Writes 0x40038068 0x56 s23 s24 d d
+  unfolding Run
+  w24 d o k = rw (k.base.ready 9 refl) refl
+
+  -- The first write to the reset controller also finds all that stays held as after a reset.
+  free1 : Moving → Moving
+  free1 d = record d {
+    ready = Block.clear d.ready 0x1f7fbdbf;
+    usb_locked = false;
+    usb_slipped = 0;
+    queue = [];
+    sending = none;
+    heard = (true, true);
+    raised = 0;
+    modem = 0;
+    heard1 = (true, true);
+    raised1 = 0;
+    modem1 = 0;
+  }
+
+  w5 : (d : Moving) (o : Log) → Known text f4 s4 d o → Writes 0x40023000 0x804240 s4 s5 d (free1 d)
+  unfolding Run free1
+  w5 d o k =
+      rw (k.base.reference refl, k.base.system refl, k.base.stable refl, k.base.unfed refl) refl
+
+  free2 : Moving → Moving
+  free2 d = record d {
+    ready = Block.clear d.ready 0x1b7fbdbf;
+    usb_locked = false;
+    usb_slipped = 0;
+    heard1 = (true, true);
+    raised1 = 0;
+    modem1 = 0;
+  }
+
+  w15 : (d : Moving) (o : Log)
+      → Known text f8 s14 d o
+      → Writes 0x40023000 0x4000000 s14 s15 d (free2 d)
+  unfolding Run free2
+  w15 d o k =
+      rw (k.base.reference refl, k.base.system refl, k.base.stable refl, k.base.locked refl,
+          or-true (not d.fed))
+        refl
+
+  -- ## What is known after the two writes that free blocks
+
+  freed1 : (d : Moving) (o : Log) → Known text f4 s4 d o → Known text f4 s5 (free1 d) o
+  unfolding Run free1
+  freed1 d o k = record {
+    base = record {
+      low = k.base.low;
+      dark = k.base.dark;
+      stable = k.base.stable;
+      reference = k.base.reference;
+      system = k.base.system;
+      few = k.base.few;
+      few' = k.base.few';
+      locked = k.base.locked;
+      ready = λ i e. Steps.stays_out 0 d.ready 0x1f7fbdbf refl i e (k.base.ready i e);
+      down = Steps.goes_in d.ready 0x1f7fbdbf 26;
+      fed = λ e _. absurd (Stays.clash (sym e));
+      unfed = k.base.unfed;
+    };
+    time = record {
+      total = k.time.total;
+      shown = k.time.shown;
+      slow = k.time.slow;
+      near = k.time.near;
+      before = k.time.before;
+      waits = k.time.waits;
+      changed = k.time.changed;
+      due = k.time.due;
+    };
+    line = record { empty = refl; idle = refl; not_yet = k.line.not_yet; nothing = k.line.nothing };
+    clean = k.clean;
+  }
+
+  freed2 : (d : Moving) (o : Log) → Known text f8 s14 d o → Known text f8 s15 (free2 d) o
+  unfolding Run free2
+  freed2 d o k = record {
+    base = record {
+      low = k.base.low;
+      dark = k.base.dark;
+      stable = k.base.stable;
+      reference = k.base.reference;
+      system = k.base.system;
+      few = k.base.few;
+      few' = k.base.few';
+      locked = k.base.locked;
+      ready = λ i e. Steps.stays_out 0x804240 d.ready 0x1b7fbdbf refl i e (k.base.ready i e);
+      down = λ e. absurd (Stays.clash (sym e));
+      fed = λ _ out.
+          absurd (Stays.clash (sym out ∙ Steps.still_in d.ready 0x1b7fbdbf 26 (k.base.down refl)));
+      unfed = k.base.unfed;
+    };
+    time = record {
+      total = k.time.total;
+      shown = k.time.shown;
+      slow = k.time.slow;
+      near = k.time.near;
+      before = k.time.before;
+      waits = k.time.waits;
+      changed = k.time.changed;
+      due = k.time.due;
+    };
+    line = k.line;
+    clean = k.clean;
+  }
+
+  -- ## From one access to the next
+
+  regs : (g0 g1 g2 g3 g4 g5 g6 g7 g8 g9 g10 g11 g12 : Word) → General
+  regs g0 g1 g2 g3 g4 g5 g6 g7 g8 g9 g10 g11 g12 = record {
+    g0 = g0;
+    g1 = g1;
+    g2 = g2;
+    g3 = g3;
+    g4 = g4;
+    g5 = g5;
+    g6 = g6;
+    g7 = g7;
+    g8 = g8;
+    g9 = g9;
+    g10 = g10;
+    g11 = g11;
+    g12 = g12;
+  }
+
+  minus : (fl : Flags) (b : Bool) → fl.n ≡ b → fl ≡ record fl { n = b }
+  minus fl b e = λ i. record fl { n = e i }
+
+  zeroed : (fl : Flags) (b : Bool) → fl.z ≡ b → fl ≡ record fl { z = b }
+  zeroed fl b e = λ i. record fl { z = e i }
+
+  starts : (d : Moving) (o : Log)
+      → Known text f0 s1 d o
+      → Known text f0 s2 (record d { starting = 12032 }) o
+  unfolding Run
+  starts d o k = record {
+    base = record {
+      low = k.base.low;
+      dark = k.base.dark;
+      stable = λ e. absurd (Stays.clash (sym e));
+      reference = k.base.reference;
+      system = k.base.system;
+      few = k.base.few;
+      few' = k.base.few';
+      locked = k.base.locked;
+      ready = k.base.ready;
+      down = k.base.down;
+      fed = k.base.fed;
+      unfed = k.base.unfed;
+    };
+    time = record {
+      total = k.time.total;
+      shown = k.time.shown;
+      slow = k.time.slow;
+      near = k.time.near;
+      before = k.time.before;
+      waits = k.time.waits;
+      changed = k.time.changed;
+      due = k.time.due;
+    };
+    line = k.line;
+    clean = k.clean;
+  }
+
+  speaks : (d : Moving) (o : Log)
+      → Known text f9 s22 d o
+      → Known text f10 s23 d (
+          Watch.note false false
+            (Devices.shows (build m s23 d) 0)
+            (Devices.shows (build m s22 d) 25)
+            (Devices.shows (build m s23 d) 25)
+            o)
+  unfolding Run Watch.note Watch.looks Watch.listener Watch.wakes
+  speaks d o k =
+      let line : Mute d.queue d.sending o.ear o.heard = k.line in
+      let high : Devices.shows (build m s23 d) 0 ≡ Level.high =
+        Stays.speaks m s23 d refl refl k.base.low
+        ∙ ap (λ b. cond b Level.high Level.low)
+            (Stays.line_is s23 d.queue d.sending d.heard d.raised (Uart.shown d.modem) refl)
+        ∙ rw line.idle refl in
+      let same : Devices.shows (build m s23 d) 25 ≡ Devices.shows (build m s22 d) 25 =
+        rw k.base.dark refl in
+      rw (high, same, Stays.same_level (Devices.shows (build m s22 d) 25), line.not_yet,
+          line.nothing, add-zero o.changes, add-zero o.cycles)
+        (record {
+          base = record {
+            low = k.base.low;
+            dark = k.base.dark;
+            stable = k.base.stable;
+            reference = k.base.reference;
+            system = k.base.system;
+            few = k.base.few;
+            few' = k.base.few';
+            locked = k.base.locked;
+            ready = k.base.ready;
+            down = k.base.down;
+            fed = k.base.fed;
+            unfed = k.base.unfed;
+          };
+          time = record {
+            total = k.time.total;
+            shown = k.time.shown;
+            slow = k.time.slow;
+            near = k.time.near;
+            before = k.time.before;
+            waits = k.time.waits;
+            changed = k.time.changed;
+            due = k.time.due;
+          };
+          line =
+              rw (line.empty, line.idle)
+                (record {
+                  whole = [];
+                  flight = Flight.still [];
+                  plain = Each.empty;
+                  all = refl;
+                  space = λ _. refl;
+                });
+          clean = k.clean;
+        })
+
+  -- ## The LED
+
+  -- From here on the program has sent all, and `target` is when the LED may change next.
+  abbrev seen : (target slack : ℕ) → Seen
+  unfolding Run
+  seen target slack = record f10 { rest = []; target = target; slack = slack }
+
+  abbrev lit : Bool → Settings
+  unfolding Run
+  lit b = record s24 { outputs = cond b 0x2000000 0 }
+
+  At_d8 : ℕ → Type 0
+  At_d8 n =
+      (b : Bool) (t target : ℕ)
+      → t % 4294967296 ≡ target % 4294967296
+      → (g1 g2 g8 g9 g10 g11 g12 : Word) (fl : Flags) (ev : Bool)
+      → Hold (seen target 0) (lit b)
+          (at 0x100000d8
+            (regs (Bits.word 0x400b0000) g1 g2 (Bits.word t) (Bits.word 0x7a120)
+              (Bits.word 0x40070000) (Bits.word 0x2000000) (Bits.word 0xd0000000) g8 g9 g10 g11 g12)
+            fl ev)
+          n
+
+  At_dc : ℕ → Type 0
+  At_dc n =
+      (b : Bool) (t target : ℕ)
+      → t % 4294967296 ≡ target % 4294967296
+      → (g1 g2 g8 g9 g10 g11 g12 : Word) (fl : Flags) (ev : Bool)
+      → Hold (seen target 500000) (lit b)
+          (at 0x100000dc
+            (regs (Bits.word 0x400b0000) g1 g2 (Bits.word t) (Bits.word 0x7a120)
+              (Bits.word 0x40070000) (Bits.word 0x2000000) (Bits.word 0xd0000000) g8 g9 g10 g11 g12)
+            fl ev)
+          n
+
+  toggles : (b : Bool) (target : ℕ) (d : Moving) (o : Log)
+      → Known text (seen target 0) (lit b) d o
+      → ((Promise.chip m stored).device.write
+            (Requester.processor 0)
+            (word_at 0xd0000028)
+            0x2000000
+            (build m (lit b) d)
+          ≡ (Reply.answers tt, build m (lit (not b)) d))
+        × Known text (seen (target + 500000) 500000) (lit (not b)) d (
+            Watch.note false false
+              (Devices.shows (build m (lit (not b)) d) 0)
+              (Devices.shows (build m (lit b) d) 25)
+              (Devices.shows (build m (lit (not b)) d) 25)
+              o)
+  unfolding Run seen lit Watch.note Watch.looks Watch.alike
+  toggles b target d o k = (write b,
+      rw
+        (Stays.unheard m text (seen target 0) (lit (not b))
+            (Steps.sane (seen target 0) (lit (not b)) refl) d o k' d k'.base k'.line,
+          lamp b, lamp (not b), changes b, add-zero o.cycles)
+        (record {
+          base = record {
+            low = k.base.low;
+            dark = k.base.dark;
+            stable = k.base.stable;
+            reference = k.base.reference;
+            system = k.base.system;
+            few = k.base.few;
+            few' = k.base.few';
+            locked = k.base.locked;
+            ready = k.base.ready;
+            down = k.base.down;
+            fed = k.base.fed;
+            unfed = k.base.unfed;
+          };
+          time = record {
+            total = k.time.total;
+            shown = k.time.shown;
+            slow = k.time.slow;
+            near = k.time.near;
+            before = k.time.before;
+            waits = k.time.waits;
+            changed = omega k.time.changed;
+            due = omega k.time.due;
+          };
+          line = k.line;
+          clean = k.clean;
+        }))
+    where
+      k' : Known text (seen target 0) (lit (not b)) d o
+      k' =
+          Steps.carry (seen target 0) (seen target 0) (lit b) (lit (not b)) d o refl refl refl refl
+            refl refl refl refl k
+
+      write : (b : Bool)
+          → (Promise.chip m stored).device.write
+              (Requester.processor 0)
+              (word_at 0xd0000028)
+              0x2000000
+              (build m (lit b) d)
+            ≡ (Reply.answers tt, build m (lit (not b)) d)
+      write true = refl
+      write false = refl
+
+      lamp : (b : Bool) → Devices.shows (build m (lit b) d) 25 ≡ cond b Level.high Level.low
+      lamp true = rw k.base.dark refl
+      lamp false = rw k.base.dark refl
+
+      changes : (b : Bool)
+          → o.changes
+              + cond
+                  (Watch.alike (cond b Level.high Level.low) (cond (not b) Level.high Level.low))
+                  0 1
+            ≡ o.changes + 1
+      changes true = refl
+      changes false = refl
+
+  waits_dc : (b : Bool) (target : ℕ) (d : Moving) (o : Log)
+      → Known text (seen target 500000) (lit b) d o
+      → (Promise.chip m stored).device.read
+          (Requester.processor 0)
+          (word_at 0x400b0028)
+          (build m (lit b) d)
+        ≡ (Reply.answers (d.time % 4294967296 / 1 % 4294967296), build m (lit b) d)
+  unfolding Run seen lit
+  waits_dc b target d o k = rw (k.base.ready 23 refl) refl
+
+  Ahead : (t : ℕ) → ℕ → Bool
+  Ahead t v = Bits.top (Bits.word
+        (v % 4294967296 % 4294967296 + (4294967295 - t % 4294967296) % 4294967296 + 1))
+
+  -- The time has come.
+  due : (b : Bool) (t target : ℕ)
+      → t % 4294967296 ≡ target % 4294967296
+      → (d : Moving) (o : Log) → Known text (seen target 500000) (lit b) d o
+      → Ahead t (d.time % 4294967296 / 1 % 4294967296) ≡ false
+      → Known text (seen target 0) (lit b) d o
+  unfolding Run seen lit Ahead
+  due b t target e d o k flag = record {
+    base = record {
+      low = k.base.low;
+      dark = k.base.dark;
+      stable = k.base.stable;
+      reference = k.base.reference;
+      system = k.base.system;
+      few = k.base.few;
+      few' = k.base.few';
+      locked = k.base.locked;
+      ready = k.base.ready;
+      down = k.base.down;
+      fed = k.base.fed;
+      unfed = k.base.unfed;
+    };
+    time = record {
+      total = k.time.total;
+      shown = k.time.shown;
+      slow = k.time.slow;
+      near = k.time.near;
+      before = k.time.before;
+      waits = k.time.waits;
+      changed = k.time.changed;
+      due = Words.not_early k.time.total target t d.time k.time.shown e k.time.due flag;
+    };
+    line = k.line;
+    clean = k.clean;
+  }
+
+  adds_da : (n : ℕ)
+      → At_dc n
+      → (b : Bool) (t target : ℕ) → t % 4294967296 ≡ target % 4294967296
+      → (g1 g2 g8 g9 g10 g11 g12 : Word) (fl : Flags) (ev : Bool)
+      → Hold
+          (seen (target + 500000) 500000)
+          (lit b)
+          (at 0x100000da
+            (regs
+              (Bits.word 0x400b0000)
+              g1 g2
+              (Bits.word t)
+              (Bits.word 0x7a120)
+              (Bits.word 0x40070000)
+              (Bits.word 0x2000000)
+              (Bits.word 0xd0000000)
+              g8 g9 g10 g11 g12)
+            fl ev)
+          n
+  unfolding Run at regs At_dc seen lit
+  adds_da n next b t target e g1 g2 g8 g9 g10 g11 g12 fl ev =
+      Steps.through m stored (seen (target + 500000) 500000) (lit b) refl 2 _ (λ _. refl) n
+        λ _. next b _ (target + 500000) (omega e) _ _ _ _ _ _ _ _ _
+
+  from_d8 : (n : ℕ) → At_dc n → At_d8 (suc n)
+  unfolding Run at regs At_d8 At_dc seen lit Steps.Touch
+  from_d8 n next b t target e g1 g2 g8 g9 g10 g11 g12 fl ev =
+      Steps.step_touch m stored (seen target 0) (seen (target + 500000) 500000) (lit b)
+        (lit (not b)) refl refl 40 _ (λ _. refl) n
+        λ pokes. (refl, λ d o k. toggles b target d o k,
+          adds_da n next (not b) t target e _ _ _ _ _ _ _ _ _)
+
+  Yes_dc : ℕ → ℕ → Type 0
+  Yes_dc t v = Ahead t v ≡ false
+
+  No_dc : ℕ → ℕ → Type 0
+  No_dc t v = Ahead t v ≡ true
+
+  sees_dc : (b : Bool) (t target : ℕ)
+      → t % 4294967296 ≡ target % 4294967296
+      → (d : Moving) (o : Log) → Known text (seen target 500000) (lit b) d o
+      → (v : ℕ) × ((Promise.chip m stored).device.read
+            (Requester.processor 0)
+            (word_at 0x400b0028)
+            (build m (lit b) d)
+          ≡ (Reply.answers v, build m (lit b) d))
+        × ((Yes_dc t v × Known text (seen target 0) (lit b) d o) ⊎ No_dc t v)
+  unfolding Yes_dc No_dc
+  sees_dc b t target e d o k = look (Ahead t (d.time % 4294967296 / 1 % 4294967296)) refl
+    where
+      look : (x : Bool)
+          → Ahead t (d.time % 4294967296 / 1 % 4294967296) ≡ x
+          → (v : ℕ) × ((Promise.chip m stored).device.read
+                (Requester.processor 0)
+                (word_at 0x400b0028)
+                (build m (lit b) d)
+              ≡ (Reply.answers v, build m (lit b) d))
+            × (((Ahead t v ≡ false) × Known text (seen target 0) (lit b) d o) ⊎ (Ahead t v ≡ true))
+      look false h = (d.time % 4294967296 / 1 % 4294967296, waits_dc b target d o k,
+          inl (h, due b t target e d o k h))
+      look true h = (d.time % 4294967296 / 1 % 4294967296, waits_dc b target d o k, inr h)
+
+  come_dc : (n : ℕ)
+      → At_d8 n
+      → (b : Bool) (t target : ℕ) → t % 4294967296 ≡ target % 4294967296
+      → (g1 g2 g8 g9 g10 g11 g12 : Word) (fl : Flags) (ev : Bool) → fl.n ≡ false
+      → Hold
+          (seen target 0)
+          (lit b)
+          (at 0x100000e0
+            (regs
+              (Bits.word 0x400b0000)
+              g1 g2
+              (Bits.word t)
+              (Bits.word 0x7a120)
+              (Bits.word 0x40070000)
+              (Bits.word 0x2000000)
+              (Bits.word 0xd0000000)
+              g8 g9 g10 g11 g12)
+            fl ev)
+          n
+  unfolding Run at regs At_d8 seen lit
+  come_dc n on b t target e g1 g2 g8 g9 g10 g11 g12 fl ev h =
+      subst
+        (λ x.
+          Hold (seen target 0) (lit b)
+            (at 0x100000e0
+              (regs (Bits.word 0x400b0000) g1 g2 (Bits.word t) (Bits.word 0x7a120)
+                (Bits.word 0x40070000) (Bits.word 0x2000000) (Bits.word 0xd0000000) g8 g9 g10 g11
+                g12)
+              x ev)
+            n)
+        (sym (minus fl false h))
+        (Steps.through m stored (seen target 0) (lit b) refl 4
+          (at 0x100000e0
+            (regs (Bits.word 0x400b0000) g1 g2 (Bits.word t) (Bits.word 0x7a120)
+              (Bits.word 0x40070000) (Bits.word 0x2000000) (Bits.word 0xd0000000) g8 g9 g10 g11 g12)
+            (record fl { n = false }) ev)
+          (λ _. refl) n λ _. on b t target e _ _ _ _ _ _ _ _ _)
+
+  again_dc : (n : ℕ)
+      → At_dc n
+      → (b : Bool) (t target : ℕ) → t % 4294967296 ≡ target % 4294967296
+      → (g1 g2 g8 g9 g10 g11 g12 : Word) (fl : Flags) (ev : Bool) → fl.n ≡ true
+      → Hold
+          (seen target 500000)
+          (lit b)
+          (at 0x100000e0
+            (regs
+              (Bits.word 0x400b0000)
+              g1 g2
+              (Bits.word t)
+              (Bits.word 0x7a120)
+              (Bits.word 0x40070000)
+              (Bits.word 0x2000000)
+              (Bits.word 0xd0000000)
+              g8 g9 g10 g11 g12)
+            fl ev)
+          n
+  unfolding Run at regs At_dc seen lit
+  again_dc n again b t target e g1 g2 g8 g9 g10 g11 g12 fl ev h =
+      subst
+        (λ x.
+          Hold (seen target 500000) (lit b)
+            (at 0x100000e0
+              (regs (Bits.word 0x400b0000) g1 g2 (Bits.word t) (Bits.word 0x7a120)
+                (Bits.word 0x40070000) (Bits.word 0x2000000) (Bits.word 0xd0000000) g8 g9 g10 g11
+                g12)
+              x ev)
+            n)
+        (sym (minus fl true h))
+        (Steps.through m stored (seen target 500000) (lit b) refl 2
+          (at 0x100000e0
+            (regs (Bits.word 0x400b0000) g1 g2 (Bits.word t) (Bits.word 0x7a120)
+              (Bits.word 0x40070000) (Bits.word 0x2000000) (Bits.word 0xd0000000) g8 g9 g10 g11 g12)
+            (record fl { n = true }) ev)
+          (λ _. refl) n λ _. again b t target e _ _ _ _ _ _ _ _ _)
+
+  round_dc : (n : ℕ) → At_d8 n → At_dc n → At_dc (suc n)
+  unfolding Run at regs At_dc seen lit Ahead Yes_dc No_dc Steps.Poll
+  round_dc n on again b t target e g1 g2 g8 g9 g10 g11 g12 fl ev =
+      Steps.step_poll m stored (seen target 500000) (seen target 0) (lit b) refl refl (Yes_dc t)
+        (No_dc t) 40 _ (λ _. refl) n
+        λ pokes. (refl, sees_dc b t target e,
+          λ v y.
+            Steps.through m stored (seen target 0) (lit b) refl 2
+              (at 0x100000de
+                (regs (Bits.word 0x400b0000) (Bits.word (v % 4294967296)) g2 (Bits.word t)
+                  (Bits.word 0x7a120) (Bits.word 0x40070000) (Bits.word 0x2000000)
+                  (Bits.word 0xd0000000) g8 g9 g10 g11 g12)
+                _ _)
+              (λ _. refl) n λ _. come_dc n on b t target e _ _ _ _ _ _ _ _ _ y,
+          λ v z.
+            Steps.through m stored (seen target 500000) (lit b) refl 2
+              (at 0x100000de
+                (regs (Bits.word 0x400b0000) (Bits.word (v % 4294967296)) g2 (Bits.word t)
+                  (Bits.word 0x7a120) (Bits.word 0x40070000) (Bits.word 0x2000000)
+                  (Bits.word 0xd0000000) g8 g9 g10 g11 g12)
+                _ _)
+              (λ _. refl) n λ _. again_dc n again b t target e _ _ _ _ _ _ _ _ _ z)
+
+  rest_d8 : At_d8 0
+  unfolding Run at regs At_d8 seen lit
+  rest_d8 b t target e g1 g2 g8 g9 g10 g11 g12 fl ev =
+      Steps.stop m stored (seen target 0) (lit b) refl _ refl
+
+  rest_dc : At_dc 0
+  unfolding Run at regs At_dc seen lit
+  rest_dc b t target e g1 g2 g8 g9 g10 g11 g12 fl ev =
+      Steps.stop m stored (seen target 500000) (lit b) refl _ refl
+
+  blinks : (n : ℕ) → At_d8 n × At_dc n
+  blinks zero = (rest_d8, rest_dc)
+  blinks (suc n) = (from_d8 n (blinks n).1, round_dc n (blinks n).0 (blinks n).1)
+
+  at_d4 : (n : ℕ) (g1 g2 g3 g4 g8 g9 g10 g11 g12 : Word) (fl : Flags) (ev : Bool)
+      → Hold
+          (seen 0 0)
+          (lit false)
+          (at 0x100000d4
+            (regs
+              (Bits.word 0x400b0000)
+              g1 g2 g3 g4
+              (Bits.word 0x40070000)
+              (Bits.word 0x2000000)
+              (Bits.word 0xd0000000)
+              g8 g9 g10 g11 g12)
+            fl ev)
+          n
+  unfolding Run at regs seen lit Steps.Load At_d8
+  at_d4 zero g1 g2 g3 g4 g8 g9 g10 g11 g12 fl ev =
+      Steps.stop m stored (seen 0 0) (lit false) refl _ refl
+  at_d4 (suc n) g1 g2 g3 g4 g8 g9 g10 g11 g12 fl ev =
+      Steps.step_load m stored (seen 0 0) (lit false) refl 40 _ (λ _. refl) n
+        λ pokes. (refl,
+          λ d o k. (d.time % 4294967296 / 1 % 4294967296, seen k.time.total 0, refl,
+            rw (k.base.ready 23 refl) refl, now d o k,
+            (blinks n).0 false _ k.time.total (shown d o k) _ _ _ _ _ _ _ _ _))
+    where
+      shown : (d : Moving) (o : Log) (k : Known text (seen 0 0) (lit false) d o)
+          → (d.time % 4294967296 / 1 % 4294967296) % 4294967296 % 4294967296
+            ≡ k.time.total % 4294967296
+      shown d o k = omega k.time.shown
+
+      now : (d : Moving) (o : Log) (k : Known text (seen 0 0) (lit false) d o)
+          → Known text (seen k.time.total 0) (lit false) d o
+      now d o k = record {
+        base = record {
+          low = k.base.low;
+          dark = k.base.dark;
+          stable = k.base.stable;
+          reference = k.base.reference;
+          system = k.base.system;
+          few = k.base.few;
+          few' = k.base.few';
+          locked = k.base.locked;
+          ready = k.base.ready;
+          down = k.base.down;
+          fed = k.base.fed;
+          unfed = k.base.unfed;
+        };
+        time = record {
+          total = k.time.total;
+          shown = k.time.shown;
+          slow = k.time.slow;
+          near = k.time.near;
+          before = k.time.before;
+          waits = k.time.waits;
+          changed = omega k.time.changed;
+          due = omega;
+        };
+        line = k.line;
+        clean = k.clean;
+      }
+
+  -- ## The message
+
+  abbrev say : (room : Bool) → List ℕ → Seen
+  unfolding Run
+  say room rest = record f10 { room = room; rest = rest }
+
+  Full : ℕ → Bool
+  Full v = Bits.top (Bits.of 32 (v % 4294967296 % 4294967296 * 67108864))
+
+  Free_ca : ℕ → Type 0
+  Free_ca v = Full v ≡ false
+
+  Full_ca : ℕ → Type 0
+  Full_ca v = Full v ≡ true
+
+  full_is : (rest : List ℕ) (d : Moving) (o : Log)
+      → Known text (say false rest) s24 d o
+      → Full (Uart.flags (build m s24 d).devices.uart0 / 1 % 4294967296)
+        ≡ leb 32 (List.length d.queue)
+  unfolding Run Full
+  full_is rest d o k =
+      Words.sign_after (Uart.flags (build m s24 d).devices.uart0) 26 omega
+      ∙ Words.full_at (eqb (List.length d.queue) 0) false (leb 32 (List.length d.queue)) true
+          (elim d.sending [ some _ ↦ true | none ↦ not (eqb (List.length d.queue) 0) ]) d.modem
+
+  room_for : (rest : List ℕ) (d : Moving) (o : Log)
+      → leb 32 (List.length d.queue) ≡ false
+      → Known text (say false rest) s24 d o
+      → Known text (say true rest) s24 d o
+  unfolding Run
+  room_for rest d o free k = record {
+    base = record {
+      low = k.base.low;
+      dark = k.base.dark;
+      stable = k.base.stable;
+      reference = k.base.reference;
+      system = k.base.system;
+      few = k.base.few;
+      few' = k.base.few';
+      locked = k.base.locked;
+      ready = k.base.ready;
+      down = k.base.down;
+      fed = k.base.fed;
+      unfed = k.base.unfed;
+    };
+    time = record {
+      total = k.time.total;
+      shown = k.time.shown;
+      slow = k.time.slow;
+      near = k.time.near;
+      before = k.time.before;
+      waits = k.time.waits;
+      changed = k.time.changed;
+      due = k.time.due;
+    };
+    line = record {
+      whole = k.line.whole;
+      flight = k.line.flight;
+      plain = k.line.plain;
+      all = k.line.all;
+      space = λ _. free;
+    };
+    clean = k.clean;
+  }
+
+  sees_ca : (rest : List ℕ) (d : Moving) (o : Log)
+      → Known text (say false rest) s24 d o
+      → (v : ℕ) × ((Promise.chip m stored).device.read
+            (Requester.processor 0)
+            (word_at 0x40070018)
+            (build m s24 d)
+          ≡ (Reply.answers v, build m s24 d))
+        × ((Free_ca v × Known text (say true rest) s24 d o) ⊎ Full_ca v)
+  unfolding Run Free_ca Full_ca
+  sees_ca rest d o k = go (leb 32 (List.length d.queue)) refl
+    where
+      value :
+          (Promise.chip m stored).device.read
+            (Requester.processor 0)
+            (word_at 0x40070018)
+            (build m s24 d)
+          ≡ (Reply.answers (Uart.flags (build m s24 d).devices.uart0 / 1 % 4294967296),
+              build m s24 d)
+      value = rw (k.base.ready 26 refl) refl
+
+      go : (b : Bool)
+          → leb 32 (List.length d.queue) ≡ b
+          → (v : ℕ) × ((Promise.chip m stored).device.read
+                (Requester.processor 0)
+                (word_at 0x40070018)
+                (build m s24 d)
+              ≡ (Reply.answers v, build m s24 d))
+            × ((Free_ca v × Known text (say true rest) s24 d o) ⊎ Full_ca v)
+      go false e = (Uart.flags (build m s24 d).devices.uart0 / 1 % 4294967296, value,
+          inl (full_is rest d o k ∙ e, room_for rest d o e k))
+      go true e = (Uart.flags (build m s24 d).devices.uart0 / 1 % 4294967296, value,
+          inr (full_is rest d o k ∙ e))
+
+  added : {P : ℕ → Type 0} {q : List ℕ} (c : ℕ) → Each P q → P c → Each P (q ++ [ c ])
+  added c Each.empty p = Each.more c [] p Each.empty
+  added c (Each.more v rest h others) p = Each.more v _ h (added c others p)
+
+  -- One more character waits.
+  push : (c : ℕ) (rest : List ℕ)
+      → c % 4294967296 % 4294967296 % 4294967296 % 0x100 ≡ c
+      → Plain c
+      → (d : Moving) (o : Log) → Known text (say true (c ∷ rest)) s24 d o
+      → (d' : Moving) × ((Promise.chip m stored).device.write
+            (Requester.processor 0)
+            (word_at 0x40070000)
+            (c % 4294967296 % 4294967296)
+            (build m s24 d)
+          ≡ (Reply.answers tt, build m s24 d'))
+        × Known text (say false rest) s24 d' o
+  unfolding Run
+  push c rest small plain d o k =
+      (record d {
+        queue = d.queue ++ [ c ];
+        raised =
+            cond (leb 17 (List.length (d.queue ++ [ c ]))) (Block.clear d.raised 0x20)
+              (cond (leb 17 (List.length d.queue)) (bit_or d.raised 0x20) d.raised);
+      },
+        rw (k.base.ready 26 refl, k.line.space refl, small) refl,
+        record {
+          base = record {
+            low = k.base.low;
+            dark = k.base.dark;
+            stable = k.base.stable;
+            reference = k.base.reference;
+            system = k.base.system;
+            few = k.base.few;
+            few' = k.base.few';
+            locked = k.base.locked;
+            ready = k.base.ready;
+            down = k.base.down;
+            fed = k.base.fed;
+            unfed = k.base.unfed;
+          };
+          time = record {
+            total = k.time.total;
+            shown = k.time.shown;
+            slow = k.time.slow;
+            near = k.time.near;
+            before = k.time.before;
+            waits = k.time.waits;
+            changed = k.time.changed;
+            due = k.time.due;
+          };
+          line = record {
+            whole = k.line.whole;
+            flight = k.line.flight;
+            plain = added c k.line.plain plain;
+            all = ap (λ l. k.line.whole ++ l) (Serial.append_assoc d.queue [ c ] rest) ∙ k.line.all;
+            space = λ e. absurd (Stays.clash (sym e));
+          };
+          clean = k.clean;
+        })
+
+  -- What holds where the next character is fetched, whose address is in `r4`.
+  After : (rest : List ℕ) (r4 : Word) → ℕ → Type 0
+  After rest r4 n =
+      (g1 g2 g3 g8 g9 g10 g11 g12 : Word) (fl : Flags) (ev : Bool)
+      → Hold (say false rest) s24
+          (at 0x100000d2
+            (regs (Bits.word 0x400b0000) g1 g2 g3 r4 (Bits.word 0x40070000) (Bits.word 0x2000000)
+              (Bits.word 0xd0000000) g8 g9 g10 g11 g12)
+            fl ev)
+          n
+
+  store_ca : (c : ℕ) (rest : List ℕ)
+      → c % 4294967296 % 4294967296 % 4294967296 % 0x100 ≡ c
+      → Plain c
+      → (r4 : Word) → ((n : ℕ) → After rest r4 n)
+      → (n : ℕ) (g2 g3 g8 g9 g10 g11 g12 : Word) (fl : Flags) (ev : Bool)
+      → Hold
+          (say true (c ∷ rest))
+          s24
+          (at 0x100000ce
+            (regs
+              (Bits.word 0x400b0000)
+              (Bits.word c)
+              g2 g3 r4
+              (Bits.word 0x40070000)
+              (Bits.word 0x2000000)
+              (Bits.word 0xd0000000)
+              g8 g9 g10 g11 g12)
+            (record fl { n = false })
+            ev)
+          n
+  unfolding Run at regs After Steps.Store
+  store_ca c rest small plain r4 next zero g2 g3 g8 g9 g10 g11 g12 fl ev =
+      Steps.stop m stored (say true (c ∷ rest)) s24 refl _ refl
+  store_ca c rest small plain r4 next (suc n) g2 g3 g8 g9 g10 g11 g12 fl ev =
+      Steps.step_store m stored (say true (c ∷ rest)) (say false rest) s24 s24 refl refl refl 40
+        (at 0x100000ce
+          (regs (Bits.word 0x400b0000) (Bits.word c) g2 g3 r4 (Bits.word 0x40070000)
+            (Bits.word 0x2000000) (Bits.word 0xd0000000) g8 g9 g10 g11 g12)
+          (record fl { n = false }) ev)
+        (λ _. refl) n
+        λ pokes. (refl, λ d o k. push c rest small plain d o k, next n _ _ _ _ _ _ _ _ _ _)
+
+  come_ca : (c : ℕ) (rest : List ℕ)
+      → c % 4294967296 % 4294967296 % 4294967296 % 0x100 ≡ c
+      → Plain c
+      → (r4 : Word) → ((n : ℕ) → After rest r4 n)
+      → (n : ℕ) (g2 g3 g8 g9 g10 g11 g12 : Word) (fl : Flags) (ev : Bool) → fl.n ≡ false
+      → Hold
+          (say true (c ∷ rest))
+          s24
+          (at 0x100000ce
+            (regs
+              (Bits.word 0x400b0000)
+              (Bits.word c)
+              g2 g3 r4
+              (Bits.word 0x40070000)
+              (Bits.word 0x2000000)
+              (Bits.word 0xd0000000)
+              g8 g9 g10 g11 g12)
+            fl ev)
+          n
+  come_ca c rest small plain r4 next n g2 g3 g8 g9 g10 g11 g12 fl ev e =
+      subst
+        (λ x.
+          Hold (say true (c ∷ rest)) s24
+            (at 0x100000ce
+              (regs (Bits.word 0x400b0000) (Bits.word c) g2 g3 r4 (Bits.word 0x40070000)
+                (Bits.word 0x2000000) (Bits.word 0xd0000000) g8 g9 g10 g11 g12)
+              x ev)
+            n)
+        (sym (minus fl false e))
+        (store_ca c rest small plain r4 next n g2 g3 g8 g9 g10 g11 g12 fl ev)
+
+  Waits : (c : ℕ) (rest : List ℕ) (r4 : Word) → ℕ → Type 0
+  Waits c rest r4 n =
+      (g2 g3 g8 g9 g10 g11 g12 : Word) (fl : Flags) (ev : Bool)
+      → Hold (say false (c ∷ rest)) s24
+          (at 0x100000ca
+            (regs (Bits.word 0x400b0000) (Bits.word c) g2 g3 r4 (Bits.word 0x40070000)
+              (Bits.word 0x2000000) (Bits.word 0xd0000000) g8 g9 g10 g11 g12)
+            fl ev)
+          n
+
+  again_ca : (c : ℕ) (rest : List ℕ) (r4 : Word) (n : ℕ)
+      → Waits c rest r4 n
+      → (g2 g3 g8 g9 g10 g11 g12 : Word) (fl : Flags) (ev : Bool) → fl.n ≡ true
+      → Hold
+          (say false (c ∷ rest))
+          s24
+          (at 0x100000ce
+            (regs
+              (Bits.word 0x400b0000)
+              (Bits.word c)
+              g2 g3 r4
+              (Bits.word 0x40070000)
+              (Bits.word 0x2000000)
+              (Bits.word 0xd0000000)
+              g8 g9 g10 g11 g12)
+            fl ev)
+          n
+  unfolding Run at regs Waits
+  again_ca c rest r4 n loop g2 g3 g8 g9 g10 g11 g12 fl ev e =
+      subst
+        (λ x.
+          Hold (say false (c ∷ rest)) s24
+            (at 0x100000ce
+              (regs (Bits.word 0x400b0000) (Bits.word c) g2 g3 r4 (Bits.word 0x40070000)
+                (Bits.word 0x2000000) (Bits.word 0xd0000000) g8 g9 g10 g11 g12)
+              x ev)
+            n)
+        (sym (minus fl true e))
+        (Steps.through m stored (say false (c ∷ rest)) s24 refl 2
+          (at 0x100000ce
+            (regs (Bits.word 0x400b0000) (Bits.word c) g2 g3 r4 (Bits.word 0x40070000)
+              (Bits.word 0x2000000) (Bits.word 0xd0000000) g8 g9 g10 g11 g12)
+            (record fl { n = true }) ev)
+          (λ _. refl) n λ _. loop _ _ _ _ _ _ _ _ _)
+
+  wait_ca : (c : ℕ) (rest : List ℕ)
+      → c % 4294967296 % 4294967296 % 4294967296 % 0x100 ≡ c
+      → Plain c
+      → (r4 : Word) → ((n : ℕ) → After rest r4 n)
+      → (n : ℕ) → Waits c rest r4 n
+  unfolding Run at regs Waits Full Free_ca Full_ca Steps.Poll
+  wait_ca c rest small plain r4 next zero g2 g3 g8 g9 g10 g11 g12 fl ev =
+      Steps.stop m stored (say false (c ∷ rest)) s24 refl _ refl
+  wait_ca c rest small plain r4 next (suc n) g2 g3 g8 g9 g10 g11 g12 fl ev =
+      Steps.step_poll m stored (say false (c ∷ rest)) (say true (c ∷ rest)) s24 refl refl Free_ca
+        Full_ca 40 _ (λ _. refl) n
+        λ pokes. (refl, sees_ca (c ∷ rest),
+          λ v y.
+            Steps.through m stored (say true (c ∷ rest)) s24 refl 2
+              (at 0x100000cc
+                (regs (Bits.word 0x400b0000) (Bits.word c) (Bits.word (v % 4294967296)) g3 r4
+                  (Bits.word 0x40070000) (Bits.word 0x2000000) (Bits.word 0xd0000000) g8 g9 g10 g11
+                  g12)
+                _ _)
+              (λ _. refl) n λ _. come_ca c rest small plain r4 next n _ _ _ _ _ _ _ _ _ y,
+          λ v z.
+            Steps.through m stored (say false (c ∷ rest)) s24 refl 2
+              (at 0x100000cc
+                (regs (Bits.word 0x400b0000) (Bits.word c) (Bits.word (v % 4294967296)) g3 r4
+                  (Bits.word 0x40070000) (Bits.word 0x2000000) (Bits.word 0xd0000000) g8 g9 g10 g11
+                  g12)
+                _ _)
+              (λ _. refl) n
+              λ _. again_ca c rest r4 n (wait_ca c rest small plain r4 next n) _ _ _ _ _ _ _ _ _ z)
+
+  -- Each character, the last one first.
+
+  fetch_15 : (n : ℕ) (g1 g2 g3 g8 g9 g10 g11 g12 : Word) (fl : Flags) (ev : Bool)
+      → Hold
+          (say false [])
+          s24
+          (at 0x100000c2
+            (regs
+              (Bits.word 0x400b0000)
+              g1 g2 g3
+              (Bits.word 0x1000012b)
+              (Bits.word 0x40070000)
+              (Bits.word 0x2000000)
+              (Bits.word 0xd0000000)
+              g8 g9 g10 g11 g12)
+            fl ev)
+          n
+  unfolding Run at regs seen lit
+  fetch_15 n g1 g2 g3 g8 g9 g10 g11 g12 fl ev =
+      Steps.through m stored (say false []) s24 refl 9 _ (λ _. refl) n
+        λ _. at_d4 n _ _ _ _ _ _ _ _ _ _ _
+
+  fetch_14 : (n : ℕ) (g1 g2 g3 g8 g9 g10 g11 g12 : Word) (fl : Flags) (ev : Bool)
+      → Hold
+          (say false [ 10 ])
+          s24
+          (at 0x100000c2
+            (regs
+              (Bits.word 0x400b0000)
+              g1 g2 g3
+              (Bits.word 0x1000012a)
+              (Bits.word 0x40070000)
+              (Bits.word 0x2000000)
+              (Bits.word 0xd0000000)
+              g8 g9 g10 g11 g12)
+            fl ev)
+          n
+  unfolding Run at regs Waits After Watch.character Facts.onto
+  fetch_14 n g1 g2 g3 g8 g9 g10 g11 g12 fl ev =
+      Steps.through m stored (say false [ 10 ]) s24 refl 9 _ (λ _. refl) n
+        λ _. wait_ca 10 [] refl refl (Bits.word 0x1000012b) after n _ _ _ _ _ _ _ _ _
+    where
+      after : (n : ℕ) → After [] (Bits.word 0x1000012b) n
+      after n g1 g2 g3 g8 g9 g10 g11 g12 fl ev =
+          Steps.through m stored (say false []) s24 refl 2 _ (λ _. refl) n
+            λ _. fetch_15 n _ _ _ _ _ _ _ _ _ _
+
+  fetch_13 : (n : ℕ) (g1 g2 g3 g8 g9 g10 g11 g12 : Word) (fl : Flags) (ev : Bool)
+      → Hold
+          (say false [ 13, 10 ])
+          s24
+          (at 0x100000c2
+            (regs
+              (Bits.word 0x400b0000)
+              g1 g2 g3
+              (Bits.word 0x10000129)
+              (Bits.word 0x40070000)
+              (Bits.word 0x2000000)
+              (Bits.word 0xd0000000)
+              g8 g9 g10 g11 g12)
+            fl ev)
+          n
+  unfolding Run at regs Waits After Watch.character Facts.onto
+  fetch_13 n g1 g2 g3 g8 g9 g10 g11 g12 fl ev =
+      Steps.through m stored (say false [ 13, 10 ]) s24 refl 9 _ (λ _. refl) n
+        λ _. wait_ca 13 [ 10 ] refl refl (Bits.word 0x1000012a) after n _ _ _ _ _ _ _ _ _
+    where
+      after : (n : ℕ) → After [ 10 ] (Bits.word 0x1000012a) n
+      after n g1 g2 g3 g8 g9 g10 g11 g12 fl ev =
+          Steps.through m stored (say false [ 10 ]) s24 refl 2 _ (λ _. refl) n
+            λ _. fetch_14 n _ _ _ _ _ _ _ _ _ _
+
+  fetch_12 : (n : ℕ) (g1 g2 g3 g8 g9 g10 g11 g12 : Word) (fl : Flags) (ev : Bool)
+      → Hold
+          (say false [ 48, 13, 10 ])
+          s24
+          (at 0x100000c2
+            (regs
+              (Bits.word 0x400b0000)
+              g1 g2 g3
+              (Bits.word 0x10000128)
+              (Bits.word 0x40070000)
+              (Bits.word 0x2000000)
+              (Bits.word 0xd0000000)
+              g8 g9 g10 g11 g12)
+            fl ev)
+          n
+  unfolding Run at regs Waits After Watch.character Facts.onto
+  fetch_12 n g1 g2 g3 g8 g9 g10 g11 g12 fl ev =
+      Steps.through m stored (say false [ 48, 13, 10 ]) s24 refl 9 _ (λ _. refl) n
+        λ _. wait_ca 48 [ 13, 10 ] refl refl (Bits.word 0x10000129) after n _ _ _ _ _ _ _ _ _
+    where
+      after : (n : ℕ) → After [ 13, 10 ] (Bits.word 0x10000129) n
+      after n g1 g2 g3 g8 g9 g10 g11 g12 fl ev =
+          Steps.through m stored (say false [ 13, 10 ]) s24 refl 2 _ (λ _. refl) n
+            λ _. fetch_13 n _ _ _ _ _ _ _ _ _ _
+
+  fetch_11 : (n : ℕ) (g1 g2 g3 g8 g9 g10 g11 g12 : Word) (fl : Flags) (ev : Bool)
+      → Hold
+          (say false [ 53, 48, 13, 10 ])
+          s24
+          (at 0x100000c2
+            (regs
+              (Bits.word 0x400b0000)
+              g1 g2 g3
+              (Bits.word 0x10000127)
+              (Bits.word 0x40070000)
+              (Bits.word 0x2000000)
+              (Bits.word 0xd0000000)
+              g8 g9 g10 g11 g12)
+            fl ev)
+          n
+  unfolding Run at regs Waits After Watch.character Facts.onto
+  fetch_11 n g1 g2 g3 g8 g9 g10 g11 g12 fl ev =
+      Steps.through m stored (say false [ 53, 48, 13, 10 ]) s24 refl 9 _ (λ _. refl) n
+        λ _. wait_ca 53 [ 48, 13, 10 ] refl refl (Bits.word 0x10000128) after n _ _ _ _ _ _ _ _ _
+    where
+      after : (n : ℕ) → After [ 48, 13, 10 ] (Bits.word 0x10000128) n
+      after n g1 g2 g3 g8 g9 g10 g11 g12 fl ev =
+          Steps.through m stored (say false [ 48, 13, 10 ]) s24 refl 2 _ (λ _. refl) n
+            λ _. fetch_12 n _ _ _ _ _ _ _ _ _ _
+
+  fetch_10 : (n : ℕ) (g1 g2 g3 g8 g9 g10 g11 g12 : Word) (fl : Flags) (ev : Bool)
+      → Hold
+          (say false [ 51, 53, 48, 13, 10 ])
+          s24
+          (at 0x100000c2
+            (regs
+              (Bits.word 0x400b0000)
+              g1 g2 g3
+              (Bits.word 0x10000126)
+              (Bits.word 0x40070000)
+              (Bits.word 0x2000000)
+              (Bits.word 0xd0000000)
+              g8 g9 g10 g11 g12)
+            fl ev)
+          n
+  unfolding Run at regs Waits After Watch.character Facts.onto
+  fetch_10 n g1 g2 g3 g8 g9 g10 g11 g12 fl ev =
+      Steps.through m stored (say false [ 51, 53, 48, 13, 10 ]) s24 refl 9 _ (λ _. refl) n
+        λ _.
+          wait_ca 51 [ 53, 48, 13, 10 ] refl refl (Bits.word 0x10000127) after n _ _ _ _ _ _ _ _ _
+    where
+      after : (n : ℕ) → After [ 53, 48, 13, 10 ] (Bits.word 0x10000127) n
+      after n g1 g2 g3 g8 g9 g10 g11 g12 fl ev =
+          Steps.through m stored (say false [ 53, 48, 13, 10 ]) s24 refl 2 _ (λ _. refl) n
+            λ _. fetch_11 n _ _ _ _ _ _ _ _ _ _
+
+  fetch_9 : (n : ℕ) (g1 g2 g3 g8 g9 g10 g11 g12 : Word) (fl : Flags) (ev : Bool)
+      → Hold
+          (say false [ 50, 51, 53, 48, 13, 10 ])
+          s24
+          (at 0x100000c2
+            (regs
+              (Bits.word 0x400b0000)
+              g1 g2 g3
+              (Bits.word 0x10000125)
+              (Bits.word 0x40070000)
+              (Bits.word 0x2000000)
+              (Bits.word 0xd0000000)
+              g8 g9 g10 g11 g12)
+            fl ev)
+          n
+  unfolding Run at regs Waits After Watch.character Facts.onto
+  fetch_9 n g1 g2 g3 g8 g9 g10 g11 g12 fl ev =
+      Steps.through m stored (say false [ 50, 51, 53, 48, 13, 10 ]) s24 refl 9 _ (λ _. refl) n
+        λ _.
+          wait_ca 50 [ 51, 53, 48, 13, 10 ] refl refl (Bits.word 0x10000126) after n _ _ _ _ _ _ _ _
+            _
+    where
+      after : (n : ℕ) → After [ 51, 53, 48, 13, 10 ] (Bits.word 0x10000126) n
+      after n g1 g2 g3 g8 g9 g10 g11 g12 fl ev =
+          Steps.through m stored (say false [ 51, 53, 48, 13, 10 ]) s24 refl 2 _ (λ _. refl) n
+            λ _. fetch_10 n _ _ _ _ _ _ _ _ _ _
+
+  fetch_8 : (n : ℕ) (g1 g2 g3 g8 g9 g10 g11 g12 : Word) (fl : Flags) (ev : Bool)
+      → Hold
+          (say false [ 80, 50, 51, 53, 48, 13, 10 ])
+          s24
+          (at 0x100000c2
+            (regs
+              (Bits.word 0x400b0000)
+              g1 g2 g3
+              (Bits.word 0x10000124)
+              (Bits.word 0x40070000)
+              (Bits.word 0x2000000)
+              (Bits.word 0xd0000000)
+              g8 g9 g10 g11 g12)
+            fl ev)
+          n
+  unfolding Run at regs Waits After Watch.character Facts.onto
+  fetch_8 n g1 g2 g3 g8 g9 g10 g11 g12 fl ev =
+      Steps.through m stored (say false [ 80, 50, 51, 53, 48, 13, 10 ]) s24 refl 9 _ (λ _. refl) n
+        λ _.
+          wait_ca 80 [ 50, 51, 53, 48, 13, 10 ] refl refl (Bits.word 0x10000125) after n _ _ _ _ _ _
+            _ _ _
+    where
+      after : (n : ℕ) → After [ 50, 51, 53, 48, 13, 10 ] (Bits.word 0x10000125) n
+      after n g1 g2 g3 g8 g9 g10 g11 g12 fl ev =
+          Steps.through m stored (say false [ 50, 51, 53, 48, 13, 10 ]) s24 refl 2 _ (λ _. refl) n
+            λ _. fetch_9 n _ _ _ _ _ _ _ _ _ _
+
+  fetch_7 : (n : ℕ) (g1 g2 g3 g8 g9 g10 g11 g12 : Word) (fl : Flags) (ev : Bool)
+      → Hold
+          (say false [ 82, 80, 50, 51, 53, 48, 13, 10 ])
+          s24
+          (at 0x100000c2
+            (regs
+              (Bits.word 0x400b0000)
+              g1 g2 g3
+              (Bits.word 0x10000123)
+              (Bits.word 0x40070000)
+              (Bits.word 0x2000000)
+              (Bits.word 0xd0000000)
+              g8 g9 g10 g11 g12)
+            fl ev)
+          n
+  unfolding Run at regs Waits After Watch.character Facts.onto
+  fetch_7 n g1 g2 g3 g8 g9 g10 g11 g12 fl ev =
+      Steps.through m stored (say false [ 82, 80, 50, 51, 53, 48, 13, 10 ]) s24 refl 9 _ (λ _. refl)
+        n
+        λ _.
+          wait_ca 82 [ 80, 50, 51, 53, 48, 13, 10 ] refl refl (Bits.word 0x10000124) after n _ _ _ _
+            _ _ _ _ _
+    where
+      after : (n : ℕ) → After [ 80, 50, 51, 53, 48, 13, 10 ] (Bits.word 0x10000124) n
+      after n g1 g2 g3 g8 g9 g10 g11 g12 fl ev =
+          Steps.through m stored (say false [ 80, 50, 51, 53, 48, 13, 10 ]) s24 refl 2 _ (λ _. refl)
+            n λ _. fetch_8 n _ _ _ _ _ _ _ _ _ _
+
+  fetch_6 : (n : ℕ) (g1 g2 g3 g8 g9 g10 g11 g12 : Word) (fl : Flags) (ev : Bool)
+      → Hold
+          (say false [ 32, 82, 80, 50, 51, 53, 48, 13, 10 ])
+          s24
+          (at 0x100000c2
+            (regs
+              (Bits.word 0x400b0000)
+              g1 g2 g3
+              (Bits.word 0x10000122)
+              (Bits.word 0x40070000)
+              (Bits.word 0x2000000)
+              (Bits.word 0xd0000000)
+              g8 g9 g10 g11 g12)
+            fl ev)
+          n
+  unfolding Run at regs Waits After Watch.character Facts.onto
+  fetch_6 n g1 g2 g3 g8 g9 g10 g11 g12 fl ev =
+      Steps.through m stored (say false [ 32, 82, 80, 50, 51, 53, 48, 13, 10 ]) s24 refl 9 _
+        (λ _. refl) n
+        λ _.
+          wait_ca 32 [ 82, 80, 50, 51, 53, 48, 13, 10 ] refl refl (Bits.word 0x10000123) after n _ _
+            _ _ _ _ _ _ _
+    where
+      after : (n : ℕ) → After [ 82, 80, 50, 51, 53, 48, 13, 10 ] (Bits.word 0x10000123) n
+      after n g1 g2 g3 g8 g9 g10 g11 g12 fl ev =
+          Steps.through m stored (say false [ 82, 80, 50, 51, 53, 48, 13, 10 ]) s24 refl 2 _
+            (λ _. refl) n λ _. fetch_7 n _ _ _ _ _ _ _ _ _ _
+
+  fetch_5 : (n : ℕ) (g1 g2 g3 g8 g9 g10 g11 g12 : Word) (fl : Flags) (ev : Bool)
+      → Hold
+          (say false [ 44, 32, 82, 80, 50, 51, 53, 48, 13, 10 ])
+          s24
+          (at 0x100000c2
+            (regs
+              (Bits.word 0x400b0000)
+              g1 g2 g3
+              (Bits.word 0x10000121)
+              (Bits.word 0x40070000)
+              (Bits.word 0x2000000)
+              (Bits.word 0xd0000000)
+              g8 g9 g10 g11 g12)
+            fl ev)
+          n
+  unfolding Run at regs Waits After Watch.character Facts.onto
+  fetch_5 n g1 g2 g3 g8 g9 g10 g11 g12 fl ev =
+      Steps.through m stored (say false [ 44, 32, 82, 80, 50, 51, 53, 48, 13, 10 ]) s24 refl 9 _
+        (λ _. refl) n
+        λ _.
+          wait_ca 44 [ 32, 82, 80, 50, 51, 53, 48, 13, 10 ] refl refl (Bits.word 0x10000122) after n
+            _ _ _ _ _ _ _ _ _
+    where
+      after : (n : ℕ) → After [ 32, 82, 80, 50, 51, 53, 48, 13, 10 ] (Bits.word 0x10000122) n
+      after n g1 g2 g3 g8 g9 g10 g11 g12 fl ev =
+          Steps.through m stored (say false [ 32, 82, 80, 50, 51, 53, 48, 13, 10 ]) s24 refl 2 _
+            (λ _. refl) n λ _. fetch_6 n _ _ _ _ _ _ _ _ _ _
+
+  fetch_4 : (n : ℕ) (g1 g2 g3 g8 g9 g10 g11 g12 : Word) (fl : Flags) (ev : Bool)
+      → Hold
+          (say false [ 111, 44, 32, 82, 80, 50, 51, 53, 48, 13, 10 ])
+          s24
+          (at 0x100000c2
+            (regs
+              (Bits.word 0x400b0000)
+              g1 g2 g3
+              (Bits.word 0x10000120)
+              (Bits.word 0x40070000)
+              (Bits.word 0x2000000)
+              (Bits.word 0xd0000000)
+              g8 g9 g10 g11 g12)
+            fl ev)
+          n
+  unfolding Run at regs Waits After Watch.character Facts.onto
+  fetch_4 n g1 g2 g3 g8 g9 g10 g11 g12 fl ev =
+      Steps.through m stored (say false [ 111, 44, 32, 82, 80, 50, 51, 53, 48, 13, 10 ]) s24 refl 9
+        _ (λ _. refl) n
+        λ _.
+          wait_ca 111 [ 44, 32, 82, 80, 50, 51, 53, 48, 13, 10 ] refl refl (Bits.word 0x10000121)
+            after n _ _ _ _ _ _ _ _ _
+    where
+      after : (n : ℕ) → After [ 44, 32, 82, 80, 50, 51, 53, 48, 13, 10 ] (Bits.word 0x10000121) n
+      after n g1 g2 g3 g8 g9 g10 g11 g12 fl ev =
+          Steps.through m stored (say false [ 44, 32, 82, 80, 50, 51, 53, 48, 13, 10 ]) s24 refl 2 _
+            (λ _. refl) n λ _. fetch_5 n _ _ _ _ _ _ _ _ _ _
+
+  fetch_3 : (n : ℕ) (g1 g2 g3 g8 g9 g10 g11 g12 : Word) (fl : Flags) (ev : Bool)
+      → Hold
+          (say false [ 108, 111, 44, 32, 82, 80, 50, 51, 53, 48, 13, 10 ])
+          s24
+          (at 0x100000c2
+            (regs
+              (Bits.word 0x400b0000)
+              g1 g2 g3
+              (Bits.word 0x1000011f)
+              (Bits.word 0x40070000)
+              (Bits.word 0x2000000)
+              (Bits.word 0xd0000000)
+              g8 g9 g10 g11 g12)
+            fl ev)
+          n
+  unfolding Run at regs Waits After Watch.character Facts.onto
+  fetch_3 n g1 g2 g3 g8 g9 g10 g11 g12 fl ev =
+      Steps.through m stored (say false [ 108, 111, 44, 32, 82, 80, 50, 51, 53, 48, 13, 10 ]) s24
+        refl 9 _ (λ _. refl) n
+        λ _.
+          wait_ca 108 [ 111, 44, 32, 82, 80, 50, 51, 53, 48, 13, 10 ] refl refl
+            (Bits.word 0x10000120) after n _ _ _ _ _ _ _ _ _
+    where
+      after :
+          (n : ℕ) → After [ 111, 44, 32, 82, 80, 50, 51, 53, 48, 13, 10 ] (Bits.word 0x10000120) n
+      after n g1 g2 g3 g8 g9 g10 g11 g12 fl ev =
+          Steps.through m stored (say false [ 111, 44, 32, 82, 80, 50, 51, 53, 48, 13, 10 ]) s24
+            refl 2 _ (λ _. refl) n λ _. fetch_4 n _ _ _ _ _ _ _ _ _ _
+
+  fetch_2 : (n : ℕ) (g1 g2 g3 g8 g9 g10 g11 g12 : Word) (fl : Flags) (ev : Bool)
+      → Hold
+          (say false [ 108, 108, 111, 44, 32, 82, 80, 50, 51, 53, 48, 13, 10 ])
+          s24
+          (at 0x100000c2
+            (regs
+              (Bits.word 0x400b0000)
+              g1 g2 g3
+              (Bits.word 0x1000011e)
+              (Bits.word 0x40070000)
+              (Bits.word 0x2000000)
+              (Bits.word 0xd0000000)
+              g8 g9 g10 g11 g12)
+            fl ev)
+          n
+  unfolding Run at regs Waits After Watch.character Facts.onto
+  fetch_2 n g1 g2 g3 g8 g9 g10 g11 g12 fl ev =
+      Steps.through m stored (say false [ 108, 108, 111, 44, 32, 82, 80, 50, 51, 53, 48, 13, 10 ])
+        s24 refl 9 _ (λ _. refl) n
+        λ _.
+          wait_ca 108 [ 108, 111, 44, 32, 82, 80, 50, 51, 53, 48, 13, 10 ] refl refl
+            (Bits.word 0x1000011f) after n _ _ _ _ _ _ _ _ _
+    where
+      after : (n : ℕ)
+          → After [ 108, 111, 44, 32, 82, 80, 50, 51, 53, 48, 13, 10 ] (Bits.word 0x1000011f) n
+      after n g1 g2 g3 g8 g9 g10 g11 g12 fl ev =
+          Steps.through m stored (say false [ 108, 111, 44, 32, 82, 80, 50, 51, 53, 48, 13, 10 ])
+            s24 refl 2 _ (λ _. refl) n λ _. fetch_3 n _ _ _ _ _ _ _ _ _ _
+
+  fetch_1 : (n : ℕ) (g1 g2 g3 g8 g9 g10 g11 g12 : Word) (fl : Flags) (ev : Bool)
+      → Hold
+          (say false [ 101, 108, 108, 111, 44, 32, 82, 80, 50, 51, 53, 48, 13, 10 ])
+          s24
+          (at 0x100000c2
+            (regs
+              (Bits.word 0x400b0000)
+              g1 g2 g3
+              (Bits.word 0x1000011d)
+              (Bits.word 0x40070000)
+              (Bits.word 0x2000000)
+              (Bits.word 0xd0000000)
+              g8 g9 g10 g11 g12)
+            fl ev)
+          n
+  unfolding Run at regs Waits After Watch.character Facts.onto
+  fetch_1 n g1 g2 g3 g8 g9 g10 g11 g12 fl ev =
+      Steps.through m stored
+        (say false [ 101, 108, 108, 111, 44, 32, 82, 80, 50, 51, 53, 48, 13, 10 ]) s24 refl 9 _
+        (λ _. refl) n
+        λ _.
+          wait_ca 101 [ 108, 108, 111, 44, 32, 82, 80, 50, 51, 53, 48, 13, 10 ] refl refl
+            (Bits.word 0x1000011e) after n _ _ _ _ _ _ _ _ _
+    where
+      after : (n : ℕ)
+          → After [ 108, 108, 111, 44, 32, 82, 80, 50, 51, 53, 48, 13, 10 ] (Bits.word 0x1000011e) n
+      after n g1 g2 g3 g8 g9 g10 g11 g12 fl ev =
+          Steps.through m stored
+            (say false [ 108, 108, 111, 44, 32, 82, 80, 50, 51, 53, 48, 13, 10 ]) s24 refl 2 _
+            (λ _. refl) n λ _. fetch_2 n _ _ _ _ _ _ _ _ _ _
+
+  fetch_0 : (n : ℕ) (g1 g2 g3 g8 g9 g10 g11 g12 : Word) (fl : Flags) (ev : Bool)
+      → Hold
+          (say false [ 72, 101, 108, 108, 111, 44, 32, 82, 80, 50, 51, 53, 48, 13, 10 ])
+          s24
+          (at 0x100000c2
+            (regs
+              (Bits.word 0x400b0000)
+              g1 g2 g3
+              (Bits.word 0x1000011c)
+              (Bits.word 0x40070000)
+              (Bits.word 0x2000000)
+              (Bits.word 0xd0000000)
+              g8 g9 g10 g11 g12)
+            fl ev)
+          n
+  unfolding Run at regs Waits After Watch.character Facts.onto
+  fetch_0 n g1 g2 g3 g8 g9 g10 g11 g12 fl ev =
+      Steps.through m stored
+        (say false [ 72, 101, 108, 108, 111, 44, 32, 82, 80, 50, 51, 53, 48, 13, 10 ]) s24 refl 9 _
+        (λ _. refl) n
+        λ _.
+          wait_ca 72 [ 101, 108, 108, 111, 44, 32, 82, 80, 50, 51, 53, 48, 13, 10 ] refl refl
+            (Bits.word 0x1000011d) after n _ _ _ _ _ _ _ _ _
+    where
+      after : (n : ℕ)
+          → After
+              [ 101, 108, 108, 111, 44, 32, 82, 80, 50, 51, 53, 48, 13, 10 ]
+              (Bits.word 0x1000011d)
+              n
+      after n g1 g2 g3 g8 g9 g10 g11 g12 fl ev =
+          Steps.through m stored
+            (say false [ 101, 108, 108, 111, 44, 32, 82, 80, 50, 51, 53, 48, 13, 10 ]) s24 refl 2 _
+            (λ _. refl) n λ _. fetch_1 n _ _ _ _ _ _ _ _ _ _
+
+  -- ## A rest before the message
+
+  rest_be : (n : ℕ)
+      → ((g1 g2 g3 g4 g8 g9 g10 g11 g12 : Word) (fl : Flags) (ev : Bool)
+          → Hold f10 s24
+              (at 0x100000b8
+                (regs
+                  (Bits.word 0x400b0000)
+                  g1 g2 g3 g4
+                  (Bits.word 0x40070000)
+                  (Bits.word 0x2000000)
+                  (Bits.word 0xd0000000)
+                  g8 g9 g10 g11 g12)
+                fl ev)
+              n)
+      → (g1 g2 g3 g4 g8 g9 g10 g11 g12 : Word) (fl : Flags) (ev : Bool)
+      → Hold f10 s24
+          (at 0x100000be
+            (regs
+              (Bits.word 0x400b0000)
+              g1 g2 g3 g4
+              (Bits.word 0x40070000)
+              (Bits.word 0x2000000)
+              (Bits.word 0xd0000000)
+              g8 g9 g10 g11 g12)
+            fl ev)
+          n
+  unfolding Run at regs
+  rest_be n loop g1 g2 g3 g4 g8 g9 g10 g11 g12 fl ev = go fl.z refl
+    where
+      go : (b : Bool)
+          → fl.z ≡ b
+          → Hold f10 s24
+              (at 0x100000be
+                (regs
+                  (Bits.word 0x400b0000)
+                  g1 g2 g3 g4
+                  (Bits.word 0x40070000)
+                  (Bits.word 0x2000000)
+                  (Bits.word 0xd0000000)
+                  g8 g9 g10 g11 g12)
+                fl ev)
+              n
+      go true e =
+          subst
+            (λ x.
+              Hold f10 s24
+                (at 0x100000be
+                  (regs (Bits.word 0x400b0000) g1 g2 g3 g4 (Bits.word 0x40070000)
+                    (Bits.word 0x2000000) (Bits.word 0xd0000000) g8 g9 g10 g11 g12)
+                  x ev)
+                n)
+            (sym (zeroed fl true e))
+            (Steps.through m stored f10 s24 refl 2
+              (at 0x100000be
+                (regs (Bits.word 0x400b0000) g1 g2 g3 g4 (Bits.word 0x40070000)
+                  (Bits.word 0x2000000) (Bits.word 0xd0000000) g8 g9 g10 g11 g12)
+                (record fl { z = true }) ev)
+              (λ _. refl) n λ _. loop _ _ _ _ _ _ _ _ _ _ _)
+      go false e =
+          subst
+            (λ x.
+              Hold f10 s24
+                (at 0x100000be
+                  (regs (Bits.word 0x400b0000) g1 g2 g3 g4 (Bits.word 0x40070000)
+                    (Bits.word 0x2000000) (Bits.word 0xd0000000) g8 g9 g10 g11 g12)
+                  x ev)
+                n)
+            (sym (zeroed fl false e))
+            (Steps.through m stored f10 s24 refl 5
+              (at 0x100000be
+                (regs (Bits.word 0x400b0000) g1 g2 g3 g4 (Bits.word 0x40070000)
+                  (Bits.word 0x2000000) (Bits.word 0xd0000000) g8 g9 g10 g11 g12)
+                (record fl { z = false }) ev)
+              (λ _. refl) n λ _. fetch_0 n _ _ _ _ _ _ _ _ _ _)
+
+  at_b8 : (n : ℕ) (g1 g2 g3 g4 g8 g9 g10 g11 g12 : Word) (fl : Flags) (ev : Bool)
+      → Hold f10 s24
+          (at 0x100000b8
+            (regs
+              (Bits.word 0x400b0000)
+              g1 g2 g3 g4
+              (Bits.word 0x40070000)
+              (Bits.word 0x2000000)
+              (Bits.word 0xd0000000)
+              g8 g9 g10 g11 g12)
+            fl ev)
+          n
+  unfolding Run at regs Steps.Load
+  at_b8 zero g1 g2 g3 g4 g8 g9 g10 g11 g12 fl ev = Steps.stop m stored f10 s24 refl _ refl
+  at_b8 (suc n) g1 g2 g3 g4 g8 g9 g10 g11 g12 fl ev =
+      Steps.step_load m stored f10 s24 refl 40 _ (λ _. refl) n
+        λ pokes. (refl,
+          λ d o k. (d.time % 4294967296 / 1 % 4294967296, f10, refl, rw (k.base.ready 23 refl) refl,
+            k,
+            Steps.through m stored f10 s24 refl 4 _ (λ _. refl) n
+              λ _. rest_be n (at_b8 n) _ _ _ _ _ _ _ _ _ _ _))
+
+  at_b6 : (n : ℕ) (g1 g2 g3 g4 g8 g9 g10 g11 g12 : Word) (fl : Flags) (ev : Bool)
+      → Hold f10 s24
+          (at 0x100000b6
+            (regs
+              (Bits.word 0x400b0000)
+              g1 g2 g3 g4
+              (Bits.word 0x40070000)
+              (Bits.word 0x2000000)
+              (Bits.word 0xd0000000)
+              g8 g9 g10 g11 g12)
+            fl ev)
+          n
+  unfolding Run at regs Steps.Load
+  at_b6 zero g1 g2 g3 g4 g8 g9 g10 g11 g12 fl ev = Steps.stop m stored f10 s24 refl _ refl
+  at_b6 (suc n) g1 g2 g3 g4 g8 g9 g10 g11 g12 fl ev =
+      Steps.step_load m stored f10 s24 refl 40 _ (λ _. refl) n
+        λ pokes. (refl,
+          λ d o k. (d.time % 4294967296 / 1 % 4294967296, f10, refl, rw (k.base.ready 23 refl) refl,
+            k, at_b8 n _ _ _ _ _ _ _ _ _ _ _))
+
+  at_b4 : (n : ℕ) (g0 g1 g2 g3 g4 g8 g9 g10 g11 g12 : Word) (fl : Flags) (ev : Bool)
+      → Hold f10 s24
+          (at 0x100000b4
+            (regs g0 g1 g2 g3 g4
+              (Bits.word 0x40070000)
+              (Bits.word 0x2000000)
+              (Bits.word 0xd0000000)
+              g8 g9 g10 g11 g12)
+            fl ev)
+          n
+  unfolding Run at regs
+  at_b4 n g0 g1 g2 g3 g4 g8 g9 g10 g11 g12 fl ev =
+      Steps.through m stored f10 s24 refl 3 _ (λ _. refl) n λ _. at_b6 n _ _ _ _ _ _ _ _ _ _ _
+
+  -- ## The boot, last step first
+
+  at_b2 : (n : ℕ) (g2 g3 g4 g8 g9 g10 g11 g12 : Word) (fl : Flags) (ev : Bool)
+      → Hold f10 s23
+          (at 0x100000b2
+            (regs
+              (Bits.word 0x40038000)
+              (Bits.word 0x56)
+              g2 g3 g4
+              (Bits.word 0x40070000)
+              (Bits.word 0x2000000)
+              (Bits.word 0xd0000000)
+              g8 g9 g10 g11 g12)
+            fl ev)
+          n
+  unfolding Run at regs Steps.Store
+  at_b2 n g2 g3 g4 g8 g9 g10 g11 g12 fl ev =
+      Steps.walk_store m stored f10 f10 s23 s24 refl refl refl 40 _ refl (λ _. refl)
+        (λ n pokes. (refl,
+          λ d o k. (d, w24 d o k,
+            Steps.carry f10 f10 s23 s24 d o refl refl refl refl refl refl refl refl k),
+          at_b4 n _ _ _ _ _ _ _ _ _ _ _ _))
+        n
+
+  -- Their pads are connected. GPIO 0 comes first, and from here on someone may listen.
+  at_ac : (n : ℕ) (g0 g1 g2 g3 g4 g8 g9 g10 g11 g12 : Word) (fl : Flags) (ev : Bool)
+      → Hold f9 s22
+          (at 0x100000ac
+            (regs g0 g1 g2 g3 g4
+              (Bits.word 0x40070000)
+              (Bits.word 0x2000000)
+              (Bits.word 0xd0000000)
+              g8 g9 g10 g11 g12)
+            fl ev)
+          n
+  unfolding Run at regs Steps.Touch
+  at_ac n g0 g1 g2 g3 g4 g8 g9 g10 g11 g12 fl ev =
+      Steps.walk_touch m stored f9 f10 s22 s23 refl refl 40 _ refl (λ _. refl)
+        (λ n pokes. (refl, λ d o k. (w23 d o k, speaks d o k), at_b2 n _ _ _ _ _ _ _ _ _ _)) n
+
+  -- GPIO 25 belongs to the SIO.
+  at_a6 : (n : ℕ) (g1 g2 g3 g4 g8 g9 g10 g11 g12 : Word) (fl : Flags) (ev : Bool)
+      → Hold f9 s21
+          (at 0x100000a6
+            (regs
+              (Bits.word 0x40028000)
+              g1 g2 g3 g4
+              (Bits.word 0x40070000)
+              (Bits.word 0x2000000)
+              (Bits.word 0xd0000000)
+              g8 g9 g10 g11 g12)
+            fl ev)
+          n
+  unfolding Run at regs Steps.Store
+  at_a6 n g1 g2 g3 g4 g8 g9 g10 g11 g12 fl ev =
+      Steps.walk_store m stored f9 f9 s21 s22 refl refl refl 40 _ refl (λ _. refl)
+        (λ n pokes. (refl,
+          λ d o k.
+            (d, w22 d o k, Steps.carry f9 f9 s21 s22 d o refl refl refl refl refl refl refl refl k),
+          at_ac n _ _ _ _ _ _ _ _ _ _ _ _))
+        n
+
+  -- GPIO 0 belongs to the UART.
+  at_a0 : (n : ℕ) (g0 g1 g2 g3 g4 g8 g9 g10 g11 g12 : Word) (fl : Flags) (ev : Bool)
+      → Hold f9 s20
+          (at 0x100000a0
+            (regs g0 g1 g2 g3 g4
+              (Bits.word 0x40070000)
+              (Bits.word 0x2000000)
+              (Bits.word 0xd0000000)
+              g8 g9 g10 g11 g12)
+            fl ev)
+          n
+  unfolding Run at regs Steps.Store
+  at_a0 n g0 g1 g2 g3 g4 g8 g9 g10 g11 g12 fl ev =
+      Steps.walk_store m stored f9 f9 s20 s21 refl refl refl 40 _ refl (λ _. refl)
+        (λ n pokes. (refl,
+          λ d o k.
+            (d, w21 d o k, Steps.carry f9 f9 s20 s21 d o refl refl refl refl refl refl refl refl k),
+          at_a6 n _ _ _ _ _ _ _ _ _ _ _))
+        n
+
+  -- GPIO 25 becomes an output.
+  at_96 : (n : ℕ) (g0 g1 g2 g3 g4 g6 g7 g8 g9 g10 g11 g12 : Word) (fl : Flags) (ev : Bool)
+      → Hold f9 s19
+          (at 0x10000096 (regs g0 g1 g2 g3 g4 (Bits.word 0x40070000) g6 g7 g8 g9 g10 g11 g12) fl ev)
+          n
+  unfolding Run at regs Steps.Store
+  at_96 n g0 g1 g2 g3 g4 g6 g7 g8 g9 g10 g11 g12 fl ev =
+      Steps.walk_store m stored f9 f9 s19 s20 refl refl refl 40 _ refl (λ _. refl)
+        (λ n pokes. (refl,
+          λ d o k.
+            (d, w20 d o k, Steps.carry f9 f9 s19 s20 d o refl refl refl refl refl refl refl refl k),
+          at_a0 n _ _ _ _ _ _ _ _ _ _ _ _))
+        n
+
+  -- The UART is switched on, to send.
+  at_90 : (n : ℕ) (g0 g1 g2 g3 g4 g6 g7 g8 g9 g10 g11 g12 : Word) (fl : Flags) (ev : Bool)
+      → Hold f9 s18
+          (at 0x10000090 (regs g0 g1 g2 g3 g4 (Bits.word 0x40070000) g6 g7 g8 g9 g10 g11 g12) fl ev)
+          n
+  unfolding Run at regs Steps.Store
+  at_90 n g0 g1 g2 g3 g4 g6 g7 g8 g9 g10 g11 g12 fl ev =
+      Steps.walk_store m stored f9 f9 s18 s19 refl refl refl 40 _ refl (λ _. refl)
+        (λ n pokes. (refl,
+          λ d o k.
+            (d, w19 d o k, Steps.carry f9 f9 s18 s19 d o refl refl refl refl refl refl refl refl k),
+          at_96 n _ _ _ _ _ _ _ _ _ _ _ _ _ _))
+        n
+
+  -- Eight bits a character, and queues.
+  at_8c : (n : ℕ) (g0 g1 g2 g3 g4 g6 g7 g8 g9 g10 g11 g12 : Word) (fl : Flags) (ev : Bool)
+      → Hold f9 s17
+          (at 0x1000008c (regs g0 g1 g2 g3 g4 (Bits.word 0x40070000) g6 g7 g8 g9 g10 g11 g12) fl ev)
+          n
+  unfolding Run at regs Steps.Store
+  at_8c n g0 g1 g2 g3 g4 g6 g7 g8 g9 g10 g11 g12 fl ev =
+      Steps.walk_store m stored f9 f9 s17 s18 refl refl refl 40 _ refl (λ _. refl)
+        (λ n pokes. (refl,
+          λ d o k.
+            (d, w18 d o k, Steps.carry f9 f9 s17 s18 d o refl refl refl refl refl refl refl refl k),
+          at_90 n _ _ _ _ _ _ _ _ _ _ _ _ _ _))
+        n
+
+  -- and its 64ths.
+  at_88 : (n : ℕ) (g0 g1 g2 g3 g4 g6 g7 g8 g9 g10 g11 g12 : Word) (fl : Flags) (ev : Bool)
+      → Hold f9 s16
+          (at 0x10000088 (regs g0 g1 g2 g3 g4 (Bits.word 0x40070000) g6 g7 g8 g9 g10 g11 g12) fl ev)
+          n
+  unfolding Run at regs Steps.Store
+  at_88 n g0 g1 g2 g3 g4 g6 g7 g8 g9 g10 g11 g12 fl ev =
+      Steps.walk_store m stored f9 f9 s16 s17 refl refl refl 40 _ refl (λ _. refl)
+        (λ n pokes. (refl,
+          λ d o k.
+            (d, w17 d o k, Steps.carry f9 f9 s16 s17 d o refl refl refl refl refl refl refl refl k),
+          at_8c n _ _ _ _ _ _ _ _ _ _ _ _ _ _))
+        n
+
+  -- The divisor for 115200 baud, its whole part,
+  at_82 : (n : ℕ) (g0 g1 g2 g3 g4 g5 g6 g7 g8 g9 g10 g11 g12 : Word) (fl : Flags) (ev : Bool)
+      → Hold f9 s15 (at 0x10000082 (regs g0 g1 g2 g3 g4 g5 g6 g7 g8 g9 g10 g11 g12) fl ev) n
+  unfolding Run at regs Steps.Store
+  at_82 n g0 g1 g2 g3 g4 g5 g6 g7 g8 g9 g10 g11 g12 fl ev =
+      Steps.walk_store m stored f9 f9 s15 s16 refl refl refl 40 _ refl (λ _. refl)
+        (λ n pokes. (refl,
+          λ d o k.
+            (d, w16 d o k, Steps.carry f9 f9 s15 s16 d o refl refl refl refl refl refl refl refl k),
+          at_88 n _ _ _ _ _ _ _ _ _ _ _ _ _ _))
+        n
+
+  -- It waits until it has.
+  Yes_7c : ℕ → Type 0
+  Yes_7c v = Bits.top (Bits.of 32 (v % 4294967296 % 4294967296 * 32)) ≡ true
+
+  No_7c : ℕ → Type 0
+  No_7c v = Bits.top (Bits.of 32 (v % 4294967296 % 4294967296 * 32)) ≡ false
+
+  sees_7c : (d : Moving) (o : Log)
+      → Known text f8 s15 d o
+      → (v : ℕ) × ((Promise.chip m stored).device.read
+            (Requester.processor 0)
+            (word_at 0x40020008)
+            (build m s15 d)
+          ≡ (Reply.answers v, build m s15 d))
+        × ((Yes_7c v × Known text f9 s15 d o) ⊎ No_7c v)
+  unfolding Run Yes_7c No_7c
+  sees_7c d o k =
+      go (Bits.top (Bits.of 32 ((d.ready / 1 % 4294967296) % 4294967296 % 4294967296 * 32))) refl
+    where
+      go : (b : Bool)
+          → Bits.top (Bits.of 32 ((d.ready / 1 % 4294967296) % 4294967296 % 4294967296 * 32)) ≡ b
+          → (v : ℕ) × ((Promise.chip m stored).device.read
+                (Requester.processor 0)
+                (word_at 0x40020008)
+                (build m s15 d)
+              ≡ (Reply.answers v, build m s15 d))
+            × ((Yes_7c v × Known text f9 s15 d o) ⊎ No_7c v)
+      go true e = (d.ready / 1 % 4294967296, refl,
+          inl (e,
+            Steps.are_ready f8 s15 d o 0x4804240
+              (Words.one_more d.ready 0x804240 26 k.base.ready
+                (sym (Words.sign_after d.ready 5 omega) ∙ e))
+              k))
+      go false e = (d.ready / 1 % 4294967296, refl, inr e)
+
+  come_7c : (n : ℕ) (g0 g1 g3 g4 g5 g6 g7 g8 g9 g10 g11 g12 : Word) (fl : Flags) (ev : Bool)
+      → fl.n ≡ true
+      → Hold f9 s15
+          (at 0x10000080 (regs g0 g1 (Bits.word 0x40020000) g3 g4 g5 g6 g7 g8 g9 g10 g11 g12) fl ev)
+          n
+  unfolding Run at regs
+  come_7c n g0 g1 g3 g4 g5 g6 g7 g8 g9 g10 g11 g12 fl ev e =
+      subst
+        (λ x.
+          Hold f9 s15
+            (at 0x10000080 (regs g0 g1 (Bits.word 0x40020000) g3 g4 g5 g6 g7 g8 g9 g10 g11 g12) x
+              ev)
+            n)
+        (sym (minus fl true e))
+        (Steps.through m stored f9 s15 refl 2
+          (at 0x10000080 (regs g0 g1 (Bits.word 0x40020000) g3 g4 g5 g6 g7 g8 g9 g10 g11 g12)
+            (record fl { n = true }) ev)
+          (λ _. refl) n λ _. at_82 n _ _ _ _ _ _ _ _ _ _ _ _ _ _ _)
+
+  again_7c : (n : ℕ)
+      → ((g0 g1 g3 g4 g5 g6 g7 g8 g9 g10 g11 g12 : Word) (fl : Flags) (ev : Bool)
+          → Hold f8 s15
+              (at 0x1000007c
+                (regs g0 g1 (Bits.word 0x40020000) g3 g4 g5 g6 g7 g8 g9 g10 g11 g12)
+                fl ev)
+              n)
+      → (g0 g1 g3 g4 g5 g6 g7 g8 g9 g10 g11 g12 : Word) (fl : Flags) (ev : Bool) → fl.n ≡ false
+      → Hold f8 s15
+          (at 0x10000080 (regs g0 g1 (Bits.word 0x40020000) g3 g4 g5 g6 g7 g8 g9 g10 g11 g12) fl ev)
+          n
+  unfolding Run at regs
+  again_7c n loop g0 g1 g3 g4 g5 g6 g7 g8 g9 g10 g11 g12 fl ev e =
+      subst
+        (λ x.
+          Hold f8 s15
+            (at 0x10000080 (regs g0 g1 (Bits.word 0x40020000) g3 g4 g5 g6 g7 g8 g9 g10 g11 g12) x
+              ev)
+            n)
+        (sym (minus fl false e))
+        (Steps.through m stored f8 s15 refl 2
+          (at 0x10000080 (regs g0 g1 (Bits.word 0x40020000) g3 g4 g5 g6 g7 g8 g9 g10 g11 g12)
+            (record fl { n = false }) ev)
+          (λ _. refl) n λ _. loop _ _ _ _ _ _ _ _ _ _ _ _ _ _)
+
+  at_7c : (n : ℕ) (g0 g1 g3 g4 g5 g6 g7 g8 g9 g10 g11 g12 : Word) (fl : Flags) (ev : Bool)
+      → Hold f8 s15
+          (at 0x1000007c (regs g0 g1 (Bits.word 0x40020000) g3 g4 g5 g6 g7 g8 g9 g10 g11 g12) fl ev)
+          n
+  unfolding Run at regs Yes_7c No_7c Steps.Poll
+  at_7c zero g0 g1 g3 g4 g5 g6 g7 g8 g9 g10 g11 g12 fl ev = Steps.stop m stored f8 s15 refl _ refl
+  at_7c (suc n) g0 g1 g3 g4 g5 g6 g7 g8 g9 g10 g11 g12 fl ev =
+      Steps.step_poll m stored f8 f9 s15 refl refl Yes_7c No_7c 40 _ (λ _. refl) n
+        λ pokes. (refl, sees_7c,
+          λ v y.
+            Steps.through m stored f9 s15 refl 2
+              (at 0x1000007e
+                (regs g0 (Bits.word (v % 4294967296)) (Bits.word 0x40020000) g3 g4 g5 g6 g7 g8 g9
+                  g10 g11 g12)
+                _ _)
+              (λ _. refl) n λ _. come_7c n _ _ _ _ _ _ _ _ _ _ _ _ _ _ y,
+          λ v z.
+            Steps.through m stored f8 s15 refl 2
+              (at 0x1000007e
+                (regs g0 (Bits.word (v % 4294967296)) (Bits.word 0x40020000) g3 g4 g5 g6 g7 g8 g9
+                  g10 g11 g12)
+                _ _)
+              (λ _. refl) n λ _. again_7c n (at_7c n) _ _ _ _ _ _ _ _ _ _ _ _ _ _ z)
+
+  -- The UART comes out of its reset.
+  at_76 : (n : ℕ) (g0 g3 g4 g5 g6 g7 g8 g9 g10 g11 g12 : Word) (fl : Flags) (ev : Bool)
+      → Hold f8 s14
+          (at 0x10000076
+            (regs g0 (Bits.word 0x1) (Bits.word 0x40020000) g3 g4 g5 g6 g7 g8 g9 g10 g11 g12)
+            fl ev)
+          n
+  unfolding Run at regs Steps.Store
+  at_76 n g0 g3 g4 g5 g6 g7 g8 g9 g10 g11 g12 fl ev =
+      Steps.walk_store m stored f8 f8 s14 s15 refl refl refl 40 _ refl (λ _. refl)
+        (λ n pokes.
+          (refl, λ d o k. (free2 d, w15 d o k, freed2 d o k), at_7c n _ _ _ _ _ _ _ _ _ _ _ _ _ _))
+        n
+
+  -- The ticks start.
+  at_72 : (n : ℕ) (g1 g3 g4 g5 g6 g7 g8 g9 g10 g11 g12 : Word) (fl : Flags) (ev : Bool)
+      → Hold f8 s13
+          (at 0x10000072
+            (regs (Bits.word 0x40108018) g1 (Bits.word 0x40020000) g3 g4 g5 g6 g7 g8 g9 g10 g11 g12)
+            fl ev)
+          n
+  unfolding Run at regs Steps.Store
+  at_72 n g1 g3 g4 g5 g6 g7 g8 g9 g10 g11 g12 fl ev =
+      Steps.walk_store m stored f8 f8 s13 s14 refl refl refl 40 _ refl (λ _. refl)
+        (λ n pokes. (refl,
+          λ d o k.
+            (d, w14 d o k, Steps.carry f8 f8 s13 s14 d o refl refl refl refl refl refl refl refl k),
+          at_76 n _ _ _ _ _ _ _ _ _ _ _ _ _))
+        n
+
+  -- TIMER0 ticks every 12 cycles of clk_ref.
+  at_6c : (n : ℕ) (g0 g1 g3 g4 g5 g6 g7 g8 g9 g10 g11 g12 : Word) (fl : Flags) (ev : Bool)
+      → Hold f8 s12
+          (at 0x1000006c (regs g0 g1 (Bits.word 0x40020000) g3 g4 g5 g6 g7 g8 g9 g10 g11 g12) fl ev)
+          n
+  unfolding Run at regs Steps.Store
+  at_6c n g0 g1 g3 g4 g5 g6 g7 g8 g9 g10 g11 g12 fl ev =
+      Steps.walk_store m stored f8 f8 s12 s13 refl refl refl 40 _ refl (λ _. refl)
+        (λ n pokes. (refl,
+          λ d o k.
+            (d, w13 d o k, Steps.carry f8 f8 s12 s13 d o refl refl refl refl refl refl refl refl k),
+          at_72 n _ _ _ _ _ _ _ _ _ _ _ _ _))
+        n
+
+  -- clk_peri runs from clk_sys.
+  at_66 : (n : ℕ) (g1 g3 g4 g5 g6 g7 g8 g9 g10 g11 g12 : Word) (fl : Flags) (ev : Bool)
+      → Hold f8 s11
+          (at 0x10000066
+            (regs (Bits.word 0x40010000) g1 (Bits.word 0x40020000) g3 g4 g5 g6 g7 g8 g9 g10 g11 g12)
+            fl ev)
+          n
+  unfolding Run at regs Steps.Store
+  at_66 n g1 g3 g4 g5 g6 g7 g8 g9 g10 g11 g12 fl ev =
+      Steps.walk_store m stored f8 f8 s11 s12 refl refl refl 40 _ refl (λ _. refl)
+        (λ n pokes. (refl,
+          λ d o k.
+            (d, w12 d o k, Steps.carry f8 f8 s11 s12 d o refl refl refl refl refl refl refl refl k),
+          at_6c n _ _ _ _ _ _ _ _ _ _ _ _ _ _))
+        n
+
+  -- It waits until it has.
+  Yes_60 : ℕ → Type 0
+  Yes_60 v = Bits.top (Bits.of 32 (v % 4294967296 % 4294967296 * 1073741824)) ≡ true
+
+  No_60 : ℕ → Type 0
+  No_60 v = Bits.top (Bits.of 32 (v % 4294967296 % 4294967296 * 1073741824)) ≡ false
+
+  sees_60 : (d : Moving) (o : Log)
+      → Known text f7 s11 d o
+      → (v : ℕ) × ((Promise.chip m stored).device.read
+            (Requester.processor 0)
+            (word_at 0x40010044)
+            (build m s11 d)
+          ≡ (Reply.answers v, build m s11 d))
+        × ((Yes_60 v × Known text f8 s11 d o) ⊎ No_60 v)
+  unfolding Run Yes_60 No_60
+  sees_60 d o k = go _ k.base.few refl
+    where
+      go : (x : Option ℕ)
+          → Few x
+          → d.system ≡ x
+          → (v : ℕ) × ((Promise.chip m stored).device.read
+                (Requester.processor 0)
+                (word_at 0x40010044)
+                (build m s11 d)
+              ≡ (Reply.answers v, build m s11 d))
+            × ((Yes_60 v × Known text f8 s11 d o) ⊎ No_60 v)
+      go _ Few.nothing e = (0, rw e refl, inr refl)
+      go _ Few.zeroth e = (1, rw e refl, inr refl)
+      go _ Few.first e = (2, rw e refl, inl (refl, Steps.is_system f7 s11 d o e k))
+      go _ Few.second e = (4, rw e refl, inr refl)
+
+  come_60 : (n : ℕ) (g1 g3 g4 g5 g6 g7 g8 g9 g10 g11 g12 : Word) (fl : Flags) (ev : Bool)
+      → fl.n ≡ true
+      → Hold f8 s11
+          (at 0x10000064
+            (regs (Bits.word 0x40010000) g1 (Bits.word 0x40020000) g3 g4 g5 g6 g7 g8 g9 g10 g11 g12)
+            fl ev)
+          n
+  unfolding Run at regs
+  come_60 n g1 g3 g4 g5 g6 g7 g8 g9 g10 g11 g12 fl ev e =
+      subst
+        (λ x.
+          Hold f8 s11
+            (at 0x10000064
+              (regs (Bits.word 0x40010000) g1 (Bits.word 0x40020000) g3 g4 g5 g6 g7 g8 g9 g10 g11
+                g12)
+              x ev)
+            n)
+        (sym (minus fl true e))
+        (Steps.through m stored f8 s11 refl 2
+          (at 0x10000064
+            (regs (Bits.word 0x40010000) g1 (Bits.word 0x40020000) g3 g4 g5 g6 g7 g8 g9 g10 g11 g12)
+            (record fl { n = true }) ev)
+          (λ _. refl) n λ _. at_66 n _ _ _ _ _ _ _ _ _ _ _ _ _)
+
+  again_60 : (n : ℕ)
+      → ((g1 g3 g4 g5 g6 g7 g8 g9 g10 g11 g12 : Word) (fl : Flags) (ev : Bool)
+          → Hold f7 s11
+              (at 0x10000060
+                (regs
+                  (Bits.word 0x40010000)
+                  g1
+                  (Bits.word 0x40020000)
+                  g3 g4 g5 g6 g7 g8 g9 g10 g11 g12)
+                fl ev)
+              n)
+      → (g1 g3 g4 g5 g6 g7 g8 g9 g10 g11 g12 : Word) (fl : Flags) (ev : Bool) → fl.n ≡ false
+      → Hold f7 s11
+          (at 0x10000064
+            (regs (Bits.word 0x40010000) g1 (Bits.word 0x40020000) g3 g4 g5 g6 g7 g8 g9 g10 g11 g12)
+            fl ev)
+          n
+  unfolding Run at regs
+  again_60 n loop g1 g3 g4 g5 g6 g7 g8 g9 g10 g11 g12 fl ev e =
+      subst
+        (λ x.
+          Hold f7 s11
+            (at 0x10000064
+              (regs (Bits.word 0x40010000) g1 (Bits.word 0x40020000) g3 g4 g5 g6 g7 g8 g9 g10 g11
+                g12)
+              x ev)
+            n)
+        (sym (minus fl false e))
+        (Steps.through m stored f7 s11 refl 2
+          (at 0x10000064
+            (regs (Bits.word 0x40010000) g1 (Bits.word 0x40020000) g3 g4 g5 g6 g7 g8 g9 g10 g11 g12)
+            (record fl { n = false }) ev)
+          (λ _. refl) n λ _. loop _ _ _ _ _ _ _ _ _ _ _ _ _)
+
+  at_60 : (n : ℕ) (g1 g3 g4 g5 g6 g7 g8 g9 g10 g11 g12 : Word) (fl : Flags) (ev : Bool)
+      → Hold f7 s11
+          (at 0x10000060
+            (regs (Bits.word 0x40010000) g1 (Bits.word 0x40020000) g3 g4 g5 g6 g7 g8 g9 g10 g11 g12)
+            fl ev)
+          n
+  unfolding Run at regs Yes_60 No_60 Steps.Poll
+  at_60 zero g1 g3 g4 g5 g6 g7 g8 g9 g10 g11 g12 fl ev = Steps.stop m stored f7 s11 refl _ refl
+  at_60 (suc n) g1 g3 g4 g5 g6 g7 g8 g9 g10 g11 g12 fl ev =
+      Steps.step_poll m stored f7 f8 s11 refl refl Yes_60 No_60 40 _ (λ _. refl) n
+        λ pokes. (refl, sees_60,
+          λ v y.
+            Steps.through m stored f8 s11 refl 2
+              (at 0x10000062
+                (regs (Bits.word 0x40010000) (Bits.word (v % 4294967296)) (Bits.word 0x40020000) g3
+                  g4 g5 g6 g7 g8 g9 g10 g11 g12)
+                _ _)
+              (λ _. refl) n λ _. come_60 n _ _ _ _ _ _ _ _ _ _ _ _ _ y,
+          λ v z.
+            Steps.through m stored f7 s11 refl 2
+              (at 0x10000062
+                (regs (Bits.word 0x40010000) (Bits.word (v % 4294967296)) (Bits.word 0x40020000) g3
+                  g4 g5 g6 g7 g8 g9 g10 g11 g12)
+                _ _)
+              (λ _. refl) n λ _. again_60 n (at_60 n) _ _ _ _ _ _ _ _ _ _ _ _ _ z)
+
+  -- clk_sys goes there.
+  at_5c : (n : ℕ) (g1 g3 g4 g5 g6 g7 g8 g9 g10 g11 g12 : Word) (fl : Flags) (ev : Bool)
+      → Hold f6 s10
+          (at 0x1000005c
+            (regs (Bits.word 0x40010000) g1 (Bits.word 0x40020000) g3 g4 g5 g6 g7 g8 g9 g10 g11 g12)
+            fl ev)
+          n
+  unfolding Run at regs Steps.Store
+  at_5c n g1 g3 g4 g5 g6 g7 g8 g9 g10 g11 g12 fl ev =
+      Steps.walk_store m stored f6 f7 s10 s11 refl refl refl 40 _ refl (λ _. refl)
+        (λ n pokes. (refl,
+          λ d o k.
+            (d, w11 d o k, Steps.carry f6 f7 s10 s11 d o refl refl refl refl refl refl refl refl k),
+          at_60 n _ _ _ _ _ _ _ _ _ _ _ _ _))
+        n
+
+  -- The PLL is the other source of clk_sys.
+  at_58 : (n : ℕ) (g1 g3 g4 g5 g6 g7 g8 g9 g10 g11 g12 : Word) (fl : Flags) (ev : Bool)
+      → Hold f6 s9
+          (at 0x10000058
+            (regs (Bits.word 0x40010000) g1 (Bits.word 0x40020000) g3 g4 g5 g6 g7 g8 g9 g10 g11 g12)
+            fl ev)
+          n
+  unfolding Run at regs Steps.Store
+  at_58 n g1 g3 g4 g5 g6 g7 g8 g9 g10 g11 g12 fl ev =
+      Steps.walk_store m stored f6 f6 s9 s10 refl refl refl 40 _ refl (λ _. refl)
+        (λ n pokes. (refl,
+          λ d o k.
+            (d, w10 d o k, Steps.carry f6 f6 s9 s10 d o refl refl refl refl refl refl refl refl k),
+          at_5c n _ _ _ _ _ _ _ _ _ _ _ _ _))
+        n
+
+  -- These are switched on.
+  at_54 : (n : ℕ) (g1 g3 g5 g6 g7 g8 g9 g10 g11 g12 : Word) (fl : Flags) (ev : Bool)
+      → Hold f6 s8
+          (at 0x10000054
+            (regs
+              (Bits.word 0x40010000)
+              g1
+              (Bits.word 0x40020000)
+              g3
+              (Bits.word 0x40050000)
+              g5 g6 g7 g8 g9 g10 g11 g12)
+            fl ev)
+          n
+  unfolding Run at regs Steps.Store
+  at_54 n g1 g3 g5 g6 g7 g8 g9 g10 g11 g12 fl ev =
+      Steps.walk_store m stored f6 f6 s8 s9 refl refl refl 40 _ refl (λ _. refl)
+        (λ n pokes. (refl,
+          λ d o k.
+            (d, w9 d o k, Steps.carry f6 f6 s8 s9 d o refl refl refl refl refl refl refl refl k),
+          at_58 n _ _ _ _ _ _ _ _ _ _ _ _ _))
+        n
+
+  -- Two dividers, by 5 and by 2.
+  at_4e : (n : ℕ) (g1 g3 g5 g6 g7 g8 g9 g10 g11 g12 : Word) (fl : Flags) (ev : Bool)
+      → Hold f6 s7
+          (at 0x1000004e
+            (regs
+              (Bits.word 0x40010000)
+              g1
+              (Bits.word 0x40020000)
+              g3
+              (Bits.word 0x40050000)
+              g5 g6 g7 g8 g9 g10 g11 g12)
+            fl ev)
+          n
+  unfolding Run at regs Steps.Store
+  at_4e n g1 g3 g5 g6 g7 g8 g9 g10 g11 g12 fl ev =
+      Steps.walk_store m stored f6 f6 s7 s8 refl refl refl 40 _ refl (λ _. refl)
+        (λ n pokes. (refl,
+          λ d o k.
+            (d, w8 d o k, Steps.carry f6 f6 s7 s8 d o refl refl refl refl refl refl refl refl k),
+          at_54 n _ _ _ _ _ _ _ _ _ _ _ _))
+        n
+
+  -- It waits for its lock.
+  Yes_48 : ℕ → Type 0
+  Yes_48 v = Bits.top (Bits.word (v % 4294967296 % 4294967296 + 4294967295 + 1)) ≡ true
+
+  No_48 : ℕ → Type 0
+  No_48 v = Bits.top (Bits.word (v % 4294967296 % 4294967296 + 4294967295 + 1)) ≡ false
+
+  sees_48 : (d : Moving) (o : Log)
+      → Known text f5 s7 d o
+      → (v : ℕ) × ((Promise.chip m stored).device.read
+            (Requester.processor 0)
+            (word_at 0x40050000)
+            (build m s7 d)
+          ≡ (Reply.answers v, build m s7 d))
+        × ((Yes_48 v × Known text f6 s7 d o) ⊎ No_48 v)
+  unfolding Run Yes_48 No_48
+  sees_48 d o k = go d.locked refl (List.has d.slipped 0) refl
+    where
+      go : (b : Bool)
+          → d.locked ≡ b
+          → (c : Bool) → List.has d.slipped 0 ≡ c
+          → (v : ℕ) × ((Promise.chip m stored).device.read
+                (Requester.processor 0)
+                (word_at 0x40050000)
+                (build m s7 d)
+              ≡ (Reply.answers v, build m s7 d))
+            × ((Yes_48 v × Known text f6 s7 d o) ⊎ No_48 v)
+      go true e true c = (0xc0000001, rw (k.base.ready 14 refl, e, c) refl,
+          inl (refl, Steps.is_locked f5 s7 d o e k))
+      go true e false c = (0x80000001, rw (k.base.ready 14 refl, e, c) refl,
+          inl (refl, Steps.is_locked f5 s7 d o e k))
+      go false e true c = (0x40000001, rw (k.base.ready 14 refl, e, c) refl, inr refl)
+      go false e false c = (1, rw (k.base.ready 14 refl, e, c) refl, inr refl)
+
+  come_48 : (n : ℕ) (g1 g3 g5 g6 g7 g8 g9 g10 g11 g12 : Word) (fl : Flags) (ev : Bool)
+      → fl.n ≡ true
+      → Hold f6 s7
+          (at 0x1000004c
+            (regs
+              (Bits.word 0x40010000)
+              g1
+              (Bits.word 0x40020000)
+              g3
+              (Bits.word 0x40050000)
+              g5 g6 g7 g8 g9 g10 g11 g12)
+            fl ev)
+          n
+  unfolding Run at regs
+  come_48 n g1 g3 g5 g6 g7 g8 g9 g10 g11 g12 fl ev e =
+      subst
+        (λ x.
+          Hold f6 s7
+            (at 0x1000004c
+              (regs (Bits.word 0x40010000) g1 (Bits.word 0x40020000) g3 (Bits.word 0x40050000) g5 g6
+                g7 g8 g9 g10 g11 g12)
+              x ev)
+            n)
+        (sym (minus fl true e))
+        (Steps.through m stored f6 s7 refl 2
+          (at 0x1000004c
+            (regs (Bits.word 0x40010000) g1 (Bits.word 0x40020000) g3 (Bits.word 0x40050000) g5 g6
+              g7 g8 g9 g10 g11 g12)
+            (record fl { n = true }) ev)
+          (λ _. refl) n λ _. at_4e n _ _ _ _ _ _ _ _ _ _ _ _)
+
+  again_48 : (n : ℕ)
+      → ((g1 g3 g5 g6 g7 g8 g9 g10 g11 g12 : Word) (fl : Flags) (ev : Bool)
+          → Hold f5 s7
+              (at 0x10000048
+                (regs
+                  (Bits.word 0x40010000)
+                  g1
+                  (Bits.word 0x40020000)
+                  g3
+                  (Bits.word 0x40050000)
+                  g5 g6 g7 g8 g9 g10 g11 g12)
+                fl ev)
+              n)
+      → (g1 g3 g5 g6 g7 g8 g9 g10 g11 g12 : Word) (fl : Flags) (ev : Bool) → fl.n ≡ false
+      → Hold f5 s7
+          (at 0x1000004c
+            (regs
+              (Bits.word 0x40010000)
+              g1
+              (Bits.word 0x40020000)
+              g3
+              (Bits.word 0x40050000)
+              g5 g6 g7 g8 g9 g10 g11 g12)
+            fl ev)
+          n
+  unfolding Run at regs
+  again_48 n loop g1 g3 g5 g6 g7 g8 g9 g10 g11 g12 fl ev e =
+      subst
+        (λ x.
+          Hold f5 s7
+            (at 0x1000004c
+              (regs (Bits.word 0x40010000) g1 (Bits.word 0x40020000) g3 (Bits.word 0x40050000) g5 g6
+                g7 g8 g9 g10 g11 g12)
+              x ev)
+            n)
+        (sym (minus fl false e))
+        (Steps.through m stored f5 s7 refl 2
+          (at 0x1000004c
+            (regs (Bits.word 0x40010000) g1 (Bits.word 0x40020000) g3 (Bits.word 0x40050000) g5 g6
+              g7 g8 g9 g10 g11 g12)
+            (record fl { n = false }) ev)
+          (λ _. refl) n λ _. loop _ _ _ _ _ _ _ _ _ _ _ _)
+
+  at_48 : (n : ℕ) (g1 g3 g5 g6 g7 g8 g9 g10 g11 g12 : Word) (fl : Flags) (ev : Bool)
+      → Hold f5 s7
+          (at 0x10000048
+            (regs
+              (Bits.word 0x40010000)
+              g1
+              (Bits.word 0x40020000)
+              g3
+              (Bits.word 0x40050000)
+              g5 g6 g7 g8 g9 g10 g11 g12)
+            fl ev)
+          n
+  unfolding Run at regs Yes_48 No_48 Steps.Poll
+  at_48 zero g1 g3 g5 g6 g7 g8 g9 g10 g11 g12 fl ev = Steps.stop m stored f5 s7 refl _ refl
+  at_48 (suc n) g1 g3 g5 g6 g7 g8 g9 g10 g11 g12 fl ev =
+      Steps.step_poll m stored f5 f6 s7 refl refl Yes_48 No_48 40 _ (λ _. refl) n
+        λ pokes. (refl, sees_48,
+          λ v y.
+            Steps.through m stored f6 s7 refl 2
+              (at 0x1000004a
+                (regs (Bits.word 0x40010000) (Bits.word (v % 4294967296)) (Bits.word 0x40020000) g3
+                  (Bits.word 0x40050000) g5 g6 g7 g8 g9 g10 g11 g12)
+                _ _)
+              (λ _. refl) n λ _. come_48 n _ _ _ _ _ _ _ _ _ _ _ _ y,
+          λ v z.
+            Steps.through m stored f5 s7 refl 2
+              (at 0x1000004a
+                (regs (Bits.word 0x40010000) (Bits.word (v % 4294967296)) (Bits.word 0x40020000) g3
+                  (Bits.word 0x40050000) g5 g6 g7 g8 g9 g10 g11 g12)
+                _ _)
+              (λ _. refl) n λ _. again_48 n (at_48 n) _ _ _ _ _ _ _ _ _ _ _ _ z)
+
+  -- It is switched on.
+  at_44 : (n : ℕ) (g1 g3 g5 g6 g7 g8 g9 g10 g11 g12 : Word) (fl : Flags) (ev : Bool)
+      → Hold f5 s6
+          (at 0x10000044
+            (regs
+              (Bits.word 0x40010000)
+              g1
+              (Bits.word 0x40020000)
+              g3
+              (Bits.word 0x40050000)
+              g5 g6 g7 g8 g9 g10 g11 g12)
+            fl ev)
+          n
+  unfolding Run at regs Steps.Store
+  at_44 n g1 g3 g5 g6 g7 g8 g9 g10 g11 g12 fl ev =
+      Steps.walk_store m stored f5 f5 s6 s7 refl refl refl 40 _ refl (λ _. refl)
+        (λ n pokes. (refl,
+          λ d o k.
+            (d, w7 d o k, Steps.carry f5 f5 s6 s7 d o refl refl refl refl refl refl refl refl k),
+          at_48 n _ _ _ _ _ _ _ _ _ _ _ _))
+        n
+
+  -- The PLL is to multiply by 125.
+  at_3e : (n : ℕ) (g1 g3 g4 g5 g6 g7 g8 g9 g10 g11 g12 : Word) (fl : Flags) (ev : Bool)
+      → Hold f5 s5
+          (at 0x1000003e
+            (regs (Bits.word 0x40010000) g1 (Bits.word 0x40020000) g3 g4 g5 g6 g7 g8 g9 g10 g11 g12)
+            fl ev)
+          n
+  unfolding Run at regs Steps.Store
+  at_3e n g1 g3 g4 g5 g6 g7 g8 g9 g10 g11 g12 fl ev =
+      Steps.walk_store m stored f5 f5 s5 s6 refl refl refl 40 _ refl (λ _. refl)
+        (λ n pokes. (refl,
+          λ d o k.
+            (d, w6 d o k, Steps.carry f5 f5 s5 s6 d o refl refl refl refl refl refl refl refl k),
+          at_44 n _ _ _ _ _ _ _ _ _ _ _ _))
+        n
+
+  -- It waits until all four are out.
+  Yes_36 : ℕ → Type 0
+  Yes_36 v =
+      Bits.is_zero (Bits.and (Bits.word 0x804240) (Bits.invert (Bits.word (v % 4294967296)))) ≡ true
+
+  No_36 : ℕ → Type 0
+  No_36 v =
+      Bits.is_zero (Bits.and (Bits.word 0x804240) (Bits.invert (Bits.word (v % 4294967296))))
+      ≡ false
+
+  sees_36 : (d : Moving) (o : Log)
+      → Known text f4 s5 d o
+      → (v : ℕ) × ((Promise.chip m stored).device.read
+            (Requester.processor 0)
+            (word_at 0x40020008)
+            (build m s5 d)
+          ≡ (Reply.answers v, build m s5 d))
+        × ((Yes_36 v × Known text f5 s5 d o) ⊎ No_36 v)
+  unfolding Run Yes_36 No_36
+  sees_36 d o k =
+      go
+        (Bits.is_zero (
+          Bits.and (Bits.word 0x804240)
+            (Bits.invert (Bits.word ((d.ready / 1 % 4294967296) % 4294967296)))))
+        refl
+    where
+      go : (b : Bool)
+          → Bits.is_zero (
+              Bits.and
+                (Bits.word 0x804240)
+                (Bits.invert (Bits.word ((d.ready / 1 % 4294967296) % 4294967296))))
+            ≡ b
+          → (v : ℕ) × ((Promise.chip m stored).device.read
+                (Requester.processor 0)
+                (word_at 0x40020008)
+                (build m s5 d)
+              ≡ (Reply.answers v, build m s5 d))
+            × ((Yes_36 v × Known text f5 s5 d o) ⊎ No_36 v)
+      go true e = (d.ready / 1 % 4294967296, refl,
+          inl (e, Steps.are_ready f4 s5 d o 0x804240 (Words.all_out d.ready 0x804240 e omega) k))
+      go false e = (d.ready / 1 % 4294967296, refl, inr e)
+
+  come_36 : (n : ℕ) (g1 g4 g5 g6 g7 g8 g9 g10 g11 g12 : Word) (fl : Flags) (ev : Bool)
+      → fl.z ≡ true
+      → Hold f5 s5
+          (at 0x1000003c
+            (regs
+              (Bits.word 0x40010000)
+              g1
+              (Bits.word 0x40020000)
+              (Bits.word 0x804240)
+              g4 g5 g6 g7 g8 g9 g10 g11 g12)
+            fl ev)
+          n
+  unfolding Run at regs
+  come_36 n g1 g4 g5 g6 g7 g8 g9 g10 g11 g12 fl ev e =
+      subst
+        (λ x.
+          Hold f5 s5
+            (at 0x1000003c
+              (regs (Bits.word 0x40010000) g1 (Bits.word 0x40020000) (Bits.word 0x804240) g4 g5 g6
+                g7 g8 g9 g10 g11 g12)
+              x ev)
+            n)
+        (sym (zeroed fl true e))
+        (Steps.through m stored f5 s5 refl 2
+          (at 0x1000003c
+            (regs (Bits.word 0x40010000) g1 (Bits.word 0x40020000) (Bits.word 0x804240) g4 g5 g6 g7
+              g8 g9 g10 g11 g12)
+            (record fl { z = true }) ev)
+          (λ _. refl) n λ _. at_3e n _ _ _ _ _ _ _ _ _ _ _ _ _)
+
+  again_36 : (n : ℕ)
+      → ((g1 g4 g5 g6 g7 g8 g9 g10 g11 g12 : Word) (fl : Flags) (ev : Bool)
+          → Hold f4 s5
+              (at 0x10000036
+                (regs
+                  (Bits.word 0x40010000)
+                  g1
+                  (Bits.word 0x40020000)
+                  (Bits.word 0x804240)
+                  g4 g5 g6 g7 g8 g9 g10 g11 g12)
+                fl ev)
+              n)
+      → (g1 g4 g5 g6 g7 g8 g9 g10 g11 g12 : Word) (fl : Flags) (ev : Bool) → fl.z ≡ false
+      → Hold f4 s5
+          (at 0x1000003c
+            (regs
+              (Bits.word 0x40010000)
+              g1
+              (Bits.word 0x40020000)
+              (Bits.word 0x804240)
+              g4 g5 g6 g7 g8 g9 g10 g11 g12)
+            fl ev)
+          n
+  unfolding Run at regs
+  again_36 n loop g1 g4 g5 g6 g7 g8 g9 g10 g11 g12 fl ev e =
+      subst
+        (λ x.
+          Hold f4 s5
+            (at 0x1000003c
+              (regs (Bits.word 0x40010000) g1 (Bits.word 0x40020000) (Bits.word 0x804240) g4 g5 g6
+                g7 g8 g9 g10 g11 g12)
+              x ev)
+            n)
+        (sym (zeroed fl false e))
+        (Steps.through m stored f4 s5 refl 2
+          (at 0x1000003c
+            (regs (Bits.word 0x40010000) g1 (Bits.word 0x40020000) (Bits.word 0x804240) g4 g5 g6 g7
+              g8 g9 g10 g11 g12)
+            (record fl { z = false }) ev)
+          (λ _. refl) n λ _. loop _ _ _ _ _ _ _ _ _ _ _ _)
+
+  at_36 : (n : ℕ) (g1 g4 g5 g6 g7 g8 g9 g10 g11 g12 : Word) (fl : Flags) (ev : Bool)
+      → Hold f4 s5
+          (at 0x10000036
+            (regs
+              (Bits.word 0x40010000)
+              g1
+              (Bits.word 0x40020000)
+              (Bits.word 0x804240)
+              g4 g5 g6 g7 g8 g9 g10 g11 g12)
+            fl ev)
+          n
+  unfolding Run at regs Yes_36 No_36 Steps.Poll
+  at_36 zero g1 g4 g5 g6 g7 g8 g9 g10 g11 g12 fl ev = Steps.stop m stored f4 s5 refl _ refl
+  at_36 (suc n) g1 g4 g5 g6 g7 g8 g9 g10 g11 g12 fl ev =
+      Steps.step_poll m stored f4 f5 s5 refl refl Yes_36 No_36 40 _ (λ _. refl) n
+        λ pokes. (refl, sees_36,
+          λ v y.
+            Steps.through m stored f5 s5 refl 3
+              (at 0x10000038
+                (regs (Bits.word 0x40010000) (Bits.word (v % 4294967296)) (Bits.word 0x40020000)
+                  (Bits.word 0x804240) g4 g5 g6 g7 g8 g9 g10 g11 g12)
+                _ _)
+              (λ _. refl) n λ _. come_36 n _ _ _ _ _ _ _ _ _ _ _ _ y,
+          λ v z.
+            Steps.through m stored f4 s5 refl 3
+              (at 0x10000038
+                (regs (Bits.word 0x40010000) (Bits.word (v % 4294967296)) (Bits.word 0x40020000)
+                  (Bits.word 0x804240) g4 g5 g6 g7 g8 g9 g10 g11 g12)
+                _ _)
+              (λ _. refl) n λ _. again_36 n (at_36 n) _ _ _ _ _ _ _ _ _ _ _ _ z)
+
+  at_34 : (n : ℕ) (g1 g2 g4 g5 g6 g7 g8 g9 g10 g11 g12 : Word) (fl : Flags) (ev : Bool)
+      → Hold f4 s5
+          (at 0x10000034
+            (regs (Bits.word 0x40010000) g1 g2 (Bits.word 0x804240) g4 g5 g6 g7 g8 g9 g10 g11 g12)
+            fl ev)
+          n
+  unfolding Run at regs
+  at_34 n g1 g2 g4 g5 g6 g7 g8 g9 g10 g11 g12 fl ev =
+      Steps.through m stored f4 s5 refl 3 _ (λ _. refl) n λ _. at_36 n _ _ _ _ _ _ _ _ _ _ _ _
+
+  -- PLL, pins and timer come out of their reset.
+  at_2e : (n : ℕ) (g1 g2 g3 g4 g5 g6 g7 g8 g9 g10 g11 g12 : Word) (fl : Flags) (ev : Bool)
+      → Hold f4 s4
+          (at 0x1000002e (regs (Bits.word 0x40010000) g1 g2 g3 g4 g5 g6 g7 g8 g9 g10 g11 g12) fl ev)
+          n
+  unfolding Run at regs Steps.Store
+  at_2e n g1 g2 g3 g4 g5 g6 g7 g8 g9 g10 g11 g12 fl ev =
+      Steps.walk_store m stored f4 f4 s4 s5 refl refl refl 40 _ refl (λ _. refl)
+        (λ n pokes.
+          (refl, λ d o k. (free1 d, w5 d o k, freed1 d o k), at_34 n _ _ _ _ _ _ _ _ _ _ _ _ _))
+        n
+
+  -- It waits until it has.
+  Yes_28 : ℕ → Type 0
+  Yes_28 v = Bits.top (Bits.of 32 (v % 4294967296 % 4294967296 * 536870912)) ≡ true
+
+  No_28 : ℕ → Type 0
+  No_28 v = Bits.top (Bits.of 32 (v % 4294967296 % 4294967296 * 536870912)) ≡ false
+
+  sees_28 : (d : Moving) (o : Log)
+      → Known text f3 s4 d o
+      → (v : ℕ) × ((Promise.chip m stored).device.read
+            (Requester.processor 0)
+            (word_at 0x40010038)
+            (build m s4 d)
+          ≡ (Reply.answers v, build m s4 d))
+        × ((Yes_28 v × Known text f4 s4 d o) ⊎ No_28 v)
+  unfolding Run Yes_28 No_28
+  sees_28 d o k = go _ k.base.few' refl
+    where
+      go : (x : Option ℕ)
+          → Few x
+          → d.reference ≡ x
+          → (v : ℕ) × ((Promise.chip m stored).device.read
+                (Requester.processor 0)
+                (word_at 0x40010038)
+                (build m s4 d)
+              ≡ (Reply.answers v, build m s4 d))
+            × ((Yes_28 v × Known text f4 s4 d o) ⊎ No_28 v)
+      go _ Few.nothing e = (0, rw e refl, inr refl)
+      go _ Few.zeroth e = (1, rw e refl, inr refl)
+      go _ Few.first e = (2, rw e refl, inr refl)
+      go _ Few.second e = (4, rw e refl, inl (refl, Steps.is_reference f3 s4 d o e k))
+
+  come_28 : (n : ℕ) (g1 g2 g3 g4 g5 g6 g7 g8 g9 g10 g11 g12 : Word) (fl : Flags) (ev : Bool)
+      → fl.n ≡ true
+      → Hold f4 s4
+          (at 0x1000002c (regs (Bits.word 0x40010000) g1 g2 g3 g4 g5 g6 g7 g8 g9 g10 g11 g12) fl ev)
+          n
+  unfolding Run at regs
+  come_28 n g1 g2 g3 g4 g5 g6 g7 g8 g9 g10 g11 g12 fl ev e =
+      subst
+        (λ x.
+          Hold f4 s4
+            (at 0x1000002c (regs (Bits.word 0x40010000) g1 g2 g3 g4 g5 g6 g7 g8 g9 g10 g11 g12) x
+              ev)
+            n)
+        (sym (minus fl true e))
+        (Steps.through m stored f4 s4 refl 2
+          (at 0x1000002c (regs (Bits.word 0x40010000) g1 g2 g3 g4 g5 g6 g7 g8 g9 g10 g11 g12)
+            (record fl { n = true }) ev)
+          (λ _. refl) n λ _. at_2e n _ _ _ _ _ _ _ _ _ _ _ _ _ _)
+
+  again_28 : (n : ℕ)
+      → ((g1 g2 g3 g4 g5 g6 g7 g8 g9 g10 g11 g12 : Word) (fl : Flags) (ev : Bool)
+          → Hold f3 s4
+              (at 0x10000028
+                (regs (Bits.word 0x40010000) g1 g2 g3 g4 g5 g6 g7 g8 g9 g10 g11 g12)
+                fl ev)
+              n)
+      → (g1 g2 g3 g4 g5 g6 g7 g8 g9 g10 g11 g12 : Word) (fl : Flags) (ev : Bool) → fl.n ≡ false
+      → Hold f3 s4
+          (at 0x1000002c (regs (Bits.word 0x40010000) g1 g2 g3 g4 g5 g6 g7 g8 g9 g10 g11 g12) fl ev)
+          n
+  unfolding Run at regs
+  again_28 n loop g1 g2 g3 g4 g5 g6 g7 g8 g9 g10 g11 g12 fl ev e =
+      subst
+        (λ x.
+          Hold f3 s4
+            (at 0x1000002c (regs (Bits.word 0x40010000) g1 g2 g3 g4 g5 g6 g7 g8 g9 g10 g11 g12) x
+              ev)
+            n)
+        (sym (minus fl false e))
+        (Steps.through m stored f3 s4 refl 2
+          (at 0x1000002c (regs (Bits.word 0x40010000) g1 g2 g3 g4 g5 g6 g7 g8 g9 g10 g11 g12)
+            (record fl { n = false }) ev)
+          (λ _. refl) n λ _. loop _ _ _ _ _ _ _ _ _ _ _ _ _ _)
+
+  at_28 : (n : ℕ) (g1 g2 g3 g4 g5 g6 g7 g8 g9 g10 g11 g12 : Word) (fl : Flags) (ev : Bool)
+      → Hold f3 s4
+          (at 0x10000028 (regs (Bits.word 0x40010000) g1 g2 g3 g4 g5 g6 g7 g8 g9 g10 g11 g12) fl ev)
+          n
+  unfolding Run at regs Yes_28 No_28 Steps.Poll
+  at_28 zero g1 g2 g3 g4 g5 g6 g7 g8 g9 g10 g11 g12 fl ev = Steps.stop m stored f3 s4 refl _ refl
+  at_28 (suc n) g1 g2 g3 g4 g5 g6 g7 g8 g9 g10 g11 g12 fl ev =
+      Steps.step_poll m stored f3 f4 s4 refl refl Yes_28 No_28 40 _ (λ _. refl) n
+        λ pokes. (refl, sees_28,
+          λ v y.
+            Steps.through m stored f4 s4 refl 2
+              (at 0x1000002a
+                (regs (Bits.word 0x40010000) (Bits.word (v % 4294967296)) g2 g3 g4 g5 g6 g7 g8 g9
+                  g10 g11 g12)
+                _ _)
+              (λ _. refl) n λ _. come_28 n _ _ _ _ _ _ _ _ _ _ _ _ _ _ y,
+          λ v z.
+            Steps.through m stored f3 s4 refl 2
+              (at 0x1000002a
+                (regs (Bits.word 0x40010000) (Bits.word (v % 4294967296)) g2 g3 g4 g5 g6 g7 g8 g9
+                  g10 g11 g12)
+                _ _)
+              (λ _. refl) n λ _. again_28 n (at_28 n) _ _ _ _ _ _ _ _ _ _ _ _ _ _ z)
+
+  -- clk_ref goes to the crystal.
+  at_24 : (n : ℕ) (g1 g2 g3 g4 g5 g6 g7 g8 g9 g10 g11 g12 : Word) (fl : Flags) (ev : Bool)
+      → Hold f2 s3
+          (at 0x10000024 (regs (Bits.word 0x40010000) g1 g2 g3 g4 g5 g6 g7 g8 g9 g10 g11 g12) fl ev)
+          n
+  unfolding Run at regs Steps.Store
+  at_24 n g1 g2 g3 g4 g5 g6 g7 g8 g9 g10 g11 g12 fl ev =
+      Steps.walk_store m stored f2 f3 s3 s4 refl refl refl 40 _ refl (λ _. refl)
+        (λ n pokes. (refl,
+          λ d o k.
+            (d, w4 d o k, Steps.carry f2 f3 s3 s4 d o refl refl refl refl refl refl refl refl k),
+          at_28 n _ _ _ _ _ _ _ _ _ _ _ _ _ _))
+        n
+
+  -- It waits until it has.
+  Yes_1e : ℕ → Type 0
+  Yes_1e v = Bits.top (Bits.of 32 (v % 4294967296 % 4294967296 * 2147483648)) ≡ true
+
+  No_1e : ℕ → Type 0
+  No_1e v = Bits.top (Bits.of 32 (v % 4294967296 % 4294967296 * 2147483648)) ≡ false
+
+  sees_1e : (d : Moving) (o : Log)
+      → Known text f1 s3 d o
+      → (v : ℕ) × ((Promise.chip m stored).device.read
+            (Requester.processor 0)
+            (word_at 0x40010044)
+            (build m s3 d)
+          ≡ (Reply.answers v, build m s3 d))
+        × ((Yes_1e v × Known text f2 s3 d o) ⊎ No_1e v)
+  unfolding Run Yes_1e No_1e
+  sees_1e d o k = go _ k.base.few refl
+    where
+      go : (x : Option ℕ)
+          → Few x
+          → d.system ≡ x
+          → (v : ℕ) × ((Promise.chip m stored).device.read
+                (Requester.processor 0)
+                (word_at 0x40010044)
+                (build m s3 d)
+              ≡ (Reply.answers v, build m s3 d))
+            × ((Yes_1e v × Known text f2 s3 d o) ⊎ No_1e v)
+      go _ Few.nothing e = (0, rw e refl, inr refl)
+      go _ Few.zeroth e = (1, rw e refl, inl (refl, Steps.is_system f1 s3 d o e k))
+      go _ Few.first e = (2, rw e refl, inr refl)
+      go _ Few.second e = (4, rw e refl, inr refl)
+
+  come_1e : (n : ℕ) (g1 g2 g3 g4 g5 g6 g7 g8 g9 g10 g11 g12 : Word) (fl : Flags) (ev : Bool)
+      → fl.n ≡ true
+      → Hold f2 s3
+          (at 0x10000022 (regs (Bits.word 0x40010000) g1 g2 g3 g4 g5 g6 g7 g8 g9 g10 g11 g12) fl ev)
+          n
+  unfolding Run at regs
+  come_1e n g1 g2 g3 g4 g5 g6 g7 g8 g9 g10 g11 g12 fl ev e =
+      subst
+        (λ x.
+          Hold f2 s3
+            (at 0x10000022 (regs (Bits.word 0x40010000) g1 g2 g3 g4 g5 g6 g7 g8 g9 g10 g11 g12) x
+              ev)
+            n)
+        (sym (minus fl true e))
+        (Steps.through m stored f2 s3 refl 2
+          (at 0x10000022 (regs (Bits.word 0x40010000) g1 g2 g3 g4 g5 g6 g7 g8 g9 g10 g11 g12)
+            (record fl { n = true }) ev)
+          (λ _. refl) n λ _. at_24 n _ _ _ _ _ _ _ _ _ _ _ _ _ _)
+
+  again_1e : (n : ℕ)
+      → ((g1 g2 g3 g4 g5 g6 g7 g8 g9 g10 g11 g12 : Word) (fl : Flags) (ev : Bool)
+          → Hold f1 s3
+              (at 0x1000001e
+                (regs (Bits.word 0x40010000) g1 g2 g3 g4 g5 g6 g7 g8 g9 g10 g11 g12)
+                fl ev)
+              n)
+      → (g1 g2 g3 g4 g5 g6 g7 g8 g9 g10 g11 g12 : Word) (fl : Flags) (ev : Bool) → fl.n ≡ false
+      → Hold f1 s3
+          (at 0x10000022 (regs (Bits.word 0x40010000) g1 g2 g3 g4 g5 g6 g7 g8 g9 g10 g11 g12) fl ev)
+          n
+  unfolding Run at regs
+  again_1e n loop g1 g2 g3 g4 g5 g6 g7 g8 g9 g10 g11 g12 fl ev e =
+      subst
+        (λ x.
+          Hold f1 s3
+            (at 0x10000022 (regs (Bits.word 0x40010000) g1 g2 g3 g4 g5 g6 g7 g8 g9 g10 g11 g12) x
+              ev)
+            n)
+        (sym (minus fl false e))
+        (Steps.through m stored f1 s3 refl 2
+          (at 0x10000022 (regs (Bits.word 0x40010000) g1 g2 g3 g4 g5 g6 g7 g8 g9 g10 g11 g12)
+            (record fl { n = false }) ev)
+          (λ _. refl) n λ _. loop _ _ _ _ _ _ _ _ _ _ _ _ _ _)
+
+  at_1e : (n : ℕ) (g1 g2 g3 g4 g5 g6 g7 g8 g9 g10 g11 g12 : Word) (fl : Flags) (ev : Bool)
+      → Hold f1 s3
+          (at 0x1000001e (regs (Bits.word 0x40010000) g1 g2 g3 g4 g5 g6 g7 g8 g9 g10 g11 g12) fl ev)
+          n
+  unfolding Run at regs Yes_1e No_1e Steps.Poll
+  at_1e zero g1 g2 g3 g4 g5 g6 g7 g8 g9 g10 g11 g12 fl ev = Steps.stop m stored f1 s3 refl _ refl
+  at_1e (suc n) g1 g2 g3 g4 g5 g6 g7 g8 g9 g10 g11 g12 fl ev =
+      Steps.step_poll m stored f1 f2 s3 refl refl Yes_1e No_1e 40 _ (λ _. refl) n
+        λ pokes. (refl, sees_1e,
+          λ v y.
+            Steps.through m stored f2 s3 refl 2
+              (at 0x10000020
+                (regs (Bits.word 0x40010000) (Bits.word (v % 4294967296)) g2 g3 g4 g5 g6 g7 g8 g9
+                  g10 g11 g12)
+                _ _)
+              (λ _. refl) n λ _. come_1e n _ _ _ _ _ _ _ _ _ _ _ _ _ _ y,
+          λ v z.
+            Steps.through m stored f1 s3 refl 2
+              (at 0x10000020
+                (regs (Bits.word 0x40010000) (Bits.word (v % 4294967296)) g2 g3 g4 g5 g6 g7 g8 g9
+                  g10 g11 g12)
+                _ _)
+              (λ _. refl) n λ _. again_1e n (at_1e n) _ _ _ _ _ _ _ _ _ _ _ _ _ _ z)
+
+  -- clk_sys goes to clk_ref, so that the PLL may change.
+  at_18 : (n : ℕ) (g0 g1 g2 g3 g4 g5 g6 g7 g8 g9 g10 g11 g12 : Word) (fl : Flags) (ev : Bool)
+      → Hold f1 s2 (at 0x10000018 (regs g0 g1 g2 g3 g4 g5 g6 g7 g8 g9 g10 g11 g12) fl ev) n
+  unfolding Run at regs Steps.Store
+  at_18 n g0 g1 g2 g3 g4 g5 g6 g7 g8 g9 g10 g11 g12 fl ev =
+      Steps.walk_store m stored f1 f1 s2 s3 refl refl refl 40 _ refl (λ _. refl)
+        (λ n pokes. (refl,
+          λ d o k.
+            (d, w3 d o k, Steps.carry f1 f1 s2 s3 d o refl refl refl refl refl refl refl refl k),
+          at_1e n _ _ _ _ _ _ _ _ _ _ _ _ _ _))
+        n
+
+  -- It waits for the crystal to run steadily.
+  Yes_12 : ℕ → Type 0
+  Yes_12 v = Bits.top (Bits.word (v % 4294967296 % 4294967296 + 4294967295 + 1)) ≡ true
+
+  No_12 : ℕ → Type 0
+  No_12 v = Bits.top (Bits.word (v % 4294967296 % 4294967296 + 4294967295 + 1)) ≡ false
+
+  sees_12 : (d : Moving) (o : Log)
+      → Known text f0 s2 d o
+      → (v : ℕ) × ((Promise.chip m stored).device.read
+            (Requester.processor 0)
+            (word_at 0x40048004)
+            (build m s2 d)
+          ≡ (Reply.answers v, build m s2 d))
+        × ((Yes_12 v × Known text f1 s2 d o) ⊎ No_12 v)
+  unfolding Run Yes_12 No_12
+  sees_12 d o k = go (eqb d.starting 0) refl
+    where
+      go : (b : Bool)
+          → (eqb d.starting 0) ≡ b
+          → (v : ℕ) × ((Promise.chip m stored).device.read
+                (Requester.processor 0)
+                (word_at 0x40048004)
+                (build m s2 d)
+              ≡ (Reply.answers v, build m s2 d))
+            × ((Yes_12 v × Known text f1 s2 d o) ⊎ No_12 v)
+      go true e = (0x80001000, rw e refl,
+          inl (refl, Steps.is_stable f0 s2 d o ((eqb-eq-true_iff _ _).0 e) k))
+      go false e = (0x1000, rw e refl, inr refl)
+
+  come_12 : (n : ℕ) (g1 g2 g3 g4 g5 g6 g7 g8 g9 g10 g11 g12 : Word) (fl : Flags) (ev : Bool)
+      → fl.n ≡ true
+      → Hold f1 s2
+          (at 0x10000016 (regs (Bits.word 0x40048000) g1 g2 g3 g4 g5 g6 g7 g8 g9 g10 g11 g12) fl ev)
+          n
+  unfolding Run at regs
+  come_12 n g1 g2 g3 g4 g5 g6 g7 g8 g9 g10 g11 g12 fl ev e =
+      subst
+        (λ x.
+          Hold f1 s2
+            (at 0x10000016 (regs (Bits.word 0x40048000) g1 g2 g3 g4 g5 g6 g7 g8 g9 g10 g11 g12) x
+              ev)
+            n)
+        (sym (minus fl true e))
+        (Steps.through m stored f1 s2 refl 2
+          (at 0x10000016 (regs (Bits.word 0x40048000) g1 g2 g3 g4 g5 g6 g7 g8 g9 g10 g11 g12)
+            (record fl { n = true }) ev)
+          (λ _. refl) n λ _. at_18 n _ _ _ _ _ _ _ _ _ _ _ _ _ _ _)
+
+  again_12 : (n : ℕ)
+      → ((g1 g2 g3 g4 g5 g6 g7 g8 g9 g10 g11 g12 : Word) (fl : Flags) (ev : Bool)
+          → Hold f0 s2
+              (at 0x10000012
+                (regs (Bits.word 0x40048000) g1 g2 g3 g4 g5 g6 g7 g8 g9 g10 g11 g12)
+                fl ev)
+              n)
+      → (g1 g2 g3 g4 g5 g6 g7 g8 g9 g10 g11 g12 : Word) (fl : Flags) (ev : Bool) → fl.n ≡ false
+      → Hold f0 s2
+          (at 0x10000016 (regs (Bits.word 0x40048000) g1 g2 g3 g4 g5 g6 g7 g8 g9 g10 g11 g12) fl ev)
+          n
+  unfolding Run at regs
+  again_12 n loop g1 g2 g3 g4 g5 g6 g7 g8 g9 g10 g11 g12 fl ev e =
+      subst
+        (λ x.
+          Hold f0 s2
+            (at 0x10000016 (regs (Bits.word 0x40048000) g1 g2 g3 g4 g5 g6 g7 g8 g9 g10 g11 g12) x
+              ev)
+            n)
+        (sym (minus fl false e))
+        (Steps.through m stored f0 s2 refl 2
+          (at 0x10000016 (regs (Bits.word 0x40048000) g1 g2 g3 g4 g5 g6 g7 g8 g9 g10 g11 g12)
+            (record fl { n = false }) ev)
+          (λ _. refl) n λ _. loop _ _ _ _ _ _ _ _ _ _ _ _ _ _)
+
+  at_12 : (n : ℕ) (g1 g2 g3 g4 g5 g6 g7 g8 g9 g10 g11 g12 : Word) (fl : Flags) (ev : Bool)
+      → Hold f0 s2
+          (at 0x10000012 (regs (Bits.word 0x40048000) g1 g2 g3 g4 g5 g6 g7 g8 g9 g10 g11 g12) fl ev)
+          n
+  unfolding Run at regs Yes_12 No_12 Steps.Poll
+  at_12 zero g1 g2 g3 g4 g5 g6 g7 g8 g9 g10 g11 g12 fl ev = Steps.stop m stored f0 s2 refl _ refl
+  at_12 (suc n) g1 g2 g3 g4 g5 g6 g7 g8 g9 g10 g11 g12 fl ev =
+      Steps.step_poll m stored f0 f1 s2 refl refl Yes_12 No_12 40 _ (λ _. refl) n
+        λ pokes. (refl, sees_12,
+          λ v y.
+            Steps.through m stored f1 s2 refl 2
+              (at 0x10000014
+                (regs (Bits.word 0x40048000) (Bits.word (v % 4294967296)) g2 g3 g4 g5 g6 g7 g8 g9
+                  g10 g11 g12)
+                _ _)
+              (λ _. refl) n λ _. come_12 n _ _ _ _ _ _ _ _ _ _ _ _ _ _ y,
+          λ v z.
+            Steps.through m stored f0 s2 refl 2
+              (at 0x10000014
+                (regs (Bits.word 0x40048000) (Bits.word (v % 4294967296)) g2 g3 g4 g5 g6 g7 g8 g9
+                  g10 g11 g12)
+                _ _)
+              (λ _. refl) n λ _. again_12 n (at_12 n) _ _ _ _ _ _ _ _ _ _ _ _ _ _ z)
+
+  -- The crystal is switched on.
+  at_e : (n : ℕ) (g1 g2 g3 g4 g5 g6 g7 g8 g9 g10 g11 g12 : Word) (fl : Flags) (ev : Bool)
+      → Hold f0 s1
+          (at 0x1000000e (regs (Bits.word 0x40048000) g1 g2 g3 g4 g5 g6 g7 g8 g9 g10 g11 g12) fl ev)
+          n
+  unfolding Run at regs Steps.Store
+  at_e n g1 g2 g3 g4 g5 g6 g7 g8 g9 g10 g11 g12 fl ev =
+      Steps.walk_store m stored f0 f0 s1 s2 refl refl refl 40 _ refl (λ _. refl)
+        (λ n pokes. (refl, λ d o k. (record d { starting = 12032 }, w2 d o k, starts d o k),
+          at_12 n _ _ _ _ _ _ _ _ _ _ _ _ _ _))
+        n
+
+  -- ## From the reset on
+
+  unfoldable pub start : Running
+  unfolding Model reset
+  start = Board.settle (Promise.chip m stored) reset (Reset.start Bare.processor reset)
+
+  pub from_start : (n : ℕ) → Hold f0 s0 start n
+  unfolding Run start at regs Steps.Store
+  from_start =
+      Steps.walk_store m stored f0 f0 s0 s1 refl refl refl 40 _ refl (λ _. refl)
+        λ n pokes. (refl,
+          λ d o k.
+            (d, w1 d o k, Steps.carry f0 f0 s0 s1 d o refl refl refl refl refl refl refl refl k),
+          at_e n _ _ _ _ _ _ _ _ _ _ _ _ _ _)

@@ -1,0 +1,92 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- One history in which the program says all that it has to say, and the LED is lit.
+use ArmM.Base.Bits
+from ArmM.Base.Bits use Word
+use ArmM.Reset
+from ArmM.State.Core use Core
+use ArmM.World.Board
+from ArmM.World.Board use Choice, Machine
+from ArmM.World.Store use Tree
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌
+from RP2350.Bus use World
+use RP2350.Chip as Bare
+use RP2350Devices.Devices
+from RP2350Devices.Devices use Devices
+from RP2350Devices.Pins use Level
+use RP2350Hello.Image
+from RP2350Hello.Open use Model
+from RP2350Hello.Promise use text
+use RP2350Hello.Theorem
+use RP2350Hello.Watch
+from RP2350Hello.Watch use Log
+from std.Bool use false, true
+from std.List use List, [], ◌∷◌
+from std.Path use refl, ◌≡◌
+
+pub zeros : Core
+unfolding Model
+zeros =
+    let z : Word = Bits.word 0 in
+    Reset.initial Bare.arch z
+      (record {
+        g0 = z;
+        g1 = z;
+        g2 = z;
+        g3 = z;
+        g4 = z;
+        g5 = z;
+        g6 = z;
+        g7 = z;
+        g8 = z;
+        g9 = z;
+        g10 = z;
+        g11 = z;
+        g12 = z;
+      })
+      []
+
+unfoldable repeat : ℕ → Choice → List Choice → List Choice
+repeat zero x rest = rest
+repeat (suc n) x rest = x ∷ repeat n x rest
+
+-- Steps of the processor, and what the devices do, by number (`Devices.happening`).
+steps : ℕ → List Choice → List Choice
+steps n = repeat n (Choice.run 0 0)
+
+does : (kind what : ℕ) → List Choice → List Choice
+does kind what rest = Choice.advance (kind + 16 * what) ∷ rest
+
+-- The processor goes on for a while, and then everything that it may be waiting for happens.
+round : List Choice → List Choice
+unfolding does steps
+round rest = steps 60 (
+    does 5 0 (
+      does 6 0 (
+        does 7 0
+          (does 4 6 (does 4 9 (does 4 14 (does 4 23 (does 8 0 (does 4 26 (does 10 2 rest))))))))))
+
+rounds : ℕ → List Choice → List Choice
+rounds zero rest = rest
+rounds (suc n) rest = round (rounds n rest)
+
+-- The crystal starts, the clocks and resets follow, the timer counts a millisecond, and the UART sends.
+pub history : List Choice
+history = steps 40 (
+    repeat 12032 (Choice.advance 0) (
+      rounds 8 (
+        steps 40
+          (repeat 12288 (Choice.advance 1) (steps 400 (repeat 2430 (Choice.advance 35) []))))))
+
+abbrev pub end : Machine (World Devices) × Log
+end = Theorem.after history (Theorem.board Tree.blank Image.image Tree.blank zeros, Watch.empty)
+
+pub is_fair : Theorem.leaves_pins history ≡ true
+unfolding Theorem.leaves_pins history does steps repeat Devices.happening rounds round
+is_fair = refl
+
+-- All of the message has been heard, and the LED is on.
+pub says_all :
+    (end.1.heard ≡ text) × (end.1.garbled ≡ false) × (Devices.shows end.0.world 25 ≡ Level.high)
+unfolding Model zeros history does steps round rounds repeat Theorem.after Watch.observe Watch.note
+    Watch.listener Watch.looks Watch.alike Watch.wakes Watch.listens Board.from_device Image.image
+says_all = (refl, refl, refl)

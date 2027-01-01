@@ -1,0 +1,103 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Six generators that each make one tick in so many cycles of clk_ref, for the processors, the two
+-- timers, the watchdog and the RISC-V timer.
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌
+from RP2350.Registers use Way
+use RP2350Devices.Block
+from RP2350Devices.Block use Read, Write, flag
+from native.Bool use eqb, ltb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use [], ◌∷◌
+from std.Option use some
+
+pub record Generator : Type 0 where
+  pub enabled : Bool
+  pub cycles : ℕ
+  pub running : Bool  -- follows by itself
+  pub left : ℕ  -- cycles before the one that ticks
+
+pub record Ticks : Type 0 where
+  pub processor0 : Generator
+  pub processor1 : Generator
+  pub timer0 : Generator
+  pub timer1 : Generator
+  pub watchdog : Generator
+  pub risc_v : Generator
+
+abbrev pub still : Generator
+still = record { enabled = false; cycles = 0; running = false; left = 0 }
+
+abbrev pub initial : Ticks
+initial = record {
+  processor0 = still;
+  processor1 = still;
+  timer0 = still;
+  timer1 = still;
+  watchdog = still;
+  risc_v = still;
+}
+
+-- Generator `k` of the six.
+abbrev pub generator : Ticks → ℕ → Generator
+generator s k = cond (eqb k 0) s.processor0 (
+    cond (eqb k 1) s.processor1
+      (cond (eqb k 2) s.timer0 (cond (eqb k 3) s.timer1 (cond (eqb k 4) s.watchdog s.risc_v))))
+
+abbrev pub with_generator : Ticks → ℕ → Generator → Ticks
+with_generator s k g =
+    cond (eqb k 0) (record s { processor0 = g })
+      (cond (eqb k 1) (record s { processor1 = g })
+        (cond (eqb k 2) (record s { timer0 = g })
+          (cond (eqb k 3) (record s { timer1 = g })
+            (cond (eqb k 4) (record s { watchdog = g }) (record s { risc_v = g })))))
+
+abbrev pub ticks_now : Generator → Bool
+ticks_now g = g.running && eqb g.left 0
+
+abbrev pub step : Generator → Generator
+step g = cond g.running (record g { left = cond (eqb g.left 0) (g.cycles - 1) (g.left - 1) }) g
+
+-- One cycle of clk_ref.
+unfoldable pub cycle : Ticks → Ticks
+cycle s = record {
+  processor0 = step s.processor0;
+  processor1 = step s.processor1;
+  timer0 = step s.timer0;
+  timer1 = step s.timer1;
+  watchdog = step s.watchdog;
+  risc_v = step s.risc_v;
+}
+
+-- Generator `k` starts or stops, as it was told. When in its period it starts isn't known.
+unfoldable pub settle : (k phase : ℕ) → Ticks → Ticks
+settle k phase s =
+    let g : Generator = generator s k in
+    cond g.enabled
+      (cond g.running s (with_generator s k (record g { running = true; left = phase % g.cycles })))
+      (with_generator s k (record g { running = false }))
+
+-- Each has three registers: CTRL, CYCLES and COUNT, which isn't covered.
+unfoldable pub read : (offset : ℕ) → Ticks → Read Ticks
+read o s =
+    let g : Generator = generator s (o / 12) in
+    Block.only_if (ltb o 72) (
+      Block.at (o % 12)
+        [ (0, some (flag g.enabled 1 + flag g.running 2, s)), (4, some (g.cycles, s)) ])
+
+-- Another number of cycles while it runs isn't covered, nor a period of none.
+unfoldable pub write : Way → (offset value : ℕ) → Ticks → Write Ticks
+write w o v s =
+    let k : ℕ = o / 12 in
+    let g : Generator = generator s k in
+    Block.only_if (ltb o 72) (
+      Block.at (o % 12) [
+        (0,
+            let on : Bool = eqb (Block.stored w 1 (flag g.enabled 1) v) 1 in
+              Block.only_if (not on || not (eqb g.cycles 0))
+                (some (with_generator s k (record g { enabled = on })))),
+        (4,
+            let new : ℕ = Block.stored w 0x1ff g.cycles v in
+              Block.only_if (eqb new g.cycles || not (g.enabled || g.running))
+                (some (with_generator s k (record g { cycles = new })))),
+        (8, some s),
+      ])

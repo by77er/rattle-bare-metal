@@ -1,0 +1,919 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- From one phase to the next: what a write of the program changes, and what is known after it.
+use ArmM.Base.List
+from ArmM.Machine.Prog use Prog, ask, done, ends
+from ArmM.Machine.Request use Access, Request
+from ArmM.State.Core use Core
+use ArmM.World.Board
+from ArmM.World.Board use Running
+from ArmM.World.Device use Reply, Requester
+from Prim.Native.Nat use bit_and, suc, zero, ℕ
+from RP2350.Bus use World
+use RP2350Devices.Block
+use RP2350Devices.Devices
+from RP2350Devices.Devices use Devices
+from RP2350Devices.Pins use Level
+use RP2350Devices.Pll
+use RP2350Hello.Engine
+from RP2350Hello.Facts use Base, Few, Known, Sane, Seen, Wired, hertz
+from RP2350Hello.Phase use Memory, Moving, Settings, build
+use RP2350Hello.Promise
+from RP2350Hello.Promise use Phase, Stored, text
+use RP2350Hello.Stays
+use RP2350Hello.Watch
+from RP2350Hello.Watch use Log
+from native.Bits use test_bit, test_bit-bit_and, test_bit-bit_xor, test_bit_def, zero-test_bit
+from native.Bool use eqb, eqb-eq-true_iff, leb, leb-eq-true_iff
+from native.Nat use add-zero
+from std.Bool use Bool, and-false, beq, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- ## A check that computes
+
+unfoldable pub imp : Bool → Bool → Bool
+imp a b = not a || b
+
+unfoldable pub all : List Bool → Bool
+all [] = true
+all (b ∷ rest) = b && all rest
+
+abbrev pub checks : Seen → Settings → List Bool
+checks f s = [ imp f.stable s.on, eqb s.system 0 || eqb s.system 1,
+    imp s.feeds (f.stable && f.system && f.locked),
+    imp s.feeds (eqb s.system 1 && eqb s.other 0 && not (List.has s.power 3)),
+    imp s.feeds (
+      Pll.fits hertz
+        (record Pll.initial { power = s.power; feedback = s.feedback; dividers = s.dividers })),
+    imp f.locked (not (List.has s.power 0) && not (List.has s.power 5)),
+    imp s.counts (eqb s.cycles 12), eqb s.last 5 || eqb s.last 31, leb f.slack 500000,
+    not (List.has s.control 0 && List.has s.control 9),
+    cond f.talks
+      (all [ eqb s.first 2, eqb s.first_pad 0x56, eqb s.format 0x70, eqb s.control 0x101,
+        leb 64 s.divisor, s.feeds, List.has f.ready 26 ])
+      (eqb s.first_pad 0x116),
+    eqb s.reference 0 || eqb s.reference 2 ]
+
+use_imp : (a b : Bool) → imp a b ≡ true → a ≡ true → b ≡ true
+unfolding imp
+use_imp true b h e = h
+use_imp false b h e = absurd (cc only e)
+
+is : {n k : ℕ} → eqb n k ≡ true → n ≡ k
+is {n} {k} h = (eqb-eq-true_iff n k).0 h
+
+-- The Nth of them.
+pick : (l : List Bool) → all l ≡ true → (n : ℕ) → List.nth l n true ≡ true
+unfolding all List.nth
+pick [] h n = refl
+pick (b ∷ rest) h zero = (Engine.parts b (all rest) h).0
+pick (b ∷ rest) h (suc n) = pick rest (Engine.parts b (all rest) h).1 n
+
+pub sane : (f : Seen) (s : Settings) → all (checks f s) ≡ true → Sane f s
+unfolding List.nth
+sane f s h = record {
+  on = use_imp f.stable s.on (at 0);
+  source = few (at 1);
+  source' = few' (at 11);
+  runs = use_imp s.feeds _ (at 2);
+  from_pll = use_imp s.feeds _ (at 3);
+  fits = use_imp s.feeds _ (at 4);
+  powered = use_imp f.locked _ (at 5);
+  twelve = λ c. is (use_imp s.counts _ (at 6) c);
+  lamp = at 7;
+  slack = (leb-eq-true_iff f.slack 500000).0 (at 8);
+  deaf = Engine.off _ (at 9);
+  wired = wires f.talks (at 10);
+}
+  where
+    at : (n : ℕ) → List.nth (checks f s) n true ≡ true
+    at n = pick (checks f s) h n
+
+    few : (eqb s.system 0 || eqb s.system 1) ≡ true → Few (some s.system)
+    few e = elim (Stays.either s.system 0 1 e) [ inl a ↦ rw a Few.zeroth | inr b ↦ rw b Few.first ]
+
+    few' : (eqb s.reference 0 || eqb s.reference 2) ≡ true → Few (some s.reference)
+    few' e = elim (Stays.either s.reference 0 2 e) [
+      | inl a ↦ rw a Few.zeroth
+      | inr b ↦ rw b Few.second
+    ]
+
+    wires : (b : Bool)
+        → cond b
+            (all [ eqb s.first 2, eqb s.first_pad 0x56, eqb s.format 0x70, eqb s.control 0x101,
+              leb 64 s.divisor, s.feeds, List.has f.ready 26 ])
+            (eqb s.first_pad 0x116)
+          ≡ true
+        → cond b (Wired f s) (s.first_pad ≡ 0x116)
+    wires true h =
+        let of : (n : ℕ) → _ = pick _ h in
+        record {
+          first = is (of 0);
+          pad = is (of 1);
+          format = is (of 2);
+          control = is (of 3);
+          divisor = of 4;
+          feeds = of 5;
+          ready = of 6;
+        }
+    wires false h = is h
+
+-- ## What is known after the program has set something else
+
+-- What the two phases have to have in common, so that what is known stays so while the devices do nothing.
+-- The rest is equal.
+abbrev pub links : (f f' : Seen) (s s' : Settings) → List Bool
+links f f' s s' = [ imp f'.stable f.stable,
+    imp f'.reference (f.reference && eqb s.reference s'.reference),
+    imp f'.system (f.system && eqb s.system s'.system), imp f'.locked f.locked,
+    imp s'.feeds (s.feeds || List.has s.held 26), imp s.feeds s'.feeds, imp s.counts s'.counts ]
+
+pub carry : (f f' : Seen) (s s' : Settings) (d : Moving) (o : Log)
+    → f.ready ≡ f'.ready
+    → s.held ≡ s'.held
+    → f.target ≡ f'.target
+    → f.slack ≡ f'.slack
+    → f.talks ≡ f'.talks
+    → f.room ≡ f'.room
+    → f.rest ≡ f'.rest
+    → all (links f f' s s') ≡ true
+    → Known text f s d o
+    → Known text f' s' d o
+unfolding List.nth imp
+carry f f' s s' d o ready held target slack talks room rest h k = record {
+  base = record {
+    low = b.low;
+    dark = b.dark;
+    stable = λ e. b.stable (use_imp f'.stable _ (at 0) e);
+    reference = λ e.
+        let both =
+          Engine.parts _ _
+            (use_imp f'.reference (f.reference && eqb s.reference s'.reference) (at 1) e) in
+        b.reference both.0 ∙ ap some (is both.1);
+    system = λ e.
+        let both =
+          Engine.parts _ _ (use_imp f'.system (f.system && eqb s.system s'.system) (at 2) e) in
+        b.system both.0 ∙ ap some (is both.1);
+    few = b.few;
+    few' = b.few';
+    locked = λ e. b.locked (use_imp f'.locked _ (at 3) e);
+    ready = λ i e. b.ready i (rw ready e);
+    down = λ e. b.down (rw held e);
+    fed = λ e out. feeds (at 4) e out;
+    unfed = λ e. b.unfed (back s.feeds s'.feeds (at 5) e);
+  };
+  time = record {
+    total = k.time.total;
+    shown = k.time.shown;
+    slow = k.time.slow;
+    near = k.time.near;
+    before = k.time.before;
+    waits = λ e. k.time.waits (back s.counts s'.counts (at 6) e);
+    changed = rw (← target) k.time.changed;
+    due = rw (← target, ← slack) k.time.due;
+  };
+  line = rw (← talks, ← room, ← rest) k.line;
+  clean = k.clean;
+}
+  where
+    b : Base f s d.driven d.starting d.reference d.system d.locked d.ready d.fed
+    b = k.base
+
+    at : (n : ℕ) → List.nth (links f f' s s') n true ≡ true
+    at n = pick (links f f' s s') h n
+
+    feeds :
+        imp s'.feeds (s.feeds || List.has s.held 26) ≡ true
+        → s'.feeds ≡ true
+        → List.has d.ready 26 ≡ true
+        → d.fed ≡ true
+    feeds h e out = go s.feeds refl (use_imp s'.feeds _ h e)
+      where
+        go : (x : Bool) → s.feeds ≡ x → (x || List.has s.held 26) ≡ true → d.fed ≡ true
+        go true fed _ = b.fed fed out
+        go false _ holds = absurd (Stays.clash (sym out ∙ b.down holds))
+
+    back : (x y : Bool) → imp x y ≡ true → y ≡ false → x ≡ false
+    back false y h e = refl
+    back true y h e = absurd (Stays.clash (sym h ∙ e))
+
+-- ## What a look tells
+
+pub is_stable : (f : Seen) (s : Settings) (d : Moving) (o : Log)
+    → d.starting ≡ 0
+    → Known text f s d o
+    → Known text (record f { stable = true }) s d o
+is_stable f s d o e k = record {
+  base = record {
+    low = k.base.low;
+    dark = k.base.dark;
+    stable = λ _. e;
+    reference = k.base.reference;
+    system = k.base.system;
+    few = k.base.few;
+    few' = k.base.few';
+    locked = k.base.locked;
+    ready = k.base.ready;
+    down = k.base.down;
+    fed = k.base.fed;
+    unfed = k.base.unfed;
+  };
+  time = record {
+    total = k.time.total;
+    shown = k.time.shown;
+    slow = k.time.slow;
+    near = k.time.near;
+    before = k.time.before;
+    waits = k.time.waits;
+    changed = k.time.changed;
+    due = k.time.due;
+  };
+  line = k.line;
+  clean = k.clean;
+}
+
+pub is_reference : (f : Seen) (s : Settings) (d : Moving) (o : Log)
+    → d.reference ≡ some s.reference
+    → Known text f s d o
+    → Known text (record f { reference = true }) s d o
+is_reference f s d o e k = record {
+  base = record {
+    low = k.base.low;
+    dark = k.base.dark;
+    stable = k.base.stable;
+    reference = λ _. e;
+    system = k.base.system;
+    few = k.base.few;
+    few' = k.base.few';
+    locked = k.base.locked;
+    ready = k.base.ready;
+    down = k.base.down;
+    fed = k.base.fed;
+    unfed = k.base.unfed;
+  };
+  time = record {
+    total = k.time.total;
+    shown = k.time.shown;
+    slow = k.time.slow;
+    near = k.time.near;
+    before = k.time.before;
+    waits = k.time.waits;
+    changed = k.time.changed;
+    due = k.time.due;
+  };
+  line = k.line;
+  clean = k.clean;
+}
+
+pub is_system : (f : Seen) (s : Settings) (d : Moving) (o : Log)
+    → d.system ≡ some s.system
+    → Known text f s d o
+    → Known text (record f { system = true }) s d o
+is_system f s d o e k = record {
+  base = record {
+    low = k.base.low;
+    dark = k.base.dark;
+    stable = k.base.stable;
+    reference = k.base.reference;
+    system = λ _. e;
+    few = k.base.few;
+    few' = k.base.few';
+    locked = k.base.locked;
+    ready = k.base.ready;
+    down = k.base.down;
+    fed = k.base.fed;
+    unfed = k.base.unfed;
+  };
+  time = record {
+    total = k.time.total;
+    shown = k.time.shown;
+    slow = k.time.slow;
+    near = k.time.near;
+    before = k.time.before;
+    waits = k.time.waits;
+    changed = k.time.changed;
+    due = k.time.due;
+  };
+  line = k.line;
+  clean = k.clean;
+}
+
+pub is_locked : (f : Seen) (s : Settings) (d : Moving) (o : Log)
+    → d.locked ≡ true
+    → Known text f s d o
+    → Known text (record f { locked = true }) s d o
+is_locked f s d o e k = record {
+  base = record {
+    low = k.base.low;
+    dark = k.base.dark;
+    stable = k.base.stable;
+    reference = k.base.reference;
+    system = k.base.system;
+    few = k.base.few;
+    few' = k.base.few';
+    locked = λ _. e;
+    ready = k.base.ready;
+    down = k.base.down;
+    fed = k.base.fed;
+    unfed = k.base.unfed;
+  };
+  time = record {
+    total = k.time.total;
+    shown = k.time.shown;
+    slow = k.time.slow;
+    near = k.time.near;
+    before = k.time.before;
+    waits = k.time.waits;
+    changed = k.time.changed;
+    due = k.time.due;
+  };
+  line = k.line;
+  clean = k.clean;
+}
+
+pub are_ready : (f : Seen) (s : Settings) (d : Moving) (o : Log) (n : ℕ)
+    → ((i : ℕ) → List.has n i ≡ true → List.has d.ready i ≡ true)
+    → Known text f s d o
+    → Known text (record f { ready = n }) s d o
+are_ready f s d o n e k = record {
+  base = record {
+    low = k.base.low;
+    dark = k.base.dark;
+    stable = k.base.stable;
+    reference = k.base.reference;
+    system = k.base.system;
+    few = k.base.few;
+    few' = k.base.few';
+    locked = k.base.locked;
+    ready = e;
+    down = k.base.down;
+    fed = k.base.fed;
+    unfed = k.base.unfed;
+  };
+  time = record {
+    total = k.time.total;
+    shown = k.time.shown;
+    slow = k.time.slow;
+    near = k.time.near;
+    before = k.time.before;
+    waits = k.time.waits;
+    changed = k.time.changed;
+    due = k.time.due;
+  };
+  line = k.line;
+  clean = k.clean;
+}
+
+-- ## Resets
+
+has_and : (a b i : ℕ) → List.has (bit_and a b) i ≡ (List.has a i && List.has b i)
+unfolding List.has
+has_and a b i =
+    rw (← test_bit_def (bit_and a b) i, ← test_bit_def a i, ← test_bit_def b i)
+      (test_bit-bit_and a b i)
+
+has_clear : (a b i : ℕ) → List.has (Block.clear a b) i ≡ (List.has a i && not (List.has b i))
+unfolding List.has
+has_clear a b i =
+    rw (← test_bit_def (Block.clear a b) i, ← test_bit_def a i, ← test_bit_def b i,
+        test_bit-bit_xor a (bit_and a b) i, test_bit-bit_and a b i)
+      (go (test_bit a i) (test_bit b i))
+  where
+    go : (x y : Bool) → not (beq x (x && y)) ≡ (x && not y)
+    go true true = refl
+    go true false = refl
+    go false y = refl
+
+-- What is out of its reset stays so if the next write doesn't hold it, and what is held is not.
+pub stays_out : (known ready held : ℕ)
+    → bit_and known held ≡ 0
+    → (i : ℕ) → List.has known i ≡ true
+    → List.has ready i ≡ true
+    → List.has (Block.clear ready held) i ≡ true
+unfolding List.has
+stays_out known ready held apart i k r = rw (has_clear ready held i, r, other) refl
+  where
+    other : List.has held i ≡ false
+    other =
+        ap (λ b. b && List.has held i) (sym k)
+        ∙ sym (has_and known held i)
+        ∙ ap (λ n. List.has n i) apart
+        ∙ sym (test_bit_def 0 i)
+        ∙ zero-test_bit i
+
+pub goes_in :
+    (ready held i : ℕ) → List.has held i ≡ true → List.has (Block.clear ready held) i ≡ false
+goes_in ready held i h = rw (has_clear ready held i, h) (and-false (List.has ready i))
+
+-- What a write leaves in its reset stays so until the controller says otherwise.
+pub still_in :
+    (ready held i : ℕ) → List.has ready i ≡ false → List.has (Block.clear ready held) i ≡ false
+still_in ready held i r = rw (has_clear ready held i, r) refl
+
+-- ## The log stays as it is
+
+-- Some state of the devices. Where the outside world leaves the LED's pin alone, any shows the same there.
+calm : Moving
+calm = record {
+  ready = 0;
+  starting = 0;
+  counting = 0;
+  locked = false;
+  usb_locked = false;
+  slipped = 0;
+  usb_slipped = 0;
+  reference = none;
+  system = none;
+  fed = false;
+  ticking = false;
+  left = 0;
+  time = 0;
+  driven = 0;
+  driven_high = 0;
+  noise = 0;
+  stage = 0;
+  seen = 0;
+  edges = 0;
+  inputs = 0;
+  queue = [];
+  sending = none;
+  heard = (true, true);
+  raised = 0;
+  modem = 0;
+  heard1 = (true, true);
+  raised1 = 0;
+  modem1 = 0;
+}
+
+module _ (m : Memory) (stored : Stored m.flash) where
+  unfoldable pub led : Settings → Level
+  unfolding calm
+  led s = Devices.shows (build m s calm) 25
+
+  shows_led : (s : Settings) (d : Moving)
+      → (eqb s.last 5 || eqb s.last 31) ≡ true
+      → List.has d.driven 25 ≡ false
+      → Devices.shows (build m s d) 25 ≡ led s
+  unfolding led calm List.has
+  shows_led s d lamp dark = Stays.lamp m s d calm lamp dark refl
+
+  noted : (f f' : Seen) (s s' : Settings) (d d' : Moving) (o : Log)
+      → Sane f s
+      → Sane f' s'
+      → Known text f s d o
+      → Known text f' s' d' o
+      → led s ≡ led s'
+      → Watch.note false false
+          (Devices.shows (build m s' d') 0)
+          (Devices.shows (build m s d) 25)
+          (Devices.shows (build m s' d') 25)
+          o
+        ≡ o
+  unfolding Watch.note Watch.looks
+  noted f f' s s' d d' o sane sane' k k' same =
+      rw (Stays.unheard m text f' s' sane' d' o k' d' k'.base k'.line,
+          shows_led s d sane.lamp k.base.dark, shows_led s' d' sane'.lamp k'.base.dark, same,
+          Stays.same_level (led s'), add-zero o.changes, add-zero o.cycles)
+        refl
+
+  -- ## Accesses
+
+  abbrev pub Hold : Seen → Settings → Running → ℕ → Type 0
+  Hold f s r n =
+      Engine.Hold (Promise.chip m stored) Watch.observe Promise.allowed Promise.Promise
+        (Phase m stored f s) r n
+
+  abbrev pub Reach : (f : Seen) (s : Settings) → Sane f s → ℕ → Running → Type 0
+  Reach f s sn n r =
+      Engine.Reach (Promise.chip m stored) Watch.observe Promise.allowed Promise.Promise
+        (Promise.steady m stored f s sn) n r
+
+  abbrev Goes : (f : Seen) (s : Settings) → Sane f s → ℕ → Running → World Devices → Log → Type 0
+  Goes f s sn n r w o =
+      Engine.Goes (Promise.chip m stored) Watch.observe Promise.allowed Promise.Promise
+        (Promise.steady m stored f s sn) n r w o
+
+  goes : (f f' : Seen) (s s' : Settings) (sn : Sane f s) (sn' : Sane f' s') (n : ℕ) (r : Running)
+      → Hold f' s' r n
+      → (d : Moving) (o : Log) → Known text f' s' d o
+      → Goes f s sn n r (build m s' d) o
+  goes f f' s s' sn sn' n r hold d o k =
+      let st = Promise.steady m stored f' s' sn' in
+      let p : Phase m stored f' s' (build m s' d) o = (d, refl, k) in
+      (λ q. st.silent p q, λ q. st.easy p q, hold _ _ p)
+
+  -- A store that the listener, or whoever watches the LED, can notice.
+  pub touch :
+      (f f' : Seen) (s s' : Settings) (sn : Sane f s) (sn' : Sane f' s') (n : ℕ) (c : Core)
+      (x : Access) (v : ℕ) (go : Bool → Prog (Unit × Core))
+      → ((d : Moving) (o : Log)
+          → Known text f s d o
+          → (d' : Moving) × ((Promise.chip m stored).device.write
+                (Requester.processor 0)
+                x v
+                (build m s d)
+              ≡ (Reply.answers tt, build m s' d'))
+            × Known text f' s' d' (
+                Watch.note false false
+                  (Devices.shows (build m s' d') 0)
+                  (Devices.shows (build m s d) 25)
+                  (Devices.shows (build m s' d') 25)
+                  o))
+      → Hold f' s' (Board.settle (Promise.chip m stored) c (go true)) n
+      → Engine.Writes
+          (Promise.chip m stored)
+          Watch.observe Promise.allowed Promise.Promise
+          (Promise.steady m stored f s sn)
+          n c x v go
+  unfolding Watch.observe
+  touch f f' s s' sn sn' n c x v go effect hold w o (d, e, k) luck =
+      let (d', same_as, k') = effect d o k in
+      (build m s' d', rw e same_as,
+        rw e
+          (goes f f' s s' sn sn' n (Board.settle (Promise.chip m stored) c (go true)) hold d' _ k'))
+
+  -- A store whose effect is that of other settings. The state that the devices go on from is `d'`.
+  pub store : (f f' : Seen) (s s' : Settings) (sn : Sane f s) (sn' : Sane f' s')
+      → led s ≡ led s'
+      → (n : ℕ) (c : Core) (x : Access) (v : ℕ) (go : Bool → Prog (Unit × Core))
+      → ((d : Moving) (o : Log)
+          → Known text f s d o
+          → (d' : Moving) × ((Promise.chip m stored).device.write
+                (Requester.processor 0)
+                x v
+                (build m s d)
+              ≡ (Reply.answers tt, build m s' d'))
+            × Known text f' s' d' o)
+      → Hold f' s' (Board.settle (Promise.chip m stored) c (go true)) n
+      → Engine.Writes
+          (Promise.chip m stored)
+          Watch.observe Promise.allowed Promise.Promise
+          (Promise.steady m stored f s sn)
+          n c x v go
+  unfolding Watch.observe
+  store f f' s s' sn sn' same n c x v go effect hold w o (d, e, k) luck =
+      let (d', same_as, k') = effect d o k in
+      (build m s' d', rw e same_as,
+        rw (e, noted f f' s s' d d' o sn sn' k k' same)
+          (goes f f' s s' sn sn' n (Board.settle (Promise.chip m stored) c (go true)) hold d' o k'))
+
+  -- A load that changes nothing. What is seen may depend on the value that comes.
+  pub load :
+      (f : Seen) (s : Settings) (sn : Sane f s) (n : ℕ) (c : Core) (x : Access)
+      (go : Option ℕ → Prog (Unit × Core))
+      → ((d : Moving) (o : Log)
+          → Known text f s d o
+          → (v : ℕ) × (f' : Seen) × (sn' : Sane f' s) × ((Promise.chip m stored).device.read
+                (Requester.processor 0)
+                x
+                (build m s d)
+              ≡ (Reply.answers v, build m s d))
+            × Known text f' s d o
+            × Hold f' s (Board.settle (Promise.chip m stored) c (go (some v))) n)
+      → Engine.Reads
+          (Promise.chip m stored)
+          Watch.observe Promise.allowed Promise.Promise
+          (Promise.steady m stored f s sn)
+          n c x go
+  unfolding Watch.observe
+  load f s sn n c x go effect w o (d, e, k) luck =
+      let (v, f', sn', same_as, k', hold) = effect d o k in
+      (v, build m s d, rw e same_as,
+        rw (e, noted f f' s s d d o sn sn' k k' refl)
+          (goes f f' s s sn sn' n (Board.settle (Promise.chip m stored) c (go (some v))) hold d o
+            k'))
+
+  -- ## From one access to the next
+
+  -- Up to `k` steps of its code lead from `r` to an access of a device.
+  pub walk : (f : Seen) (s : Settings) (ok : all (checks f s) ≡ true) (k : ℕ) (r : Running)
+      → Engine.fine r ≡ true
+      → ((pokes : ℕ → Bool)
+          → (Engine.quiet (Promise.chip m stored) Promise.code k pokes r).0 ≡ true)
+      → ((n : ℕ) (pokes : ℕ → Bool)
+          → Reach f s
+              (sane f s ok)
+              n
+              (Engine.quiet (Promise.chip m stored) Promise.code k pokes r).1)
+      → (n : ℕ) → Hold f s r n
+  walk f s ok =
+      Engine.segment (Promise.chip m stored) Watch.observe Promise.allowed Promise.Promise
+        (Promise.steady m stored f s (sane f s ok))
+
+  -- The same for a loop, where what holds after the access is known for fewer moves only.
+  pub step : (f : Seen) (s : Settings) (ok : all (checks f s) ≡ true) (k : ℕ) (r : Running)
+      → ((pokes : ℕ → Bool)
+          → (Engine.quiet (Promise.chip m stored) Promise.code k pokes r).0 ≡ true)
+      → (n : ℕ)
+      → ((pokes : ℕ → Bool)
+          → Reach f s
+              (sane f s ok)
+              n
+              (Engine.quiet (Promise.chip m stored) Promise.code k pokes r).1)
+      → Hold f s r (suc n)
+  step f s ok =
+      Engine.onward (Promise.chip m stored) Watch.observe Promise.allowed Promise.Promise
+        (Promise.steady m stored f s (sane f s ok))
+
+  -- And code that comes to no device.
+  pub through : (f : Seen) (s : Settings) (ok : all (checks f s) ≡ true) (k : ℕ) (r : Running)
+      → ((pokes : ℕ → Bool)
+          → (Engine.quiet (Promise.chip m stored) Promise.code k pokes r).0 ≡ true)
+      → (n : ℕ)
+      → ((pokes : ℕ → Bool)
+          → Hold f s (Engine.quiet (Promise.chip m stored) Promise.code k pokes r).1 n)
+      → Hold f s r n
+  through f s ok =
+      Engine.through (Promise.chip m stored) Watch.observe Promise.allowed Promise.Promise
+        (Promise.steady m stored f s (sane f s ok))
+
+  pub stop : (f : Seen) (s : Settings) (ok : all (checks f s) ≡ true) (r : Running)
+      → Engine.fine r ≡ true
+      → Hold f s r zero
+  stop f s ok =
+      Engine.stop (Promise.chip m stored) Watch.observe Promise.allowed Promise.Promise
+        (Promise.steady m stored f s (sane f s ok))
+
+  -- One round of a loop that waits for something. What is read tells whether it has come.
+  pub poll :
+      (f f' : Seen) (s : Settings) (sn : Sane f s) (sn' : Sane f' s) (Yes No : ℕ → Type 0) (n : ℕ)
+      (c : Core) (x : Access) (go : Option ℕ → Prog (Unit × Core))
+      → ((d : Moving) (o : Log)
+          → Known text f s d o
+          → (v : ℕ) × ((Promise.chip m stored).device.read (Requester.processor 0) x (build m s d)
+              ≡ (Reply.answers v, build m s d))
+            × ((Yes v × Known text f' s d o) ⊎ No v))
+      → ((v : ℕ) → Yes v → Hold f' s (Board.settle (Promise.chip m stored) c (go (some v))) n)
+      → ((v : ℕ) → No v → Hold f s (Board.settle (Promise.chip m stored) c (go (some v))) n)
+      → Engine.Reads
+          (Promise.chip m stored)
+          Watch.observe Promise.allowed Promise.Promise
+          (Promise.steady m stored f s sn)
+          n c x go
+  poll f f' s sn sn' Yes No n c x go sees come again =
+      load f s sn n c x go λ d o k. turn d o k (sees d o k)
+    where
+      turn : (d : Moving) (o : Log)
+          → Known text f s d o
+          → ((v : ℕ) × ((Promise.chip m stored).device.read (Requester.processor 0) x (build m s d)
+                ≡ (Reply.answers v, build m s d))
+              × ((Yes v × Known text f' s d o) ⊎ No v))
+          → (v : ℕ) × (f' : Seen) × (sn' : Sane f' s) × ((Promise.chip m stored).device.read
+                (Requester.processor 0)
+                x
+                (build m s d)
+              ≡ (Reply.answers v, build m s d))
+            × Known text f' s d o
+            × Hold f' s (Board.settle (Promise.chip m stored) c (go (some v))) n
+      turn d o k (v, e, inl (y, k')) = (v, f', sn', e, k', come v y)
+      turn d o k (v, e, inr z) = (v, f, sn, e, k, again v z)
+
+  -- The same where the phase is not a closed term: what has to be shown is read off from where the code has
+  -- led.
+  unfoldable pub Touch : (f f' : Seen) (s s' : Settings) → ℕ → Running → Type 0
+  Touch f f' s s' n (Running.within c (ask (Request.write x v) go)) =
+      (Engine.calm c ≡ true)
+      × ((d : Moving) (o : Log)
+          → Known text f s d o
+          → ((Promise.chip m stored).device.write (Requester.processor 0) x v (build m s d)
+              ≡ (Reply.answers tt, build m s' d))
+            × Known text f' s' d (
+                Watch.note false false (Devices.shows (build m s' d) 0)
+                  (Devices.shows (build m s d) 25) (Devices.shows (build m s' d) 25) o))
+      × Hold f' s' (Board.settle (Promise.chip m stored) c (go true)) n
+  Touch f f' s s' n _ = ⊥
+
+  unfoldable pub Poll : (f f' : Seen) (s : Settings) (Yes No : ℕ → Type 0) → ℕ → Running → Type 0
+  Poll f f' s Yes No n (Running.within c (ask (Request.read x) go)) =
+      (Engine.calm c ≡ true)
+      × ((d : Moving) (o : Log)
+          → Known text f s d o
+          → (v : ℕ) × ((Promise.chip m stored).device.read (Requester.processor 0) x (build m s d)
+              ≡ (Reply.answers v, build m s d))
+            × ((Yes v × Known text f' s d o) ⊎ No v))
+      × ((v : ℕ) → Yes v → Hold f' s (Board.settle (Promise.chip m stored) c (go (some v))) n)
+      × ((v : ℕ) → No v → Hold f s (Board.settle (Promise.chip m stored) c (go (some v))) n)
+  Poll f f' s Yes No n _ = ⊥
+
+  touches : (f f' : Seen) (s s' : Settings) (sn : Sane f s) (sn' : Sane f' s') (n : ℕ) (r : Running)
+      → Touch f f' s s' n r
+      → Reach f s sn n r
+  unfolding Touch Engine.Reach
+  touches f f' s s' sn sn' n (Running.within c (ask (Request.write x v) go)) (quiet, effect, hold) =
+      (quiet,
+        touch f f' s s' sn sn' n c x v go (λ d o k. (d, (effect d o k).0, (effect d o k).1)) hold)
+  touches f f' s s' sn sn' n (Running.between c) h = absurd h
+  touches f f' s s' sn sn' n (Running.within c (done a)) h = absurd h
+  touches f f' s s' sn sn' n (Running.within c (ends e)) h = absurd h
+  touches f f' s s' sn sn' n (Running.within c (ask (Request.read_exclusive x) go)) h = absurd h
+  touches f f' s s' sn sn' n (Running.within c (ask (Request.write_exclusive x v) go)) h = absurd h
+  touches f f' s s' sn sn' n (Running.within c (ask Request.clear_exclusive go)) h = absurd h
+  touches f f' s s' sn sn' n (Running.within c (ask (Request.barrier w o) go)) h = absurd h
+  touches f f' s s' sn sn' n (Running.within c (ask Request.send_event go)) h = absurd h
+  touches f f' s s' sn sn' n (Running.within c (ask (Request.any b) go)) h = absurd h
+  touches f f' s s' sn sn' n (Running.within c (ask (Request.unknown r u) go)) h = absurd h
+  touches f f' s s' sn sn' n (Running.within c (ask (Request.unknown_float r u) go)) h = absurd h
+  touches f f' s s' sn sn' n (Running.within c (ask (Request.coprocessor t op d) go)) h = absurd h
+  touches f f' s s' sn sn' n (Running.within c (ask (Request.to_coprocessor t op vs) go)) h =
+      absurd h
+  touches f f' s s' sn sn' n (Running.within c (ask (Request.from_coprocessor t op m) go)) h =
+      absurd h
+  touches f f' s s' sn sn' n (Running.waiting c) h = absurd h
+  touches f f' s s' sn sn' n (Running.stopped why) h = absurd h
+  touches f f' s s' sn sn' n Running.off h = absurd h
+  touches f f' s s' sn sn' n (Running.within c (ask (Request.read x) go)) h = absurd h
+
+  polls :
+      (f f' : Seen) (s : Settings) (sn : Sane f s) (sn' : Sane f' s) (Yes No : ℕ → Type 0) (n : ℕ)
+      (r : Running)
+      → Poll f f' s Yes No n r
+      → Reach f s sn n r
+  unfolding Poll Engine.Reach
+  polls f f' s sn sn' Yes No n (Running.within c (ask (Request.read x) go))
+        (quiet, sees, come, again) =
+      (quiet, poll f f' s sn sn' Yes No n c x go sees come again)
+  polls f f' s sn sn' Yes No n (Running.between c) h = absurd h
+  polls f f' s sn sn' Yes No n (Running.within c (done a)) h = absurd h
+  polls f f' s sn sn' Yes No n (Running.within c (ends e)) h = absurd h
+  polls f f' s sn sn' Yes No n (Running.within c (ask (Request.read_exclusive x) go)) h = absurd h
+  polls f f' s sn sn' Yes No n (Running.within c (ask (Request.write_exclusive x v) go)) h =
+      absurd h
+  polls f f' s sn sn' Yes No n (Running.within c (ask Request.clear_exclusive go)) h = absurd h
+  polls f f' s sn sn' Yes No n (Running.within c (ask (Request.barrier w o) go)) h = absurd h
+  polls f f' s sn sn' Yes No n (Running.within c (ask Request.send_event go)) h = absurd h
+  polls f f' s sn sn' Yes No n (Running.within c (ask (Request.any b) go)) h = absurd h
+  polls f f' s sn sn' Yes No n (Running.within c (ask (Request.unknown r u) go)) h = absurd h
+  polls f f' s sn sn' Yes No n (Running.within c (ask (Request.unknown_float r u) go)) h = absurd h
+  polls f f' s sn sn' Yes No n (Running.within c (ask (Request.coprocessor t op d) go)) h = absurd h
+  polls f f' s sn sn' Yes No n (Running.within c (ask (Request.to_coprocessor t op vs) go)) h =
+      absurd h
+  polls f f' s sn sn' Yes No n (Running.within c (ask (Request.from_coprocessor t op m) go)) h =
+      absurd h
+  polls f f' s sn sn' Yes No n (Running.waiting c) h = absurd h
+  polls f f' s sn sn' Yes No n (Running.stopped why) h = absurd h
+  polls f f' s sn sn' Yes No n Running.off h = absurd h
+  polls f f' s sn sn' Yes No n (Running.within c (ask (Request.write x v) go)) h = absurd h
+
+  pub step_touch :
+      (f f' : Seen) (s s' : Settings) (ok : all (checks f s) ≡ true)
+      (ok' : all (checks f' s') ≡ true) (k : ℕ) (r : Running)
+      → ((pokes : ℕ → Bool)
+          → (Engine.quiet (Promise.chip m stored) Promise.code k pokes r).0 ≡ true)
+      → (n : ℕ)
+      → ((pokes : ℕ → Bool)
+          → Touch f f' s s' n (Engine.quiet (Promise.chip m stored) Promise.code k pokes r).1)
+      → Hold f s r (suc n)
+  step_touch f f' s s' ok ok' k r check n next =
+      step f s ok k r check n
+        λ pokes. touches f f' s s' (sane f s ok) (sane f' s' ok') n _ (next pokes)
+
+  pub step_poll :
+      (f f' : Seen) (s : Settings) (ok : all (checks f s) ≡ true) (ok' : all (checks f' s) ≡ true)
+      (Yes No : ℕ → Type 0) (k : ℕ) (r : Running)
+      → ((pokes : ℕ → Bool)
+          → (Engine.quiet (Promise.chip m stored) Promise.code k pokes r).0 ≡ true)
+      → (n : ℕ)
+      → ((pokes : ℕ → Bool)
+          → Poll f f' s Yes No n (Engine.quiet (Promise.chip m stored) Promise.code k pokes r).1)
+      → Hold f s r (suc n)
+  step_poll f f' s ok ok' Yes No k r check n next =
+      step f s ok k r check n
+        λ pokes. polls f f' s (sane f s ok) (sane f' s ok') Yes No n _ (next pokes)
+
+  unfoldable pub Load : Seen → Settings → ℕ → Running → Type 0
+  Load f s n (Running.within c (ask (Request.read x) go)) =
+      (Engine.calm c ≡ true)
+      × ((d : Moving) (o : Log)
+          → Known text f s d o
+          → (v : ℕ) × (f' : Seen) × (ok' : all (checks f' s) ≡ true) × ((Promise.chip m
+                  stored).device.read
+                (Requester.processor 0) x (build m s d)
+              ≡ (Reply.answers v, build m s d))
+            × Known text f' s d o
+            × Hold f' s (Board.settle (Promise.chip m stored) c (go (some v))) n)
+  Load f s n _ = ⊥
+
+  unfoldable pub Store : (f f' : Seen) (s s' : Settings) → ℕ → Running → Type 0
+  Store f f' s s' n (Running.within c (ask (Request.write x v) go)) =
+      (Engine.calm c ≡ true)
+      × ((d : Moving) (o : Log)
+          → Known text f s d o
+          → (d' : Moving) × ((Promise.chip m stored).device.write (Requester.processor 0) x v
+                (build m s d)
+              ≡ (Reply.answers tt, build m s' d'))
+            × Known text f' s' d' o)
+      × Hold f' s' (Board.settle (Promise.chip m stored) c (go true)) n
+  Store f f' s s' n _ = ⊥
+
+  loads : (f : Seen) (s : Settings) (ok : all (checks f s) ≡ true) (n : ℕ) (r : Running)
+      → Load f s n r
+      → Reach f s (sane f s ok) n r
+  unfolding Load Engine.Reach
+  loads f s ok n (Running.within c (ask (Request.read x) go)) (quiet, effect) = (quiet,
+      load f s (sane f s ok) n c x go λ d o k.
+        let (v, f', ok', same_as, k', hold) = effect d o k in
+        (v, f', sane f' s ok', same_as, k', hold))
+  loads f s ok n (Running.between c) h = absurd h
+  loads f s ok n (Running.within c (done a)) h = absurd h
+  loads f s ok n (Running.within c (ends e)) h = absurd h
+  loads f s ok n (Running.within c (ask (Request.read_exclusive x) go)) h = absurd h
+  loads f s ok n (Running.within c (ask (Request.write_exclusive x v) go)) h = absurd h
+  loads f s ok n (Running.within c (ask Request.clear_exclusive go)) h = absurd h
+  loads f s ok n (Running.within c (ask (Request.barrier w o) go)) h = absurd h
+  loads f s ok n (Running.within c (ask Request.send_event go)) h = absurd h
+  loads f s ok n (Running.within c (ask (Request.any b) go)) h = absurd h
+  loads f s ok n (Running.within c (ask (Request.unknown r u) go)) h = absurd h
+  loads f s ok n (Running.within c (ask (Request.unknown_float r u) go)) h = absurd h
+  loads f s ok n (Running.within c (ask (Request.coprocessor t op d) go)) h = absurd h
+  loads f s ok n (Running.within c (ask (Request.to_coprocessor t op vs) go)) h = absurd h
+  loads f s ok n (Running.within c (ask (Request.from_coprocessor t op m) go)) h = absurd h
+  loads f s ok n (Running.waiting c) h = absurd h
+  loads f s ok n (Running.stopped why) h = absurd h
+  loads f s ok n Running.off h = absurd h
+  loads f s ok n (Running.within c (ask (Request.write x v) go)) h = absurd h
+
+  stores : (f f' : Seen) (s s' : Settings) (sn : Sane f s) (sn' : Sane f' s')
+      → led s ≡ led s'
+      → (n : ℕ) (r : Running) → Store f f' s s' n r
+      → Reach f s sn n r
+  unfolding Store Engine.Reach
+  stores f f' s s' sn sn' same n (Running.within c (ask (Request.write x v) go))
+        (quiet, effect, hold) =
+      (quiet, store f f' s s' sn sn' same n c x v go effect hold)
+  stores f f' s s' sn sn' same n (Running.between c) h = absurd h
+  stores f f' s s' sn sn' same n (Running.within c (done a)) h = absurd h
+  stores f f' s s' sn sn' same n (Running.within c (ends e)) h = absurd h
+  stores f f' s s' sn sn' same n (Running.within c (ask (Request.read_exclusive x) go)) h = absurd h
+  stores f f' s s' sn sn' same n (Running.within c (ask (Request.write_exclusive x v) go)) h =
+      absurd h
+  stores f f' s s' sn sn' same n (Running.within c (ask Request.clear_exclusive go)) h = absurd h
+  stores f f' s s' sn sn' same n (Running.within c (ask (Request.barrier w o) go)) h = absurd h
+  stores f f' s s' sn sn' same n (Running.within c (ask Request.send_event go)) h = absurd h
+  stores f f' s s' sn sn' same n (Running.within c (ask (Request.any b) go)) h = absurd h
+  stores f f' s s' sn sn' same n (Running.within c (ask (Request.unknown r u) go)) h = absurd h
+  stores f f' s s' sn sn' same n (Running.within c (ask (Request.unknown_float r u) go)) h =
+      absurd h
+  stores f f' s s' sn sn' same n (Running.within c (ask (Request.coprocessor t op d) go)) h =
+      absurd h
+  stores f f' s s' sn sn' same n (Running.within c (ask (Request.to_coprocessor t op vs) go)) h =
+      absurd h
+  stores f f' s s' sn sn' same n (Running.within c (ask (Request.from_coprocessor t op m) go)) h =
+      absurd h
+  stores f f' s s' sn sn' same n (Running.waiting c) h = absurd h
+  stores f f' s s' sn sn' same n (Running.stopped why) h = absurd h
+  stores f f' s s' sn sn' same n Running.off h = absurd h
+  stores f f' s s' sn sn' same n (Running.within c (ask (Request.read x) go)) h = absurd h
+
+  pub step_load : (f : Seen) (s : Settings) (ok : all (checks f s) ≡ true) (k : ℕ) (r : Running)
+      → ((pokes : ℕ → Bool)
+          → (Engine.quiet (Promise.chip m stored) Promise.code k pokes r).0 ≡ true)
+      → (n : ℕ)
+      → ((pokes : ℕ → Bool)
+          → Load f s n (Engine.quiet (Promise.chip m stored) Promise.code k pokes r).1)
+      → Hold f s r (suc n)
+  step_load f s ok k r check n next = step f s ok k r check n λ pokes. loads f s ok n _ (next pokes)
+
+  pub step_store :
+      (f f' : Seen) (s s' : Settings) (ok : all (checks f s) ≡ true)
+      (ok' : all (checks f' s') ≡ true)
+      → led s ≡ led s'
+      → (k : ℕ) (r : Running)
+      → ((pokes : ℕ → Bool)
+          → (Engine.quiet (Promise.chip m stored) Promise.code k pokes r).0 ≡ true)
+      → (n : ℕ)
+      → ((pokes : ℕ → Bool)
+          → Store f f' s s' n (Engine.quiet (Promise.chip m stored) Promise.code k pokes r).1)
+      → Hold f s r (suc n)
+  step_store f f' s s' ok ok' same k r check n next =
+      step f s ok k r check n
+        λ pokes. stores f f' s s' (sane f s ok) (sane f' s' ok') same n _ (next pokes)
+
+  -- The same for any number of moves.
+  pub walk_store :
+      (f f' : Seen) (s s' : Settings) (ok : all (checks f s) ≡ true)
+      (ok' : all (checks f' s') ≡ true)
+      → led s ≡ led s'
+      → (k : ℕ) (r : Running) → Engine.fine r ≡ true
+      → ((pokes : ℕ → Bool)
+          → (Engine.quiet (Promise.chip m stored) Promise.code k pokes r).0 ≡ true)
+      → ((n : ℕ) (pokes : ℕ → Bool)
+          → Store f f' s s' n (Engine.quiet (Promise.chip m stored) Promise.code k pokes r).1)
+      → (n : ℕ) → Hold f s r n
+  walk_store f f' s s' ok ok' same k r quiet check next zero = stop f s ok r quiet
+  walk_store f f' s s' ok ok' same k r quiet check next (suc n) =
+      step_store f f' s s' ok ok' same k r check n (next n)
+
+  pub walk_touch :
+      (f f' : Seen) (s s' : Settings) (ok : all (checks f s) ≡ true)
+      (ok' : all (checks f' s') ≡ true) (k : ℕ) (r : Running)
+      → Engine.fine r ≡ true
+      → ((pokes : ℕ → Bool)
+          → (Engine.quiet (Promise.chip m stored) Promise.code k pokes r).0 ≡ true)
+      → ((n : ℕ) (pokes : ℕ → Bool)
+          → Touch f f' s s' n (Engine.quiet (Promise.chip m stored) Promise.code k pokes r).1)
+      → (n : ℕ) → Hold f s r n
+  walk_touch f f' s s' ok ok' k r quiet check next zero = stop f s ok r quiet
+  walk_touch f f' s s' ok ok' k r quiet check next (suc n) =
+      step_touch f f' s s' ok ok' k r check n (next n)

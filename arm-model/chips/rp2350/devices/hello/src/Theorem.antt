@@ -1,0 +1,140 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- What is proved of the program, whatever happens beside it.
+use ArmM.Base.Bits
+use ArmM.Base.List
+from ArmM.State.Core use Core
+use ArmM.World.Board
+from ArmM.World.Board use Choice, Machine
+from ArmM.World.Store use Tree
+from Prim.Native.Nat use suc
+from RP2350.Bus use World
+use RP2350Devices.Chip as Whole
+from RP2350Devices.Devices use Devices
+use RP2350Hello.Engine
+from RP2350Hello.Facts use Few, Known, hertz
+from RP2350Hello.Open use Model
+from RP2350Hello.Phase use Memory, Moving
+use RP2350Hello.Program
+use RP2350Hello.Promise
+from RP2350Hello.Promise use Promise, Stored, text
+use RP2350Hello.Watch
+from RP2350Hello.Watch use Log
+from std.Bool use Bool, false, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Option use none, some
+from std.Path use refl, ◌≡◌
+
+-- The whole chip after a reset, where processor 0 starts with the program in flash. A reset leaves some
+-- registers as they were: `old` is what was there.
+abbrev pub board : (rom flash sram : Tree) (old : Core) → Machine (World Devices)
+board rom flash sram old =
+    Whole.start_after hertz (Bits.word 0x10000000) (Whole.world hertz rom flash sram) old
+
+-- A history is a list of moves: of the processors, of the devices, and of the world outside. The log
+-- notes beside it what comes out of the pins.
+unfoldable pub after : List Choice → Machine (World Devices) × Log → Machine (World Devices) × Log
+after [] s = s
+after (x ∷ xs) s =
+    after xs (Engine.move (Whole.chip hertz) Watch.observe Promise.allowed Promise.Promise x s)
+
+-- The world outside may do anything but drive the two pins that the program uses.
+unfoldable pub leaves_pins : List Choice → Bool
+leaves_pins [] = true
+leaves_pins (x ∷ xs) =
+    Engine.may (Whole.chip hertz) Watch.observe Promise.allowed Promise.Promise x && leaves_pins xs
+
+ends_well : (xs : List Choice) (s : Machine (World Devices) × Log)
+    → leaves_pins xs ≡ true
+    → Engine.Always
+        (Whole.chip hertz)
+        Watch.observe Promise.allowed Promise.Promise
+        (List.length xs)
+        s
+    → Engine.Good (Whole.chip hertz) Watch.observe Promise.allowed Promise.Promise (after xs s)
+unfolding after leaves_pins List.length Engine.Always
+ends_well [] s _ h = h
+ends_well (x ∷ xs) s e h = let both = Engine.parts _ _ e in ends_well xs _ both.1 (h.1 x both.0)
+
+first : Moving
+first = record {
+  ready = 0;
+  starting = 0;
+  counting = 0;
+  locked = false;
+  usb_locked = false;
+  slipped = 0;
+  usb_slipped = 0;
+  reference = some 0;
+  system = some 0;
+  fed = false;
+  ticking = false;
+  left = 0;
+  time = 0;
+  driven = 0;
+  driven_high = 0;
+  noise = 0;
+  stage = 0;
+  seen = 0;
+  edges = 0;
+  inputs = 0;
+  queue = [];
+  sending = none;
+  heard = (true, true);
+  raised = 0;
+  modem = 0;
+  heard1 = (true, true);
+  raised1 = 0;
+  modem1 = 0;
+}
+
+known : Known text Program.f0 Program.s0 first Watch.empty
+unfolding Program.Run first
+known = record {
+  base = record {
+    low = refl;
+    dark = refl;
+    stable = λ _. refl;
+    reference = λ _. refl;
+    system = λ e. absurd (cc only e);
+    few = Few.zeroth;
+    few' = Few.zeroth;
+    locked = λ e. absurd (cc only e);
+    ready = λ _ e. e;
+    down = λ _. refl;
+    fed = λ e _. absurd (cc only e);
+    unfed = λ _. refl;
+  };
+  time = record {
+    total = 0;
+    shown = refl;
+    slow = omega;
+    near = omega;
+    before = λ _. refl;
+    waits = λ _. refl;
+    changed = omega;
+    due = omega;
+  };
+  line = record { empty = refl; idle = refl; not_yet = refl; nothing = refl };
+  clean = refl;
+}
+
+-- After any history:
+--
+-- * processor 0 still runs the program, outside of any exception and without having stopped;
+-- * what a listener on GPIO 0 has heard is a beginning of the message, and nothing was garbled;
+-- * the LED on GPIO 25 has changed at most once in every 6000000 cycles of clk_ref, half a second,
+--   and once more.
+pub keeps : (rom flash sram : Tree)
+    → Stored flash
+    → (old : Core) (history : List Choice) → leaves_pins history ≡ true
+    → let (m, o) : Machine (World Devices) × Log =
+        after history (board rom flash sram old, Watch.empty) in
+      (Engine.fine (Board.processor m 0).running ≡ true) × Promise m.world o
+unfolding Model Program.Run Program.start first
+keeps rom flash sram stored old history fair =
+    ends_well history (board rom flash sram old, Watch.empty) fair
+      (Program.from_start memory stored old (List.length history) _ _ (first, refl, known) false 0
+        false)
+  where
+    memory : Memory
+    memory = record { rom = rom; flash = flash; sram = sram }

@@ -1,0 +1,305 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- The 48 pins of bank 0: which device each one serves, its pad, and its interrupts.
+--
+-- What a pin shows depends on the chip, on what is connected outside, and on the pad's pulls. Where
+-- that isn't settled, such as at a pin that nothing drives, the chip may see anything, and something
+-- else each time it looks: `noise` picks it.
+use ArmM.Base.List
+from Prim.Native.Nat use bit_or, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from RP2350.Registers use Way
+use RP2350Devices.Block
+from RP2350Devices.Block use Gate, Read, Write, flag
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+
+abbrev pub count : ℕ
+count = 48
+
+-- What a wire shows.
+pub data Level : Type 0 where
+  low high : Level
+  free : Level  -- nobody drives it
+  unsure : Level  -- two drive it against each other, or something that isn't modelled does
+
+-- What a device asks of a pin that serves it.
+pub data Signal : Type 0 where
+  drives : (level enabled : Bool) → Signal
+  unknown : Signal
+
+pub record Pins : Type 0 where
+  pub controls : List ℕ  -- CTRL of each pin
+  pub pads : List ℕ
+  pub debug_pads : ℕ  -- of the two pins for a debugger, where the second is from bit 16 on
+  pub voltage : ℕ
+  -- The interrupts have four bits for each pin: it is low, it is high, it fell, it rose.
+  pub first : Gate  -- for processor 0
+  pub second : Gate
+  -- What is connected outside: the pins that it drives, and those that it drives high.
+  pub driven : ℕ
+  pub driven_high : ℕ
+  pub noise : ℕ
+  -- The levels pass two stages, one for each cycle of clk_sys, before the chip uses them.
+  pub stage : ℕ
+  pub seen : ℕ
+  pub edges : ℕ
+
+abbrev pub initial : Pins
+initial = record {
+  controls = List.repeat count 0x1f;
+  pads = List.repeat count 0x116;
+  debug_pads = 0x5a005a;
+  voltage = 0;
+  first = Block.shut;
+  second = Block.shut;
+  driven = 0;
+  driven_high = 0;
+  noise = 0;
+  stage = 0;
+  seen = 0;
+  edges = 0;
+}
+
+abbrev pub isolated : (pad : ℕ) → Bool
+isolated p = List.has p 8
+
+-- The two blocks can be reset one by one.
+abbrev pub reset_bank : Pins → Pins
+reset_bank s = record s {
+  controls = List.repeat count 0x1f;
+  first = Block.shut;
+  second = Block.shut;
+  edges = 0;
+}
+
+-- The isolation isn't part of this reset: a pad that has left it stays so, and one that hasn't too.
+unfoldable pub reset_pads : Pins → Pins
+reset_pads s = record s { pads = fresh s.pads; debug_pads = 0x5a005a; voltage = 0 }
+  where
+    fresh : List ℕ → List ℕ
+    fresh [] = []
+    fresh (p ∷ rest) = (0x16 + flag (isolated p) 0x100) ∷ fresh rest
+
+abbrev pub control : Pins → (pin : ℕ) → ℕ
+control s k = List.nth s.controls k 0x1f
+
+abbrev pub pad : Pins → (pin : ℕ) → ℕ
+pad s k = List.nth s.pads k 0x116
+
+abbrev pub serves : Pins → (pin : ℕ) → ℕ
+serves s k = control s k % 0x20
+
+-- ## Out of the chip
+
+-- The codes of an override: as it is, the opposite, 0 and 1.
+abbrev overridden : (code : ℕ) → Option Bool → Option Bool
+overridden c x =
+    cond (eqb c 0) x
+      (cond (eqb c 1) (elim x [ none ↦ none | some b ↦ some (not b) ]) (some (eqb c 3)))
+
+abbrev pub level_out : (control : ℕ) → Signal → Option Bool
+level_out c x =
+    overridden (c / 0x1000 % 4) (elim x [ Signal.drives b _ ↦ some b | Signal.unknown ↦ none ])
+
+abbrev pub enable_out : (control : ℕ) → Signal → Option Bool
+enable_out c x =
+    overridden (c / 0x4000 % 4) (elim x [ Signal.drives _ b ↦ some b | Signal.unknown ↦ none ])
+
+-- What the chip does to the wire. An isolated pad was never driven before, as it can't be isolated
+-- again.
+unfoldable pub out : (control pad : ℕ) → Signal → Level
+out c p x = cond (isolated p || List.has p 7) Level.free (elim (enable_out c x) [
+  | none ↦ Level.unsure
+  | some false ↦ Level.free
+  | some true ↦ elim (level_out c x) [ none ↦ Level.unsure | some b ↦ cond b Level.high Level.low ]
+])
+
+-- ## The wire
+
+unfoldable pub together : Level → Level → Level
+together Level.free y = y
+together Level.low y = elim y [ Level.free ↦ Level.low | Level.low ↦ Level.low | _ ↦ Level.unsure ]
+together Level.high y = elim y [
+  | Level.free ↦ Level.high
+  | Level.high ↦ Level.high
+  | _ ↦ Level.unsure
+]
+together Level.unsure y = Level.unsure
+
+abbrev pub outside : Pins → (pin : ℕ) → Level
+outside s k =
+    cond (List.has s.driven k) (cond (List.has s.driven_high k) Level.high Level.low) Level.free
+
+-- An isolated pad has the pull that it has after the chip's reset, which is towards 0. Otherwise that
+-- pull isn't relied on while the chip looks at the pin, for the first chips then hold it somewhere
+-- between 0 and 1. Both pulls together keep the level that was there, which isn't followed here.
+unfoldable pub pulled : (pad : ℕ) → Level
+pulled p =
+    let up : Bool = List.has p 3 in
+    let down : Bool = List.has p 2 in
+    cond (isolated p) Level.low (
+      cond (up && not down) Level.high
+        (cond (down && not up && not (List.has p 6)) Level.low Level.unsure))
+
+unfoldable pub wire : Pins → (pin : ℕ) → Signal → Level
+unfolding out together pulled
+wire s k x = elim (together (out (control s k) (pad s k) x) (outside s k)) [
+  | Level.free ↦ pulled (pad s k)
+  | l ↦ l
+]
+
+-- ## Into the chip
+
+abbrev pub as_bit : (noise : Bool) → Level → Bool
+as_bit b l = elim l [ Level.low ↦ false | Level.high ↦ true | _ ↦ b ]
+
+unfoldable pub from_pad : Pins → (pin : ℕ) → Signal → Bool
+unfolding wire
+from_pad s k x =
+    cond (isolated (pad s k)) (List.has s.noise k)
+      (List.has (pad s k) 6 && as_bit (List.has s.noise k) (wire s k x))
+
+unfoldable pub into : Pins → (pin : ℕ) → Signal → Bool
+unfolding from_pad
+into s k x = elim (overridden (control s k / 0x10000 % 4) (some (from_pad s k x))) [
+  | some b ↦ b
+  | none ↦ false
+]
+
+-- The masks of interrupts in words, one for eight pins.
+abbrev word : (number mask : ℕ) → ℕ
+word j m = m / 2 ^ (32 * j) % 0x100000000
+
+abbrev with_word : Way → (number mask value : ℕ) → ℕ
+with_word w j m v =
+    let at : ℕ = 2 ^ (32 * j) in m - word j m * at + Block.stored w 0xffffffff (word j m) v * at
+
+-- `signals`: what each device asks of each pin, by the number that CTRL selects it with.
+module _ (signals : (function pin : ℕ) → Signal) where
+  abbrev pub signal : Pins → (pin : ℕ) → Signal
+  signal s k = signals (serves s k) k
+
+  abbrev pub level : Pins → (pin : ℕ) → Bool
+  level s k = into s k (signal s k)
+
+  unfoldable pub levels : Pins → ℕ
+  levels s = Block.mask_of count 0 (level s)
+
+  -- The level of the pins that `mine` picks, or whether one of them is high if there are several.
+  unfoldable pub gathered : Pins → (mine : (function pin : ℕ) → Bool) → Option Bool
+  gathered s mine = go count 0
+    where
+      go : ℕ → ℕ → Option Bool
+      go zero k = none
+      go (suc n) k =
+          cond (mine (serves s k) k)
+            (elim (go n (suc k)) [ none ↦ some (level s k) | some b ↦ some (b || level s k) ])
+            (go n (suc k))
+
+  -- One cycle of clk_sys.
+  unfoldable pub cycle : Pins → Pins
+  unfolding levels
+  cycle s = record s {
+    stage = levels s;
+    seen = s.stage;
+    edges = bit_or s.edges (
+        cond (eqb s.stage s.seen) 0 (
+          Block.mask_of (4 * count) 0 λ i.
+            let now : Bool = List.has s.stage (i / 4) in
+            let before : Bool = List.has s.seen (i / 4) in
+            cond (eqb (i % 4) 2) (before && not now) (eqb (i % 4) 3 && now && not before)));
+  }
+
+  -- ## Interrupts
+
+  unfoldable pub raised : Pins → ℕ
+  raised s = bit_or s.edges (
+      Block.mask_of (4 * count) 0 λ i.
+        cond (eqb (i % 4) 0) (not (List.has s.seen (i / 4)))
+          (eqb (i % 4) 1 && List.has s.seen (i / 4)))
+
+  abbrev pub gate : Pins → (p : ℕ) → Gate
+  gate s p = cond (eqb p 0) s.first s.second
+
+  abbrev pub asks : (p : ℕ) → Pins → Bool
+  asks p s = not (eqb (Block.passed (gate s p) (raised s)) 0)
+
+  -- ## Registers
+
+  unfoldable pub read_bank : (offset : ℕ) → Pins → Read Pins
+  unfolding raised from_pad
+  read_bank o s =
+      let k : ℕ = o / 8 in
+      let gives : ℕ → Read Pins = λ v. some (v, s) in
+      cond (ltb k count)
+        (cond (eqb (o % 8) 4) (gives (control s k))
+          -- Whether the pin interrupts a processor is left open.
+          (elim (level_out (control s k) (signal s k)) [
+            | none ↦ none
+            | some b ↦ elim (enable_out (control s k) (signal s k)) [
+              | none ↦ none
+              | some on ↦ gives (
+                  flag b 0x200
+                  + flag on 0x2000
+                  + flag (from_pad s k (signal s k)) 0x20000
+                  + flag (List.has s.noise k) 0x4000000)
+            ]
+          ]))
+        (cond (leb 0x230 o && leb o 0x2d4)
+          (let j : ℕ = (o - 0x230) / 4 in
+            let kind : ℕ = j / 6 in
+            let of : ℕ → Read Pins = λ m. gives (word (j % 6) m) in
+            cond (eqb kind 0) (of (raised s)) (
+              cond (eqb kind 1) (of s.first.enabled) (
+                cond (eqb kind 2) (of s.first.forced) (
+                  cond (eqb kind 3) (of (Block.passed s.first (raised s))) (
+                    cond (eqb kind 4) (of s.second.enabled) (
+                      cond (eqb kind 5) (of s.second.forced)
+                        (of (Block.passed s.second (raised s)))))))))
+          none)
+
+unfoldable pub write_bank : Way → (offset value : ℕ) → Pins → Write Pins
+write_bank w o v s =
+    let k : ℕ = o / 8 in
+    cond (ltb k count)
+      (cond (eqb (o % 8) 4)
+        (let new : ℕ = Block.stored w 0x3003f01f (control s k) v in
+          -- An override of the pin's interrupts isn't covered.
+          Block.only_if (ltb new 0x10000000)
+            (some (record s { controls = List.replace s.controls k new })))
+        (some s))
+      (cond (leb 0x230 o && leb o 0x2d4)
+        (let j : ℕ = (o - 0x230) / 4 in
+          let kind : ℕ = j / 6 in
+          let set : ℕ → ℕ = λ m. with_word w (j % 6) m v in
+          cond (eqb kind 0)
+            (Block.plainly w
+              (some (record s { edges = Block.clear s.edges (v * 2 ^ (32 * (j % 6))) })))
+            (cond (eqb kind 1)
+              (some (record s { first = record s.first { enabled = set s.first.enabled } }))
+              (cond (eqb kind 2)
+                (some (record s { first = record s.first { forced = set s.first.forced } }))
+                (cond (eqb kind 4)
+                  (some (record s { second = record s.second { enabled = set s.second.enabled } }))
+                  (cond (eqb kind 5)
+                    (some (record s { second = record s.second { forced = set s.second.forced } }))
+                    (some s))))))
+        none)
+
+unfoldable pub read_pads : (offset : ℕ) → Pins → Read Pins
+read_pads o s =
+    cond (eqb o 0) (some (s.voltage, s))
+      let k : ℕ = o / 4 - 1 in
+        cond (ltb k count) (some (pad s k, s)) (
+          cond (eqb k 48) (some (s.debug_pads % 0x10000, s))
+            (cond (eqb k 49) (some (s.debug_pads / 0x10000, s)) none))
+
+-- To isolate a pad again would hold what it shows then, which isn't covered.
+unfoldable pub write_pads : Way → (offset value : ℕ) → Pins → Write Pins
+write_pads w o v s =
+    cond (eqb o 0) (some (record s { voltage = Block.stored w 1 s.voltage v }))
+      let k : ℕ = o / 4 - 1 in
+        let new : ℕ = Block.stored w 0x1ff (pad s k) v in
+        Block.only_if (ltb k count && (not (isolated new) || isolated (pad s k)))
+          (some (record s { pads = List.replace s.pads k new }))

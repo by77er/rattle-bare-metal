@@ -1,0 +1,442 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- The devices together, and how they are connected with each other, with the pins and with the SIO.
+use ArmM.Base.List
+from ArmM.Machine.Request use Access, Purpose
+use ArmM.World.Device
+from ArmM.World.Device use Device, Reply, Requester
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌^◌
+use RP2350.Bus
+from RP2350.Bus use World
+use RP2350.Registers
+from RP2350.Registers use Way
+use RP2350.Sio
+from RP2350.Sio use Sio
+use RP2350Devices.Block
+from RP2350Devices.Block use Read, Write, flag
+use RP2350Devices.Clocks
+from RP2350Devices.Clocks use Clocks
+use RP2350Devices.Crystal
+use RP2350Devices.Pins
+from RP2350Devices.Pins use Pins, Signal
+use RP2350Devices.Pll
+use RP2350Devices.Resets
+from RP2350Devices.Resets use Name, Resets
+use RP2350Devices.Ticks
+from RP2350Devices.Ticks use Ticks
+use RP2350Devices.Timer
+from RP2350Devices.Timer use Timer
+use RP2350Devices.Uart
+from RP2350Devices.Uart use Uart
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.Option use Option, none, some
+
+pub record Devices : Type 0 where
+  pub resets : Resets
+  pub clocks : Clocks
+  pub ticks : Ticks
+  pub pins : Pins
+  pub timer0 : Timer
+  pub timer1 : Timer
+  pub uart0 : Uart
+  pub uart1 : Uart
+
+abbrev pub initial : Devices
+initial = record {
+  resets = Resets.initial;
+  clocks = Clocks.initial;
+  ticks = Ticks.initial;
+  pins = Pins.initial;
+  timer0 = Timer.initial;
+  timer1 = Timer.initial;
+  uart0 = Uart.initial;
+  uart1 = Uart.initial;
+}
+
+-- ## Resets
+
+-- Whatever the reset controller holds is as at the start.
+unfoldable pub restart : Devices → Devices
+restart d = record d {
+  clocks = record d.clocks {
+    pll_sys = held Name.pll_sys d.clocks.pll_sys Pll.initial;
+    pll_usb = held Name.pll_usb d.clocks.pll_usb Pll.initial;
+  };
+  pins =
+      held Name.pads (held Name.io_bank d.pins (Pins.reset_bank d.pins))
+        (Pins.reset_pads (held Name.io_bank d.pins (Pins.reset_bank d.pins)));
+  timer0 = held Name.timer0 d.timer0 Timer.initial;
+  timer1 = held Name.timer1 d.timer1 Timer.initial;
+  uart0 = held Name.uart0 d.uart0 Uart.initial;
+  uart1 = held Name.uart1 d.uart1 Uart.initial;
+}
+  where
+    held : {A : Type 0} → Name → (now fresh : A) → A
+    held n now fresh = cond (Resets.is_held n d.resets) fresh now
+
+-- ## Which pins serve which device
+
+-- The UART that a pin can serve.
+abbrev pub uart_of : (pin : ℕ) → ℕ
+uart_of k = (k / 4 + 1) / 2 % 2
+
+pub data Role : Type 0 where
+  send receive clear_to_send ask_to_send : Role
+
+abbrev pub serves_uart : (number : ℕ) → Role → (function pin : ℕ) → Bool
+serves_uart u r f k = eqb (uart_of k) u && elim r [
+  | send ↦ (eqb f 2 && eqb (k % 4) 0) || (eqb f 11 && eqb (k % 4) 2)
+  | receive ↦ (eqb f 2 && eqb (k % 4) 1) || (eqb f 11 && eqb (k % 4) 3)
+  | clear_to_send ↦ eqb f 2 && eqb (k % 4) 2
+  | ask_to_send ↦ eqb f 2 && eqb (k % 4) 3
+]
+
+abbrev pub uart : Devices → ℕ → Uart
+uart d u = cond (eqb u 0) d.uart0 d.uart1
+
+abbrev pub with_uart : Devices → ℕ → Uart → Devices
+with_uart d u x = cond (eqb u 0) (record d { uart0 = x }) (record d { uart1 = x })
+
+abbrev listens : Signal
+listens = Signal.drives false false
+
+-- What each device asks of a pin.
+unfoldable pub signals : Devices → Sio → (function pin : ℕ) → Signal
+signals d sio f k =
+    cond (eqb f 5) (Signal.drives (List.has sio.outputs k) (List.has sio.enables k)) (
+      cond (eqb f 31) listens (
+        cond (eqb f 2 || eqb f 11)
+          (let u : ℕ = uart_of k in
+            cond (serves_uart u send f k) (Signal.drives (Uart.line (uart d u)) true) (
+              cond (serves_uart u ask_to_send f k) (Signal.drives (Uart.rts (uart d u)) true)
+                (cond (eqb f 2 || eqb (k % 4) 3) listens Signal.unknown)))
+          Signal.unknown))
+
+-- What a pin of the chip shows.
+unfoldable pub shows : World Devices → (pin : ℕ) → Pins.Level
+unfolding signals
+shows s k = Pins.wire s.devices.pins k (Pins.signal (signals s.devices s.sio) s.devices.pins k)
+
+-- ## The address map
+
+pub data Place : Type 0 where
+  resets clocks ticks crystal bank pads : Place
+  pll_sys pll_usb : Place
+  timer timer1 : Place
+  uart0 uart1 : Place
+  missing : Place  -- not modelled
+
+unfoldable pub place : (address : ℕ) → Place
+place a =
+    let b : ℕ = a / 0x4000 in
+    cond (eqb b 0x10004) Place.clocks (
+      cond (eqb b 0x10008) Place.resets (
+        cond (eqb b 0x1000a) Place.bank (
+          cond (eqb b 0x1000e) Place.pads (
+            cond (eqb b 0x10012) Place.crystal (
+              cond (eqb b 0x10014) Place.pll_sys (
+                cond (eqb b 0x10016) Place.pll_usb (
+                  cond (eqb b 0x1001c) Place.uart0 (
+                    cond (eqb b 0x1001e) Place.uart1 (
+                      cond (eqb b 0x1002c) Place.timer (
+                        cond (eqb b 0x1002e) Place.timer1
+                          (cond (eqb b 0x10042) Place.ticks Place.missing)))))))))))
+
+-- The reset that a place has to have left before it can be used.
+abbrev needs : Place → Option Name
+needs = elim [
+  | Place.bank ↦ some Name.io_bank
+  | Place.pads ↦ some Name.pads
+  | Place.pll_sys ↦ some Name.pll_sys
+  | Place.pll_usb ↦ some Name.pll_usb
+  | Place.timer ↦ some Name.timer0
+  | Place.timer1 ↦ some Name.timer1
+  | Place.uart0 ↦ some Name.uart0
+  | Place.uart1 ↦ some Name.uart1
+  | _ ↦ none
+]
+
+abbrev pub is_open : Devices → Place → Bool
+is_open d p = elim (needs p) [ none ↦ true | some n ↦ Resets.is_ready n d.resets ]
+
+-- The access control as it is after a reset, which nothing here can change. All devices want Secure
+-- accesses, and those that could stop the chip also privileged ones that a processor makes.
+unfoldable pub admits : Requester → Access → Place → Bool
+admits who x p = x.to_secure && elim p [
+  | Place.clocks ↦ strict
+  | Place.ticks ↦ strict
+  | Place.crystal ↦ strict
+  | Place.pll_sys ↦ strict
+  | Place.pll_usb ↦ strict
+  | _ ↦ true
+]
+  where
+    strict : Bool
+    strict = x.privileged && elim who [ Requester.processor _ ↦ true | Requester.device _ ↦ false ]
+
+-- With `put`, the state of a block goes back into that of all.
+abbrev reading : {A : Type 0} → (A → Devices) → Read A → Read Devices
+reading put r = elim r [ none ↦ none | some x ↦ some (x.0, put x.1) ]
+
+abbrev writing : {A : Type 0} → (A → Devices) → Write A → Write Devices
+writing put r = elim r [ none ↦ none | some x ↦ some (put x) ]
+
+-- ## What happens by itself
+
+pub data Happening : Type 0 where
+  crystal_cycle : Happening
+  reference_cycle : Happening
+  system_cycle : Happening
+  -- A sixteenth of a bit of a UART. `starts`: whether it begins with the next character now.
+  baud : (number : ℕ) (starts : Bool) → Happening
+  released : (block : ℕ) → Happening
+  reference_follows : Happening
+  system_follows : Happening
+  clock_follows : (number : ℕ) → Happening
+  pll_locks : (number : ℕ) → Happening
+  pll_slips : (number notes : ℕ) → Happening
+  generator_follows : (number phase : ℕ) → Happening
+  alarm_rings : (timer : ℕ) → Happening
+  modem : (number lines : ℕ) → Happening
+  noise : (mask : ℕ) → Happening
+  -- What is connected outside drives other pins now, or other levels.
+  outside : (driven high : ℕ) → Happening
+
+-- Every happening has a number, so a theorem about all numbers is one about all happenings.
+abbrev pair : ℕ → ℕ × ℕ
+pair n = (n % 0x1000000000000, n / 0x1000000000000)
+
+unfoldable pub happening : ℕ → Happening
+happening n =
+    let a : ℕ = n / 16 in
+    let k : ℕ = n % 16 in
+    let (x, y) = pair a in
+    cond (eqb k 0) crystal_cycle (
+      cond (eqb k 1) reference_cycle (
+        cond (eqb k 2) system_cycle (
+          cond (eqb k 3) (baud (a % 2) (eqb (a / 2 % 2) 1)) (
+            cond (eqb k 4) (released a) (
+              cond (eqb k 5) reference_follows (
+                cond (eqb k 6) system_follows (
+                  cond (eqb k 7) (clock_follows a) (
+                    cond (eqb k 8) (pll_locks a) (
+                      cond (eqb k 9) (pll_slips (a % 2) (a / 2)) (
+                        cond (eqb k 10) (generator_follows (a % 8) (a / 8)) (
+                          cond (eqb k 11) (alarm_rings a) (
+                            cond (eqb k 12) (modem (a % 2) (a / 2))
+                              (cond (eqb k 13) (noise a) (outside x y))))))))))))))
+
+module _ (crystal_hertz : ℕ) where
+  unfoldable pub read_place : Place → (offset : ℕ) → Sio → Devices → Read Devices
+  read_place p o sio d = elim p [
+    | Place.resets ↦ reading (λ x. record d { resets = x }) (Resets.read o d.resets)
+    | Place.clocks ↦ reading (λ x. record d { clocks = x }) (Clocks.read crystal_hertz o d.clocks)
+    | Place.ticks ↦ reading (λ x. record d { ticks = x }) (Ticks.read o d.ticks)
+    | Place.crystal ↦
+        reading (λ x. record d { clocks = record d.clocks { crystal = x } })
+          (Crystal.read o d.clocks.crystal)
+    | Place.bank ↦ reading (λ x. record d { pins = x }) (Pins.read_bank (signals d sio) o d.pins)
+    | Place.pads ↦ reading (λ x. record d { pins = x }) (Pins.read_pads o d.pins)
+    | Place.pll_sys ↦
+        reading (λ x. record d { clocks = record d.clocks { pll_sys = x } })
+          (Pll.read o d.clocks.pll_sys)
+    | Place.pll_usb ↦
+        reading (λ x. record d { clocks = record d.clocks { pll_usb = x } })
+          (Pll.read o d.clocks.pll_usb)
+    | Place.timer ↦ reading (λ x. record d { timer0 = x }) (Timer.read o d.timer0)
+    | Place.timer1 ↦ reading (λ x. record d { timer1 = x }) (Timer.read o d.timer1)
+    | Place.uart0 ↦ reading (λ x. record d { uart0 = x }) (Uart.read o d.uart0)
+    | Place.uart1 ↦ reading (λ x. record d { uart1 = x }) (Uart.read o d.uart1)
+    | Place.missing ↦ none
+  ]
+
+  -- No write may take the source from a clock that is in use.
+  abbrev steady : Write Devices → Write Devices
+  steady r = elim r [
+    | none ↦ none
+    | some d ↦ Block.only_if (Clocks.sound crystal_hertz d.clocks) (some d)
+  ]
+
+  unfoldable pub write_place : Place → Way → (offset value : ℕ) → Devices → Write Devices
+  unfolding restart
+  write_place p w o v d = elim p [
+    | Place.resets ↦
+        steady (writing (λ x. restart (record d { resets = x })) (Resets.write w o v d.resets))
+    | Place.clocks ↦
+        steady (writing (λ x. record d { clocks = x }) (Clocks.write crystal_hertz w o v d.clocks))
+    | Place.ticks ↦ writing (λ x. record d { ticks = x }) (Ticks.write w o v d.ticks)
+    | Place.crystal ↦ steady (
+        writing (λ x. record d { clocks = record d.clocks { crystal = x } })
+          (Crystal.write w o v d.clocks.crystal))
+    | Place.bank ↦ writing (λ x. record d { pins = x }) (Pins.write_bank w o v d.pins)
+    | Place.pads ↦ writing (λ x. record d { pins = x }) (Pins.write_pads w o v d.pins)
+    | Place.pll_sys ↦ steady (
+        writing (λ x. record d { clocks = record d.clocks { pll_sys = x } })
+          (Pll.write w o v d.clocks.pll_sys))
+    | Place.pll_usb ↦ steady (
+        writing (λ x. record d { clocks = record d.clocks { pll_usb = x } })
+          (Pll.write w o v d.clocks.pll_usb))
+    | Place.timer ↦ writing (λ x. record d { timer0 = x }) (Timer.write w o v d.timer0)
+    | Place.timer1 ↦ writing (λ x. record d { timer1 = x }) (Timer.write w o v d.timer1)
+    | Place.uart0 ↦ writing (λ x. record d { uart0 = x }) (Uart.write w o v d.uart0)
+    | Place.uart1 ↦ writing (λ x. record d { uart1 = x }) (Uart.write w o v d.uart1)
+    | Place.missing ↦ none
+  ]
+
+  unfoldable pub read : Requester → Access → World Devices → Reply ℕ × World Devices
+  unfolding read_place admits
+  read who x s =
+      let p : Place = place x.address.val in
+      cond (not (admits who x p)) (Reply.refuses, s)
+        (cond (not (is_open s.devices p)) (Reply.unmodelled, s)
+          (elim (read_place p (Registers.offset x) s.sio s.devices) [
+            | none ↦ (Reply.unmodelled, s)
+            | some r ↦ (Reply.answers (Registers.narrow x r.0), record s { devices = r.1 })
+          ]))
+
+  unfoldable pub write : Requester → Access → ℕ → World Devices → Reply Unit × World Devices
+  unfolding write_place admits
+  write who x v s =
+      let p : Place = place x.address.val in
+      cond (not (admits who x p)) (Reply.refuses, s)
+        (cond (not (is_open s.devices p)) (Reply.unmodelled, s)
+          (elim (write_place p (Registers.way_of x.address.val) (Registers.offset x)
+            (Registers.widen x.size v) s.devices) [
+              | none ↦ (Reply.unmodelled, s)
+              | some d ↦ (Device.accepts, record s { devices = d })
+            ]))
+
+  -- The modem's lines, where CTS may come from a pin, which asks by showing 0. A UART that listens to
+  -- itself has its own outputs there. Which is connected to which isn't covered, so they may be anything.
+  abbrev modem_lines : (number lines : ℕ) → Sio → Devices → ℕ
+  modem_lines u lines sio d =
+      cond (Uart.loops (uart d u)) lines
+        (elim (Pins.gathered (signals d sio) d.pins (serves_uart u clear_to_send)) [
+          | none ↦ lines
+          | some b ↦ lines / 2 * 2 + flag (not b) 1
+        ])
+
+  -- RXD. Without a pin for it, it may show anything.
+  abbrev input : (number : ℕ) → Sio → Devices → Bool
+  input u sio d = elim (Pins.gathered (signals d sio) d.pins (serves_uart u receive)) [
+    | none ↦ List.has d.pins.noise (48 + u)
+    | some b ↦ b
+  ]
+
+  abbrev ready : Name → Devices → Bool
+  ready n d = Resets.is_ready n d.resets
+
+  abbrev tick_if : Bool → Timer → Timer
+  tick_if b t = cond b (Timer.tick t) t
+
+  unfoldable pub after_reference : Devices → Devices
+  after_reference d = cond (not (Clocks.reference_runs crystal_hertz d.clocks)) d (record d {
+    ticks = Ticks.cycle d.ticks;
+    timer0 = ticked Name.timer0 d.ticks.timer0 d.timer0;
+    timer1 = ticked Name.timer1 d.ticks.timer1 d.timer1;
+  })
+    where
+      ticked : Name → Ticks.Generator → Timer → Timer
+      ticked n g t = tick_if (ready n d && not t.counts_system && Ticks.ticks_now g) t
+
+  unfoldable pub after_system : World Devices → World Devices
+  after_system s =
+      let d : Devices = s.devices in
+      let pins : Pins = Pins.cycle (signals d s.sio) d.pins in
+      cond (not (Clocks.system_runs crystal_hertz d.clocks)) s (record s {
+        devices = record d {
+          pins = pins;
+          timer0 = tick_if (ready Name.timer0 d && d.timer0.counts_system) d.timer0;
+          timer1 = tick_if (ready Name.timer1 d && d.timer1.counts_system) d.timer1;
+        };
+        -- The pins of USB and of the flash, which come after these, may show anything.
+        sio = record s.sio { inputs = pins.seen % 2 ^ 48 + d.pins.noise / 2 ^ 56 % 2 ^ 8 * 2 ^ 56 };
+      })
+
+  unfoldable pub after_baud : (number : ℕ) (starts : Bool) → Sio → Devices → Devices
+  after_baud u starts sio d =
+      let s : Uart = uart d u in
+      let n : Name = cond (eqb u 0) Name.uart0 Name.uart1 in
+      cond (ready n d && Clocks.peripheral_runs crystal_hertz d.clocks && leb 64 s.divisor)
+        (with_uart d u
+          (Uart.step starts (input u sio d) (Uart.new_modem (modem_lines u s.modem sio d) s)))
+        d
+
+  -- A UART can't leave its reset while its clock is off.
+  abbrev may_leave : ℕ → Devices → Bool
+  may_leave n d = not (eqb n 26 || eqb n 27) || Clocks.peripheral_runs crystal_hertz d.clocks
+
+  unfoldable pub happens : Happening → World Devices → World Devices
+  unfolding after_reference after_system after_baud
+  happens h s =
+      let d : Devices = s.devices in
+      let to : Devices → World Devices = λ x. record s { devices = x } in
+      let clocks : Clocks → World Devices = λ x. to (record d { clocks = x }) in
+      elim h [
+        | crystal_cycle ↦ clocks (record d.clocks { crystal = Crystal.cycle d.clocks.crystal })
+        | reference_cycle ↦ to (after_reference d)
+        | system_cycle ↦ after_system s
+        | baud u starts ↦ to (after_baud (u % 2) starts s.sio d)
+        | released n ↦ cond (may_leave n d) (to (record d { resets = Resets.release n d.resets })) s
+        | reference_follows ↦ clocks (Clocks.follow_reference crystal_hertz d.clocks)
+        | system_follows ↦ clocks (Clocks.follow_system crystal_hertz d.clocks)
+        | clock_follows n ↦ clocks (Clocks.settle crystal_hertz n d.clocks)
+        -- It needs the crystal too.
+        | pll_locks n ↦ cond (not (Crystal.stable d.clocks.crystal)) s (
+            clocks (
+              cond (eqb n 0) (record d.clocks { pll_sys = Pll.lock d.clocks.pll_sys })
+                (record d.clocks { pll_usb = Pll.lock d.clocks.pll_usb })))
+        | pll_slips n notes ↦ clocks (
+            cond (eqb n 0) (record d.clocks { pll_sys = Pll.slip notes d.clocks.pll_sys })
+              (record d.clocks { pll_usb = Pll.slip notes d.clocks.pll_usb }))
+        | generator_follows k phase ↦
+            to (record d { ticks = cond (ltb k 6) (Ticks.settle k phase d.ticks) d.ticks })
+        | alarm_rings n ↦ to (
+            cond (eqb n 0) (record d { timer0 = Timer.ring d.timer0 })
+              (record d { timer1 = Timer.ring d.timer1 }))
+        | modem u lines ↦ to (
+            with_uart d (u % 2)
+              (Uart.new_modem (modem_lines (u % 2) lines s.sio d) (uart d (u % 2))))
+        | noise m ↦ to (record d { pins = record d.pins { noise = m } })
+        | outside driven high ↦
+            to (record d { pins = record d.pins { driven = driven; driven_high = high } })
+      ]
+
+  -- ## Interrupts
+
+  unfoldable pub lines : (p : ℕ) → World Devices → ℕ
+  lines p s =
+      let d : Devices = s.devices in
+      Sio.lines p s.sio
+      + Timer.lines d.timer0
+      + Timer.lines d.timer1 * 2 ^ 4
+      + flag (Pins.asks (signals d s.sio) p d.pins) (2 ^ 21)
+      + flag (Clocks.asks d.clocks) (2 ^ 30)
+      + flag (Uart.asks d.uart0) (2 ^ 33)
+      + flag (Uart.asks d.uart1) (2 ^ 34)
+      + flag (Pll.asks d.clocks.pll_sys) (2 ^ 42)
+      + flag (Pll.asks d.clocks.pll_usb) (2 ^ 43)
+
+  -- ## The bus, with the devices on it
+
+  abbrev rest : Device (World Devices)
+  rest = Bus.bus (Device.passive (λ _ _ d. (Reply.unmodelled, d)) λ _ _ _ d. (Reply.unmodelled, d))
+
+  abbrev pub is_here : ℕ → Bool
+  is_here = Device.within 0x40000000 0x5fffffff
+
+  abbrev is_code : Access → Bool
+  is_code x = elim x.purpose [ Purpose.fetching ↦ true | _ ↦ false ]
+
+  unfoldable pub bus : Device (World Devices)
+  unfolding read write happens happening lines
+  bus = record {
+    -- Nobody finds code at a device.
+    read = λ who x s.
+        cond (is_here x.address.val && not (is_code x)) (read who x s) (rest.read who x s);
+    write = λ who x v s. cond (is_here x.address.val) (write who x v s) (rest.write who x v s);
+    lines = lines;
+    advance = λ n. happens (happening n);
+    wants = λ _ _. none;
+    served = λ _ _ s. s;
+  }

@@ -1,0 +1,233 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- What the theorem promises, and that each phase of the program keeps it while the devices act.
+use ArmM.Base.Bits
+from ArmM.Machine.Request use Access
+from ArmM.World.Board use Chip, Choice
+from ArmM.World.Device use Reply, Requester
+use ArmM.World.Store
+from ArmM.World.Store use Tree
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌≤◌
+use RP2350.Bus
+from RP2350.Bus use World
+use RP2350Devices.Chip as Whole
+use RP2350Devices.Devices
+from RP2350Devices.Devices use Devices
+from RP2350Devices.Uart use Sending
+use RP2350Hello.Engine
+from RP2350Hello.Engine use Steady
+from RP2350Hello.Facts use Flight, Known, Line, Sane, Seen, hertz
+use RP2350Hello.Image
+from RP2350Hello.Open use Model
+from RP2350Hello.Phase use Memory, Moving, Settings, build
+use RP2350Hello.Serial
+use RP2350Hello.Stays
+use RP2350Hello.Watch
+from RP2350Hello.Watch use Ear, Log
+from native.Bool use eqb-eq-false_iff, leb, leb-eq-false_iff, ltb, ltb-eq-true_iff
+from native.Nat use add-zero
+from std.Bool use Bool, and-false, cond, false, not, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- The bytes of the message.
+abbrev pub text : List ℕ
+text = [ 72, 101, 108, 108, 111, 44, 32, 82, 80, 50, 51, 53, 48, 13, 10 ]
+
+-- Whatever happens, this holds: the listener understands all that it hears, which is how the message
+-- begins. And the LED has not changed for the second time before 6000000 cycles of clk_ref, for the third
+-- time before twice as many, and so on. At 12 MHz these are half a second.
+pub record Promise (w : World Devices) (o : Log) : Type 0 where
+  pub clear : o.garbled ≡ false
+  pub rest : List ℕ
+  pub begins : o.heard ++ rest ≡ text
+  pub patient : 6000000 * o.changes ≤ o.cycles + 6000011
+
+-- The flash holds the program. What else it holds doesn't matter.
+abbrev pub Stored : Tree → Type 0
+Stored t =
+    (n : ℕ) → n < Image.size → Store.get Store.depth t n ≡ Store.get Store.depth Image.image n
+
+abbrev offset : Access → ℕ
+offset x = (Bits.word (x.address.val % 0x4000000)).val
+
+abbrev in_flash : Bus.Place → Bool
+in_flash p = elim p [ Bus.Place.flash ↦ true | _ ↦ false ]
+
+unfoldable pub code : Access → Option ℕ
+unfolding Image.image
+code x = cond (not (ltb x.address.val 0x1c000000)) none (
+    cond (in_flash (Bus.place x.address.val))
+      (cond (ltb (offset x / 4) Image.size) (some (Store.read Image.image (offset x) x.size)) none)
+      none)
+
+abbrev pub allowed : ℕ → Bool
+allowed n = Watch.fair (Devices.happening n)
+
+append_nil : (l : List ℕ) → l ++ [] ≡ l
+append_nil [] = refl
+append_nil (x ∷ l) = ap (λ r. x ∷ r) (append_nil l)
+
+-- What the listener has yet to hear of the character that is being sent.
+coming : {sending : Option Sending} {ear : Ear} {heard whole : List ℕ}
+    → Flight sending ear heard whole
+    → (more : List ℕ) × (heard ++ more ≡ whole)
+coming (Flight.still h) = ([], append_nil h)
+coming (Flight.ends h b) = ([], append_nil h)
+coming (Flight.flies h b rest before left v e n) = ([ v ], refl)
+
+module _ (m : Memory) (stored : Stored m.flash) where
+  abbrev pub chip : Chip (World Devices)
+  chip = Whole.chip hertz
+
+  -- A phase: what the program has set, and what it has seen.
+  abbrev pub Phase : Seen → Settings → World Devices → Log → Type 0
+  Phase f s w o = (d : Moving) × (w ≡ build m s d) × Known text f s d o
+
+  promised : (f : Seen) (s : Settings) (d : Moving) (o : Log)
+      → Sane f s
+      → Known text f s d o
+      → Promise (build m s d) o
+  promised f s d o sane k = go f.talks k.line
+    where
+      late : 6000000 * o.changes ≤ o.cycles + 6000011
+      late = omega (k.time.changed, k.time.due, k.time.slow, k.time.near, sane.slack)
+
+      go : (b : Bool)
+          → Line text b f.room f.rest d.queue d.sending o.ear o.heard
+          → Promise (build m s d) o
+      go true talk =
+          let (more, known) = coming talk.flight in
+          record {
+            clear = k.clean;
+            rest = more ++ (d.queue ++ f.rest);
+            patient = late;
+            begins =
+                sym (Serial.append_assoc o.heard more (d.queue ++ f.rest))
+                ∙ ap (λ l. l ++ (d.queue ++ f.rest)) known
+                ∙ talk.all;
+          }
+      go false mute = record {
+        clear = k.clean;
+        rest = text;
+        begins = rw mute.nothing refl;
+        patient = late;
+      }
+
+  reads : (s : Settings) (d : Moving) (x : Access) (v : ℕ)
+      → code x ≡ some v
+      → chip.device.read (Requester.processor 0) x (build m s d) ≡ (Reply.answers v, build m s d)
+  unfolding Model code
+  reads s d x v found =
+      at (ltb x.address.val 0x1c000000) refl (Bus.place x.address.val) refl
+        (ltb (offset x / 4) Image.size) refl found
+    where
+      a : ℕ
+      a = x.address.val
+
+      w : World Devices
+      w = build m s d
+
+      none_is : {v : ℕ} → ¬ (none ≡ some v)
+      none_is e = cc only e
+
+      Found : Bool → Bus.Place → Bool → Type 0
+      Found h p l =
+          cond (not h) none
+            (cond (in_flash p) (cond l (some (Store.read Image.image (offset x) x.size)) none) none)
+          ≡ some v
+
+      at : (h : Bool)
+          → ltb x.address.val 0x1c000000 ≡ h
+          → (p : Bus.Place) → Bus.place x.address.val ≡ p
+          → (l : Bool) → ltb (offset x / 4) Image.size ≡ l
+          → Found h p l
+          → chip.device.read (Requester.processor 0) x w ≡ (Reply.answers v, w)
+      at false _ p _ l _ h = absurd (none_is h)
+      at true here Bus.Place.flash there true size h =
+          let low : a < 0x1c000000 = (ltb-eq-true_iff a 0x1c000000).0 here in
+          let code_there : ltb a 0x40000000 ≡ true = (ltb-eq-true_iff a 0x40000000).1 (omega low) in
+          let not_third : leb 0x1c000000 a ≡ false = (leb-eq-false_iff 0x1c000000 a).1 low in
+          let not_device : leb 0x40000000 a ≡ false =
+            (leb-eq-false_iff 0x40000000 a).1 (omega low) in
+          rw (there, code_there, not_third, not_device, and-false,
+              stored (offset x / 4) ((ltb-eq-true_iff (offset x / 4) Image.size).0 size))
+            (ap (λ v. (Reply.answers v, w)) (got h))
+        where
+          got : {a b : ℕ} → some a ≡ some b → a ≡ b
+          got e = cc only e
+      at true _ Bus.Place.flash _ false _ h = absurd (none_is h)
+      at true _ Bus.Place.rom _ _ _ h = absurd (none_is h)
+      at true _ Bus.Place.sram _ _ _ h = absurd (none_is h)
+      at true _ Bus.Place.devices _ _ _ h = absurd (none_is h)
+      at true _ Bus.Place.sio _ _ _ h = absurd (none_is h)
+      at true _ Bus.Place.private _ _ _ h = absurd (none_is h)
+      at true _ Bus.Place.empty _ _ _ h = absurd (none_is h)
+      at true _ Bus.Place.uncovered _ _ _ h = absurd (none_is h)
+
+  quiet_at : (s : Settings) (d : Moving) (p : ℕ) → chip.device.lines p (build m s d) ≡ 0
+  unfolding Model
+  quiet_at s d zero = refl
+  quiet_at s d (suc p) = rw ((eqb-eq-false_iff (suc p) 0).1 omega) refl
+
+  easy_at : (s : Settings) (d : Moving) (p : ℕ) → chip.urgent p (build m s d) ≡ false
+  unfolding Model
+  easy_at s d zero = refl
+  easy_at s d (suc p) = rw ((eqb-eq-false_iff (suc p) 0).1 omega) refl
+
+  rests_at : (f : Seen) (s : Settings) (d : Moving) (o : Log)
+      → Sane f s
+      → Known text f s d o
+      → Watch.note false false
+          (Devices.shows (build m s d) 0)
+          (Devices.shows (build m s d) 25)
+          (Devices.shows (build m s d) 25)
+          o
+        ≡ o
+  unfolding Watch.note Watch.looks
+  rests_at f s d o sane k =
+      rw (Stays.unheard m text f s sane d o k d k.base k.line,
+          Stays.same_level (Devices.shows (build m s d) 25), add-zero o.changes, add-zero o.cycles)
+        refl
+
+  at_rest : (f : Seen) (s : Settings) (d : Moving) (o : Log)
+      → Sane f s
+      → Known text f s d o
+      → (x : Choice) → Engine.is_own x ≡ false
+      → Watch.observe x (build m s d) (build m s d) o ≡ o
+  unfolding Watch.observe
+  at_rest f s d o sane k (Choice.run _ _) _ = rests_at f s d o sane k
+  at_rest f s d o sane k (Choice.tick _ _) _ = rests_at f s d o sane k
+  at_rest f s d o sane k (Choice.advance _) e = absurd (cc only e)
+  at_rest f s d o sane k (Choice.transfer _) _ = rests_at f s d o sane k
+  at_rest f s d o sane k (Choice.event _) _ = rests_at f s d o sane k
+  at_rest f s d o sane k (Choice.lose _) _ = rests_at f s d o sane k
+
+  alone_at : (w : World Devices) (n : ℕ) → chip.device.wants n w ≡ none
+  unfolding Model
+  alone_at w n = refl
+
+  goes_at : (f : Seen) (s : Settings) (d : Moving) (o : Log)
+      → Sane f s
+      → Known text f s d o
+      → (n : ℕ) → allowed n ≡ true
+      → Phase f s
+          (chip.device.advance n (build m s d))
+          (Watch.observe (Choice.advance n) (build m s d) (chip.device.advance n (build m s d)) o)
+  unfolding Model Watch.observe
+  goes_at f s d o sane k n fair =
+      let (e, same, known) = Stays.after m text f s sane d o k (Devices.happening n) fair in
+      (e, same, rw same known)
+
+  pub steady : (f : Seen) (s : Settings)
+      → Sane f s
+      → Steady chip Watch.observe allowed Promise code (Phase f s)
+  steady f s sane = record {
+    promised = λ (d, e, k). rw e (promised f s d _ sane k);
+    silent = λ (d, e, k) p. rw e (quiet_at s d p);
+    easy = λ (d, e, k) p. rw e (easy_at s d p);
+    alone = λ {w} _ n. alone_at w n;
+    reads = λ (d, e, k) x v found. rw e (reads s d x v found);
+    rests = λ (d, e, k) x own. rw e (at_rest f s d _ sane k x own);
+    goes = λ (d, e, k) n fair. rw e (goes_at f s d _ sane k n fair);
+  }
