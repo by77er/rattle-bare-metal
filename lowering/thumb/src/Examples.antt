@@ -32,7 +32,7 @@ cortex_m = record {
   has_thread_locals = false;
 }
 
-abbrev context : Context
+abbrev pub context : Context
 context = record {
   declarations = record {
     target = cortex_m;
@@ -48,7 +48,7 @@ context = record {
 abbrev word : Ty
 word = Ty.int RattleLanguage.Syntax.u32
 
-abbrev written : (at : ℕ) → List Op → List ℕ
+abbrev pub written : (at : ℕ) → List Op → List ℕ
 written at [] = []
 written at (op ∷ rest) = halves at op ++ written (at + bytes_in op) rest
 
