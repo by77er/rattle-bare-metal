@@ -24,9 +24,9 @@ from RattleMemory.Result use done, undefined
 from RattleTrees.Node use choose, fault, op, ret, ω, ◌⊕◌
 from RattleTrees.Proofs.Tree use node-bind, pure-bind, root-node
 from RattleTrees.Tree use Tree, node, pure, root, ◌>>=◌
-from ThumbLowering.Blocks use Holds, Loads, Reachable, Shown, loads, never_byte, stores
+from ThumbLowering.Blocks use Holds, Loads, Reachable, Shown, Stores, loads, never_byte, stores
 use ThumbLowering.Blocks
-from ThumbLowering.Bytes use Apart, byte_of_read, read_number, read_small
+from ThumbLowering.Bytes use Apart, byte_of_read, compare, read_number, read_small
 from ThumbLowering.Commands use CanRun, Command, Roomy, after, nothing
 from ThumbLowering.Copies use Keeps, Steady, copy, copying
 from ThumbLowering.Homes use HasValue, Home, Placed, at_home, end_of_home, has_still
@@ -35,9 +35,10 @@ from ThumbLowering.Numbers use Span, length_of, number_of, numeric, of_scalar
 from ThumbLowering.Putting use Elsewhere, Points, PutsValue, away, numeric_size, is_from, place_right, place_terms, put, put_right, steady_points
 from ThumbLowering.Reaches use Reaches, ends, faulted, faults, faults-bind, misuses, reaches-bind, remembers, returned, chooses
 from ThumbLowering.Reading use Shows, is_read
-from ThumbLowering.Straight use Agrees, Did, compute, finishes, shows_all, straight
+from ThumbLowering.Straight use Agrees, Did, assigns_binary, assigns_operand, compute, finishes, shows_all, straight
 from ThumbLowering.Terms use Term
 from ThumbLowering.Wides use fetch, fetches, number_at, put_number, puts
+from native.List use get_elem?
 from native.Nat use mod-eq_of_lt, suc_inj
 from std.Bool use Bool, cond, false, false≢true, not, true
 from std.List use List, ◌∷◌
@@ -245,3 +246,193 @@ mod _ (s : Setting) (little : s.context.declarations.target.endianness ≡ littl
                     (brought_value {bytes = bytes} own home.layout (s.base + home.offset) p.address it.found v c laid
                       (loads_bytes {bytes = bytes} {locals = locals} {blocks = blocks} x home place terms c p.address home_is loading matches points it.reach)
                       it.shown (it.valid matches.small) decoded)
+
+  -- ## Stores
+
+  -- MIR chooses the bits of a value's NaNs, if it has any. They can be those that the chip has.
+  chosen : (blocks : Memory) (v : Value) (n : ℕ) → (has_nan v ≡ true) ⊎ (n ≡ 0)
+      → Reaches target blocks (choose_nans (some v)) blocks (returned n)
+  chosen blocks v n which = by_nan (has_nan v) refl which
+    where
+      by_nan : (b : Bool) → has_nan v ≡ b → (has_nan v ≡ true) ⊎ (n ≡ 0)
+          → Reaches target blocks (choose_nans (some v)) blocks (returned n)
+      by_nan true is _ = chooses {arity = ω} {next = pure}
+        (ap root (ap (λ b. cond b (node (choose ω pure)) (pure 0)) is) ∙ root-node (choose ω pure)) n (ends (root-node (ret n)))
+      by_nan false is (inl has) = absurd (false≢true (sym is ∙ has))
+      by_nan false is (inr zero_is) = ends (ap root (ap (λ b. cond b (node (choose ω pure)) (pure 0)) is) ∙ root-node (ret 0) ∙ ap ret (sym zero_is))
+
+  stores_at : {bytes : ℕ → ℕ} {locals : Locals} {blocks : Memory} (place : Place) (o : Operand) (c : Command)
+      → straight s.context s.homes (Statement.store place o) ≡ some c
+      → Matches s bytes locals blocks
+      → Agrees s little (run_statement s.context s.types (Statement.store place o) locals) c bytes blocks
+  stores_at {bytes} {locals} {blocks} place o c compiled matches =
+      let ((own, terms), terms_is, more) = bind_found (place_terms s.context s.homes place) _ compiled in
+      let (layout, laid, putting) = bind_found (layout_of s.context.declarations own) _ more in
+      by_place own terms layout laid putting
+        (place_right s little {bytes = bytes} {locals = locals} place own terms terms_is (shows_all s little {blocks = blocks} (is_from place) matches))
+    where
+      tree : Tree (Op ⊕ Call) Flow
+      tree = run_statement s.context s.types (Statement.store place o) locals
+
+      -- What is left once the bits are chosen.
+      rest : ℕ → Tree (Op ⊕ Call) Flow
+      rest nans = run_action (store_action s.context locals place o nans) >>= λ _. pure (normally locals)
+
+      at_fault : (n : ℕ) → store_action s.context locals place o n ≡ none → Reaches target blocks (rest n) blocks faulted
+      at_fault n none_is = faults-bind (λ _. pure (normally locals)) (faults (ap (λ a. root (run_action a)) none_is ∙ root-node fault))
+
+      by_place : (own : Concrete) (terms : ℕ → Term) (layout : Layout)
+          → layout_of s.context.declarations own ≡ some layout
+          → put s.context s.homes own layout.size terms o ≡ some c
+          → ((next : Pointer → Concrete → Option Action) → with_place s.context locals place next ≡ none)
+            ⊎ ((p : Pointer)
+              × ((next : Pointer → Concrete → Option Action) → with_place s.context locals place next ≡ next p own)
+              × Points s little (is_from place) terms p.address bytes locals)
+          → Agrees s little tree c bytes blocks
+      by_place own terms layout laid putting (inl wrong) =
+          inl (blocks, by_any (read s.context locals o) (wrong _))
+        where
+          by_any : (v : Option Value) → store_action s.context locals place o 0 ≡ none
+              → Reaches target blocks (choose_nans v >>= rest) blocks faulted
+          by_any none no_place = reaches-bind rest (ends (root-node (ret 0))) (at_fault 0 no_place)
+          by_any (some v) no_place = reaches-bind rest (chosen blocks v 0 (inr refl)) (at_fault 0 no_place)
+      by_place own terms layout laid putting (inr (p, placed, points)) = by_value (read s.context locals o) refl
+        where
+          align : ℕ
+          align = needed_align place layout.align
+
+          storing : Option Value → ℕ → Option Action
+          storing v nans = bind (bind v (layout.encode nans)) λ new.
+              performs (on_memory (MemoryOp.store p layout.size align new)) λ _. some unit
+
+          action_is : (nans : ℕ) → store_action s.context locals place o nans ≡ storing (read s.context locals o) nans
+          action_is nans = placed _ ∙ ap (λ (o' : Option Layout). elim o' [
+            | some layout ↦ bind (bind (read s.context locals o) (layout.encode nans)) λ new.
+                performs (on_memory (MemoryOp.store p layout.size (needed_align place layout.align) new)) λ _. some unit
+            | none ↦ performs (RattleDenotation.Operations.abort RattleLanguage.Syntax.type_overflow) absurd
+          ]) laid
+
+          by_value : (v : Option Value) → read s.context locals o ≡ v → Agrees s little tree c bytes blocks
+          by_value none given = inl (blocks, subst (λ v. Reaches target blocks (choose_nans v >>= rest) blocks faulted) (sym given)
+            (reaches-bind rest (ends (root-node (ret 0))) (at_fault 0 (action_is 0 ∙ ap (λ v. storing v 0) given))))
+          by_value (some v) given = subst (λ v. Agrees s little (choose_nans v >>= rest) c bytes blocks) (sym given)
+              (by_bytes (layout.encode 0 v) refl)
+            where
+              -- With these bits chosen, and these bytes to store.
+              does_store : (n : ℕ) (new : Bytes) → layout.encode n v ≡ some new
+                  → store_action s.context locals place o n ≡ performs (on_memory (MemoryOp.store p layout.size align new)) λ _. some unit
+              does_store n new is = action_is n ∙ (λ j. storing (given j) n) ∙ ap (λ b. bind b λ new.
+                performs (on_memory (MemoryOp.store p layout.size align new)) λ _. some unit) is
+
+              misused : (n : ℕ) (new : Bytes) → layout.encode n v ≡ some new
+                  → perform_memory target (MemoryOp.store p layout.size align new) tt blocks ≡ undefined
+                  → Reaches target blocks (rest n) blocks faulted
+              misused n new is wrong = subst (λ a. Reaches target blocks (run_action a >>= λ _. pure (normally locals)) blocks faulted)
+                (sym (does_store n new is))
+                (faults-bind (λ _. pure (normally locals)) (misuses (root-node _) wrong))
+
+              by_bytes : (new : Option Bytes) → layout.encode 0 v ≡ new → Agrees s little (choose_nans (some v) >>= rest) c bytes blocks
+              by_bytes none is = inl (blocks, reaches-bind rest (chosen blocks v 0 (inr refl))
+                (at_fault 0 (action_is 0 ∙ (λ j. storing (given j) 0) ∙ ap (λ b. bind b λ new.
+                  performs (on_memory (MemoryOp.store p layout.size align new)) λ _. some unit) is)))
+              by_bytes (some new) is =
+                  by_reach (stores s.places.ram (Taken s) target {blocks = blocks} {bytes = bytes} matches.holds p layout.size align new)
+                where
+                  by_reach : (perform_memory target (MemoryOp.store p layout.size align new) tt blocks ≡ undefined)
+                      ⊎ Stores s.places.ram (Taken s) target {blocks = blocks} {bytes = bytes} matches.holds p layout.size align new
+                      → Agrees s little (choose_nans (some v) >>= rest) c bytes blocks
+                  by_reach (inl wrong) = inl (blocks, reaches-bind rest (chosen blocks v 0 (inr refl)) (misused 0 new is wrong))
+                  by_reach (inr first) =
+                      let has = puts.shows 0 new is in
+                      let (n, which, same) = bits has.nans has.encoded has.is in
+                      by_store n has.encoded which same has.shown
+                        (stores s.places.ram (Taken s) target {blocks = blocks} {bytes = bytes} matches.holds p layout.size align has.encoded)
+                    where
+                      free : (used : Local → Bool) (x : Local) (home : Home) → used x ≡ true → IsHome s (suc x) home
+                          → 0 < layout.size → 0 < home.layout.size → Apart p.address layout.size (s.base + home.offset) home.layout.size
+                      free used x home _ home_is = away s little (suc x) home p.address layout.size home_is first.reach
+
+                      puts : PutsValue s little p.address layout v bytes c
+                      puts = put_right s little {bytes = bytes} {locals = locals} own layout terms p.address o c v laid putting
+                        (shows_all s little {blocks = blocks} (is_read o) matches) given
+                        (steady_points s little {bytes = bytes} {locals = locals} (is_from place) terms p.address layout.size p.address layout.size points
+                          (shows_all s little {blocks = blocks} (is_from place) matches) first.reach (free (is_from place)))
+                        (free (is_read o))
+
+                      bits : (nans : ℕ) (encoded : Bytes) → layout.encode nans v ≡ some encoded
+                          → (n : ℕ) × ((has_nan v ≡ true) ⊎ (n ≡ 0)) × (layout.encode n v ≡ some encoded)
+                      bits nans encoded is = by_nan (has_nan v) refl
+                        where
+                          by_nan : (b : Bool) → has_nan v ≡ b
+                              → (n : ℕ) × ((has_nan v ≡ true) ⊎ (n ≡ 0)) × (layout.encode n v ≡ some encoded)
+                          by_nan true has = (nans, inl has, is)
+                          by_nan false none_has = (0, inr refl, ignores_nans s.context.declarations own layout laid 0 nans v none_has ∙ is)
+
+                      by_store : (n : ℕ) (encoded : Bytes) → (has_nan v ≡ true) ⊎ (n ≡ 0)
+                          → layout.encode n v ≡ some encoded
+                          → Shown (after s.base c bytes) p.address layout.size encoded
+                          → (perform_memory target (MemoryOp.store p layout.size align encoded) tt blocks ≡ undefined)
+                            ⊎ Stores s.places.ram (Taken s) target {blocks = blocks} {bytes = bytes} matches.holds p layout.size align encoded
+                          → Agrees s little (choose_nans (some v) >>= rest) c bytes blocks
+                      by_store n encoded which same shown (inl wrong) =
+                          inl (blocks, reaches-bind rest (chosen blocks v n which) (misused n encoded same wrong))
+                      by_store n encoded which same shown (inr it) = inr (record {
+                        locals = locals;
+                        new_blocks = it.after;
+                        reaches = reaches-bind rest (chosen blocks v n which)
+                          (subst (λ a. Reaches target blocks (run_action a >>= λ _. pure (normally locals)) it.after (returned (normally locals)))
+                            (sym (does_store n encoded same))
+                            (reaches-bind (λ _. pure (normally locals))
+                              (remembers {o = MemoryOp.store p layout.size align encoded} {choice = tt} (root-node _) it.is (ends (root-node (ret unit))))
+                              (ends (root-node (ret (normally locals))))));
+                        roomy = puts.roomy;
+                        can = puts.can;
+                        matches = record {
+                          small = puts.small;
+                          shown = λ x home u home_is has.
+                            has_still {bytes = bytes} {changed = after s.base c bytes}
+                              (λ i less. puts.kept (s.base + home.offset + i)
+                                (beside (s.base + home.offset) home.layout.size i (compare 0 layout.size) (free (λ _. true) x home refl home_is) less))
+                              (matches.shown x home u home_is has);
+                          holds = it.still (after s.base c bytes) puts.kept shown;
+                        };
+                      })
+                        where
+                          beside : (a m i : ℕ) → (0 < layout.size) ⊎ (layout.size ≤ 0)
+                              → (0 < layout.size → 0 < m → Apart p.address layout.size a m) → i < m
+                              → (a + i < p.address) ⊎ (p.address + layout.size ≤ a + i)
+                          beside a m i (inl filled) apart less = elim (apart filled omega) [
+                            | inl before ↦ inr omega
+                            | inr past ↦ inl omega
+                          ]
+                          beside a m i (inr empty) apart less = elim (compare (a + i) p.address) [
+                            | inl before ↦ inl before
+                            | inr past ↦ inr omega
+                          ]
+
+  -- Every statement that is compiled to a command does what MIR says, or MIR is at fault.
+  pub straight_right : {bytes : ℕ → ℕ} {locals : Locals} {blocks : Memory} (statement : Statement) (c : Command)
+      → straight s.context s.homes statement ≡ some c
+      → Matches s bytes locals blocks
+      → Agrees s little (run_statement s.context s.types statement locals) c bytes blocks
+  straight_right {bytes} {locals} {blocks} (Statement.assign x rvalue) c compiled matches =
+      let (home, home_is, computing) = bind_found (get_elem? s.homes (suc x)) _ compiled in
+      by_rvalue home home_is rvalue computing
+    where
+      by_rvalue : (home : Home) → IsHome s (suc x) home → (rvalue : Rvalue)
+          → compute s.context s.homes home x rvalue ≡ some c
+          → Agrees s little (run_statement s.context s.types (Statement.assign x rvalue) locals) c bytes blocks
+      by_rvalue home home_is (Rvalue.operand o) computing =
+          assigns_operand s little {bytes = bytes} {locals = locals} {blocks = blocks} x home o c home_is computing matches
+      by_rvalue home home_is (Rvalue.binary o ty left other) computing =
+          assigns_binary s little {bytes = bytes} {locals = locals} {blocks = blocks} x home o ty left other c home_is computing matches
+      by_rvalue home home_is (Rvalue.load place) computing =
+          assigns_load {bytes = bytes} {locals = locals} {blocks = blocks} x home place c home_is computing matches
+      by_rvalue home home_is _ never = absurd (none-ne-some _ never)
+  straight_right {bytes} {locals} {blocks} (Statement.store place o) c compiled matches =
+      stores_at {bytes = bytes} {locals = locals} {blocks = blocks} place o c compiled matches
+  straight_right {bytes} {locals} {blocks} (Statement.label n) c compiled matches =
+      subst (λ c. Agrees s little (run_statement s.context s.types (Statement.label n) locals) c bytes blocks) (some-injective _ _ compiled)
+        (inr (record {
+          locals = locals; new_blocks = blocks; reaches = ends (root-node (ret (normally locals))); roomy = tt; can = tt; matches = matches }))
+  straight_right _ c never _ = absurd (none-ne-some _ never)

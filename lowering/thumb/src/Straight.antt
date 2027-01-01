@@ -159,7 +159,7 @@ mod _ (s : Setting) (little : s.context.declarations.target.endianness ≡ littl
       inl (blocks, faults-bind (finish_with s.context s.types locals x)
         (faults (ap (λ a. root (run_action a)) is ∙ root-node fault)))
 
-  assigns_operand : {bytes : ℕ → ℕ} {locals : Locals} {blocks : Memory} (x : Local) (home : Home) (o : Operand) (c : Command)
+  pub assigns_operand : {bytes : ℕ → ℕ} {locals : Locals} {blocks : Memory} (x : Local) (home : Home) (o : Operand) (c : Command)
       → IsHome s (suc x) home
       → compute s.context s.homes home x (Rvalue.operand o) ≡ some c
       → Matches s bytes locals blocks
@@ -194,7 +194,7 @@ mod _ (s : Setting) (little : s.context.declarations.target.endianness ≡ littl
           gives_value {bytes = bytes} {locals = locals} {blocks = blocks} x home (evaluate s.context locals (Rvalue.operand o)) c home_is matches v
             (ap (λ o. bind o gives) given) (here v given (is_read o x) refl compiled)
 
-  assigns_binary : {bytes : ℕ → ℕ} {locals : Locals} {blocks : Memory} (x : Local) (home : Home) (op : BinaryOp) (ty : Ty)
+  pub assigns_binary : {bytes : ℕ → ℕ} {locals : Locals} {blocks : Memory} (x : Local) (home : Home) (op : BinaryOp) (ty : Ty)
       (left other : Operand) (c : Command)
       → IsHome s (suc x) home
       → compute s.context s.homes home x (Rvalue.binary op ty left other) ≡ some c
