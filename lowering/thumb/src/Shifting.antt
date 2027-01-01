@@ -1,0 +1,277 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Rattle's shifts, where the amount may have a type of its own.
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleIntegers.Integer use
+    floor_div, modulo, negative, negative_part, negsuc, pos, positive_part, ℤ, ◌*ℤ◌
+from RattleIntegers.Proofs.Integer use negative_part-negative
+from RattleIntegers.Proofs.Modulo use modulo-lt, modulo-mul
+from RattleLanguage.Operators use int_binary, shift
+from RattleLanguage.Proofs.Options use only_if_found
+from RattleLanguage.Proofs.Value use fits_iff, to_bits-from_bits, to_bits-lt
+from RattleLanguage.Syntax use BinaryOp, IntTy, shl, shr, strict, u8, wrapping
+from RattleLanguage.Target use Target
+from RattleLanguage.Value use Value, fits, from_bits, int, is_signed, to_bits, width
+from ThumbLowering.Arithmetic use Good, a_number, more_room, with_both
+from ThumbLowering.Numbers use Span, eight, four, int_length, int_span, length_of, one, two
+from ThumbLowering.Operators use Delivers, Given, Operand, few, gives_int, size_is
+from ThumbLowering.Shifts use left_good, left_of, right_bits, right_good, right_of, turn
+use ThumbLowering.Terms
+from ThumbLowering.Terms use Term, apply, binary, value
+from ThumbLowering.Wides use Wide, number_at
+from ThumbLowering.World use Places
+from native.Bits use bit_and-two-pow-sub-one, two-pow-pos
+from native.Bool use leb, leb-eq-false_iff, leb-eq-true_iff, ltb, ltb-eq-true_iff
+from native.Nat use div-le_self, mod-eq_of_lt, mul-mod-mod
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- The amount is less than the width, or only its lowest bits count.
+abbrev pub amount_bits : Span → Wide → Term
+amount_bits span b = binary Terms.and b.low (Terms.number (8 * length_of span - 1))
+
+abbrev pub shift_operate : BinaryOp → IntTy → Span → (a b : Wide) → Option Wide
+shift_operate (shl strict) ty span a b = some (left_of span a b.low)
+shift_operate (shl wrapping) ty span a b = some (left_of span a (amount_bits span b))
+shift_operate (shr strict) ty span a b = some (right_of (is_signed ty) span a b.low)
+shift_operate (shr wrapping) ty span a b =
+    some (right_of (is_signed ty) span a (amount_bits span b))
+shift_operate _ ty span a b = none
+
+doubled : (ty : IntTy) → 2 ^ width ty ≡ 2 * 2 ^ (width ty - 1)
+doubled u8 = refl
+doubled _ = refl
+
+some_width : (ty : IntTy) → 0 < width ty
+some_width u8 = omega
+some_width _ = omega
+
+-- A number's bits after a shift to the right, by its bits before.
+right_meaning : (ty : IntTy) (m : ℤ) (n : ℕ)
+    → fits ty m ≡ true
+    → to_bits ty (floor_div m (2 ^ n)) ≡ right_bits (is_signed ty) (2 ^ width ty) (to_bits ty m) n
+right_meaning ty m n in_range = by_sign (is_signed ty) m ((fits_iff ty m).0 in_range)
+  where
+    w : ℕ
+    w = 2 ^ width ty
+
+    h : ℕ
+    h = 2 ^ (width ty - 1)
+
+    some_half : 0 < h
+    some_half = two-pow-pos (width ty - 1)
+
+    -- The sign bit of what is at most `h`.
+    unset : (signed : Bool) (m : ℕ) → m ≤ cond signed h w - 1 → (signed && leb (w / 2) m) ≡ false
+    unset false m _ = refl
+    unset true m few = (leb-eq-false_iff (w / 2) m).1 (omega (few, doubled ty, some_half))
+
+    after : (k : ℕ) → w - suc k ≡ w - 1 - k
+    after k = omega
+
+    below : (signed : Bool) (m : ℕ) → m ≤ cond signed h w - 1 → m < w
+    below false m few = omega (few, doubled ty, some_half)
+    below true m few = omega (few, doubled ty, some_half)
+
+    by_sign : (signed : Bool) (m : ℤ)
+        → (negative_part m ≤ negative_part (cond signed (negative h) (pos 0)))
+          × (positive_part m ≤ positive_part (pos (cond signed h w - 1)))
+        → to_bits ty (floor_div m (2 ^ n)) ≡ right_bits signed w (to_bits ty m) n
+    by_sign signed (pos m) (_, few) =
+        let here : m % w ≡ m = mod-eq_of_lt (below signed m few) in
+        mod-eq_of_lt (omega (div-le_self m (2 ^ n), below signed m few))
+        ∙ sym (ap (λ s. turn s w (turn s w m / 2 ^ n)) (unset signed m few))
+        ∙ ap (λ x. right_bits signed w x n) (sym here)
+    by_sign false (negsuc m) (few, _) = absurd (omega few)
+    by_sign true (negsuc m) (few, _) =
+        let low : suc m ≤ h = subst (λ k. suc m ≤ k) (negative_part-negative h) few in
+        let here : w - suc (m % w) ≡ w - 1 - m =
+          ap (λ k. w - suc k) (mod-eq_of_lt (omega (low, doubled ty))) ∙ omega in
+        let set : leb (w / 2) (w - 1 - m) ≡ true =
+          (leb-eq-true_iff (w / 2) (w - 1 - m)).1 (omega (low, doubled ty)) in
+        let back : m ≡ w - 1 - (w - 1 - m) = omega (low, doubled ty) in
+        let less : m / 2 ^ n ≤ m = div-le_self m (2 ^ n) in
+        ap (λ k. w - suc k) (mod-eq_of_lt (omega (less, low, doubled ty)))
+        ∙ after (m / 2 ^ n)
+        ∙ ap (λ k. w - 1 - k / 2 ^ n) back
+        ∙ sym (ap (λ s. turn s w (turn s w (w - 1 - m) / 2 ^ n)) set)
+        ∙ ap (λ x. right_bits true w x n) (sym here)
+
+left_meaning : (ty : IntTy) (m : ℤ) (n : ℕ)
+    → to_bits ty (from_bits ty (to_bits ty (m *ℤ pos (2 ^ n))))
+      ≡ to_bits ty m * 2 ^ n % 2 ^ width ty
+left_meaning ty m n =
+    to_bits-from_bits ty _ (to_bits-lt ty (m *ℤ pos (2 ^ n)))
+    ∙ modulo-mul (2 ^ width ty) (two-pow-pos (width ty)) m (pos (2 ^ n))
+    ∙ mul-mod-mod (to_bits ty m) (2 ^ n) (2 ^ width ty)
+
+width_is : (ty : IntTy) (span : Span) → int_span ty ≡ some span → width ty ≡ 8 * length_of span
+width_is ty span is = eights ty ∙ ap (λ n. 8 * n) (int_length ty span is)
+  where
+    eights : (ty : IntTy) → width ty ≡ 8 * (width ty / 8)
+    eights u8 = refl
+    eights _ = refl
+
+-- The lowest bits of a number are those of its bits, whatever its type.
+lowest : (k : ℤ) (span other : Span) (l h : ℕ)
+    → l < 2 ^ 32
+    → l + 2 ^ 32 * h ≡ modulo k (2 ^ (8 * length_of other))
+    → l % (8 * length_of span) ≡ modulo k (8 * length_of span)
+lowest k span other l h less is = smaller k span (six_bits k other is)
+  where
+    six_bits : (k : ℤ) (other : Span)
+        → l + 2 ^ 32 * h ≡ modulo k (2 ^ (8 * length_of other))
+        → l % 64 ≡ modulo k 64
+    six_bits (pos k) one is = omega (less, is)
+    six_bits (pos k) two is = omega (less, is)
+    six_bits (pos k) four is = omega (less, is)
+    six_bits (pos k) eight is = omega (less, is)
+    six_bits (negsuc k) one is = omega (less, is)
+    six_bits (negsuc k) two is = omega (less, is)
+    six_bits (negsuc k) four is = omega (less, is)
+    six_bits (negsuc k) eight is = omega (less, is)
+
+    smaller : (k : ℤ) (span : Span)
+        → l % 64 ≡ modulo k 64
+        → l % (8 * length_of span) ≡ modulo k (8 * length_of span)
+    smaller (pos k) one is = omega is
+    smaller (pos k) two is = omega is
+    smaller (pos k) four is = omega is
+    smaller (pos k) eight is = omega is
+    smaller (negsuc k) one is = omega is
+    smaller (negsuc k) two is = omega is
+    smaller (negsuc k) four is = omega is
+    smaller (negsuc k) eight is = omega is
+
+-- What the code computes for an amount of which only the lowest bits count.
+lowest_bits : (span : Span) (l : ℕ)
+    → apply Terms.and l ((8 * length_of span - 1) % 2 ^ 32) ≡ l % (8 * length_of span)
+lowest_bits one l = ap (λ n. n % 2 ^ 32) (bit_and-two-pow-sub-one 3 l) ∙ omega
+lowest_bits two l = ap (λ n. n % 2 ^ 32) (bit_and-two-pow-sub-one 4 l) ∙ omega
+lowest_bits four l = ap (λ n. n % 2 ^ 32) (bit_and-two-pow-sub-one 5 l) ∙ omega
+lowest_bits eight l = ap (λ n. n % 2 ^ 32) (bit_and-two-pow-sub-one 6 l) ∙ omega
+
+small_amount : (other : Span) (j l h : ℕ)
+    → l < 2 ^ 32
+    → l + 2 ^ 32 * h ≡ j % 2 ^ (8 * length_of other)
+    → j < 128
+    → l ≡ j
+small_amount one j l h less is small = omega (less, is, small)
+small_amount two j l h less is small = omega (less, is, small)
+small_amount four j l h less is small = omega (less, is, small)
+small_amount eight j l h less is small = omega (less, is, small)
+
+at_most_64 : (span : Span) → 8 * length_of span ≤ 64
+at_most_64 one = omega
+at_most_64 two = omega
+at_most_64 four = omega
+at_most_64 eight = omega
+
+mod _ (target : Target) (base : ℕ) (places : Places) (bytes : ℕ → ℕ) (ty own : IntTy)
+    (span other : Span) (span_is : int_span ty ≡ some span) (own_is : int_span own ≡ some other)
+    (a b : Wide) (m k : ℤ) (a_is : Operand target base places bytes ty span span_is a m)
+    (b_is : Operand target base places bytes own other own_is b k) where
+  abbrev x : ℕ
+  x = number_at base places bytes a
+
+  x_few : x < 256 ^ length_of span
+  x_few = few target base places bytes ty span span_is a_is
+
+  size : 2 ^ width ty ≡ 256 ^ length_of span
+  size = size_is target base places bytes ty span span_is
+
+  done : {w u : Wide} {v : Value}
+      → some u ≡ some w
+      → Delivers target base places bytes u v
+      → Delivers target base places bytes w v
+  done {v = v} same = subst (λ u. Delivers target base places bytes u v) (some-injective _ _ same)
+
+  exactly : {r : ℤ} {v : Value} → int ty r ≡ v → Given ty v r
+  exactly {r} is = record { own = r; is = is; bits = refl }
+
+  to_the_left : (n : Term) (j : ℕ) (v : Value)
+      → Good base places bytes 2 n
+      → value base bytes n ≡ j
+      → j < 8 * length_of span
+      → int ty (from_bits ty (to_bits ty (m *ℤ pos (2 ^ j)))) ≡ v
+      → Delivers target base places bytes (left_of span a n) v
+  to_the_left n j v good is small given =
+      gives_int target base places bytes ty span span_is
+        (left_good base places bytes span a n j a_is.light x_few good is small) (exactly given)
+        ((λ i. a_is.is i * 2 ^ j % sym size i) ∙ sym (left_meaning ty m j))
+
+  to_the_right : (n : Term) (j : ℕ) (v : Value)
+      → Good base places bytes 2 n
+      → value base bytes n ≡ j
+      → j < 8 * length_of span
+      → int ty (floor_div m (2 ^ j)) ≡ v
+      → Delivers target base places bytes (right_of (is_signed ty) span a n) v
+  to_the_right n j v good is small given =
+      gives_int target base places bytes ty span span_is
+        (right_good base places bytes (is_signed ty) span a n j a_is.light x_few good is small)
+        (exactly given)
+        (ap (λ n. n % 256 ^ length_of span)
+            ((λ i. right_bits (is_signed ty) (sym size i) (a_is.is i) j)
+              ∙ sym (right_meaning ty m j a_is.fit))
+          ∙ mod-eq_of_lt (
+              subst (λ n. to_bits ty (floor_div m (2 ^ j)) < n) size
+                (to_bits-lt ty (floor_div m (2 ^ j)))))
+
+  amount_is :
+      value base bytes b.low + 2 ^ 32 * value base bytes b.high
+      ≡ modulo k (2 ^ (8 * length_of other))
+  amount_is = b_is.is ∙ ap (λ n. modulo k (2 ^ n)) (width_is own other own_is)
+
+  wrapped_amount :
+      Good base places bytes 2 (amount_bits span b)
+      × (value base bytes (amount_bits span b) ≡ modulo k (width ty))
+      × (modulo k (width ty) < 8 * length_of span)
+  wrapped_amount =
+      let wide = width_is ty span span_is in
+      (with_both base places bytes Terms.and 2 b_is.light.low (a_number base places bytes _) omega
+          omega omega,
+        lowest_bits span (value base bytes b.low)
+          ∙ lowest k span other _ _ b_is.light.low.few amount_is
+          ∙ ap (modulo k) (sym wide),
+        subst (λ n. modulo k (width ty) < n) wide (modulo-lt (width ty) (some_width ty) k))
+
+  strict_amount : (j : ℕ)
+      → k ≡ pos j
+      → ltb j (width ty) ≡ true
+      → Good base places bytes 2 b.low × (value base bytes b.low ≡ j) × (j < 8 * length_of span)
+  strict_amount j is less =
+      let small : j < 8 * length_of span =
+        subst (λ n. j < n) (width_is ty span span_is) ((ltb-eq-true_iff j (width ty)).0 less) in
+      (more_room base places bytes 2 omega b_is.light.low,
+        small_amount other j _ _ b_is.light.low.few
+          (amount_is ∙ ap (λ k. modulo k (2 ^ (8 * length_of other))) is)
+          (omega (small, at_most_64 span)),
+        small)
+
+  by_amount : (f : ℕ → ℤ) (r : ℤ) (v : Value)
+      → k ≡ r
+      → shift strict ty r f ≡ some v
+      → (j : ℕ) × (k ≡ pos j) × (ltb j (width ty) ≡ true) × (int ty (f j) ≡ v)
+  by_amount f (pos j) v is g =
+      let (less, given) = only_if_found (ltb j (width ty)) (int ty (f j)) g in (j, is, less, given)
+  by_amount f (negsuc j) v is g = absurd (none-ne-some _ g)
+
+  pub shift_right : (op : BinaryOp) (w : Wide) (v : Value)
+      → shift_operate op ty span a b ≡ some w
+      → int_binary op ty m k ≡ some v
+      → Delivers target base places bytes w v
+  shift_right (shl strict) w v c g =
+      let (j, is, less, given) = by_amount _ k v refl g in
+      let (good, here, small) = strict_amount j is less in
+      done c (to_the_left b.low j v good here small given)
+  shift_right (shl wrapping) w v c g =
+      let (good, here, small) = wrapped_amount in
+      done c (to_the_left (amount_bits span b) _ v good here small (some-injective _ _ g))
+  shift_right (shr strict) w v c g =
+      let (j, is, less, given) = by_amount _ k v refl g in
+      let (good, here, small) = strict_amount j is less in
+      done c (to_the_right b.low j v good here small given)
+  shift_right (shr wrapping) w v c g =
+      let (good, here, small) = wrapped_amount in
+      done c (to_the_right (amount_bits span b) _ v good here small (some-injective _ _ g))
+  shift_right _ w v c g = absurd (none-ne-some _ c)

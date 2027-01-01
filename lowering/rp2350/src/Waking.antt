@@ -91,6 +91,7 @@ fit stack old undebugged =
       no_protection = plain.no_protection;
       no_attribution = plain.no_attribution;
       unaligned = plain.unaligned;
+      dividing = plain.dividing;
       no_interrupts = plain.no_interrupts;
       no_timers = plain.no_timers;
       no_faults = plain.no_faults;

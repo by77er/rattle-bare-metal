@@ -115,6 +115,8 @@ module _ (i : Implementation) (system : System) (regs : Regs) where
         → covers places.ram at.val size ≡ true
         → is_device (permitted writes false at).kind ≡ false
     pub unaligned : List.has (Banked.at system.configuration regs.secure) 3 ≡ false
+    -- Dividing by zero gives zero.
+    pub dividing : List.has (Banked.at system.configuration regs.secure) 4 ≡ false
     -- The architecture promises nothing for an unaligned access to memory of two kinds, or across some
     -- boundaries.
     pub ram_in_one_region : (writes : Bool) (at : Word) (size : ℕ)

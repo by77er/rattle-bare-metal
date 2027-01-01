@@ -1,0 +1,78 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Quotients and remainders of integers of up to 32 bits, by the processor's own division.
+use ArmM.Base.Bits
+use ArmM.Base.Int
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleIntegers.Integer use modulo, negative, negative_part, negsuc, pos, positive_part, ℤ, ◌%ℤ◌, ◌*ℤ◌, ◌-ℤ◌, ◌/ℤ◌
+from RattleIntegers.Proofs.Integer use
+    eq_of_parts, integers, negative_part-negative, positive_part-negative
+use ThumbLowering.Terms
+from ThumbLowering.Terms use apply
+from native.Bool use leb-eq-false_iff, leb-eq-true_iff
+from native.Nat use mod-add-div, mod-eq_of_lt, mul_comm
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+-- Rattle's integers, as the model of the processor writes them.
+abbrev as_int : ℤ → Int.Int
+as_int (pos n) = Int.nat n
+as_int (negsuc n) = Int.negsuc n
+
+abbrev pub InWord : ℤ → Type 0
+InWord m = (positive_part m < 2 ^ 31) × (negative_part m ≤ 2 ^ 31)
+
+signed_word : (m : ℤ) → InWord m → Int.signed (Bits.word (modulo m (2 ^ 32))) ≡ as_int m
+unfolding Int.signed Bits.of Bits.top
+signed_word (pos n) few =
+    rw ((leb-eq-false_iff (2 ^ 31) (n % 2 ^ 32 % 2 ^ 32)).1 (omega few)) (ap Int.nat (omega few))
+signed_word (negsuc n) few =
+    rw ((leb-eq-true_iff (2 ^ 31) ((2 ^ 32 - suc (n % 2 ^ 32)) % 2 ^ 32)).1 (omega few))
+      (ap Int.negsuc (omega few))
+
+negated : (k : ℕ) → Int.neg (Int.nat k) ≡ as_int (negative k)
+unfolding Int.neg
+negated zero = refl
+negated (suc k) = refl
+
+quotients : (m n : ℤ) → Int.quot (as_int m) (as_int n) ≡ as_int (m /ℤ n)
+unfolding Int.quot Int.neg
+quotients (pos m) (pos n) = refl
+quotients (pos m) (negsuc n) = negated (m / suc n)
+quotients (negsuc m) (pos n) = negated (suc m / n)
+quotients (negsuc m) (negsuc n) = refl
+
+whole_word : (m : ℤ) → (Int.to_bits 32 (as_int m)).val ≡ modulo m (2 ^ 32)
+unfolding Int.to_bits Bits.of
+whole_word (pos n) = refl
+whole_word (negsuc n) = omega
+
+-- The processor's signed division gives the bits of Rattle's quotient.
+pub signed_division : (m n : ℤ)
+    → InWord m
+    → InWord n
+    → apply Terms.signed_quotient (modulo m (2 ^ 32)) (modulo n (2 ^ 32)) ≡ modulo (m /ℤ n) (2 ^ 32)
+signed_division m n m_in n_in =
+    (λ j. (Int.to_bits 32 (Int.quot (signed_word m m_in j) (signed_word n n_in j))).val)
+    ∙ ap (λ q. (Int.to_bits 32 q).val) (quotients m n)
+    ∙ whole_word (m /ℤ n)
+
+pub unsigned_division : (m n : ℕ)
+    → m < 2 ^ 32
+    → n < 2 ^ 32
+    → apply Terms.quotient (m % 2 ^ 32) (n % 2 ^ 32) ≡ m / n % 2 ^ 32
+unsigned_division m n m_few n_few = λ j. mod-eq_of_lt m_few j / mod-eq_of_lt n_few j % 2 ^ 32
+
+no_more : (k n : ℕ) → positive_part (negative k) * n ≡ 0
+no_more k n = ap (λ x. x * n) (positive_part-negative k) ∙ omega
+
+pub remainder_is : (m n : ℤ) → m %ℤ n ≡ m -ℤ (m /ℤ n) *ℤ n
+remainder_is (pos m) (pos n) =
+    eq_of_parts _ _ (omega (integers, mod-add-div m n, mul_comm n (m / n)))
+remainder_is (pos m) (negsuc n) = eq_of_parts _ _ (
+    omega (integers, mod-add-div m (suc n), mul_comm (suc n) (m / suc n),
+      no_more (m / suc n) (suc n), ap (λ x. x * suc n) (negative_part-negative (m / suc n))))
+remainder_is (negsuc m) (pos n) = eq_of_parts _ _ (
+    omega (integers, mod-add-div (suc m) n, mul_comm n (suc m / n), no_more (suc m / n) n,
+      ap (λ x. x * n) (negative_part-negative (suc m / n))))
+remainder_is (negsuc m) (negsuc n) =
+    eq_of_parts _ _
+      (omega (integers, mod-add-div (suc m) (suc n), mul_comm (suc n) (suc m / suc n)))

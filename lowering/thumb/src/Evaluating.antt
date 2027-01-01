@@ -13,7 +13,8 @@ from ThumbLowering.Bytes use read_number, read_small
 from ThumbLowering.Computing use Computed, computes, operation, turn, turns, word_sum
 from ThumbLowering.Effects use val
 from ThumbLowering.Ground use Here, Sites
-from ThumbLowering.Ops use Loaded, Needs, Op, byte, does, framed, near, pair, product, shift, sum
+from ThumbLowering.Ops use
+    Loaded, Needs, Op, byte, does, framed, near, pair, product, shift, single, sum
 from ThumbLowering.Registers use next_number, put_other, put_same, put_upper
 from ThumbLowering.Steps use past
 use ThumbLowering.Terms
@@ -84,11 +85,19 @@ quiet_pair p d m = record { plain = tt; needs = λ _ _. tt; same = λ _ _. refl 
 abbrev quiet_product : (d : Low) → Quiet (product d)
 quiet_product d = record { plain = tt; needs = λ _ _. tt; same = λ _ _. refl }
 
+abbrev quiet_single : (s : Assembly.Single) (d : Low) → Quiet (single s d)
+quiet_single s d = record { plain = tt; needs = λ _ _. tt; same = λ _ _. refl }
+
 quiet_operation : (op : Binary) (t : Low) → AllQuiet (operation op t)
 quiet_operation Terms.add t = (quiet_sum _ _ _ _, tt)
 quiet_operation Terms.subtract t = (quiet_sum _ _ _ _, tt)
 quiet_operation Terms.multiply t = (quiet_pair _ _ _, tt)
 quiet_operation Terms.high t = (quiet_product _, tt)
+quiet_operation Terms.quotient t = (quiet_single _ _, tt)
+quiet_operation Terms.signed_quotient t = (quiet_single _ _, tt)
+quiet_operation Terms.zeros t = (quiet_single _ _, tt)
+quiet_operation Terms.mirrored t = (quiet_single _ _, tt)
+quiet_operation Terms.swapped t = (quiet_single _ _, tt)
 quiet_operation Terms.and t = (quiet_pair _ _ _, tt)
 quiet_operation Terms.or t = (quiet_pair _ _ _, tt)
 quiet_operation Terms.xor t = (quiet_pair _ _ _, tt)

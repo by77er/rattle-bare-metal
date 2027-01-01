@@ -1,0 +1,133 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- An integer as 64 bits in two's complement, whatever its type. Casts and much else start from it.
+from Prim.Native.Nat use ℕ, ◌+◌, ◌^◌
+from RattleIntegers.Integer use modulo, negsuc, pos, ℤ
+from RattleLanguage.Proofs.Value use fits_iff
+from RattleLanguage.Syntax use IntTy, i16, i32, i64, i8, u16, u32, u64, u8
+from RattleLanguage.Target use Target
+from RattleLanguage.Value use fits, is_signed, to_bits
+from ThumbLowering.Arithmetic use Good, Light, a_number, more_room, with_both
+from ThumbLowering.Numbers use Span, eight, four, int_span, one, two
+from ThumbLowering.Operators use Operand
+use ThumbLowering.Terms
+from ThumbLowering.Terms use Term, binary
+from ThumbLowering.Wides use Wide, number_at, zero_term
+from ThumbLowering.World use Places
+from std.Bool use Bool, false, true
+from std.Option use none-ne-some, some, some-injective
+from std.Path use subst, ◌≡◌
+
+-- All ones if the bit at that place is set and is the highest, and zero otherwise.
+abbrev pub sign_word : Term → (place : ℕ) → Term
+sign_word t place =
+    binary Terms.subtract zero_term (binary Terms.shift_right t (Terms.number place))
+
+abbrev lengthened : Term → (place : ℕ) → Term
+lengthened t place = binary Terms.subtract t (
+    binary Terms.shift_left (binary Terms.shift_right t (Terms.number place))
+      (Terms.number (place + 1)))
+
+abbrev pub extended : (signed : Bool) → Span → Wide → Wide
+extended false _ a = a
+extended true one a = record { low = lengthened a.low 7; high = sign_word a.low 7 }
+extended true two a = record { low = lengthened a.low 15; high = sign_word a.low 15 }
+extended true four a = record { low = a.low; high = sign_word a.low 31 }
+extended true eight a = a
+
+mod _ (target : Target) (base : ℕ) (places : Places) (bytes : ℕ → ℕ) where
+  sign_word_good : {t : Term} (place : ℕ)
+      → Good base places bytes 1 t
+      → Good base places bytes 3 (sign_word t place)
+  sign_word_good place good =
+      with_both base places bytes Terms.subtract 3 (a_number base places bytes 0)
+        (with_both base places bytes Terms.shift_right 2 good (a_number base places bytes place)
+          omega omega omega)
+        omega omega omega
+
+  lengthened_good : {t : Term} (place : ℕ)
+      → Good base places bytes 1 t
+      → Good base places bytes 3 (lengthened t place)
+  lengthened_good place good =
+      with_both base places bytes Terms.subtract 3 good
+        (with_both base places bytes Terms.shift_left 2
+          (with_both base places bytes Terms.shift_right 2 good (a_number base places bytes place)
+            omega omega omega)
+          (a_number base places bytes (place + 1)) omega omega omega)
+        omega omega omega
+
+  pub extended_good : (signed : Bool) (span : Span) (a : Wide)
+      → Light base places bytes a
+      → Good base places bytes 3 (extended signed span a).low
+        × Good base places bytes 3 (extended signed span a).high
+  extended_good false span a light = (more_room base places bytes 3 omega light.low,
+      more_room base places bytes 3 omega light.high)
+  extended_good true one a light = (lengthened_good 7 light.low, sign_word_good 7 light.low)
+  extended_good true two a light = (lengthened_good 15 light.low, sign_word_good 15 light.low)
+  extended_good true four a light =
+      (more_room base places bytes 3 omega light.low, sign_word_good 31 light.low)
+  extended_good true eight a light = (more_room base places bytes 3 omega light.low,
+      more_room base places bytes 3 omega light.high)
+
+  abbrev Extends : IntTy → Span → ℤ → Type 0
+  Extends ty span m =
+      (a : Wide)
+      → Light base places bytes a
+      → fits ty m ≡ true
+      → number_at base places bytes a ≡ to_bits ty m
+      → number_at base places bytes (extended (is_signed ty) span a) ≡ modulo m (2 ^ 64)
+
+  by_type : (ty : IntTy) (span : Span) → int_span ty ≡ some span → (m : ℤ) → Extends ty span m
+  by_type u8 span is (pos m) =
+      subst (λ span. Extends u8 span (pos m)) (some-injective one span is)
+        λ a light fit is. omega ((fits_iff u8 (pos m)).0 fit, is, light.low.few, light.high.few)
+  by_type u8 span is (negsuc m) =
+      subst (λ span. Extends u8 span (negsuc m)) (some-injective one span is)
+        λ a light fit is. omega ((fits_iff u8 (negsuc m)).0 fit, is, light.low.few, light.high.few)
+  by_type u16 span is (pos m) =
+      subst (λ span. Extends u16 span (pos m)) (some-injective two span is)
+        λ a light fit is. omega ((fits_iff u16 (pos m)).0 fit, is, light.low.few, light.high.few)
+  by_type u16 span is (negsuc m) =
+      subst (λ span. Extends u16 span (negsuc m)) (some-injective two span is)
+        λ a light fit is. omega ((fits_iff u16 (negsuc m)).0 fit, is, light.low.few, light.high.few)
+  by_type u32 span is (pos m) =
+      subst (λ span. Extends u32 span (pos m)) (some-injective four span is)
+        λ a light fit is. omega ((fits_iff u32 (pos m)).0 fit, is, light.low.few, light.high.few)
+  by_type u32 span is (negsuc m) =
+      subst (λ span. Extends u32 span (negsuc m)) (some-injective four span is)
+        λ a light fit is. omega ((fits_iff u32 (negsuc m)).0 fit, is, light.low.few, light.high.few)
+  by_type u64 span is (pos m) =
+      subst (λ span. Extends u64 span (pos m)) (some-injective eight span is)
+        λ a light fit is. omega ((fits_iff u64 (pos m)).0 fit, is, light.low.few, light.high.few)
+  by_type u64 span is (negsuc m) =
+      subst (λ span. Extends u64 span (negsuc m)) (some-injective eight span is)
+        λ a light fit is. omega ((fits_iff u64 (negsuc m)).0 fit, is, light.low.few, light.high.few)
+  by_type i8 span is (pos m) =
+      subst (λ span. Extends i8 span (pos m)) (some-injective one span is)
+        λ a light fit is. omega ((fits_iff i8 (pos m)).0 fit, is, light.low.few, light.high.few)
+  by_type i8 span is (negsuc m) =
+      subst (λ span. Extends i8 span (negsuc m)) (some-injective one span is)
+        λ a light fit is. omega ((fits_iff i8 (negsuc m)).0 fit, is, light.low.few, light.high.few)
+  by_type i16 span is (pos m) =
+      subst (λ span. Extends i16 span (pos m)) (some-injective two span is)
+        λ a light fit is. omega ((fits_iff i16 (pos m)).0 fit, is, light.low.few, light.high.few)
+  by_type i16 span is (negsuc m) =
+      subst (λ span. Extends i16 span (negsuc m)) (some-injective two span is)
+        λ a light fit is. omega ((fits_iff i16 (negsuc m)).0 fit, is, light.low.few, light.high.few)
+  by_type i32 span is (pos m) =
+      subst (λ span. Extends i32 span (pos m)) (some-injective four span is)
+        λ a light fit is. omega ((fits_iff i32 (pos m)).0 fit, is, light.low.few, light.high.few)
+  by_type i32 span is (negsuc m) =
+      subst (λ span. Extends i32 span (negsuc m)) (some-injective four span is)
+        λ a light fit is. omega ((fits_iff i32 (negsuc m)).0 fit, is, light.low.few, light.high.few)
+  by_type i64 span is (pos m) =
+      subst (λ span. Extends i64 span (pos m)) (some-injective eight span is)
+        λ a light fit is. omega ((fits_iff i64 (pos m)).0 fit, is, light.low.few, light.high.few)
+  by_type i64 span is (negsuc m) =
+      subst (λ span. Extends i64 span (negsuc m)) (some-injective eight span is)
+        λ a light fit is. omega ((fits_iff i64 (negsuc m)).0 fit, is, light.low.few, light.high.few)
+  by_type _ span never m = absurd (none-ne-some _ never)
+
+  pub extended_is : (ty : IntTy) (span : Span) (is : int_span ty ≡ some span) (a : Wide) (m : ℤ)
+      → Operand target base places bytes ty span is a m
+      → number_at base places bytes (extended (is_signed ty) span a) ≡ modulo m (2 ^ 64)
+  extended_is ty span is a m it = by_type ty span is m a it.light it.fit it.is

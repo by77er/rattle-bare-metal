@@ -1,6 +1,9 @@
 -- SPDX-License-Identifier: Apache-2.0
 -- A small language of 32-bit words, as functions of memory's bytes. Everything that compiled code
 -- computes is written in it first.
+use ArmM.Arith
+use ArmM.Base.Bits
+use ArmM.Base.Int
 from ArmM.Syntax.Instr use Size
 from Prim.Native.Nat use bit_and, bit_or, bit_xor, max, suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
 from ThumbLowering.Assembly use bytes_of
@@ -14,6 +17,8 @@ pub data Binary : Type 0 where
   add subtract multiply : Binary
   high : Binary  -- of the product
   and or xor : Binary
+  quotient signed_quotient : Binary  -- and zero if the divisor is
+  zeros mirrored swapped : Binary  -- of the first alone: see `Assembly.Single`
   shift_left shift_right : Binary  -- by the amount modulo 256
   is_equal is_below carries : Binary  -- 1 or 0. The last says whether the sum needs another bit.
 
@@ -32,6 +37,12 @@ apply op a b = elim op [
   | and ↦ bit_and a b % 2 ^ 32
   | or ↦ bit_or a b % 2 ^ 32
   | xor ↦ bit_xor a b % 2 ^ 32
+  | quotient ↦ a / b % 2 ^ 32
+  | signed_quotient ↦
+      (Int.to_bits 32 (Int.quot (Int.signed (Bits.word a)) (Int.signed (Bits.word b)))).val
+  | zeros ↦ Arith.leading_zeros (Bits.word a) % 2 ^ 32
+  | mirrored ↦ (Arith.reverse_bits (Bits.word a)).val
+  | swapped ↦ (Arith.reverse_bytes (Bits.word a)).val
   | shift_left ↦ a * 2 ^ (b % 256) % 2 ^ 32
   | shift_right ↦ a / 2 ^ (b % 256) % 2 ^ 32
   | is_equal ↦ cond (eqb a b) 1 0

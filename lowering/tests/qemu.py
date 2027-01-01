@@ -22,7 +22,9 @@ SEED = int(sys.argv[2]) if len(sys.argv) > 2 else 1
 LABELS, CODE, SLOT, FRAME_AT, FRAME, ROOM, BUFFER_AT, BUFFER = 0x1000f000, 0x10010000, 0x8000, 0x10200100, 256, 0x4000, 0x10210000, 64
 INTS = ['u8', 'i8', 'u16', 'i16', 'u32', 'i32', 'u64', 'i64']
 ABORTS = ['user_abort', 'stack_overflow', 'heap_overflow', 'type_overflow', 'table_overflow']
-MATH = ['add', 'sub', 'mul', 'bit_and', 'bit_or', 'bit_xor']
+MATH = ['add', 'sub', 'mul', 'bit_and', 'bit_or', 'bit_xor', 'bit_nand', 'min', 'max']
+BOOLS = ['bit_and', 'bit_or', 'bit_xor', 'bit_nand']
+MODED = ['add', 'sub', 'mul', 'div', 'rem', 'shl', 'shr', 'min', 'max', 'abs']  # the operators that take a mode
 TESTS = ['eq', 'ne', 'lt', 'le', 'gt', 'ge']
 MOST = 4000  # statements in one run
 r = random.Random(SEED)
@@ -67,14 +69,37 @@ class Run:
         if op in TESTS:
             if ty != 'ptr' and ty != 'bool': x, y = signed(ty, x), signed(ty, y)
             return int({'eq': x == y, 'ne': x != y, 'lt': x < y, 'le': x <= y, 'gt': x > y, 'ge': x >= y}[op])
+        if op == 'three_way':
+            if ty != 'ptr': x, y = signed(ty, x), signed(ty, y)
+            return ((x > y) - (x < y)) % 256
         if op == 'bit_and': return x & y
+        if op == 'bit_nand': return (1 << bits(ty)) - 1 - (x & y)
+        if op in ('shl', 'shr'):
+            x, y = signed(ty, x), signed(self.type_of(b), y)
+            if mode == 'wrapping': y %= bits(ty)
+            if not 0 <= y < bits(ty): raise Fault
+            return (x << y if op == 'shl' else x >> y) % (1 << bits(ty))
         if op == 'bit_or': return x | y
         if op == 'bit_xor': return x ^ y
         x, y = signed(ty, x), signed(ty, y)
-        n = {'add': x + y, 'sub': x - y, 'mul': x * y}[op]
+        if op in ('div', 'rem'):
+            if y == 0: raise Fault
+            n = abs(x) // abs(y) * (-1 if (x < 0) != (y < 0) else 1)
+            if op == 'rem':
+                if mode == 'strict' and signed(ty, n % (1 << bits(ty))) != n: raise Fault
+                n = x - n * y
+        else: n = {'add': x + y, 'sub': x - y, 'mul': x * y, 'min': min(x, y), 'max': max(x, y)}[op]
+        return self.fitted(ty, mode, n)
+
+    def fitted(self, ty, mode, n):
         wrapped = n % (1 << bits(ty))
         if mode == 'strict' and signed(ty, wrapped) != n: raise Fault
         return wrapped
+
+    def unary(self, op, mode, a):
+        ty, x = self.type_of(a), self.read(a)
+        if op == 'not': return (1 << bits(ty)) - 1 - x
+        return self.fitted(ty, mode, -signed(ty, x) if op == 'neg' else abs(signed(ty, x)))
 
     def place(self, p):
         at = self.read(('copy', p[1])) - BUFFER_AT
@@ -91,6 +116,10 @@ class Run:
         if self.program['steps'] > MOST: raise Long
         if kind == 'set': self.locals[s[1]] = self.read(s[2])
         elif kind == 'op': self.locals[s[1]] = self.compute(*s[2:])
+        elif kind == 'unary': self.locals[s[1]] = self.unary(*s[2:])
+        elif kind == 'cast':
+            own, n = self.type_of(s[4]), self.read(s[4])
+            self.locals[s[1]] = self.fitted(s[3], 'strict' if s[2] == 'cast' else 'wrapping', n if own == 'bool' else signed(own, n))
         elif kind == 'call':
             values, left = [self.read(o) for o in s[3]], self.left - self.whole[s[2]]
             self.program['calls'] += 1
@@ -186,11 +215,24 @@ def fill(f, functions, word):
         if k < .25: return call()
         if k < .45:
             x = r.choice([x for x in own if types[x] != 'bool']); ty = types[x]
-            return [('op', x, r.choice(MATH), 'strict' if r.random() < .1 else 'wrapping', operand(ty), operand(ty))]
+            mode, k = 'strict' if r.random() < .1 else 'wrapping', r.random()
+            if k < .5: return [('op', x, r.choice(MATH), mode, operand(ty), operand(ty))]
+            if k < .6 and ty != 'u64' and ty != 'i64':
+                return [('op', x, r.choice(['div', 'rem']), mode, operand(ty), ('constant', ty, value(ty) or 7) if r.random() < .9 else operand(ty))]
+            if k < .7:
+                by = r.choice(INTS); return [('op', x, r.choice(['shl', 'shr']), mode, operand(ty), ('constant', by, r.randrange(bits(ty))) if r.random() < .5 or mode == 'strict' else operand(by))]
+            if k < .8: return [('unary', x, 'not', '', operand(ty))]
+            if k < .85 and ty[0] == 'i': return [('unary', x, r.choice(['neg', 'abs']), 'strict', ('constant', ty, r.randrange(1 << (bits(ty) - 1))) if r.random() < .8 else operand(ty))]
+            if k < .9 and ty[0] == 'i': return [('unary', x, 'abs', 'wrapping', operand(ty))]
+            if k < .92: return [('cast', x, 'cast', ty, operand('bool'))]
+            if k < .95: return [('cast', x, 'cast', ty, ('constant', r.choice(INTS), r.randrange(128)))]
+            return [('cast', x, 'truncating_cast', ty, operand(r.choice(INTS)))]
         if k < .6:
+            small = [x for x in own if types[x] == 'i8']
+            if small and r.random() < .2: ty = r.choice(INTS + ['ptr']); return [('op', r.choice(small), 'three_way', '', operand(ty), operand(ty))]
             x = r.choice([x for x in own if types[x] == 'bool'])
             if r.random() < .1: return [('op', x, r.choice(TESTS), '', operand('ptr'), operand('ptr'))]
-            if r.random() < .2: return [('op', x, r.choice(MATH[3:] + TESTS), '', operand('bool'), operand('bool'))]
+            if r.random() < .2: return [('op', x, r.choice(BOOLS + TESTS), '', operand('bool'), operand('bool'))] if r.random() < .8 else [('unary', x, 'not', '', operand('bool'))]
             ty = r.choice(INTS); return [('op', x, r.choice(TESTS), '', operand(ty), operand(ty))]
         if k < .67:
             p = place(); have = [x for x in own if types[x] == p[2]]
@@ -265,13 +307,22 @@ def listed(l): return '[ ' + ', '.join(l) + ' ]' if l else '[]'
 TERMS = INTS + ['bool']
 
 
+def named(op, mode): return f'(RattleLanguage.Syntax.{op} {mode})' if op in MODED else f'RattleLanguage.Syntax.{op}'
+
+
 def statement(s, types):
     kind = s[0]
     if kind == 'set': return f'assign {s[1]} (Rvalue.operand {operand(s[2])})'
     if kind == 'op':
-        op = f'(RattleLanguage.Syntax.{s[2]} {s[3]})' if s[2] in MATH[:3] else f'RattleLanguage.Syntax.{s[2]}'
+        op = named(s[2], 'strict' if s[2] in ('min', 'max') else s[3])
         o = s[4]; t = types[o[1]] if o[0] == 'copy' else o[1]
         return f'assign {s[1]} (binary {op} {ty(t)} {operand(s[4])} {operand(s[5])})'
+    if kind == 'unary':
+        o = s[4]; t = types[o[1]] if o[0] == 'copy' else o[1]
+        return f'assign {s[1]} (Rvalue.unary {named(s[2], s[3])} {ty(t)} {operand(o)})'
+    if kind == 'cast':
+        o = s[4]; t = types[o[1]] if o[0] == 'copy' else o[1]
+        return f'assign {s[1]} (Rvalue.{s[2]} {ty(t)} {ty(s[3])} {operand(o)})'
     if kind == 'call':
         generic = f'[ known {TERMS.index(s[2][1])} ]' if s[2][1] else '[]'
         return f'Statement.call {s[1]} (RattleLanguage.Syntax.function {s[2][0]} {generic}) [ {", ".join(map(operand, s[3]))} ]'

@@ -16,16 +16,16 @@ from ArmM.Syntax.Instr use Cond, Decoded, Instr, Size
 from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
 use ThumbLowering.Assembly
 from ThumbLowering.Assembly use
-    Byte_op, Low, Pair, Real, Way, byte_code, byte_instr, bytes_of, codes_few, conditions_few, few,
-    framed_code, framed_instr, jump_code, leave_code, leave_instr, lift_code, lift_instr, near_code,
-    near_instr, next, pair_code, pair_instr, product_code, product_instr, reg, settle_code,
-    settle_instr, shift_code, shift_instr, sized_code, sized_instr, skip_code, slot_code,
-    slot_instr, sum_code, sum_instr
+    Byte_op, Low, Pair, Real, Single, Way, byte_code, byte_instr, bytes_of, codes_few,
+    conditions_few, few, framed_code, framed_instr, jump_code, leave_code, leave_instr, lift_code,
+    lift_instr, near_code, near_instr, next, pair_code, pair_instr, product_code, product_instr,
+    reg, settle_code, settle_instr, shift_code, shift_instr, single_code, single_instr, sized_code,
+    sized_instr, skip_code, slot_code, slot_instr, sum_code, sum_instr
 from ThumbLowering.Bytes use read_number, write_number
 use ThumbLowering.Effects
 from ThumbLowering.Effects use
     Effect, after_byte, after_framed, after_leave, after_lift, after_pair, after_product,
-    after_settle, after_shift, after_sized, after_sum, get_low, put, val
+    after_settle, after_shift, after_single, after_sized, after_sum, get_low, put, val
 from ThumbLowering.Ground use Ground, Here, core_of, narrow_fetched, wide_fetched
 from ThumbLowering.Reaching use covered
 from ThumbLowering.Steps use meaning, past, steps, trying
@@ -47,6 +47,7 @@ pub data Op : Type 0 where
   framed : Low → Op
   sized : Low → Op
   product : Low → Op  -- of it and its neighbour
+  single : Single → Low → Op
   lift : Low → Op  -- the frame, by so much
   settle : (of_limit : Bool) → Low → Op  -- the frame or the limit, at what a register has
   leave : Low → Op  -- for the address in a register
@@ -54,7 +55,13 @@ pub data Op : Type 0 where
   jump : (to : ℕ) → Op
 
 abbrev pub is_wide : Op → Bool
-is_wide = elim [ slot _ _ _ ↦ true | product _ ↦ true | jump _ ↦ true | _ ↦ false ]
+is_wide = elim [
+  | slot _ _ _ ↦ true
+  | product _ ↦ true
+  | single _ _ ↦ true
+  | jump _ ↦ true
+  | _ ↦ false
+]
 
 -- From the instruction at `at`, modulo 2 ^ 25.
 abbrev pub distance : (at to : ℕ) → ℕ
@@ -72,6 +79,7 @@ encoding at = elim [
   | framed d ↦ framed_code d
   | sized d ↦ sized_code d
   | product d ↦ product_code d
+  | single s d ↦ single_code s d
   | lift d ↦ lift_code d
   | settle l d ↦ settle_code l d
   | leave d ↦ leave_code d
@@ -91,6 +99,7 @@ instr at = elim [
   | framed d ↦ framed_instr (reg d)
   | sized d ↦ sized_instr (reg d)
   | product d ↦ product_instr d
+  | single s d ↦ single_instr s d
   | lift d ↦ lift_instr (reg d)
   | settle l d ↦ settle_instr l (reg d)
   | leave d ↦ leave_instr (reg d)
@@ -132,6 +141,7 @@ means at (device loads size t n) _ = Assembly.near_means loads size t n 0 omega
 means at (framed d) _ = Assembly.framed_means d
 means at (sized d) _ = Assembly.sized_means d
 means at (product d) _ = Assembly.product_means d
+means at (single s d) _ = Assembly.single_means s d
 means at (lift d) _ = Assembly.lift_means d
 means at (settle l d) _ = Assembly.settle_means l d
 means at (leave d) _ = Assembly.leave_means d
@@ -184,6 +194,11 @@ provided a at (device false Size.byte t n) main = simp (or_true, main)
 provided a at (framed d) main = simp (or_true, main)
 provided a at (sized d) main = simp (or_true, main)
 provided a at (product d) main = simp (or_true, main)
+provided a at (single Assembly.quotient d) main = simp (or_true, main)
+provided a at (single Assembly.signed_quotient d) main = simp (or_true, main)
+provided a at (single Assembly.zeros d) main = simp (or_true, main)
+provided a at (single Assembly.mirrored d) main = simp (or_true, main)
+provided a at (single Assembly.swapped d) main = simp (or_true, main)
 provided a at (lift d) main = simp (or_true, main)
 provided a at (settle true d) main = simp (or_true, main)
 provided a at (settle false d) main = simp (or_true, main)
@@ -231,6 +246,7 @@ effect op x w = elim op [
   | framed d ↦ (after_framed x d, w)
   | sized d ↦ (after_sized x d, w)
   | product d ↦ (after_product x d, w)
+  | single s d ↦ (after_single x s d, w)
   | lift d ↦ (after_lift x d, w)
   | settle l d ↦ (after_settle x l d, w)
   | leave d ↦ (after_leave x d, w)
@@ -331,6 +347,11 @@ kinds at (device false Size.byte t n) _ = omega (few t, few n)
 kinds at (framed d) _ = omega (few d)
 kinds at (sized d) _ = omega (few d)
 kinds at (product d) _ = omega (few d, few (next d))
+kinds at (single Assembly.quotient d) _ = omega (few d, few (next d))
+kinds at (single Assembly.signed_quotient d) _ = omega (few d, few (next d))
+kinds at (single Assembly.zeros d) _ = omega (few d)
+kinds at (single Assembly.mirrored d) _ = omega (few d)
+kinds at (single Assembly.swapped d) _ = omega (few d)
 kinds at (lift d) _ = omega (few d)
 kinds at (settle true d) _ = omega (few d)
 kinds at (settle false d) _ = omega (few d)
@@ -389,6 +410,7 @@ mod _ {i : Implementation} {b : Core} {places : Places}
   runs (framed d) x w small needs fits = Effects.framed_effect places i b w x d
   runs (sized d) x w small needs fits = Effects.sized_effect places i b w x d
   runs (product d) x w small needs fits = Effects.product_effect places i b w x d
+  runs (single s d) x w small needs fits = Effects.single_effect places i b w x ground s d
   runs (lift d) x w small needs fits = Effects.lift_effect places i b w x d
   runs (settle l d) x w small needs fits = Effects.settle_effect places i b w x l d
   runs (leave d) x w small needs fits = Effects.leave_effect places i b w x d

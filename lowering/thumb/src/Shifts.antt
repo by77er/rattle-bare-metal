@@ -1,0 +1,633 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Shifts of numbers in two words, by less than their width. The processor shifts one word, and gives 0
+-- where it shifts by 32 or more, up to 255.
+from Prim.Native.Nat use bit_xor, suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from ThumbLowering.Arithmetic use
+    Good, Light, Result, a_number, flag, more_room, narrow, not_eight, two_parts, with_both
+from ThumbLowering.Bytes use compare
+from ThumbLowering.Numbers use Span, eight, four, length_of, one, two
+use ThumbLowering.Terms
+from ThumbLowering.Terms use Term, apply, binary, value
+from ThumbLowering.Wides use Wide, number_at, zero_term
+from ThumbLowering.World use Places
+from native.Bits use bit_xor-two-pow-sub-one, bit_xor-zero, two-pow-le-two-pow, two-pow-pos
+from native.Bool use leb, leb-eq-false_iff, leb-eq-true_iff
+from native.Nat use
+    add-mul-div_left, div-div-eq-div-mul, div-eq_of_lt, div-eq_of_lt-le, div-le_self,
+    div-lt_iff_lt-mul, mod-add-div, mod-eq_of_lt, mod-lt, mod-mul-mod, mul-div-mul_right,
+    mul-le-mul_right, mul_assoc, mul_comm, one-mul, pow-add, suc-mul, zero-mul
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## In words
+
+-- What the other word gets, and that from 33 places on.
+abbrev pub right_low : (low high amount : Term) → Term
+right_low l h n =
+    binary Terms.add
+      (binary Terms.add (binary Terms.shift_right l n)
+        (binary Terms.shift_left h (binary Terms.subtract (Terms.number 32) n)))
+      (binary Terms.shift_right (binary Terms.shift_right h (Terms.number 1))
+        (binary Terms.subtract n (Terms.number 33)))
+
+abbrev pub left_high : (low high amount : Term) → Term
+left_high l h n =
+    binary Terms.add
+      (binary Terms.add (binary Terms.shift_left h n)
+        (binary Terms.shift_right l (binary Terms.subtract (Terms.number 32) n)))
+      (binary Terms.shift_left (binary Terms.shift_left l (Terms.number 1))
+        (binary Terms.subtract n (Terms.number 33)))
+
+-- ## Their values
+
+two_to : (m n k : ℕ) → m + n ≡ k → 2 ^ m * 2 ^ n ≡ 2 ^ k
+two_to m n k is = sym (pow-add 2 m n) ∙ ap (λ n. 2 ^ n) is
+
+shifted_out : (a k : ℕ) → a < 2 ^ 32 → 32 ≤ k → a / 2 ^ k ≡ 0
+shifted_out a k few far = div-eq_of_lt (omega (few, two-pow-le-two-pow 32 k far))
+
+shifted_away : (a k : ℕ) → 32 ≤ k → a * 2 ^ k % 2 ^ 32 ≡ 0
+shifted_away a k far =
+    let whole : a * 2 ^ k ≡ 2 ^ 32 * (a * 2 ^ (k - 32)) =
+      ap (λ n. a * n) (sym (two_to 32 (k - 32) k (omega far))) ∙ grind in
+    omega whole
+
+-- A number of two words, cut at a place that isn't past the first.
+cut : (l h p q : ℕ)
+    → 0 < p
+    → p * q ≡ 2 ^ 32
+    → l < 2 ^ 32
+    → (l / p + h * q % 2 ^ 32) % 2 ^ 32 + 2 ^ 32 * (h / p) ≡ (l + 2 ^ 32 * h) / p
+cut l h p q some all few =
+    let a : ℕ = h / p in
+    let b : ℕ = h % p in
+    let c : ℕ = l / p in
+    let parts : b + p * a ≡ h = mod-add-div h p in
+    let c_few : c < q =
+      (div-lt_iff_lt-mul some).1 (subst (λ n. l < n) (sym all ∙ mul_comm p q) few) in
+    let b_few : b * q + q ≤ 2 ^ 32 =
+      subst (λ n. b * q + q ≤ n) all
+        (subst (λ n. n ≤ p * q) (suc-mul b q) (mul-le-mul_right q (mod-lt h some))) in
+    let whole : h * q ≡ b * q + 2 ^ 32 * a =
+      ap (λ n. n * q) (sym parts) ∙ subst (λ n. (b + p * a) * q ≡ b * q + n * a) all grind in
+    let out : (l + 2 ^ 32 * h) / p ≡ c + q * h =
+      subst (λ n. (l + n * h) / p ≡ c + q * h) all
+        (ap (λ n. (l + n) / p) (mul_assoc p q h) ∙ add-mul-div_left l (q * h) some) in
+    omega only (out, whole, mul_comm q h, c_few, b_few)
+
+module _ (l h n : ℕ) (l_few : l < 2 ^ 32) (h_few : h < 2 ^ 32) (small : n < 64) where
+  abbrev back : ℕ
+  back = apply Terms.subtract 32 n
+
+  abbrev past : ℕ
+  past = apply Terms.subtract n 33
+
+  pub right_is :
+      apply Terms.add
+          (apply Terms.add (apply Terms.shift_right l n) (apply Terms.shift_left h back))
+          (apply Terms.shift_right (apply Terms.shift_right h 1) past)
+        + 2 ^ 32 * apply Terms.shift_right h n
+      ≡ (l + 2 ^ 32 * h) / 2 ^ n
+  right_is = by_place (compare 32 n)
+    where
+      by_place :
+          (32 < n) ⊎ (n ≤ 32)
+          → apply Terms.add
+                (apply Terms.add (apply Terms.shift_right l n) (apply Terms.shift_left h back))
+                (apply Terms.shift_right (apply Terms.shift_right h 1) past)
+              + 2 ^ 32 * apply Terms.shift_right h n
+            ≡ (l + 2 ^ 32 * h) / 2 ^ n
+      by_place (inr near) =
+          let first : back % 256 ≡ 32 - n = omega near in
+          let gone : h / 2 % 2 ^ 32 / 2 ^ (past % 256) ≡ 0 =
+            shifted_out _ (past % 256) omega (omega near) in
+          let it =
+            cut l h (2 ^ n) (2 ^ (32 - n)) (two-pow-pos n) (two_to n (32 - n) 32 (omega near))
+              l_few in
+          let same : n % 256 ≡ n = omega near in
+          (λ j.
+            ((l / 2 ^ same j % 2 ^ 32 + h * 2 ^ first j % 2 ^ 32) % 2 ^ 32 + gone j % 2 ^ 32)
+              % 2 ^ 32
+            + 2 ^ 32 * (h / 2 ^ same j % 2 ^ 32))
+          ∙ omega only (it, div-le_self l (2 ^ n), div-le_self h (2 ^ n), l_few, h_few)
+      by_place (inl far) =
+          let same : n % 256 ≡ n = omega small in
+          let rest : h / 2 % 2 ^ 32 / 2 ^ (past % 256) ≡ h / 2 ^ (n - 32) =
+            (λ j. small_half j / 2 ^ place j)
+            ∙ div-div-eq-div-mul h 2 (2 ^ (n - 33))
+            ∙ ap (λ m. h / m) (two_to 1 (n - 33) (n - 32) (omega far)) in
+          let goal : (l + 2 ^ 32 * h) / 2 ^ n ≡ h / 2 ^ (n - 32) =
+            ap (λ m. (l + 2 ^ 32 * h) / m) (sym (two_to 32 (n - 32) n (omega far)))
+            ∙ sym (div-div-eq-div-mul (l + 2 ^ 32 * h) (2 ^ 32) (2 ^ (n - 32)))
+            ∙ ap (λ m. m / 2 ^ (n - 32)) omega in
+          (λ j.
+            ((out_of_low j % 2 ^ 32 + away j) % 2 ^ 32 + rest j % 2 ^ 32) % 2 ^ 32
+            + 2 ^ 32 * (out_of_high j % 2 ^ 32))
+          ∙ omega only (goal, div-le_self h (2 ^ (n - 32)), h_few)
+        where
+          small_half : h / 2 % 2 ^ 32 ≡ h / 2
+          small_half = omega h_few
+
+          place : past % 256 ≡ n - 33
+          place = omega (far, small)
+
+          out_of_low : l / 2 ^ (n % 256) ≡ 0
+          out_of_low = shifted_out l (n % 256) l_few (omega (far, small))
+
+          out_of_high : h / 2 ^ (n % 256) ≡ 0
+          out_of_high = shifted_out h (n % 256) h_few (omega (far, small))
+
+          away : h * 2 ^ (back % 256) % 2 ^ 32 ≡ 0
+          away = shifted_away h (back % 256) (omega (far, small))
+
+  pub left_is :
+      (apply Terms.shift_left l n
+          + 2 ^ 32
+            * apply Terms.add
+                (apply Terms.add (apply Terms.shift_left h n) (apply Terms.shift_right l back))
+                (apply Terms.shift_left (apply Terms.shift_left l 1) past))
+        % 2 ^ 64
+      ≡ (l + 2 ^ 32 * h) * 2 ^ n % 2 ^ 64
+  left_is = by_place (compare 32 n)
+    where
+      same : n % 256 ≡ n
+      same = omega small
+
+      by_place :
+          (32 < n) ⊎ (n ≤ 32)
+          → (apply Terms.shift_left l n
+                + 2 ^ 32
+                  * apply Terms.add
+                      (apply Terms.add
+                        (apply Terms.shift_left h n)
+                        (apply Terms.shift_right l back))
+                      (apply Terms.shift_left (apply Terms.shift_left l 1) past))
+              % 2 ^ 64
+            ≡ (l + 2 ^ 32 * h) * 2 ^ n % 2 ^ 64
+      by_place (inr near) =
+          let q : ℕ = 2 ^ n in
+          let first : back % 256 ≡ 32 - n = omega near in
+          let gone : l * 2 ^ (1 % 256) % 2 ^ 32 * 2 ^ (past % 256) % 2 ^ 32 ≡ 0 =
+            shifted_away _ (past % 256) (omega near) in
+          let cut : l * q / 2 ^ 32 ≡ l / 2 ^ (32 - n) =
+            ap (λ m. l * q / m) (sym (two_to (32 - n) n 32 (omega near)))
+            ∙ mul-div-mul_right l (2 ^ (32 - n)) (two-pow-pos n) in
+          let whole : (l + 2 ^ 32 * h) * q ≡ l * q + 2 ^ 32 * (h * q) = grind in
+          (λ j.
+            (l * 2 ^ same j % 2 ^ 32
+              + 2 ^ 32
+                * (((h * 2 ^ same j % 2 ^ 32 + l / 2 ^ first j % 2 ^ 32) % 2 ^ 32 + gone j)
+                    % 2 ^ 32))
+            % 2 ^ 64)
+          ∙ omega only (cut, whole, div-le_self l (2 ^ (32 - n)), l_few)
+      by_place (inl far) =
+          let p : ℕ = 2 ^ (n - 32) in
+          let split : 2 ^ n ≡ 2 ^ 32 * p = sym (two_to 32 (n - 32) n (omega far)) in
+          let out : l / 2 ^ (back % 256) ≡ 0 =
+            shifted_out l (back % 256) l_few (omega (far, small)) in
+          let low_away : l * 2 ^ (n % 256) % 2 ^ 32 ≡ 0 =
+            shifted_away l (n % 256) (omega (far, small)) in
+          let high_away : h * 2 ^ (n % 256) % 2 ^ 32 ≡ 0 =
+            shifted_away h (n % 256) (omega (far, small)) in
+          let place : past % 256 ≡ n - 33 = omega (far, small) in
+          let twice : l * 2 * 2 ^ (n - 33) ≡ l * p =
+            mul_assoc l 2 (2 ^ (n - 33))
+            ∙ ap (λ m. l * m) (two_to 1 (n - 33) (n - 32) (omega far)) in
+          let kept : l * 2 % 2 ^ 32 * 2 ^ (past % 256) % 2 ^ 32 ≡ l * p % 2 ^ 32 =
+            ap (λ m. l * 2 % 2 ^ 32 * 2 ^ m % 2 ^ 32) place
+            ∙ mod-mul-mod _ _ _
+            ∙ ap (λ m. m % 2 ^ 32) twice in
+          let whole : (l + 2 ^ 32 * h) * 2 ^ n ≡ 2 ^ 32 * (l * p) + 2 ^ 64 * (h * p) =
+            ap (λ m. (l + 2 ^ 32 * h) * m) split ∙ grind in
+          (λ j.
+            (low_away j + 2 ^ 32 * (((high_away j + out j % 2 ^ 32) % 2 ^ 32 + kept j) % 2 ^ 32))
+            % 2 ^ 64)
+          ∙ omega only whole
+
+-- ## Numbers of any span, where a signed one keeps its sign
+
+-- A negative number shifts as its bits turned over do, and then these are turned back.
+abbrev pub full : Span → ℕ
+full = elim [ one ↦ 0xff | two ↦ 0xffff | _ ↦ 0xffffffff ]
+
+abbrev pub sign_place : Span → ℕ
+sign_place = elim [ one ↦ 7 | two ↦ 15 | _ ↦ 31 ]
+
+abbrev top_word : Span → Wide → Term
+top_word = elim [ eight ↦ λ a. a.high | _ ↦ λ a. a.low ]
+
+abbrev pub mask_of : Span → Wide → Term
+mask_of span a =
+    binary Terms.multiply
+      (binary Terms.shift_right (top_word span a) (Terms.number (sign_place span)))
+      (Terms.number (full span))
+
+abbrev turned_by : (signed : Bool) (mask t : Term) → Term
+turned_by signed m t = cond signed (binary Terms.xor t m) t
+
+abbrev pub right_of : (signed : Bool) → Span → (a : Wide) (amount : Term) → Wide
+right_of signed span a n =
+    let m : Term = mask_of span a in
+    let l : Term = turned_by signed m a.low in
+    let h : Term = turned_by signed m a.high in
+    elim span [
+      | eight ↦ record {
+        low = turned_by signed m (right_low l h n);
+        high = turned_by signed m (binary Terms.shift_right h n);
+      }
+      | _ ↦ record { low = turned_by signed m (binary Terms.shift_right l n); high = zero_term }
+    ]
+
+abbrev pub left_of : Span → (a : Wide) (amount : Term) → Wide
+left_of span a n = two_parts span (binary Terms.shift_left a.low n) (left_high a.low a.high n)
+
+-- Its bits turned over, if it is negative.
+abbrev pub turn : (negative : Bool) (all x : ℕ) → ℕ
+turn negative all x = cond negative (all - 1 - x) x
+
+-- The number that is meant, by its bits.
+abbrev pub right_bits : (signed : Bool) (all x n : ℕ) → ℕ
+right_bits signed all x n =
+    let s : Bool = signed && leb (all / 2) x in turn s all (turn s all x / 2 ^ n)
+
+word_turned : (w t : ℕ) (s : Bool) → t < 2 ^ w → bit_xor t (flag s * (2 ^ w - 1)) ≡ turn s (2 ^ w) t
+word_turned w t true few =
+    (λ j. bit_xor (sym (mod-eq_of_lt few) j) (one-mul (2 ^ w - 1) j))
+    ∙ bit_xor-two-pow-sub-one w t
+    ∙ ap (λ n. 2 ^ w - 1 - n) (mod-eq_of_lt few)
+word_turned w t false few = ap (bit_xor t) (zero-mul (2 ^ w - 1)) ∙ bit_xor-zero t
+
+turn_few : (s : Bool) (all x : ℕ) → x < all → turn s all x < all
+turn_few true all x few = omega few
+turn_few false all x few = few
+
+-- One word of up to 32 bits.
+word_shifted : (w l m mask : ℕ) (s : Bool)
+    → w ≤ 32
+    → l < 2 ^ w
+    → m < 256
+    → mask ≡ flag s * (2 ^ w - 1)
+    → apply Terms.xor (apply Terms.shift_right (apply Terms.xor l mask) m) mask
+      ≡ turn s (2 ^ w) (turn s (2 ^ w) l / 2 ^ m)
+word_shifted w l m mask s narrow few small mask_is =
+    let all : 2 ^ w ≤ 2 ^ 32 = two-pow-le-two-pow w 32 narrow in
+    let x : ℕ = turn s (2 ^ w) l in
+    let x_few : x < 2 ^ w = turn_few s (2 ^ w) l few in
+    let y_few : x / 2 ^ m < 2 ^ w = omega (div-le_self x (2 ^ m), x_few) in
+    let first : bit_xor l mask ≡ x = ap (bit_xor l) mask_is ∙ word_turned w l s few in
+    let inner : bit_xor l mask % 2 ^ 32 / 2 ^ (m % 256) % 2 ^ 32 ≡ x / 2 ^ m =
+      (λ j. first j % 2 ^ 32 / 2 ^ mod-eq_of_lt small j % 2 ^ 32)
+      ∙ ap (λ n. n / 2 ^ m % 2 ^ 32) (mod-eq_of_lt (omega (x_few, all)))
+      ∙ mod-eq_of_lt (omega (y_few, all)) in
+    (λ j. bit_xor (inner j) (mask_is j) % 2 ^ 32)
+    ∙ ap (λ n. n % 2 ^ 32) (word_turned w (x / 2 ^ m) s y_few)
+    ∙ mod-eq_of_lt (omega (turn_few s (2 ^ w) (x / 2 ^ m) y_few, all))
+
+-- The sign, by the topmost bit.
+sign_is : (half l : ℕ) → 0 < half → l < 2 * half → l / half ≡ flag (leb half l)
+sign_is half l some few = by_test (leb half l) refl
+  where
+    by_test : (b : Bool) → leb half l ≡ b → l / half ≡ flag b
+    by_test true is = div-eq_of_lt-le half (omega ((leb-eq-true_iff half l).0 is)) (omega few)
+    by_test false is = div-eq_of_lt ((leb-eq-false_iff half l).0 is)
+
+module _ (base : ℕ) (places : Places) (bytes : ℕ → ℕ) where
+  abbrev at : Wide → ℕ
+  at = number_at base places bytes
+
+  number_good : (n : ℕ) → Good base places bytes 1 (Terms.number n)
+  number_good = a_number base places bytes
+
+  both_good : (op : Terms.Binary) {t u : Term} {d e : ℕ} (k : ℕ)
+      → Good base places bytes d t
+      → Good base places bytes e u
+      → d ≤ k
+      → suc e ≤ k
+      → 2 ≤ k
+      → Good base places bytes k (binary op t u)
+  both_good = with_both base places bytes
+
+  right_low_good : {l h n : Term}
+      → Good base places bytes 3 l
+      → Good base places bytes 3 h
+      → Good base places bytes 2 n
+      → Good base places bytes 5 (right_low l h n)
+  right_low_good l h n =
+      both_good Terms.add 5
+        (both_good Terms.add 5 (both_good Terms.shift_right 3 l n omega omega omega)
+          (both_good Terms.shift_left 4 h
+            (both_good Terms.subtract 3 (number_good 32) n omega omega omega) omega omega omega)
+          omega omega omega)
+        (both_good Terms.shift_right 3
+          (both_good Terms.shift_right 3 h (number_good 1) omega omega omega)
+          (both_good Terms.subtract 2 n (number_good 33) omega omega omega) omega omega omega)
+        omega omega omega
+
+  mask_good : {t : Term} (place all : ℕ)
+      → Good base places bytes 1 t
+      → Good base places bytes 2 (
+          binary Terms.multiply
+            (binary Terms.shift_right t (Terms.number place))
+            (Terms.number all))
+  mask_good place all t =
+      both_good Terms.multiply 2
+        (both_good Terms.shift_right 2 t (number_good place) omega omega omega) (number_good all)
+        omega omega omega
+
+  flag_times : (s : Bool) (all : ℕ) → all < 2 ^ 32 → flag s % 2 ^ 32 * all % 2 ^ 32 ≡ flag s * all
+  flag_times true all few = omega few
+  flag_times false all _ = omega
+
+  -- One word of a signed number.
+  narrow_right : (span : Span) (w : ℕ) (a : Wide) (n : Term) (m : ℕ)
+      → ¬ (span ≡ eight)
+      → (w ≤ 32) × (256 ^ length_of span ≡ 2 ^ w)
+      → (mask_of span a
+          ≡ binary Terms.multiply
+              (binary Terms.shift_right a.low (Terms.number (w - 1)))
+              (Terms.number (2 ^ w - 1)))
+      → (value base bytes a.low / 2 ^ (w - 1) ≡ flag (leb (2 ^ w / 2) (value base bytes a.low)))
+      → Light base places bytes a
+      → at a < 2 ^ w
+      → Good base places bytes 2 n
+      → value base bytes n ≡ m
+      → m < w
+      → Result base places bytes span
+          (record {
+            low =
+                binary Terms.xor
+                  (binary Terms.shift_right (binary Terms.xor a.low (mask_of span a)) n)
+                  (mask_of span a);
+            high = zero_term;
+          })
+          (right_bits true (2 ^ w) (at a) m)
+  narrow_right span w a n m other (within, size) mask sign light few good is small =
+      narrow base places bytes span other _ _
+        (both_good Terms.xor 6
+          (both_good Terms.shift_right 3 (both_good Terms.xor 3 light.low masked omega omega omega)
+            good omega omega omega)
+          masked omega omega omega)
+        (ap (λ n. n % 2 ^ 32)
+          (ap
+              (λ m.
+                apply Terms.xor (apply Terms.shift_right (apply Terms.xor l mask_value) m)
+                  mask_value)
+              is
+            ∙ word_shifted w l m mask_value (leb (2 ^ w / 2) l) within
+                (subst (λ n. n < 2 ^ w) here few) (omega (small, within)) mask_is
+            ∙ ap (λ x. right_bits true (2 ^ w) x m) (sym here)))
+    where
+      l : ℕ
+      l = value base bytes a.low
+
+      all : 2 ^ w ≤ 2 ^ 32
+      all = two-pow-le-two-pow w 32 within
+
+      here : at a ≡ l
+      here = omega (few, all)
+
+      masked : Good base places bytes 2 (mask_of span a)
+      masked = subst (Good base places bytes 2) (sym mask) (mask_good (w - 1) (2 ^ w - 1) light.low)
+
+      mask_value : ℕ
+      mask_value = value base bytes (mask_of span a)
+
+      place : (w - 1) % 2 ^ 32 % 256 ≡ w - 1
+      place = omega within
+
+      rest : (2 ^ w - 1) % 2 ^ 32 ≡ 2 ^ w - 1
+      rest = omega (all, two-pow-pos w)
+
+      mask_is : mask_value ≡ flag (leb (2 ^ w / 2) l) * (2 ^ w - 1)
+      mask_is =
+          ap (value base bytes) mask
+          ∙ (λ j. l / 2 ^ place j % 2 ^ 32 * rest j % 2 ^ 32)
+          ∙ ap (λ n. n % 2 ^ 32 * (2 ^ w - 1) % 2 ^ 32) sign
+          ∙ flag_times _ (2 ^ w - 1) (omega (all, two-pow-pos w))
+
+  abbrev low_value : (l h m : ℕ) → ℕ
+  low_value l h m =
+      apply Terms.add
+        (apply Terms.add (apply Terms.shift_right l m)
+          (apply Terms.shift_left h (apply Terms.subtract 32 m)))
+        (apply Terms.shift_right (apply Terms.shift_right h 1) (apply Terms.subtract m 33))
+
+  plain_right : (span : Span) (a : Wide) (n : Term) (m : ℕ)
+      → ¬ (span ≡ eight)
+      → at a < 2 ^ 32
+      → Light base places bytes a
+      → Good base places bytes 2 n
+      → value base bytes n ≡ m
+      → m < 256
+      → Result base places bytes span
+          (record { low = binary Terms.shift_right a.low n; high = zero_term })
+          (at a / 2 ^ m)
+  plain_right span a n m other few light good is small =
+      narrow base places bytes span other _ _
+        (both_good Terms.shift_right 6 light.low good omega omega omega)
+        let here : value base bytes a.low ≡ at a = omega few in
+          (λ j. here j / 2 ^ (is j % 256) % 2 ^ 32 % 2 ^ 32)
+          ∙ ap (λ k. at a / 2 ^ k % 2 ^ 32 % 2 ^ 32) (mod-eq_of_lt small)
+          ∙ omega
+
+  -- Both words turned over are the number turned over.
+  both_turned : (s : Bool) (x y : ℕ)
+      → x < 2 ^ 32
+      → y < 2 ^ 32
+      → turn s (2 ^ 32) x + 2 ^ 32 * turn s (2 ^ 32) y ≡ turn s (2 ^ 64) (x + 2 ^ 32 * y)
+  both_turned true x y x_few y_few = omega (x_few, y_few)
+  both_turned false x y x_few y_few = refl
+
+  wide_right : (a : Wide) (n : Term) (m : ℕ)
+      → Light base places bytes a
+      → Good base places bytes 2 n
+      → value base bytes n ≡ m
+      → m < 64
+      → Result base places bytes eight (right_of true eight a n) (right_bits true (2 ^ 64) (at a) m)
+  wide_right a n m light good is small = record {
+    low =
+        both_good Terms.xor 6 (right_low_good (turned_good light.low) (turned_good light.high) good)
+          masked omega omega omega;
+    high =
+        both_good Terms.xor 6
+          (both_good Terms.shift_right 3 (turned_good light.high) good omega omega omega) masked
+          omega omega omega;
+    is =
+        ap (λ x. x % 2 ^ 64)
+          (ap
+              (λ m.
+                apply Terms.xor (low_value (apply Terms.xor l mk) (apply Terms.xor h mk) m) mk
+                + 2 ^ 32 * apply Terms.xor (apply Terms.shift_right (apply Terms.xor h mk) m) mk)
+              is
+            ∙ (λ j.
+                apply Terms.xor (low_value (over l light.low.few j) (over h light.high.few j) m) mk
+                + 2 ^ 32 * apply Terms.xor (apply Terms.shift_right (over h light.high.few j) m) mk)
+            ∙ (λ j. over p omega j + 2 ^ 32 * over q omega j)
+            ∙ both_turned s p q omega omega
+            ∙ ap (turn s (2 ^ 64)) (
+                right_is _ _ m (turn_few s (2 ^ 32) l light.low.few)
+                  (turn_few s (2 ^ 32) h light.high.few) small
+                ∙ ap (λ x. x / 2 ^ m) (both_turned s l h light.low.few light.high.few))
+            ∙ ap (λ s. turn s (2 ^ 64) (turn s (2 ^ 64) (at a) / 2 ^ m)) same_sign);
+  }
+    where
+      l : ℕ
+      l = value base bytes a.low
+
+      h : ℕ
+      h = value base bytes a.high
+
+      s : Bool
+      s = leb (2 ^ 31) h
+
+      mk : ℕ
+      mk = value base bytes (mask_of eight a)
+
+      mk_is : mk ≡ flag s * (2 ^ 32 - 1)
+      mk_is =
+          ap (λ n. n % 2 ^ 32 * (2 ^ 32 - 1) % 2 ^ 32)
+            (sign_is (2 ^ 31) h omega (omega light.high.few))
+          ∙ flag_times s (2 ^ 32 - 1) omega
+
+      masked : Good base places bytes 2 (mask_of eight a)
+      masked = mask_good 31 (2 ^ 32 - 1) light.high
+
+      turned_good : {t : Term}
+          → Good base places bytes 1 t
+          → Good base places bytes 3 (binary Terms.xor t (mask_of eight a))
+      turned_good t = both_good Terms.xor 3 t masked omega omega omega
+
+      over : (t : ℕ) → t < 2 ^ 32 → apply Terms.xor t mk ≡ turn s (2 ^ 32) t
+      over t few =
+          ap (λ m. bit_xor t m % 2 ^ 32) mk_is
+          ∙ ap (λ n. n % 2 ^ 32) (word_turned 32 t s few)
+          ∙ mod-eq_of_lt (turn_few s (2 ^ 32) t few)
+
+      p : ℕ
+      p = low_value (turn s (2 ^ 32) l) (turn s (2 ^ 32) h) m
+
+      q : ℕ
+      q = apply Terms.shift_right (turn s (2 ^ 32) h) m
+
+      same_sign : s ≡ leb (2 ^ 64 / 2) (at a)
+      same_sign = by_test (leb (2 ^ 31) h) refl
+        where
+          by_test : (b : Bool) → leb (2 ^ 31) h ≡ b → b ≡ leb (2 ^ 64 / 2) (at a)
+          by_test true is = sym ((leb-eq-true_iff _ _).1 (omega ((leb-eq-true_iff _ _).0 is)))
+          by_test false is =
+              sym ((leb-eq-false_iff _ _).1 (omega ((leb-eq-false_iff _ _).0 is, light.low.few)))
+
+  pub right_good : (signed : Bool) (span : Span) (a : Wide) (n : Term) (m : ℕ)
+      → Light base places bytes a
+      → at a < 256 ^ length_of span
+      → Good base places bytes 2 n
+      → value base bytes n ≡ m
+      → m < 8 * length_of span
+      → Result base places bytes span
+          (right_of signed span a n)
+          (right_bits signed (256 ^ length_of span) (at a) m)
+  right_good false eight a n m light few good is small = record {
+    low = more_room base places bytes 6 omega (
+        right_low_good (more_room base places bytes 3 omega light.low)
+          (more_room base places bytes 3 omega light.high) good);
+    high = both_good Terms.shift_right 6 light.high good omega omega omega;
+    is =
+        ap (λ x. x % 256 ^ 8)
+          (ap
+              (λ m.
+                low_value (value base bytes a.low) (value base bytes a.high) m
+                + 2 ^ 32 * apply Terms.shift_right (value base bytes a.high) m)
+              is
+            ∙ right_is _ _ m light.low.few light.high.few small);
+  }
+  right_good true eight a n m light few good is small = wide_right a n m light good is small
+  right_good false one a n m light few good is small =
+      plain_right one a n m (not_eight base places bytes one tt) (omega few) light good is
+        (omega small)
+  right_good true one a n m light few good is small =
+      narrow_right one 8 a n m (not_eight base places bytes one tt) (omega, refl) refl
+        (sign_is (2 ^ 7) _ omega (omega few)) light few good is (omega small)
+  right_good false two a n m light few good is small =
+      plain_right two a n m (not_eight base places bytes two tt) (omega few) light good is
+        (omega small)
+  right_good true two a n m light few good is small =
+      narrow_right two 16 a n m (not_eight base places bytes two tt) (omega, refl) refl
+        (sign_is (2 ^ 15) _ omega (omega few)) light few good is (omega small)
+  right_good false four a n m light few good is small =
+      plain_right four a n m (not_eight base places bytes four tt) (omega few) light good is
+        (omega small)
+  right_good true four a n m light few good is small =
+      narrow_right four 32 a n m (not_eight base places bytes four tt) (omega, refl) refl
+        (sign_is (2 ^ 31) _ omega (omega few)) light few good is (omega small)
+
+  left_high_good : {l h n : Term} (k : ℕ)
+      → Good base places bytes 1 l
+      → Good base places bytes 1 h
+      → Good base places bytes 2 n
+      → 5 ≤ k
+      → Good base places bytes k (left_high l h n)
+  left_high_good k l h n more =
+      both_good Terms.add k
+        (both_good Terms.add 5 (both_good Terms.shift_left 3 h n omega omega omega)
+          (both_good Terms.shift_right 4 l
+            (both_good Terms.subtract 3 (number_good 32) n omega omega omega) omega omega omega)
+          omega omega omega)
+        (both_good Terms.shift_left 3
+          (both_good Terms.shift_left 2 l (number_good 1) omega omega omega)
+          (both_good Terms.subtract 2 n (number_good 33) omega omega omega) omega omega omega)
+        (omega more) (omega more) (omega more)
+
+  abbrev high_value : (l h m : ℕ) → ℕ
+  high_value l h m =
+      apply Terms.add
+        (apply Terms.add (apply Terms.shift_left h m)
+          (apply Terms.shift_right l (apply Terms.subtract 32 m)))
+        (apply Terms.shift_left (apply Terms.shift_left l 1) (apply Terms.subtract m 33))
+
+  plain_left : (span : Span) (a : Wide) (n : Term) (m : ℕ)
+      → ¬ (span ≡ eight)
+      → at a < 2 ^ 32
+      → Light base places bytes a
+      → Good base places bytes 2 n
+      → value base bytes n ≡ m
+      → m < 256
+      → Result base places bytes span
+          (record { low = binary Terms.shift_left a.low n; high = zero_term })
+          (at a * 2 ^ m)
+  plain_left span a n m other few light good is small =
+      narrow base places bytes span other _ _
+        (both_good Terms.shift_left 6 light.low good omega omega omega)
+        let here : value base bytes a.low ≡ at a = omega few in
+          (λ j. here j * 2 ^ (is j % 256) % 2 ^ 32 % 2 ^ 32)
+          ∙ ap (λ k. at a * 2 ^ k % 2 ^ 32 % 2 ^ 32) (mod-eq_of_lt small)
+          ∙ omega
+
+  pub left_good : (span : Span) (a : Wide) (n : Term) (m : ℕ)
+      → Light base places bytes a
+      → at a < 256 ^ length_of span
+      → Good base places bytes 2 n
+      → value base bytes n ≡ m
+      → m < 8 * length_of span
+      → Result base places bytes span (left_of span a n) (at a * 2 ^ m)
+  left_good eight a n m light few good is small = record {
+    low = both_good Terms.shift_left 6 light.low good omega omega omega;
+    high = left_high_good 6 light.low light.high good omega;
+    is =
+        ap
+          (λ m.
+            (apply Terms.shift_left (value base bytes a.low) m
+              + 2 ^ 32 * high_value (value base bytes a.low) (value base bytes a.high) m)
+            % 2 ^ 64)
+          is
+        ∙ left_is _ _ m light.low.few light.high.few small;
+  }
+  left_good one a n m light few good is small =
+      plain_left one a n m (not_eight base places bytes one tt) (omega few) light good is
+        (omega small)
+  left_good two a n m light few good is small =
+      plain_left two a n m (not_eight base places bytes two tt) (omega few) light good is
+        (omega small)
+  left_good four a n m light few good is small =
+      plain_left four a n m (not_eight base places bytes four tt) (omega few) light good is
+        (omega small)

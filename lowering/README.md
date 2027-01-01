@@ -20,6 +20,7 @@ It takes Rattle's MIR straight to Thumb, for targets with 32- or 64-bit pointers
 | `Reaches`, `Paths` | One run of a MIR computation, with the registers it touches: to a value, a fault or an abort, a part of it, or for ever | proved |
 | `Homes`, `Matching` | Where each local lives, and when the chip's memory shows what MIR has | proved |
 | `Numbers`, `Wides`, `Arithmetic`, `Operators`, `Operands` | Rattle's numbers and operators on them, in one or two words | proved |
+| `Shifts`, `Shifting`, `Dividing`, `Extending`, `Further`, `Converting` | More of them: shifts, division, minimum and maximum, negation and casts | proved |
 | `Reading`, `Putting`, `Straight`, `Transfers` | Operands, places, assignments, loads and stores | proved |
 | `Devices`, `Touching` | Calls of [`platform`](../platform) that read or write a device register, as one load or store each | proved |
 | `Branching` | Jumps, tests, and runs that are known only for so many steps | proved |
@@ -52,12 +53,14 @@ Calls may go as deep as the room for frames allows. Where it runs out, the code 
 So far the compiler takes:
 
 - functions that call each other and themselves by name, with arguments and results of any type that can be copied. A generic function gets a copy for each of its types;
-- numbers, booleans and pointers: copies, constants, adding, subtracting, multiplying, bitwise operators and comparing. Other types can be copied;
+- numbers of up to 64 bits, booleans and pointers: copies, constants, adding, subtracting, multiplying, shifts, bitwise operators, negation, absolute values, minimum, maximum and comparing. Other types can be copied;
+- division and remainders of up to 32 bits, by the processor's own instructions;
+- casts from integers and booleans to integers, which keep the number or cut it;
 - loads and stores through pointers;
 - reads and writes of device registers of 8, 16 and 32 bits, for a target whose system calls are `platform`'s;
 - conditions, blocks, loops, returns and aborts.
 
-It gives no code for anything else, such as division, shifts, casts, fields, switches and calls through pointers. Those come next.
+It gives no code for anything else, such as saturating arithmetic, rotations, counting bits, dividing 64-bit numbers, floats, fields, switches and calls through pointers. Those come next.
 
 Proved means that AnTT checks it, with no axiom. It is about the Arm model, which was compared with simulators and not with a chip. What the theorems ask of the chip is a premise (`Running` in [`States`](thumb/src/States.antt), and `Host` in [`Aboard`](thumb/src/Aboard.antt)). [`rp2350`](rp2350) has its own part below.
 
@@ -83,7 +86,7 @@ Registers that only take writes, such as those that set and clear GPIO bits, can
 
 [`tests/qemu.py`](tests/qemu.py) makes random programs, compiles them with the compiler that the proof is about, and runs the code on QEMU's Cortex-M33 (`mps2-an505`). A program has up to four functions, which call each other and themselves, one of them generic. The test compares where the code ends, its result, every local of the first function and memory with a small interpreter of MIR, written separately, and checks that nothing outside the room for frames was written. Half the programs have 32-bit pointers and half 64-bit ones, and a third have little room, so that some run out of it.
 
-In the last run, 480 programs with 0.9 MB of code and 5974 calls all agreed, and 75 of them ran out of room where they should. Each always ends, after at most 4000 statements.
+In the last runs, 1600 programs with 3.3 MB of code all agreed, and about one in six ran out of room where it should. Each always ends, after at most 4000 statements.
 
 Register accesses in them go to ordinary memory. So the test sees their addresses, widths and values, and not their order or number.
 

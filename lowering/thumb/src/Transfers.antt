@@ -39,7 +39,8 @@ from ThumbLowering.Reaches use
     Reaches, chooses, ends, faulted, faults, faults-bind, misuses, reaches-bind, remembers, returned
 from ThumbLowering.Reading use is_read
 from ThumbLowering.Straight use
-    Agrees, assigns_binary, assigns_operand, compute, finishes, shows_all, straight
+    Agrees, assigns_binary, assigns_cast, assigns_operand, assigns_unary, compute, finishes,
+    shows_all, straight
 from ThumbLowering.Terms use Term
 from ThumbLowering.Wides use fetch, fetches, put_number, puts
 from native.List use get_elem?
@@ -672,6 +673,15 @@ mod _ (s : Setting) (little : s.context.declarations.target.endianness ≡ littl
       by_rvalue home home_is (Rvalue.binary o ty left other) computing =
           assigns_binary s little {bytes = bytes} {locals = locals} {blocks = blocks} x home o ty
             left other c home_is computing matches
+      by_rvalue home home_is (Rvalue.unary o ty operand) computing =
+          assigns_unary s little {bytes = bytes} {locals = locals} {blocks = blocks} x home o ty
+            operand c home_is computing matches
+      by_rvalue home home_is (Rvalue.cast from to o) computing =
+          assigns_cast s little {bytes = bytes} {locals = locals} {blocks = blocks} x home false
+            from to o c home_is computing matches
+      by_rvalue home home_is (Rvalue.truncating_cast from to o) computing =
+          assigns_cast s little {bytes = bytes} {locals = locals} {blocks = blocks} x home true from
+            to o c home_is computing matches
       by_rvalue home home_is (Rvalue.load place) computing =
           assigns_load {bytes = bytes} {locals = locals} {blocks = blocks} x home place c home_is
             computing matches

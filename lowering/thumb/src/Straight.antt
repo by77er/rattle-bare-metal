@@ -1,35 +1,41 @@
 -- SPDX-License-Identifier: Apache-2.0
 -- Statements that only change locals and memory, as commands.
 from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌+◌, ◌^◌
-from RattleDenotation.Context use Action, Context, gives, has_type
+from RattleDenotation.Context use Action, Context, concrete, gives, has_type
 from RattleDenotation.Denotation use
     Flow, finish_with, normally, or_fault, run_action, run_statement
-from RattleDenotation.Expressions use Locals, evaluate, gives_in, read, read_as, update
+from RattleDenotation.Expressions use Locals, cast_by, evaluate, gives_in, read, read_as, update
 from RattleDenotation.Operations use Call, Op
 from RattleLanguage.Layout use layout_of
 from RattleLanguage.Layout.Scalars use Layout
-from RattleLanguage.Operators use binary_mode, binary_value
+from RattleLanguage.Operators use
+    binary_mode, binary_value, cast_value, truncated_value, unary_mode, unary_value
 from RattleLanguage.Options use bind, only_if
 from RattleLanguage.Proofs.Options use bind_found, only_if_found
 from RattleLanguage.Syntax use
-    BinaryOp, Local, Mode, Operand, Rvalue, Statement, Ty, any_nan, saturating, strict, wrapping
+    BinaryOp, Local, Mode, Operand, Rvalue, Statement, Ty, UnaryOp, any_nan, saturating, strict,
+    wrapping
 from RattleLanguage.Target use Target, little_endian
-from RattleLanguage.Types use same_type
+from RattleLanguage.Types use Concrete, same_type, scalar
 from RattleLanguage.Value use Value
 from RattleMemory.Memory use Memory
 from RattleTrees.Node use fault, ret, ◌⊕◌
 from RattleTrees.Proofs.Tree use pure-bind, root-node
 from RattleTrees.Tree use Tree, root, ◌>>=◌
 from ThumbLowering.Commands use CanRun, Command, Roomy, after, nothing
+from ThumbLowering.Converting use
+    cast_operate, cast_right, truncated_right, unary_operate, unary_right
 from ThumbLowering.Copies use copy
 from ThumbLowering.Homes use Home, Placed, at_home
 from ThumbLowering.Matching use
     IsHome, Matches, Setting, assigned, home_apart, home_steady, homes_from, plan
 from ThumbLowering.Numbers use Span, numeric
-from ThumbLowering.Operands use operate, right
+from ThumbLowering.Operands use AtHand, operate, right
+from ThumbLowering.Operators use Delivers
 from ThumbLowering.Putting use Elsewhere, PutsValue, is_from, place_terms, put, put_right, put_wide
 from ThumbLowering.Reaches use Reaches, ends, faulted, faults, faults-bind, returned
-from ThumbLowering.Reading use Shows, is_read, operand_number, operand_right, typed_found
+from ThumbLowering.Reading use
+    Shows, is_read, operand_number, operand_right, scalar_found, scalar_of, typed_found
 from ThumbLowering.Wides use Wide, fetch, number_at, put_number
 from native.Bool use eqb-eq-true_iff
 from native.List use get_elem?
@@ -44,7 +50,35 @@ from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 abbrev is_plain : Mode → Bool
 is_plain = elim [ any_nan ↦ false | _ ↦ true ]
 
+with_mode : (mode : Mode) (v : Value) → is_plain mode ≡ true → gives_in mode v ≡ gives v
+with_mode strict v _ = refl
+with_mode wrapping v _ = refl
+with_mode saturating v _ = refl
+with_mode any_nan v never = absurd (false≢true never)
+
+-- Two steps from a value as one.
+in_two : {A B C : Type 0} (o : Option A) (f : A → Option B) (g : B → Option C)
+    → bind (bind o f) g ≡ bind o λ a. bind (f a) g
+in_two none f g = refl
+in_two (some a) f g = refl
+
+plainly :
+    (o : Option Value) (mode : Mode) → is_plain mode ≡ true → bind o (gives_in mode) ≡ bind o gives
+plainly none mode _ = refl
+plainly (some v) mode plain = with_mode mode v plain
+
 mod _ (context : Context) (homes : List Home) where
+  -- From one operand that is a number, and what computes the result from it.
+  abbrev from_one : Home → Operand → ((own : Ty) → Wide → Option Wide) → Option Command
+  from_one home o f = bind (numeric context.declarations.target home.type) λ span.
+      bind (operand_number context homes o)
+        λ (own, a). bind (f own a) λ w. some (put_number span (at_home home) w)
+
+  abbrev from_cast : Home → (to : Ty) → Operand → Option Command
+  from_cast home to o =
+      bind (concrete context to)
+        λ own. bind (scalar_of own) λ known. from_one home o (cast_operate known)
+
   -- What puts an expression's value in the home of a local.
   abbrev pub compute : Home → Local → Rvalue → Option Command
   compute home target (Rvalue.operand o) =
@@ -57,6 +91,10 @@ mod _ (context : Context) (homes : List Home) where
             bind (operand_number context homes right) λ (right_type, b).
               bind (operate context.declarations.target op left_type right_type a b)
                 λ w. some (put_number span (at_home home) w)
+  compute home target (Rvalue.unary op _ o) =
+      bind (only_if (is_plain (unary_mode op)) tt) λ _. from_one home o (unary_operate op)
+  compute home target (Rvalue.cast _ to o) = from_cast home to o
+  compute home target (Rvalue.truncating_cast _ to o) = from_cast home to o
   compute home target (Rvalue.load place) = bind (place_terms context homes place) λ (own, terms).
       bind (only_if (same_type home.type own) tt) λ _.
         elim (numeric context.declarations.target home.type) [
@@ -242,6 +280,35 @@ mod _ (s : Setting) (little : s.context.declarations.target.endianness ≡ littl
             (evaluate s.context locals (Rvalue.operand o)) c home_is matches v
             (ap (λ o. bind o gives) given) (here v given (is_read o x) refl compiled)
 
+  -- A value that is at hand, put in a local's home.
+  put_there :
+      {bytes : ℕ → ℕ} {locals : Locals} {blocks : Memory} (x : Local) (home : Home) (span : Span)
+      (w : Wide) (r : Value)
+      → IsHome s (suc x) home
+      → numeric target home.type ≡ some span
+      → Matches s bytes locals blocks
+      → Delivers target s.base s.places bytes w r
+      → PutsValue s little
+          (s.base + home.offset)
+          home.layout r bytes
+          (put_number span (at_home home) w)
+  put_there {bytes} x home span w r home_is span_is matches it =
+      put_wide s little {bytes = bytes} home.type home.layout span (at_home home)
+        (s.base + home.offset) w r span_is ((plan s).each (suc x) home home_is).laid matches.small
+        (record {
+          low_reads = it.low.reads;
+          high_reads = it.high.reads;
+          low_few = it.low.few;
+          high_few = it.high.few;
+          low_depth = it.low.deep;
+          high_depth = it.high.deep;
+        })
+        (λ sized few.
+          ap (λ n. number_at s.base s.places bytes w % 256 ^ n) (sym sized)
+          ∙ it.means
+          ∙ sym (mod-eq_of_lt few))
+        (home_steady s (suc x) home (s.base + home.offset) home.layout.size bytes home_is)
+
   pub assigns_binary :
       {bytes : ℕ → ℕ} {locals : Locals} {blocks : Memory} (x : Local) (home : Home) (op : BinaryOp)
       (ty : Ty) (left other : Operand) (c : Command)
@@ -268,12 +335,6 @@ mod _ (s : Setting) (little : s.context.declarations.target.endianness ≡ littl
       steps : Option Value → Option Value → Option Action
       steps first second =
           bind first λ v. bind second λ u. bind (binary_value op v u) (gives_in (binary_mode op))
-
-      with_mode : (mode : Mode) (v : Value) → is_plain mode ≡ true → gives_in mode v ≡ gives v
-      with_mode strict v _ = refl
-      with_mode wrapping v _ = refl
-      with_mode saturating v _ = refl
-      with_mode any_nan v never = absurd (false≢true never)
 
       by_left : (span : Span) (left_type other_type : Ty) (a b w : Wide)
           → is_plain (binary_mode op) ≡ true
@@ -328,20 +389,116 @@ mod _ (s : Setting) (little : s.context.declarations.target.endianness ≡ littl
                   ∙ (λ j. bind (found j) (gives_in (binary_mode op)))
                   ∙ with_mode (binary_mode op) r plain)
                 (subst (PutsValue s little (s.base + home.offset) home.layout r bytes) c_is (
-                  put_wide s little {bytes = bytes} home.type home.layout span (at_home home)
-                    (s.base + home.offset) w r span_is ((plan s).each (suc x) home home_is).laid
-                    matches.small
-                    (record {
-                      low_reads = it.low.reads;
-                      high_reads = it.high.reads;
-                      low_few = it.low.few;
-                      high_few = it.high.few;
-                      low_depth = it.low.deep;
-                      high_depth = it.high.deep;
-                    })
-                    (λ sized few.
-                      ap (λ n. number_at s.base s.places bytes w % 256 ^ n) (sym sized)
-                      ∙ it.means
-                      ∙ sym (mod-eq_of_lt few))
-                    (home_steady s (suc x) home (s.base + home.offset) home.layout.size bytes
-                      home_is)))
+                  put_there {bytes = bytes} {locals = locals} {blocks = blocks} x home span w r
+                    home_is span_is matches it))
+
+  -- Whatever MIR computes from one operand.
+  assigns_one :
+      {bytes : ℕ → ℕ} {locals : Locals} {blocks : Memory} (x : Local) (home : Home) (o : Operand)
+      (c : Command) (f : (own : Ty) → Wide → Option Wide) (step : Value → Option Value)
+      (action : Option Action)
+      → action ≡ bind (bind (read s.context locals o) step) gives
+      → ((own : Ty) (a w : Wide) (v r : Value)
+          → f own a ≡ some w
+          → AtHand target s.base s.places bytes own a v
+          → step v ≡ some r
+          → Delivers target s.base s.places bytes w r)
+      → IsHome s (suc x) home
+      → from_one s.context s.homes home o f ≡ some c
+      → Matches s bytes locals blocks
+      → Agrees (run_action action >>= finish_with s.context s.types locals x) c bytes blocks
+  assigns_one {bytes} {locals} {blocks} x home o c f step action action_is delivers home_is compiled
+        matches =
+      let (span, span_is, more) = bind_found (numeric target home.type) _ compiled in
+      let ((own, a), a_is, more) = bind_found (operand_number s.context s.homes o) _ more in
+      let (w, w_is, same) = bind_found (f own a) _ more in
+      by_result span own a w span_is a_is w_is (some-injective _ _ same)
+        (bind (read s.context locals o) step) refl
+    where
+      by_result : (span : Span) (own : Ty) (a w : Wide)
+          → numeric target home.type ≡ some span
+          → operand_number s.context s.homes o ≡ some (own, a)
+          → f own a ≡ some w
+          → put_number span (at_home home) w ≡ c
+          → (found : Option Value) → bind (read s.context locals o) step ≡ found
+          → Agrees (run_action action >>= finish_with s.context s.types locals x) c bytes blocks
+      by_result span own a w span_is a_is w_is c_is none found =
+          no_value {bytes = bytes} {locals = locals} {blocks = blocks} x action c
+            (action_is ∙ ap (λ o. bind o gives) found)
+      by_result span own a w span_is a_is w_is c_is (some r) found =
+          let (v, given, r_is) = bind_found (read s.context locals o) _ found in
+          gives_value {bytes = bytes} {locals = locals} {blocks = blocks} x home action c home_is
+            matches r (action_is ∙ ap (λ o. bind o gives) found)
+            (subst (PutsValue s little (s.base + home.offset) home.layout r bytes) c_is (
+              put_there {bytes = bytes} {locals = locals} {blocks = blocks} x home span w r home_is
+                span_is matches
+                (delivers own a w v r w_is
+                  (operand_right s little {bytes = bytes} {locals = locals} o own a v
+                    (shows_all (is_read o) matches) a_is given)
+                  r_is)))
+
+  pub assigns_unary :
+      {bytes : ℕ → ℕ} {locals : Locals} {blocks : Memory} (x : Local) (home : Home) (op : UnaryOp)
+      (ty : Ty) (o : Operand) (c : Command)
+      → IsHome s (suc x) home
+      → compute s.context s.homes home x (Rvalue.unary op ty o) ≡ some c
+      → Matches s bytes locals blocks
+      → Agrees
+          (run_statement s.context s.types (Statement.assign x (Rvalue.unary op ty o)) locals)
+          c bytes blocks
+  assigns_unary {bytes} {locals} {blocks} x home op ty o c home_is compiled matches =
+      let (_, plain, more) = bind_found (only_if (is_plain (unary_mode op)) tt) _ compiled in
+      assigns_one {bytes = bytes} {locals = locals} {blocks = blocks} x home o c (unary_operate op)
+        (λ v. bind (only_if (has_type s.context v ty) v) (unary_value op)) _
+        (plainly _ (unary_mode op) (only_if_found (is_plain (unary_mode op)) tt plain).0
+          ∙ ap (λ o. bind o gives) (in_two (read s.context locals o) _ (unary_value op)))
+        (λ own a w v r c it is.
+          let (u, same, is) = bind_found (only_if (has_type s.context v ty) v) _ is in
+          unary_right target s.base s.places bytes op own a w v r c it
+            (ap (unary_value op) (only_if_found (has_type s.context v ty) v same).1 ∙ is))
+        home_is more matches
+
+  pub assigns_cast :
+      {bytes : ℕ → ℕ} {locals : Locals} {blocks : Memory} (x : Local) (home : Home) (cuts : Bool)
+      (from to : Ty) (o : Operand) (c : Command)
+      → IsHome s (suc x) home
+      → from_cast s.context s.homes home to o ≡ some c
+      → Matches s bytes locals blocks
+      → Agrees
+          (run_action (
+              bind
+                (cast_by s.context locals (cond cuts truncated_value cast_value) from to o)
+                gives)
+            >>= finish_with s.context s.types locals x)
+          c bytes blocks
+  assigns_cast {bytes} {locals} {blocks} x home cuts from to o c home_is compiled matches =
+      let (own, own_is, more) = bind_found (concrete s.context to) _ compiled in
+      let (known, known_is, more) = bind_found (scalar_of own) _ more in
+      let to_is : concrete s.context to ≡ some (scalar known) =
+        own_is ∙ ap some (scalar_found own known known_is) in
+      assigns_one {bytes = bytes} {locals = locals} {blocks = blocks} x home o c
+        (cast_operate known) (λ v. bind (only_if (has_type s.context v from) v) (convert known)) _
+        (ap (λ o. bind o gives)
+          ((λ j. bind (read_as s.context locals from o) λ v. bind (to_is j) (by v))
+            ∙ in_two (read s.context locals o) _ (convert known)))
+        (λ target_type a w v r c it is.
+          let (u, same, is) = bind_found (only_if (has_type s.context v from) v) _ is in
+          by_kind cuts known target_type a w v r c it
+            (ap (convert known) (only_if_found (has_type s.context v from) v same).1 ∙ is))
+        home_is more matches
+    where
+      convert : Ty → Value → Option Value
+      convert = cond cuts truncated_value cast_value
+
+      by : Value → Concrete → Option Value
+      by v = elim [ scalar ty ↦ convert ty v | _ ↦ none ]
+
+      by_kind : (cuts : Bool) (known own : Ty) (a w : Wide) (v r : Value)
+          → cast_operate known own a ≡ some w
+          → AtHand target s.base s.places bytes own a v
+          → (cond cuts truncated_value cast_value) known v ≡ some r
+          → Delivers target s.base s.places bytes w r
+      by_kind true known own a w v r c it is =
+          truncated_right target s.base s.places bytes known own a w v r c it is
+      by_kind false known own a w v r c it is =
+          cast_right target s.base s.places bytes known own a w v r c it is

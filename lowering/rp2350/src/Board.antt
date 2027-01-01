@@ -160,6 +160,7 @@ here x fine = record {
   no_protection = fine.no_protection;
   no_attribution = fine.no_attribution;
   unaligned = fine.unaligned;
+  dividing = fine.dividing;
   no_interrupts = fine.no_interrupts;
   no_timers = fine.no_timers;
   no_faults = fine.no_faults;
@@ -236,6 +237,7 @@ module _ (crystal_hertz : ℕ) where
             no_protection = fine.no_protection;
             no_attribution = fine.no_attribution;
             unaligned = fine.unaligned;
+            dividing = fine.dividing;
             no_interrupts = fine.no_interrupts;
             no_timers = fine.no_timers;
             no_faults = fine.no_faults;

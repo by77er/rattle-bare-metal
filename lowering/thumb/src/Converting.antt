@@ -1,0 +1,389 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Operators on one value, and casts between integers.
+from Prim.Native.Nat use bit_xor, suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleIntegers.Integer use magnitude, modulo, neg_ℤ, negative_part, negsuc, pos, positive_part, ℤ
+from RattleIntegers.Proofs.Integer use eq_of_parts, integers
+from RattleLanguage.Operators use cast_value, truncated_value, unary_value
+from RattleLanguage.Options use bind
+from RattleLanguage.Proofs.Options use bind_found
+from RattleLanguage.Proofs.Value use fits_iff, to_bits-from_bits
+from RattleLanguage.Syntax use
+    IntTy, Ty, UnaryOp, abs, i128, i16, i32, i64, i8, neg, strict, u128, u16, u32, u64, u8, wrapping
+from RattleLanguage.Target use Target
+from RattleLanguage.Value use Value, fits, from_bits, int, is_signed, to_bits, width
+from ThumbLowering.Arithmetic use Light, a_number, difference_good, difference_of, flag, more_room, negated, with_both
+from ThumbLowering.Extending use extended, extended_good, extended_is
+from ThumbLowering.Further use complement, rest_of
+from ThumbLowering.Numbers use Span, eight, four, int_span, length_of, one, two, value_number
+from ThumbLowering.Operands use AtHand
+from ThumbLowering.Operators use
+    Delivers, Given, Operand, as_not, as_wide, few, gives_int, size_is, strictly, sub_bits,
+    wrapped_round
+use ThumbLowering.Terms
+from ThumbLowering.Terms use Term, binary
+from ThumbLowering.Wides use Wide, number_at, zero_term
+from ThumbLowering.World use Places
+from native.Bits use bit_xor-two-pow-sub-one, bit_xor-zero, two-pow-pos
+from native.Bool use leb, leb-eq-false_iff, leb-eq-true_iff
+from native.Nat use mod-eq_of_lt
+from std.Bool use Bool, cond, false, false≢true, true
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev zero_wide : Wide
+zero_wide = record { low = zero_term; high = zero_term }
+
+-- A number in two's complement without its sign.
+abbrev unsigned_part : Wide → Wide
+unsigned_part a =
+    let flag : Term = binary Terms.shift_right a.high (Terms.number 31) in
+    let s : Term = binary Terms.subtract zero_term flag in
+    let turned : Term = binary Terms.xor a.low s in
+    record {
+      low = binary Terms.add turned flag;
+      high = binary Terms.add (binary Terms.xor a.high s) (binary Terms.carries turned flag);
+    }
+
+abbrev pub int_unary : UnaryOp → IntTy → Span → Wide → Option Wide
+int_unary neg ty span a = some (difference_of span zero_wide a)
+int_unary UnaryOp.not ty span a = some (record { low = complement a.low; high = complement a.high })
+int_unary (abs strict) ty span a = some (unsigned_part (extended true span a))
+int_unary (abs wrapping) ty span a = some (unsigned_part (extended true span a))
+int_unary _ ty span a = none
+
+abbrev pub unary_operate : UnaryOp → Ty → Wide → Option Wide
+unary_operate op (Ty.int ty) a = bind (int_span ty) λ span. int_unary op ty span a
+unary_operate UnaryOp.not Ty.bool a = some (as_wide (negated a.low))
+unary_operate _ _ a = none
+
+-- The low bits of all 64 are the number in any type that it fits or is cut to.
+abbrev pub cast_operate : (to from : Ty) → Wide → Option Wide
+cast_operate (Ty.int to) (Ty.int from) a =
+    bind (int_span to) λ _. bind (int_span from) λ span. some (extended (is_signed from) span a)
+cast_operate (Ty.int to) Ty.bool a = bind (int_span to) λ _. some a
+cast_operate _ _ a = none
+
+flag_few : (b : Bool) → flag b < 2
+flag_few true = omega
+flag_few false = omega
+
+low_bits : (s : Span) (m : ℤ) → modulo m (2 ^ 64) % 256 ^ length_of s ≡ modulo m (256 ^ length_of s)
+low_bits one (pos m) = omega
+low_bits one (negsuc m) = omega
+low_bits two (pos m) = omega
+low_bits two (negsuc m) = omega
+low_bits four (pos m) = omega
+low_bits four (negsuc m) = omega
+low_bits eight (pos m) = omega
+low_bits eight (negsuc m) = omega
+
+zero_fits : (ty : IntTy) → fits ty (pos 0) ≡ true
+zero_fits = elim [ u8 ↦ refl | _ ↦ refl ]
+
+zero_bits : (ty : IntTy) → to_bits ty (pos 0) ≡ 0
+zero_bits ty = omega
+
+-- A number in two's complement without its sign: what its words come to.
+mod _ (l h : ℕ) (l_few : l < 2 ^ 32) (h_few : h < 2 ^ 32) where
+  -- From the sign's bit.
+  abbrev low_sum : ℕ → ℕ
+  low_sum f = bit_xor l ((0 % 2 ^ 32 + (2 ^ 32 - f)) % 2 ^ 32) % 2 ^ 32 + f
+
+  abbrev both_words : ℕ → ℕ
+  both_words f =
+      low_sum f % 2 ^ 32
+      + 2 ^ 32
+        * ((bit_xor h ((0 % 2 ^ 32 + (2 ^ 32 - f)) % 2 ^ 32) % 2 ^ 32
+              + cond (leb (2 ^ 32) (low_sum f)) 1 0)
+            % 2 ^ 32)
+
+  -- From what each word is before the sum, and from the tests.
+  adds : (f x y : ℕ) (carry : Bool)
+      → leb (2 ^ 32) (x + f) ≡ carry
+      → (x + f) % 2 ^ 32 + 2 ^ 32 * ((y + cond carry 1 0) % 2 ^ 32) ≡ (x + 2 ^ 32 * y + f) % 2 ^ 64
+      → (x + f) % 2 ^ 32 + 2 ^ 32 * ((y + cond (leb (2 ^ 32) (x + f)) 1 0) % 2 ^ 32)
+        ≡ (x + 2 ^ 32 * y + f) % 2 ^ 64
+  adds f x y carry is so = rw is so
+
+  total : (f x y : ℕ)
+      → x < 2 ^ 32
+      → y < 2 ^ 32
+      → f < 2
+      → (x + f) % 2 ^ 32 + 2 ^ 32 * ((y + cond (leb (2 ^ 32) (x + f)) 1 0) % 2 ^ 32)
+        ≡ (x + 2 ^ 32 * y + f) % 2 ^ 64
+  total f x y x_few y_few f_few = by_carry (leb (2 ^ 32) (x + f)) refl
+    where
+      by_carry : (c : Bool)
+          → leb (2 ^ 32) (x + f) ≡ c
+          → (x + f) % 2 ^ 32 + 2 ^ 32 * ((y + cond (leb (2 ^ 32) (x + f)) 1 0) % 2 ^ 32)
+            ≡ (x + 2 ^ 32 * y + f) % 2 ^ 64
+      by_carry true is =
+          adds f x y true is (omega ((leb-eq-true_iff _ _).0 is, x_few, y_few, f_few))
+      by_carry false is =
+          adds f x y false is (omega ((leb-eq-false_iff _ _).0 is, x_few, y_few, f_few))
+
+  unturned : (n : ℕ) → n < 2 ^ 32 → bit_xor n 0 % 2 ^ 32 ≡ n
+  unturned n few = ap (λ n. n % 2 ^ 32) (bit_xor-zero n) ∙ mod-eq_of_lt few
+
+  all_turned : (n : ℕ) → n < 2 ^ 32 → bit_xor n (2 ^ 32 - 1) % 2 ^ 32 ≡ 2 ^ 32 - 1 - n
+  all_turned n few =
+      (λ j. bit_xor (sym (mod-eq_of_lt few) j) (2 ^ 32 - 1) % 2 ^ 32)
+      ∙ ap (λ n. n % 2 ^ 32) (bit_xor-two-pow-sub-one 32 n)
+      ∙ omega few
+
+  pub unsigned_words :
+      both_words (h / 2 ^ 31 % 2 ^ 32)
+      ≡ cond (leb (2 ^ 63) (l + 2 ^ 32 * h)) (2 ^ 64 - (l + 2 ^ 32 * h)) (l + 2 ^ 32 * h)
+  unsigned_words = by_sign (leb (2 ^ 63) (l + 2 ^ 32 * h)) refl
+    where
+      with_words : (f x y : ℕ)
+          → bit_xor l ((0 % 2 ^ 32 + (2 ^ 32 - f)) % 2 ^ 32) % 2 ^ 32 ≡ x
+          → bit_xor h ((0 % 2 ^ 32 + (2 ^ 32 - f)) % 2 ^ 32) % 2 ^ 32 ≡ y
+          → both_words f
+            ≡ (x + f) % 2 ^ 32 + 2 ^ 32 * ((y + cond (leb (2 ^ 32) (x + f)) 1 0) % 2 ^ 32)
+      with_words f x y x_is y_is j =
+          (x_is j + f) % 2 ^ 32
+          + 2 ^ 32 * ((y_is j + cond (leb (2 ^ 32) (x_is j + f)) 1 0) % 2 ^ 32)
+
+      by_sign : (c : Bool)
+          → leb (2 ^ 63) (l + 2 ^ 32 * h) ≡ c
+          → both_words (h / 2 ^ 31 % 2 ^ 32)
+            ≡ cond (leb (2 ^ 63) (l + 2 ^ 32 * h)) (2 ^ 64 - (l + 2 ^ 32 * h)) (l + 2 ^ 32 * h)
+      by_sign true is =
+          let big : 2 ^ 63 ≤ l + 2 ^ 32 * h = (leb-eq-true_iff _ _).0 is in
+          ap both_words {y = 1} (omega (big, l_few, h_few))
+          ∙ with_words 1 _ _ (all_turned l l_few) (all_turned h h_few)
+          ∙ total 1 (2 ^ 32 - 1 - l) (2 ^ 32 - 1 - h) omega omega omega
+          ∙ omega (l_few, h_few, big)
+          ∙ sym (ap (λ c. cond c (2 ^ 64 - (l + 2 ^ 32 * h)) (l + 2 ^ 32 * h)) is)
+      by_sign false is =
+          let small : l + 2 ^ 32 * h < 2 ^ 63 = omega ((leb-eq-false_iff _ _).0 is) in
+          ap both_words {y = 0} (omega (small, l_few, h_few))
+          ∙ with_words 0 _ _ (unturned l l_few) (unturned h h_few)
+          ∙ total 0 l h l_few h_few omega
+          ∙ omega (l_few, h_few, small)
+          ∙ sym (ap (λ c. cond c (2 ^ 64 - (l + 2 ^ 32 * h)) (l + 2 ^ 32 * h)) is)
+
+-- From the 64 bits of a number that has less to its magnitude.
+magnitude_is : (m : ℤ)
+    → positive_part m < 2 ^ 63
+    → negative_part m ≤ 2 ^ 63
+    → let x : ℕ = modulo m (2 ^ 64) in cond (leb (2 ^ 63) x) (2 ^ 64 - x) x ≡ magnitude m
+magnitude_is (pos m) few _ = rw ((leb-eq-false_iff (2 ^ 63) (m % 2 ^ 64)).1 (omega few)) (omega few)
+magnitude_is (negsuc m) _ few =
+    rw ((leb-eq-true_iff (2 ^ 63) (2 ^ 64 - suc (m % 2 ^ 64))).1 (omega few)) (omega few)
+
+signed_range : (ty : IntTy) (span : Span) (m : ℤ)
+    → int_span ty ≡ some span
+    → is_signed ty ≡ true
+    → fits ty m ≡ true
+    → (positive_part m < 2 ^ 63) × (negative_part m ≤ 2 ^ 63)
+signed_range i8 span m _ _ fit = omega ((fits_iff i8 m).0 fit)
+signed_range i16 span m _ _ fit = omega ((fits_iff i16 m).0 fit)
+signed_range i32 span m _ _ fit = omega ((fits_iff i32 m).0 fit)
+signed_range i64 span m _ _ fit = omega ((fits_iff i64 m).0 fit)
+signed_range i128 span m never _ _ = absurd (none-ne-some _ never)
+signed_range u8 span m _ never _ = absurd (false≢true never)
+signed_range u16 span m _ never _ = absurd (false≢true never)
+signed_range u32 span m _ never _ = absurd (false≢true never)
+signed_range u64 span m _ never _ = absurd (false≢true never)
+signed_range u128 span m _ never _ = absurd (false≢true never)
+
+mod _ (target : Target) (base : ℕ) (places : Places) (bytes : ℕ → ℕ) where
+  done : {w u : Wide} {v : Value}
+      → some u ≡ some w
+      → Delivers target base places bytes u v
+      → Delivers target base places bytes w v
+  done {v = v} same = subst (λ u. Delivers target base places bytes u v) (some-injective _ _ same)
+
+  light_zero : Light base places bytes zero_wide
+  light_zero = record { low = a_number base places bytes 0; high = a_number base places bytes 0 }
+
+  at_hand :
+      {ty : IntTy} {w : Wide} {v : Value} (span : Span) (is : int_span ty ≡ some span)
+      (it : AtHand target base places bytes (Ty.int ty) w v)
+      → Operand target base places bytes ty span is w it.shape.0
+  at_hand span is it = record {
+    light = it.light;
+    fit = it.shape.2;
+    is = it.is ∙ ap (value_number target) it.shape.1;
+  }
+
+  mod _ (ty : IntTy) (span : Span) (span_is : int_span ty ≡ some span) (a : Wide) (m : ℤ)
+      (a_is : Operand target base places bytes ty span span_is a m) where
+    size : 2 ^ width ty ≡ 256 ^ length_of span
+    size = size_is target base places bytes ty span span_is
+
+    magnitude_right : {v : Value}
+        → is_signed ty ≡ true
+        → Given ty v (pos (magnitude m))
+        → Delivers target base places bytes (unsigned_part (extended true span a)) v
+    magnitude_right signed given =
+        let (low, high) = extended_good target base places bytes true span a a_is.light in
+        let sign =
+          with_both base places bytes Terms.shift_right 3 high (a_number base places bytes 31) omega
+            omega omega in
+        let all =
+          with_both base places bytes Terms.subtract 4 (a_number base places bytes 0) sign omega
+            omega omega in
+        let turned = with_both base places bytes Terms.xor 5 low all omega omega omega in
+        let (up, down) = signed_range ty span m span_is signed a_is.fit in
+        gives_int target base places bytes ty span span_is
+          (record {
+            low = with_both base places bytes Terms.add 6 turned sign omega omega omega;
+            high =
+                with_both base places bytes Terms.add 6
+                  (with_both base places bytes Terms.xor 5 high all omega omega omega)
+                  (with_both base places bytes Terms.carries 5 turned sign omega omega omega) omega
+                  omega omega;
+            is = refl;
+          })
+          given
+          (ap (λ n. n % 256 ^ length_of span)
+              (unsigned_words _ _ low.few high.few
+                ∙ ap (λ x. cond (leb (2 ^ 63) x) (2 ^ 64 - x) x)
+                    ((λ j. number_at base places bytes (extended (sym signed j) span a))
+                      ∙ extended_is target base places bytes ty span span_is a m a_is)
+                ∙ magnitude_is m up down)
+            ∙ ap (λ n. magnitude m % n) (sym size))
+
+    guarded : (t : Bool) {v : Value} (o : Option Value)
+        → cond t o none ≡ some v
+        → (t ≡ true) × (o ≡ some v)
+    guarded true o is = (refl, is)
+    guarded false o never = absurd (none-ne-some _ never)
+
+    int_right : (op : UnaryOp) (w : Wide) (v : Value)
+        → int_unary op ty span a ≡ some w
+        → unary_value op (int ty m) ≡ some v
+        → Delivers target base places bytes w v
+    int_right neg w v c g = done c (
+        gives_int target base places bytes ty span span_is
+          (difference_good base places bytes zero_wide a light_zero a_is.light span)
+          (strictly ty (neg_ℤ m) v g)
+          (sub_bits target base places bytes ty span span_is zero_wide a (pos 0) m
+              (record { light = light_zero; fit = zero_fits ty; is = sym (zero_bits ty) }) a_is
+            ∙ ap (to_bits ty) (eq_of_parts _ _ (omega integers))))
+    int_right UnaryOp.not w v c g = done c (
+        gives_int target base places bytes ty span span_is
+          (record {
+            low =
+                with_both base places bytes Terms.subtract 6
+                  (a_number base places bytes (2 ^ 32 - 1)) a_is.light.low omega omega omega;
+            high =
+                with_both base places bytes Terms.subtract 6
+                  (a_number base places bytes (2 ^ 32 - 1)) a_is.light.high omega omega omega;
+            is =
+                ap (λ n. n % 256 ^ length_of span)
+                  (omega (a_is.light.low.few, a_is.light.high.few));
+          })
+          (record {
+            own = from_bits ty (2 ^ width ty - 1 - to_bits ty m);
+            is = some-injective _ _ g;
+            bits = refl;
+          })
+          (rest_of span (number_at base places bytes a)
+              (few target base places bytes ty span span_is a_is)
+            ∙ (λ j. sym size j - 1 - a_is.is j)
+            ∙ sym (to_bits-from_bits ty _ (omega (two-pow-pos (width ty))))))
+    int_right (abs strict) w v c g =
+        let (signed, g) = guarded (is_signed ty) _ g in
+        done c (magnitude_right signed (strictly ty (pos (magnitude m)) v g))
+    int_right (abs wrapping) w v c g =
+        let (signed, g) = guarded (is_signed ty) _ g in
+        done c (magnitude_right signed (wrapped_round ty (pos (magnitude m)) v g))
+    int_right _ w v c g = absurd (none-ne-some _ c)
+
+  pub unary_right : (op : UnaryOp) (ty : Ty) (a w : Wide) (v r : Value)
+      → unary_operate op ty a ≡ some w
+      → AtHand target base places bytes ty a v
+      → unary_value op v ≡ some r
+      → Delivers target base places bytes w r
+  unary_right op (Ty.int ty) a w v r c it g =
+      let (span, span_is, c) = bind_found (int_span ty) _ c in
+      int_right ty span span_is a it.shape.0 (at_hand span span_is it) op w r c
+        (ap (unary_value op) (sym it.shape.1) ∙ g)
+  unary_right UnaryOp.not Ty.bool a w v r c it g = done c (
+      as_not target base places bytes {c = it.shape.0}
+        (more_room base places bytes 4 omega it.light.low,
+          omega
+            (it.light.low.few, it.is ∙ ap (value_number target) it.shape.1, flag_few it.shape.0))
+        refl (ap (unary_value UnaryOp.not) (sym it.shape.1) ∙ g))
+  unary_right _ _ a w v r c it g = absurd (none-ne-some _ c)
+
+  -- From an integer's 64 bits, to another type.
+  converted :
+      (from to : IntTy) (span other : Span) (from_is : int_span from ≡ some span)
+      (to_is : int_span to ≡ some other) (a : Wide) (m : ℤ) (r : Value)
+      → Operand target base places bytes from span from_is a m
+      → Given to r m
+      → Delivers target base places bytes (extended (is_signed from) span a) r
+  converted from to span other from_is to_is a m r a_is given =
+      let (low, high) = extended_good target base places bytes (is_signed from) span a a_is.light in
+      gives_int target base places bytes to other to_is
+        (record {
+          low = more_room base places bytes 6 omega low;
+          high = more_room base places bytes 6 omega high;
+          is = refl;
+        })
+        given
+        (ap (λ n. n % 256 ^ length_of other)
+            (extended_is target base places bytes from span from_is a m a_is)
+          ∙ low_bits other m
+          ∙ ap (modulo m) (sym (size_is target base places bytes to other to_is)))
+
+  integers_right :
+      (to from : IntTy) (a w : Wide) (v r : Value)
+      (it : AtHand target base places bytes (Ty.int from) a v)
+      → cast_operate (Ty.int to) (Ty.int from) a ≡ some w
+      → Given to r it.shape.0
+      → Delivers target base places bytes w r
+  integers_right to from a w v r it c given =
+      let (other, other_is, c) = bind_found (int_span to) _ c in
+      let (span, span_is, c) = bind_found (int_span from) _ c in
+      done c (
+        converted from to span other span_is other_is a it.shape.0 r (at_hand span span_is it)
+          given)
+
+  bools_right :
+      (to : IntTy) (a w : Wide) (v r : Value) (it : AtHand target base places bytes Ty.bool a v)
+      → cast_operate (Ty.int to) Ty.bool a ≡ some w
+      → some (int to (pos (cond it.shape.0 1 0))) ≡ some r
+      → Delivers target base places bytes w r
+  bools_right to a w v r it c given =
+      let (span, span_is, c) = bind_found (int_span to) _ c in
+      done c (
+        gives_int target base places bytes to span span_is {r = pos (cond it.shape.0 1 0)}
+          (record {
+            low = more_room base places bytes 6 omega it.light.low;
+            high = more_room base places bytes 6 omega it.light.high;
+            is = refl;
+          })
+          (record { own = pos (cond it.shape.0 1 0); is = some-injective _ _ given; bits = refl })
+          λ j.
+            (it.is ∙ ap (value_number target) it.shape.1) j
+            % sym (size_is target base places bytes to span span_is) j)
+
+  pub cast_right : (to from : Ty) (a w : Wide) (v r : Value)
+      → cast_operate to from a ≡ some w
+      → AtHand target base places bytes from a v
+      → cast_value to v ≡ some r
+      → Delivers target base places bytes w r
+  cast_right (Ty.int to) (Ty.int from) a w v r c it g =
+      integers_right to from a w v r it c
+        (strictly to it.shape.0 r (ap (cast_value (Ty.int to)) (sym it.shape.1) ∙ g))
+  cast_right (Ty.int to) Ty.bool a w v r c it g =
+      bools_right to a w v r it c (ap (cast_value (Ty.int to)) (sym it.shape.1) ∙ g)
+  cast_right _ _ a w v r c it g = absurd (none-ne-some _ c)
+
+  pub truncated_right : (to from : Ty) (a w : Wide) (v r : Value)
+      → cast_operate to from a ≡ some w
+      → AtHand target base places bytes from a v
+      → truncated_value to v ≡ some r
+      → Delivers target base places bytes w r
+  truncated_right (Ty.int to) (Ty.int from) a w v r c it g =
+      integers_right to from a w v r it c
+        (wrapped_round to it.shape.0 r (ap (truncated_value (Ty.int to)) (sym it.shape.1) ∙ g))
+  truncated_right (Ty.int to) Ty.bool a w v r c it g =
+      bools_right to a w v r it c (ap (truncated_value (Ty.int to)) (sym it.shape.1) ∙ g)
+  truncated_right _ _ a w v r c it g = absurd (none-ne-some _ c)

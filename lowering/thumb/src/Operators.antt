@@ -73,14 +73,15 @@ pub record Given (ty : IntTy) (v : Value) (n : ℤ) : Type 0 where
   pub is : int ty own ≡ v
   pub bits : to_bits ty own ≡ to_bits ty n
 
-strictly : (ty : IntTy) (n : ℤ) (v : Value) → int_result strict ty n ≡ some v → Given ty v n
+pub strictly : (ty : IntTy) (n : ℤ) (v : Value) → int_result strict ty n ≡ some v → Given ty v n
 strictly ty n v is = record {
   own = n;
   is = (only_if_found (fits ty n) (int ty n) is).1;
   bits = refl;
 }
 
-wrapped_round : (ty : IntTy) (n : ℤ) (v : Value) → int_result wrapping ty n ≡ some v → Given ty v n
+pub wrapped_round :
+    (ty : IntTy) (n : ℤ) (v : Value) → int_result wrapping ty n ≡ some v → Given ty v n
 wrapped_round ty n v is = record {
   own = _;
   is = some-injective _ _ is;
@@ -214,10 +215,10 @@ mod _ (target : Target) (base : ℕ) (places : Places) (bytes : ℕ → ℕ) whe
         (ap bool (sym turned_is) ∙ some-injective _ _ given)
 
   mod _ (ty : IntTy) (span : Span) (span_is : int_span ty ≡ some span) where
-    size_is : 2 ^ width ty ≡ 256 ^ length_of span
+    pub size_is : 2 ^ width ty ≡ 256 ^ length_of span
     size_is = whole_bytes target ty ∙ ap (λ n. 256 ^ n) (int_length ty span span_is)
 
-    gives_int : {w : Wide} {k : ℕ} {v : Value} {r : ℤ}
+    pub gives_int : {w : Wide} {k : ℕ} {v : Value} {r : ℤ}
         → Result base places bytes span w k
         → Given ty v r
         → k % 256 ^ length_of span ≡ to_bits ty r
@@ -238,7 +239,8 @@ mod _ (target : Target) (base : ℕ) (places : Places) (bytes : ℕ → ℕ) whe
       pub fit : fits ty m ≡ true
       pub is : number_at base places bytes w ≡ to_bits ty m
 
-    few : {w : Wide} {m : ℤ} → Operand w m → number_at base places bytes w < 256 ^ length_of span
+    pub few :
+        {w : Wide} {m : ℤ} → Operand w m → number_at base places bytes w < 256 ^ length_of span
     few {w} {m} it =
         subst (λ n. n < 256 ^ length_of span) (sym it.is)
           (subst (λ n. to_bits ty m < n) size_is (to_bits-lt ty m))
@@ -281,7 +283,7 @@ mod _ (target : Target) (base : ℕ) (places : Places) (bytes : ℕ → ℕ) whe
           (λ j. (a_is.is j + b_is.is j) % sym size_is j)
           ∙ sym (modulo-add (2 ^ width ty) (congruent ty) m n)
 
-      sub_bits : (x + (256 ^ 8 - y)) % 256 ^ length_of span ≡ to_bits ty (m -ℤ n)
+      pub sub_bits : (x + (256 ^ 8 - y)) % 256 ^ length_of span ≡ to_bits ty (m -ℤ n)
       sub_bits =
           borrowed span x y (few b_is)
           ∙ (λ j. (a_is.is j + (sym size_is j - b_is.is j)) % sym size_is j)
@@ -315,7 +317,7 @@ mod _ (target : Target) (base : ℕ) (places : Places) (bytes : ℕ → ℕ) whe
               ∙ ap flag (
                   (λ j. eqb (a_is.is j) (b_is.is j)) ∙ sym (same_integer ty m n a_is.fit b_is.fit)))
 
-      below_flag :
+      pub below_flag :
           Good base places bytes 4 (below_of span (in_order ty span a) (in_order ty span b))
           × (value base bytes (below_of span (in_order ty span a) (in_order ty span b))
               ≡ flag (ltb_ℤ m n))
@@ -336,7 +338,7 @@ mod _ (target : Target) (base : ℕ) (places : Places) (bytes : ℕ → ℕ) whe
       done : {w u : Wide} {v : Value} → some u ≡ some w → Delivers u v → Delivers w v
       done {v = v} same = subst (λ u. Delivers u v) (some-injective _ _ same)
 
-      exactly : {r : ℤ} {v : Value} → some (int ty r) ≡ some v → Given ty v r
+      pub exactly : {r : ℤ} {v : Value} → some (int ty r) ≡ some v → Given ty v r
       exactly {r} given = record { own = r; is = some-injective _ _ given; bits = refl }
 
       pub int_right : (op : BinaryOp) (w : Wide) (v : Value)

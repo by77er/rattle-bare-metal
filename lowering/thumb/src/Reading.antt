@@ -54,7 +54,7 @@ mod _ (context : Context) (homes : List Home) where
       bind (scalar_of own)
         λ ty. bind (span_of context.declarations.target ty) λ span. some (ty, constant_wide bits)
 
-scalar_found : (c : Concrete) (ty : Ty) → scalar_of c ≡ some ty → c ≡ scalar ty
+pub scalar_found : (c : Concrete) (ty : Ty) → scalar_of c ≡ some ty → c ≡ scalar ty
 scalar_found (scalar own) ty is = ap scalar (some-injective own ty is)
 scalar_found _ ty never = absurd (none-ne-some _ never)
 

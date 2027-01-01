@@ -103,6 +103,7 @@ pub record Plain (s : System) (r : Regs) : Type 0 where
   pub no_protection : List.has s.mpu.secure.control 0 ≡ false
   pub no_attribution : (s.sau.enabled ≡ false) × (s.sau.all_nonsecure ≡ false)
   pub unaligned : List.has s.configuration.secure 3 ≡ false
+  pub dividing : List.has s.configuration.secure 4 ≡ false
   pub no_interrupts : s.interrupts.enabled ≡ 0
   pub no_timers : (s.ticks.secure.enabled ≡ false) × (s.ticks.nonsecure.enabled ≡ false)
   pub no_faults : (s.faults.secure.pending ≡ 0) × (s.faults.nonsecure.pending ≡ 0)
@@ -249,6 +250,7 @@ module _ (g : Layout) (s : System) (r : Regs) (plain : Plain s r) where
             (ltb-eq-false_iff at.val 0x20000000).1 (omega (covered sram at.val size inside)))
           refl;
     unaligned = rw plain.secure plain.unaligned;
+    dividing = rw plain.secure plain.dividing;
     sites = sites g;
   }
     where
@@ -284,6 +286,7 @@ after_reset vectors old undebugged = record {
   no_protection = refl;
   no_attribution = (refl, refl);
   unaligned = refl;
+  dividing = refl;
   no_interrupts = refl;
   no_timers = (refl, refl);
   no_faults = (refl, refl);
@@ -315,6 +318,7 @@ after_lines mask c plain =
       no_protection = plain.no_protection;
       no_attribution = plain.no_attribution;
       unaligned = plain.unaligned;
+      dividing = plain.dividing;
       no_interrupts = plain.no_interrupts;
       no_timers = plain.no_timers;
       no_faults = plain.no_faults;

@@ -3,13 +3,14 @@
 use ArmM.Arith
 use ArmM.Base.Bits
 from ArmM.Base.Bits use Word
+use ArmM.Base.Int
 from ArmM.Syntax.Instr use Shift
 from Prim.Native.Nat use bit_and, bit_or, bit_xor, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
 use ThumbLowering.Assembly
 from ThumbLowering.Assembly use Low, next, number
 from ThumbLowering.Effects use put, val
 from ThumbLowering.Ground use Here
-from ThumbLowering.Ops use Op, byte, does, pair, product, sum
+from ThumbLowering.Ops use Op, byte, does, pair, product, single, sum
 from ThumbLowering.Registers use next_number, put_other, put_same, put_upper, upper
 from ThumbLowering.Steps use past
 use ThumbLowering.Terms
@@ -19,7 +20,7 @@ from native.Bits use two-pow-le-two-pow
 from native.Bool use
     eqb, eqb-eq-false_iff, eqb-eq-true_iff, leb, leb-eq-false_iff, leb-eq-true_iff, ltb,
     ltb-eq-false_iff, ltb-eq-true_iff
-from native.Nat use div-eq_of_lt, mul_comm, pow-add
+from native.Nat use div-eq_of_lt, mod-eq_of_lt, mul_comm, pow-add
 from std.Bool use Bool, cond, false, true
 from std.List use List, [], ◌∷◌
 from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
@@ -33,6 +34,11 @@ operation op t =
       | Terms.subtract ↦ [ sum true t t u ]
       | Terms.multiply ↦ [ pair Assembly.mul t u ]
       | Terms.high ↦ [ product t ]
+      | Terms.quotient ↦ [ single Assembly.quotient t ]
+      | Terms.signed_quotient ↦ [ single Assembly.signed_quotient t ]
+      | Terms.zeros ↦ [ single Assembly.zeros t ]
+      | Terms.mirrored ↦ [ single Assembly.mirrored t ]
+      | Terms.swapped ↦ [ single Assembly.swapped t ]
       | Terms.and ↦ [ pair Assembly.and t u ]
       | Terms.or ↦ [ pair Assembly.orr t u ]
       | Terms.xor ↦ [ pair Assembly.eor t u ]
@@ -188,6 +194,10 @@ times_number : (a b : Word) → (Bits.times b a).val ≡ a.val * b.val % 2 ^ 32
 unfolding Bits.times Bits.of
 times_number a b = ap (λ n. n % 2 ^ 32) (mul_comm b.val a.val)
 
+same_word : (a : Word) → Bits.word a.val ≡ a
+unfolding Bits.of
+same_word a = Bits.ext (mod-eq_of_lt (Bits.val-lt {n = 32} a))
+
 and_number : (a b : Word) → (Bits.and a b).val ≡ bit_and a.val b.val % 2 ^ 32
 unfolding Bits.and Bits.of
 and_number a b = refl
@@ -285,6 +295,42 @@ mod _ (t : Low) (x : Here) (room : number t < 7) where
   }
   computes Terms.high = record {
     is = simp (same_t, same_u, at_u, at_t) (Bits.val-of 32 _);
+    below = λ s less. simp (below_t s less, below_u s less);
+    above = simp put_upper;
+  }
+  computes Terms.quotient = record {
+    is = simp (same_t, same_u, at_u, at_t) (Bits.val-of 32 _);
+    below = λ s less. simp (below_t s less, below_u s less);
+    above = simp put_upper;
+  }
+  computes Terms.signed_quotient = record {
+    is =
+        simp (same_t, same_u, at_u, at_t)
+          λ i.
+            (Int.to_bits 32 (
+              Int.quot (Int.signed (sym (same_word (val x t)) i))
+                (Int.signed (sym (same_word (val x (next t))) i)))).val;
+    below = λ s less. simp (below_t s less, below_u s less);
+    above = simp put_upper;
+  }
+  computes Terms.zeros = record {
+    is =
+        simp (same_t, same_u, at_u, at_t)
+          (Bits.val-of 32 _ ∙ ap (λ w. Arith.leading_zeros w % 2 ^ 32) (sym (same_word (val x t))));
+    below = λ s less. simp (below_t s less, below_u s less);
+    above = simp put_upper;
+  }
+  computes Terms.mirrored = record {
+    is =
+        simp (same_t, same_u, at_u, at_t)
+          (ap (λ w. (Arith.reverse_bits w).val) (sym (same_word (val x t))));
+    below = λ s less. simp (below_t s less, below_u s less);
+    above = simp put_upper;
+  }
+  computes Terms.swapped = record {
+    is =
+        simp (same_t, same_u, at_u, at_t)
+          (ap (λ w. (Arith.reverse_bytes w).val) (sym (same_word (val x t))));
     below = λ s less. simp (below_t s less, below_u s less);
     above = simp put_upper;
   }

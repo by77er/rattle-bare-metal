@@ -19,15 +19,16 @@ from ArmM.Syntax.Reg use Reg
 from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌
 use ThumbLowering.Assembly
 from ThumbLowering.Assembly use
-    Byte_op, Low, Pair, Way, byte_instr, bytes_of, framed_instr, leave_instr, lift_instr,
-    near_instr, next, pair_instr, product_instr, reg, settle_instr, shift_instr, sized_instr,
-    sum_instr
+    Byte_op, Low, Pair, Single, Way, byte_instr, bytes_of, framed_instr, leave_instr, lift_instr,
+    near_instr, next, pair_instr, product_instr, reg, settle_instr, shift_instr, single_instr,
+    sized_instr, sum_instr
 from ThumbLowering.Bytes use read_number, write_number
 from ThumbLowering.Ground use Ground, Here, core_of
 from ThumbLowering.Reaching use
     reads, reads_byte, reads_device, reads_half, writes, writes_byte, writes_device, writes_half
 from ThumbLowering.World use Places, World, covers, gave, goes_on, serve, took
-from std.Bool use Bool, cond, false, true
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, true, ◌&&◌
 from std.List use ◌∷◌
 from std.Option use some
 from std.Path use refl, ◌≡◌
@@ -132,6 +133,18 @@ abbrev pub after_product : Here → Low → Here
 after_product x d =
     let p : ℕ = (val x d).val * (val x (next d)).val in
     put (put x (next d) (Bits.word p)) d (Bits.word (p / 2 ^ 32))
+
+abbrev pub single_of : Single → Word → Word → Word
+single_of s a b = elim s [
+  | Assembly.quotient ↦ Bits.word (a.val / b.val)
+  | Assembly.signed_quotient ↦ Int.to_bits 32 (Int.quot (Int.signed a) (Int.signed b))
+  | Assembly.zeros ↦ Bits.word (Arith.leading_zeros a)
+  | Assembly.mirrored ↦ Arith.reverse_bits a
+  | Assembly.swapped ↦ Arith.reverse_bytes a
+]
+
+abbrev pub after_single : Here → Single → Low → Here
+after_single x s d = put x d (single_of s (val x d) (val x (next d)))
 
 abbrev pub taken : Here → Word → Here
 taken x distance = record x { next = Bits.word ((Bits.word (x.pc.val + 4) ⊞ distance).val / 2 * 2) }
@@ -342,6 +355,10 @@ mod _ {places : Places} {i : Implementation} {b : Core} (ground : Ground i b.sys
 
 -- ## The rest
 
+never_both : (b : Bool) → (b && false) ≡ false
+never_both true = refl
+never_both false = refl
+
 halves : (p : ℕ)
     → (p % 2 ^ 64 / 2 ^ 0 % 2 ^ 32 ≡ p % 2 ^ 32)
       × (p % 2 ^ 64 / 2 ^ 32 % 2 ^ 32 ≡ p / 2 ^ 32 % 2 ^ 32)
@@ -385,6 +402,28 @@ mod _ (places : Places) (i : Implementation) (b : Core) (w : World) (x : Here) w
         Bits.ext (halves p).1 in
       rw (get_low b x d, get_low b x (next d), low, high, set_low b x (next d) (Bits.word p),
         set_low b (put x (next d) (Bits.word p)) d (Bits.word (p / 2 ^ 32)))
+
+  pub single_effect :
+      (Ground i b.system b.regs places)
+      → (s : Single) (d : Low) → Effect places i b (single_instr s d) x w (after_single x s d) w
+  unfolding Run.run serve Prog.bind Integer.divide Integer.reverse Integer.count_zeros Regs.get
+  single_effect ground Assembly.quotient d =
+      rw (get_low b x d, get_low b x (next d), ground.dividing,
+          never_both (eqb (val x (next d)).val 0),
+          set_low b x d (Bits.word ((val x d).val / (val x (next d)).val)))
+        refl
+  single_effect ground Assembly.signed_quotient d =
+      rw (get_low b x d, get_low b x (next d), ground.dividing,
+          never_both (eqb (val x (next d)).val 0),
+          set_low b x d
+            (Int.to_bits 32 (Int.quot (Int.signed (val x d)) (Int.signed (val x (next d))))))
+        refl
+  single_effect ground Assembly.zeros d =
+      rw (get_low b x d, set_low b x d (Bits.word (Arith.leading_zeros (val x d)))) refl
+  single_effect ground Assembly.mirrored d =
+      rw (get_low b x d, set_low b x d (Arith.reverse_bits (val x d))) refl
+  single_effect ground Assembly.swapped d =
+      rw (get_low b x d, set_low b x d (Arith.reverse_bytes (val x d))) refl
 
   pub branch_effect : (c : Cond) (distance : Word)
       → Effect places i b

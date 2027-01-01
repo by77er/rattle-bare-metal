@@ -7,7 +7,7 @@ from ThumbLowering.Assembly use Real
 from ThumbLowering.Linking use written
 from ThumbLowering.Ops use
     Coded, Fits, Op, byte, device, encoding, framed, is_wide, jump, leave, lift, near, pair,
-    product, settle, shift, sized, skip, slot, sum
+    product, settle, shift, single, sized, skip, slot, sum
 from ThumbLowering.Reaching use covering
 from ThumbLowering.Walking use Ready, all_bytes, bytes_in
 from ThumbLowering.World use Places
@@ -82,6 +82,7 @@ fits_so at (device _ _ _ _) _ = tt
 fits_so at (framed _) _ = tt
 fits_so at (sized _) _ = tt
 fits_so at (product _) _ = tt
+fits_so at (single _ _) _ = tt
 fits_so at (lift _) _ = tt
 fits_so at (settle _ _) _ = tt
 fits_so at (leave _) _ = tt

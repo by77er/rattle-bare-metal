@@ -25,7 +25,13 @@ pub mod Matching
 pub mod Numbers
 pub mod Wides
 pub mod Arithmetic
+pub mod Shifts
 pub mod Operators
+pub mod Dividing
+pub mod Converting
+pub mod Extending
+pub mod Further
+pub mod Shifting
 pub mod Operands
 pub mod Reading
 pub mod Putting

@@ -8,7 +8,8 @@ use ArmM.Decode.Narrow
 use ArmM.Decode.Rows
 from ArmM.Decode.Rows use Row
 use ArmM.Decode.Wide
-from ArmM.Syntax.Instr use Alu, Cond, Decoded, Instr, Offset, Operand, Place, Shift, Size, Test
+from ArmM.Syntax.Instr use
+    Alu, Cond, Decoded, Instr, Offset, Operand, Place, Reversal, Shift, Size, Test
 use ArmM.Syntax.Reg
 from ArmM.Syntax.Reg use Reg
 from ThumbLowering.Known use Known, Shows, decodes, picked, row_of, split
@@ -593,6 +594,87 @@ product_means = elim [
   | t5 ↦ refl
   | t6 ↦ refl
   | t7 ↦ refl
+]
+
+-- ## Wide instructions on a register, which may use its neighbour too
+
+pub data Single : Type 0 where
+  quotient signed_quotient : Single  -- by the neighbour, and zero if that is zero
+  zeros : Single  -- how many bits stand before the highest that is set
+  mirrored swapped : Single  -- the bits, or the bytes, in the other order
+
+abbrev pub single_code : Single → Low → ℕ
+single_code s d = elim s [
+  | quotient ↦ 0xfbb0f0f0 + number d * 0x10100 + number (next d)
+  | signed_quotient ↦ 0xfb90f0f0 + number d * 0x10100 + number (next d)
+  | zeros ↦ 0xfab0f080 + number d * 0x10101
+  | mirrored ↦ 0xfa90f0a0 + number d * 0x10101
+  | swapped ↦ 0xfa90f080 + number d * 0x10101
+]
+
+abbrev pub single_instr : Single → Low → Instr
+single_instr s d = elim s [
+  | quotient ↦ Instr.divide false (reg d) (reg d) (reg (next d))
+  | signed_quotient ↦ Instr.divide true (reg d) (reg d) (reg (next d))
+  | zeros ↦ Instr.count_zeros (reg d) (reg d)
+  | mirrored ↦ Instr.reverse Reversal.bits (reg d) (reg d)
+  | swapped ↦ Instr.reverse Reversal.bytes (reg d) (reg d)
+]
+
+pub single_means :
+    (s : Single) (d : Low) → meaning true (single_code s d) ≡ Decoded.instruction (single_instr s d)
+unfolding Wide.decode Rows.first_of Rows.fits Reg.named Rows.all_plain
+single_means = elim [
+  | quotient ↦ elim [
+    | t0 ↦ refl
+    | t1 ↦ refl
+    | t2 ↦ refl
+    | t3 ↦ refl
+    | t4 ↦ refl
+    | t5 ↦ refl
+    | t6 ↦ refl
+    | t7 ↦ refl
+  ]
+  | signed_quotient ↦ elim [
+    | t0 ↦ refl
+    | t1 ↦ refl
+    | t2 ↦ refl
+    | t3 ↦ refl
+    | t4 ↦ refl
+    | t5 ↦ refl
+    | t6 ↦ refl
+    | t7 ↦ refl
+  ]
+  | zeros ↦ elim [
+    | t0 ↦ refl
+    | t1 ↦ refl
+    | t2 ↦ refl
+    | t3 ↦ refl
+    | t4 ↦ refl
+    | t5 ↦ refl
+    | t6 ↦ refl
+    | t7 ↦ refl
+  ]
+  | mirrored ↦ elim [
+    | t0 ↦ refl
+    | t1 ↦ refl
+    | t2 ↦ refl
+    | t3 ↦ refl
+    | t4 ↦ refl
+    | t5 ↦ refl
+    | t6 ↦ refl
+    | t7 ↦ refl
+  ]
+  | swapped ↦ elim [
+    | t0 ↦ refl
+    | t1 ↦ refl
+    | t2 ↦ refl
+    | t3 ↦ refl
+    | t4 ↦ refl
+    | t5 ↦ refl
+    | t6 ↦ refl
+    | t7 ↦ refl
+  ]
 ]
 
 -- ## Going past the next wide instruction on a condition

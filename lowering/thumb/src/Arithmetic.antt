@@ -1,5 +1,6 @@
 -- SPDX-License-Identifier: Apache-2.0
 -- Arithmetic and comparisons on numbers of up to 64 bits, in words.
+use ArmM.Base.Bits
 from Prim.Native.Nat use bit_and, bit_or, bit_xor, suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
 from ThumbLowering.Numbers use Span, eight, four, length_of, one, two
 use ThumbLowering.Terms
@@ -47,6 +48,11 @@ apply_few = elim [
   | Terms.subtract ↦ λ _ _. omega
   | Terms.multiply ↦ λ _ _. omega
   | Terms.high ↦ λ _ _. omega
+  | Terms.quotient ↦ λ _ _. omega
+  | Terms.signed_quotient ↦ λ a b. Bits.val-lt {n = 32} _
+  | Terms.zeros ↦ λ _ _. omega
+  | Terms.mirrored ↦ λ a _. Bits.val-lt {n = 32} _
+  | Terms.swapped ↦ λ a _. Bits.val-lt {n = 32} _
   | Terms.and ↦ λ _ _. omega
   | Terms.or ↦ λ _ _. omega
   | Terms.xor ↦ λ _ _. omega
@@ -274,7 +280,7 @@ mod _ (base : ℕ) (places : Places) (bytes : ℕ → ℕ) where
     pub high : Good 6 w.high
     pub is : number_at base places bytes w % 256 ^ length_of span ≡ n % 256 ^ length_of span
 
-  narrow : (span : Span)
+  pub narrow : (span : Span)
       → ¬ (span ≡ eight)
       → (t : Term) (n : ℕ) → Good 6 t
       → value base bytes t % 2 ^ 32 ≡ n % 2 ^ 32
@@ -287,7 +293,7 @@ mod _ (base : ℕ) (places : Places) (bytes : ℕ → ℕ) where
           (omega is);
   }
 
-  not_eight :
+  pub not_eight :
       (span : Span) → (elim span as (λ _. Type 0) [ eight ↦ ⊥ | _ ↦ Unit ]) → ¬ (span ≡ eight)
   not_eight span here same = subst (λ s. elim s as (λ _. Type 0) [ eight ↦ ⊥ | _ ↦ Unit ]) same here
 
