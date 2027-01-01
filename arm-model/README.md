@@ -17,6 +17,7 @@ Read more:
 - [What is modelled, and what isn't](docs/COVERAGE.md)
 - [What is proved](docs/THEOREMS.md)
 - [How it was tested, and where it differs from simulators](docs/DIFFERENCES.md)
+- [How to compare it with a real Pico 2](tests/hardware/README.md)
 
 **No real RP2350 has been compared with it.** What the documents call tested was tested against simulators.
 

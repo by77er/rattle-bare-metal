@@ -9,6 +9,7 @@ No real processor was at hand. Three tools stood in: LLVM 18 for encodings, Unic
 | `single.py` | one instruction or IT block from a random state, with Unicorn | over 200,000 for Cortex-M33, 42,000 of floats, and samples for M0, M3, M4 and M7: none unexplained |
 | `lockstep.py` | every register after every step of random programs with faults, interrupts and changes of security state, with QEMU's `mps2-an505` | over 3,000 programs of about 150 steps: none unexplained |
 | `one.py` | a compiled C program with two threads, supervisor calls and faults, with QEMU | Cortex-M0, M3, M4, M7 and M33, each at four levels of optimization: all results the same |
+| `hardware/simulator.py` | short programs with every register compared, in a form that [a Pico 2 can run too](../tests/hardware/README.md), with QEMU | 3,300 programs: all the same |
 | `agree.py` | the compiled model, which the other tests run, with AnTT's own evaluation of single steps | 1,500 steps: all the same |
 | `board.py` | a C program for both processors of the RP2350, in random orders, with the results that it should have | 30 orders: all right |
 
