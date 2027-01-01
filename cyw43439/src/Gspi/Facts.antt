@@ -1,0 +1,238 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- What follows from the gSPI bus as it is modelled here.
+--
+-- Sections, figures and tables are the *CYW43439 Datasheet*'s (002-30348 Rev. *B, 22 March 2021), and
+-- the marks [spec], [driver] and [open] are as `Frame.antt` explains them. Each theorem says under
+-- its name which of the three its premises and its claim rest on. No theorem here rests on [driver].
+from Cyw43439.Gspi.Bus use Answer, Bus, Input, Place, answer, place, step
+from Cyw43439.Gspi.Command use Command
+from Cyw43439.Gspi.Frame use Kind, Setting
+use Cyw43439.Gspi.Bus as Gspi
+use Cyw43439.Gspi.Command as Command
+use Cyw43439.Gspi.Frame
+use Peripherals.Words
+from Prim.Native.Nat use bit_or, ℕ, ◌*◌, ◌+◌, ◌%◌
+from native.Bool use eqb-eq-false_iff
+from std.Bool use Bool, cond, false, not, true
+from std.Option use none, some
+from std.Path use refl, subst, ◌≡◌
+
+-- ## The frame
+--
+-- [spec] "Alignment to host gSPI frames (16 or 32 bits)" is one of 4.2's characteristics of the mode,
+-- and a 32-bit command (4.2.1) and a 32-bit status word (figure 14) are whole words in either length.
+-- The data is padded to whole words, which is [driver]. What is left is the response delay, which
+-- table 6 counts in *bytes*: a frame is aligned exactly when that count is a whole number of words.
+pub aligned : (c : Setting) (k : Kind) (apart : Bool) (n : ℕ)
+    → 8 * c.delay % Frame.word_bits c ≡ 0
+    → Frame.bits c k apart n % Frame.word_bits c ≡ 0
+aligned c k apart n fits = rw (Frame.counted c k apart n) (go k c.wide c.status refl refl)
+  where
+    narrow : c.wide ≡ false → 8 * c.delay % 16 ≡ 0
+    narrow p = subst (λ x. 8 * c.delay % cond x 32 16 ≡ 0) p fits
+    broad : c.wide ≡ true → 8 * c.delay % 32 ≡ 0
+    broad p = subst (λ x. 8 * c.delay % cond x 32 16 ≡ 0) p fits
+    go : (k : Kind) (w t : Bool) → c.wide ≡ w → c.status ≡ t
+        → Frame.closed c k n % Frame.word_bits c ≡ 0
+    go Kind.writes false true p q = rw (p, q) omega
+    go Kind.writes false false p q = rw (p, q) omega
+    go Kind.writes true true p q = rw (p, q) omega
+    go Kind.writes true false p q = rw (p, q) omega
+    go Kind.writes_reads false true p q = rw (p, q) (omega (narrow p))
+    go Kind.writes_reads false false p q = rw (p, q) (omega (narrow p))
+    go Kind.writes_reads true true p q = rw (p, q) (omega (broad p))
+    go Kind.writes_reads true false p q = rw (p, q) (omega (broad p))
+    go Kind.reads false true p q = rw (p, q) (omega (narrow p))
+    go Kind.reads false false p q = rw (p, q) (omega (narrow p))
+    go Kind.reads true true p q = rw (p, q) (omega (broad p))
+    go Kind.reads true false p q = rw (p, q) (omega (broad p))
+
+-- [spec] The delay that table 6 gives F1 by default, four bytes, is a whole number of words in both
+-- word lengths, so it keeps every frame aligned. `cyw43-driver` raises it to sixteen, which does too.
+pub four_bytes_fit : (c : Setting) → c.delay ≡ 4 → 8 * c.delay % Frame.word_bits c ≡ 0
+four_bytes_fit c is = go c.wide refl
+  where
+    go : (w : Bool) → c.wide ≡ w → 8 * c.delay % Frame.word_bits c ≡ 0
+    go false p = rw (p, is) omega
+    go true p = rw (p, is) omega
+
+-- [spec] The premise is not idle: one byte of delay leaves a write/read frame short of a whole word
+-- in either length, since eight bits is neither sixteen nor thirty-two.
+pub one_byte_does_not : (c : Setting) (n : ℕ)
+    → c.delay ≡ 1 → c.status ≡ false → c.wide ≡ false
+    → Frame.bits c Kind.writes_reads false n % Frame.word_bits c ≡ 8
+one_byte_does_not c n d t w = rw (Frame.counted c Kind.writes_reads false n) (rw (d, t, w) omega)
+
+-- [spec] 4.2.1 says the status may be switched off "without any timing overhead". So it costs its own
+-- thirty-two bits and not one more: a frame with the status is a frame without it and a status word.
+pub status_costs_itself : (c : Setting) (k : Kind) (apart : Bool) (n : ℕ)
+    → Frame.bits (record c { status = true }) k apart n
+      ≡ Frame.bits (record c { status = false }) k apart n + Frame.status_bits
+status_costs_itself c k apart n =
+    rw (Frame.counted (record c { status = true }) k apart n,
+        Frame.counted (record c { status = false }) k apart n)
+      (go k)
+  where
+    go : (k : Kind)
+        → Frame.closed (record c { status = true }) k n
+          ≡ Frame.closed (record c { status = false }) k n + Frame.status_bits
+    go Kind.writes = omega
+    go Kind.writes_reads = omega
+    go Kind.reads = omega
+
+-- [open, spec] Figure 13's third row and note 58 say opposite things about CS in the middle of a
+-- read. Either way no clock runs while CS is high, so the two readings are the same length, and a
+-- read is as long as a write/read that moves as much.
+pub a_read_costs_the_same : (c : Setting) (n : ℕ)
+    → Frame.bits c Kind.reads true n ≡ Frame.bits c Kind.reads false n
+a_read_costs_the_same c n =
+    rw (Frame.counted c Kind.reads true n, Frame.counted c Kind.reads false n) refl
+
+pub as_long_as_a_write_read : (c : Setting) (apart : Bool) (n : ℕ)
+    → Frame.bits c Kind.reads apart n ≡ Frame.bits c Kind.writes_reads false n
+as_long_as_a_write_read c apart n =
+    rw (Frame.counted c Kind.reads apart n, Frame.counted c Kind.writes_reads false n) refl
+
+-- ## The boundary
+--
+-- The three theorems below are the honest statement of what this model can and cannot say. F0's
+-- window is table 6's and is modelled. Behind F1, F2 and F3 is Infineon's closed firmware, and the
+-- datasheet gives not one address there, so the model answers `unknown`: the transfer happens, the
+-- host gets bytes, and nothing public says which. That is a theorem here, not a remark.
+
+-- [spec] No transfer on any function but F0 is answered with anything the model knows.
+pub no_answer_past_f0 : (s : Bus) (c : Command)
+    → ((c.function ≡ Command.interface) → ⊥)
+    → answer s c ≡ Answer.unknown
+no_answer_past_f0 s c elsewhere =
+    rw ((eqb-eq-false_iff c.function Command.interface).1 elsewhere) refl
+
+-- [spec, 4.2.3] Before the power-on reset is over nothing is known of any answer, which is why the
+-- host has to poll until the pattern comes back rather than trust a first read.
+pub unknown_before_reset : (s : Bus) (c : Command)
+    → s.started ≡ false
+    → answer s c ≡ Answer.unknown
+unknown_before_reset s c young = go (Gspi.reaches_f0 c) c.write refl refl
+  where
+    go : (f w : Bool) → Gspi.reaches_f0 c ≡ f → c.write ≡ w → answer s c ≡ Answer.unknown
+    go false _ p q = rw p refl
+    go true false p q = rw (p, q, young) refl
+    go true true p q = rw (p, q) refl
+
+-- [spec, 4.2.3 and table 6] Once the reset is over, a four-byte read of F0 0x0014 gives the pattern,
+-- whatever else has happened. That is the whole of the check 4.2.3 asks the host to make.
+pub the_pattern_comes_back : (s : Bus) (c : Command)
+    → s.started ≡ true → c.write ≡ false → c.incrementing ≡ true
+    → c.function ≡ Command.interface → c.address ≡ 0x0014 → c.size ≡ 4
+    → answer s c ≡ Answer.gives Gspi.pattern
+the_pattern_comes_back s c old reading on f at size = rw (old, reading, on, f, at, size) refl
+
+-- [spec] The reset is over once and for all. Its end is an input of its own, since 4.2.3 gives the
+-- host 50 ms to wait while the note under figure 15 holds the device for at most 3 ms, so when it
+-- comes is [open].
+pub the_reset_ends : (noise : ℕ) (s t : Bus)
+    → step (Input.starts noise) s ≡ some t → t.started ≡ true
+unfolding step
+the_reset_ends noise s t e = go s.started refl
+  where
+    at : Bool → Type 0
+    at b = Words.only_if (not b) (some (Gspi.fresh noise)) ≡ some t
+    go : (b : Bool) → s.started ≡ b → t.started ≡ true
+    go false p =
+        let got : Gspi.fresh noise ≡ t = cc only (subst at p e) in
+        rw (← got) refl
+    go true p =
+        let stuck : none ≡ some t = subst at p e in
+        absurd (cc only stuck)
+
+-- [spec, table 6] 0x0000 is marked R/W and not U: the host writes it and the chip's own processor
+-- cannot. So whatever the firmware does, it neither wakes the device nor puts it back to sleep, and
+-- it cannot change the word length, the endianness or the edges under the host's feet.
+pub the_firmware_leaves_0x0000 : (noise : ℕ) (s t : Bus)
+    → step (Input.stirs noise) s ≡ some t → t.control ≡ s.control
+unfolding step
+the_firmware_leaves_0x0000 noise s t e = go s.started refl
+  where
+    stirred : Bus
+    stirred = record s {
+      interrupts = Words.field noise 0 16;
+      status = Words.field noise 16 32;
+      f1_info = bit_or 1 (Words.field noise 48 16);
+      f2_info = Words.field noise 64 16;
+    }
+    at : Bool → Type 0
+    at b = Words.only_if b (some stirred) ≡ some t
+    go : (b : Bool) → s.started ≡ b → t.control ≡ s.control
+    go false p =
+        let stuck : none ≡ some t = subst at p e in
+        absurd (cc only stuck)
+    go true p =
+        let got : stirred ≡ t = cc only (subst at p e) in
+        rw (← got) refl
+
+-- [spec, table 6] And a one-byte write to 0x0000 puts bit 7 of what was written in the wake-up bit,
+-- which is the first half of 4.2.2's handshake. What the device does next -- 4.2.2 has it signal an
+-- interrupt when it is awake, 4.2.3 only after the host has programmed a PLL register the datasheet
+-- never names -- is past this model's edge.
+pub a_write_sets_the_wake_bit : (c : Command) (v : ℕ) (s t : Bus)
+    → c.function ≡ Command.interface → c.incrementing ≡ true → c.write ≡ true
+    → c.address ≡ 0x0000 → c.size ≡ 1
+    → step (Input.transfer c v) s ≡ some t
+    → Gspi.awake t ≡ Words.bit v 7
+unfolding step
+a_write_sets_the_wake_bit c v s t f on writing at size e =
+    let named : c ≡ asked = rw (f, on, writing, at, size) refl in
+    let reduced : step (Input.transfer asked v) s ≡ some t =
+          subst (λ d. step (Input.transfer d v) s ≡ some t) named e in
+    let got : Gspi.put s Place.control v ≡ t = cc only reduced in
+    rw (← got) refl
+  where
+    asked : Command
+    asked = record {
+      write = true;
+      incrementing = true;
+      function = Command.interface;
+      address = 0x0000;
+      size = 1;
+    }
+
+-- ## The datasheet against itself
+--
+-- Table 6's defaults for the two function-information registers agree with what the datasheet says
+-- elsewhere about how much each function carries. (4.1's "maximum block size" of 512 bytes for F2 is
+-- SDIO's block size, a different quantity from a gSPI packet's length, and is not compared here.)
+
+-- [spec] F1's default maximum packet size is the 64 bytes 4.1 gives function 1.
+pub f1_carries_64 : Words.field Gspi.f1_default 2 12 ≡ 64
+f1_carries_64 = omega
+
+-- [spec] F2's is 2048, exactly what figure 12's length field asks for when it is zero, and what the
+-- same figure allows a function-2 packet.
+pub f2_carries_2048 : Words.field Gspi.f2_default 2 14 ≡ 2048
+f2_carries_2048 = omega
+
+pub f2_fills_the_length_field : Words.field Gspi.f2_default 2 14 ≡ Command.of_size 0
+f2_fills_the_length_field = omega
+
+-- [spec] Both are enabled after a reset and neither is ready, as table 6's bits 0 and 1 say.
+pub both_enabled_not_ready :
+    (Words.bit Gspi.f1_default 0 ≡ true) × ((Words.bit Gspi.f1_default 1 ≡ false)
+    × ((Words.bit Gspi.f2_default 0 ≡ true) × (Words.bit Gspi.f2_default 1 ≡ false)))
+both_enabled_not_ready = (refl, (refl, (refl, refl)))
+
+-- [spec] And nothing is known of an F0 address that table 6 documents no register at, nor of a
+-- transfer whose length does not match a register's width. 0x0001, 0x0003 and 0x0010 are such
+-- addresses: `cyw43-driver` treats all three as real registers -- 0x0003 it calls a backplane reset,
+-- where table 6 says "Reserved" -- which is evidence that they exist and none of what they hold.
+pub no_answer_where_table_6_is_silent : (s : Bus) (c : Command)
+    → place c.address (Command.bytes c) ≡ none
+    → answer s c ≡ Answer.unknown
+no_answer_where_table_6_is_silent s c nowhere = go (Gspi.reaches_f0 c) c.write s.started refl refl refl
+  where
+    go : (f w o : Bool)
+        → Gspi.reaches_f0 c ≡ f → c.write ≡ w → s.started ≡ o
+        → answer s c ≡ Answer.unknown
+    go false _ _ p _ _ = rw p refl
+    go true true _ p q _ = rw (p, q) refl
+    go true false false p q r = rw (p, q, r) refl
+    go true false true p q r = rw (p, q, r, nowhere) refl

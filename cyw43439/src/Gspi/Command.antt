@@ -1,0 +1,111 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- The 32-bit word that begins every gSPI transfer.
+--
+-- Sections, figures and tables are those of the *CYW43439 Datasheet*, Infineon/Cypress document
+-- 002-30348 Rev. *B of 22 March 2021. Every rule in this file is [spec]: the four fields and their
+-- widths are figure 12's, and so are the sense of each bit, the four function numbers and the reading
+-- of a length of zero. Nothing here was taken from a driver.
+--
+-- The length counts bytes of the data that follows, and its field is eleven bits, so a whole 2048
+-- does not fit in it. Figure 12's note gives zero that meaning, which leaves no way to ask for
+-- nothing: a transfer carries between one and 2048 bytes.
+use Peripherals.Words
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌<◌, ◌^◌
+from std.Bool use Bool, false, true
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+pub record Command : Type 0 where
+  pub write : Bool  -- bit 31: a read, or a write
+  pub incrementing : Bool  -- bit 30: one address throughout, or one that goes on
+  pub function : ℕ  -- bits 29:28
+  pub address : ℕ  -- bits 27:11
+  pub size : ℕ  -- bits 10:0, bytes, where zero asks for 2048
+
+-- The four functions of figure 12. F0 is the gSPI interface's own registers; F1 reaches the registers
+-- and memories of the other blocks in the chip; F2 and F3 are DMA channels for WLAN packets, and F3
+-- is marked optional.
+abbrev pub interface : ℕ
+interface = 0
+
+abbrev pub backplane : ℕ
+backplane = 1
+
+abbrev pub wlan : ℕ
+wlan = 2
+
+abbrev pub second_channel : ℕ
+second_channel = 3
+
+-- Each field within the width figure 12 gives it.
+pub record Fits (c : Command) : Type 0 where
+  pub function : c.function < 4
+  pub address : c.address < 2 ^ 17
+  pub size : c.size < 2 ^ 11
+
+abbrev pub word : Command → ℕ
+word c =
+    Words.flag c.write (2 ^ 31) + Words.flag c.incrementing (2 ^ 30)
+    + c.function * 2 ^ 28 + c.address * 2 ^ 11 + c.size
+
+abbrev pub read : ℕ → Command
+read w = record {
+  write = Words.bit w 31;
+  incrementing = Words.bit w 30;
+  function = Words.field w 28 2;
+  address = Words.field w 11 17;
+  size = Words.field w 0 11;
+}
+
+-- How many bytes of data follow the command.
+abbrev pub of_size : ℕ → ℕ
+of_size n = elim n [ zero ↦ 2048 | suc k ↦ suc k ]
+
+abbrev pub bytes : Command → ℕ
+bytes c = of_size c.size
+
+-- ## What follows
+
+-- Each field of a word, where `w` and `i` are what the two flags contribute.
+record Reads (at w i fn ad sz : ℕ) : Type 0 where
+  write : Words.field at 31 1 ≡ w
+  incrementing : Words.field at 30 1 ≡ i
+  function : Words.field at 28 2 ≡ fn
+  address : Words.field at 11 17 ≡ ad
+  size : Words.field at 0 11 ≡ sz
+
+-- The fields are read back as they were put in, so the word carries them and nothing besides.
+made : (w i : Bool) (fn ad sz : ℕ)
+    → fn < 4 → ad < 2 ^ 17 → sz < 2 ^ 11
+    → read (word (record { write = w; incrementing = i; function = fn; address = ad; size = sz }))
+      ≡ record { write = w; incrementing = i; function = fn; address = ad; size = sz }
+made false false fn ad sz a b c = rw (r.write, r.incrementing, r.function, r.address, r.size) refl
+  where
+    r : Reads (0 + 0 + fn * 2 ^ 28 + ad * 2 ^ 11 + sz) 0 0 fn ad sz
+    r = omega
+made false true fn ad sz a b c = rw (r.write, r.incrementing, r.function, r.address, r.size) refl
+  where
+    r : Reads (0 + 2 ^ 30 + fn * 2 ^ 28 + ad * 2 ^ 11 + sz) 0 1 fn ad sz
+    r = omega
+made true false fn ad sz a b c = rw (r.write, r.incrementing, r.function, r.address, r.size) refl
+  where
+    r : Reads (2 ^ 31 + 0 + fn * 2 ^ 28 + ad * 2 ^ 11 + sz) 1 0 fn ad sz
+    r = omega
+made true true fn ad sz a b c = rw (r.write, r.incrementing, r.function, r.address, r.size) refl
+  where
+    r : Reads (2 ^ 31 + 2 ^ 30 + fn * 2 ^ 28 + ad * 2 ^ 11 + sz) 1 1 fn ad sz
+    r = omega
+
+pub kept : (c : Command) → Fits c → read (word c) ≡ c
+kept c f = made c.write c.incrementing c.function c.address c.size f.function f.address f.size
+
+-- So two commands that go on the wire as the same word are the same command.
+pub told_apart : (c d : Command) → Fits c → Fits d → word c ≡ word d → c ≡ d
+told_apart c d f g e = sym (kept c f) ∙ ap read e ∙ kept d g
+
+-- Between one and 2048 bytes, never none.
+pub some_bytes : (c : Command) → Fits c → (0 < bytes c) × (bytes c < 2049)
+some_bytes c f = go c.size f.size
+  where
+    go : (n : ℕ) → n < 2 ^ 11 → (0 < of_size n) × (of_size n < 2049)
+    go zero _ = (omega, omega)
+    go (suc k) less = (omega, omega less)

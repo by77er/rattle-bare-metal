@@ -1,0 +1,287 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- The gSPI interface as a state machine: F0's own registers, the power-up handshake, and the edge of
+-- what public documents say.
+--
+-- Sections and tables are the *CYW43439 Datasheet*'s (002-30348 Rev. *B, 22 March 2021), and the marks
+-- [spec], [driver] and [open] are as `Frame.antt` explains them.
+--
+-- **The boundary.** F0 is the gSPI interface's own register window, and table 6 documents it. F1
+-- reaches the registers and memories of the other blocks in the chip, and F2 and F3 are DMA channels
+-- for packets; the datasheet names them (4.1) and gives their block sizes, and gives not one address
+-- behind them. What answers there is Infineon's closed firmware, which 11.2 says runs a Cypress
+-- operating system and a proprietary framing (BDC/LMAC) that the datasheet describes nowhere. So a
+-- transfer on F1, F2 or F3 is answered here with `unknown`: the transfer happens, the host gets its
+-- bytes, and nothing public says which. `no_answer_past_f0` makes that a theorem rather than a claim.
+--
+-- A read from F0 is answered with `unknown` too where table 6 documents no register at the address.
+-- 0x0001, 0x0003 and 0x0010 are such addresses: `cyw43-driver` treats all three as real registers
+-- (0x0003 it calls a backplane reset, where table 6 says "Reserved"), which is evidence that they
+-- exist and none that they hold what the driver supposes.
+--
+-- The model stops -- `step` gives no next state -- only where an outcome is nowhere described: a write
+-- to a register table 6 marks readable and not writable, a transfer whose length does not match the
+-- register's width, and a multi-word transfer down a fixed address.
+from Cyw43439.Gspi.Command use Command
+from Cyw43439.Gspi.Frame use Setting
+from Peripherals.Machine use Machine
+use Cyw43439.Gspi.Command
+use Peripherals.Words
+from Prim.Native.Nat use bit_and, bit_or, ℕ, ◌*◌, ◌+◌
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.Option use Option, none, some
+
+-- ## The registers of table 6
+--
+-- The interrupt register is held as one word of sixteen bits. Table 6 presents 0x0004 and 0x0005 as
+-- two registers with bit numbers of their own, which the enable register beside them contradicts: it
+-- is one register of sixteen bits whose default, 16'hE0E7, sets exactly the bits of the pair, with
+-- 0x0005's numbered eight higher. One word is the only reading that fits both [spec, table 6].
+pub record Bus : Type 0 where
+  pub started : Bool  -- the power-on reset is over [spec, 4.2.3]
+  pub control : ℕ  -- 0x0000, eight bits
+  pub status_enable : ℕ  -- 0x0002, eight bits
+  pub interrupts : ℕ  -- 0x0004, sixteen bits
+  pub interrupt_enable : ℕ  -- 0x0006, sixteen bits
+  pub status : ℕ  -- 0x0008, thirty-two bits, read only
+  pub f1_info : ℕ  -- 0x000C, sixteen bits, read only to the host
+  pub f2_info : ℕ  -- 0x000E, sixteen bits, read only to the host
+  pub test : ℕ  -- 0x0018, thirty-two bits, the one register the host may write and read back
+  pub delays : ℕ × (ℕ × (ℕ × ℕ))  -- 0x001C to 0x001F, one byte for each function
+
+-- 0x0014 holds this and nothing else [spec, table 6].
+abbrev pub pattern : ℕ
+pattern = 0xFEEDBEAD
+
+-- The bits of 0x0000 that table 6 gives a meaning.
+abbrev pub wide : Bus → Bool
+wide s = Words.bit s.control 0
+
+abbrev pub big_endian : Bus → Bool
+big_endian s = Words.bit s.control 1
+
+abbrev pub fast : Bus → Bool
+fast s = Words.bit s.control 4
+
+abbrev pub interrupt_high : Bus → Bool
+interrupt_high s = Words.bit s.control 5
+
+abbrev pub awake : Bus → Bool
+awake s = Words.bit s.control 7
+
+-- 0x0002 bit 0.
+abbrev pub telling : Bus → Bool
+telling s = Words.bit s.status_enable 0
+
+abbrev pub delay_of : Bus → (function : ℕ) → ℕ
+delay_of s f =
+    let (zeroth, (first, (second, third))) = s.delays in
+    cond (eqb f 0) zeroth (cond (eqb f 1) first (cond (eqb f 2) second third))
+
+-- What `Frame` needs of the bus, as the registers hold it.
+abbrev pub setting : Bus → (function : ℕ) → Setting
+setting s f = record {
+  wide = wide s;
+  big_endian = big_endian s;
+  fast = fast s;
+  status = telling s;
+  delay = delay_of s f;
+}
+
+-- ## Where the registers stand after the power-on reset
+--
+-- Table 6's defaults. Bits 2, 3 and 6 of 0x0000 and bits 2 to 7 of 0x0002 have no default there --
+-- the table lists no such bits at all, while `cyw43-driver` names a clock phase and a clock polarity
+-- at 0x0000 bits 2 and 3 and four more flags in 0x0002. So what they hold after a reset is [open],
+-- and `noise` picks it. A host that must talk to the device before it has configured it therefore
+-- cannot know, from public documents, which edges the device is using.
+abbrev pub loose_control : ℕ
+loose_control = 0x4C  -- bits 2, 3 and 6
+
+abbrev pub loose_status_enable : ℕ
+loose_status_enable = 0xFC  -- bits 2 to 7
+
+-- 0x000C: F1 enabled, not ready, and a maximum packet size of 12'h40 in bits 13:2.
+abbrev pub f1_default : ℕ
+f1_default = 1 + 0x40 * 4
+
+-- 0x000E: F2 enabled, not ready, and a maximum packet size of 14'h800 in bits 15:2.
+abbrev pub f2_default : ℕ
+f2_default = 1 + 0x800 * 4
+
+abbrev pub fresh : (noise : ℕ) → Bus
+fresh noise = record {
+  started = true;
+  control = 0x30 + bit_and loose_control noise;
+  status_enable = 1 + bit_and loose_status_enable noise;
+  interrupts = 0;
+  interrupt_enable = 0xE0E7;
+  status = 0;
+  f1_info = f1_default;
+  f2_info = f2_default;
+  test = 0;
+  delays = (0, (4, (0, 0)));
+}
+
+-- Before the reset is over nothing here is known, which is why 4.2.3 has the host poll 0x0014 until
+-- the pattern comes back.
+abbrev pub initial : Bus
+initial = record {
+  started = false;
+  control = 0;
+  status_enable = 0;
+  interrupts = 0;
+  interrupt_enable = 0;
+  status = 0;
+  f1_info = 0;
+  f2_info = 0;
+  test = 0;
+  delays = (0, (0, (0, 0)));
+}
+
+-- ## What a transfer is answered with
+
+pub data Answer : Type 0 where
+  gives : ℕ → Answer  -- these bits, and the model knows them
+  unknown : Answer  -- the device answers, and no public document says with what
+
+-- The registers of table 6, by the address and width a command would name.
+pub data Place : Type 0 where
+  control : Place
+  status_enable : Place
+  interrupts : Place
+  interrupt_enable : Place
+  status : Place
+  f1_info : Place
+  f2_info : Place
+  test_read : Place  -- 0x0014
+  test_write : Place  -- 0x0018
+  response_delay : (function : ℕ) → Place
+
+abbrev pub place : (address size : ℕ) → Option Place
+place a n =
+    cond (eqb n 1)
+      (cond (eqb a 0x0000) (some Place.control)
+        (cond (eqb a 0x0002) (some Place.status_enable)
+          (cond (eqb a 0x001C) (some (Place.response_delay 0))
+            (cond (eqb a 0x001D) (some (Place.response_delay 1))
+              (cond (eqb a 0x001E) (some (Place.response_delay 2))
+                (cond (eqb a 0x001F) (some (Place.response_delay 3)) none))))))
+      (cond (eqb n 2)
+        (cond (eqb a 0x0004) (some Place.interrupts)
+          (cond (eqb a 0x0006) (some Place.interrupt_enable)
+            (cond (eqb a 0x000C) (some Place.f1_info)
+              (cond (eqb a 0x000E) (some Place.f2_info) none))))
+        (cond (eqb n 4)
+          (cond (eqb a 0x0008) (some Place.status)
+            (cond (eqb a 0x0014) (some Place.test_read)
+              (cond (eqb a 0x0018) (some Place.test_write) none)))
+          none))
+
+-- The host may not write these: table 6 marks them readable by the host and writable, where at all,
+-- only by the chip's own processor. What a write to one does is nowhere described.
+abbrev pub host_may_write : Place → Bool
+host_may_write p = elim p [
+  | Place.status ↦ false
+  | Place.test_read ↦ false
+  | Place.f1_info ↦ false
+  | Place.f2_info ↦ false
+  | _ ↦ true
+]
+
+abbrev pub held : Bus → Place → ℕ
+held s p = elim p [
+  | Place.control ↦ s.control
+  | Place.status_enable ↦ s.status_enable
+  | Place.interrupts ↦ s.interrupts
+  | Place.interrupt_enable ↦ s.interrupt_enable
+  | Place.status ↦ s.status
+  | Place.f1_info ↦ s.f1_info
+  | Place.f2_info ↦ s.f2_info
+  | Place.test_read ↦ pattern
+  | Place.test_write ↦ s.test
+  | Place.response_delay f ↦ delay_of s f
+]
+
+abbrev pub put : Bus → Place → (value : ℕ) → Bus
+put s p v = elim p [
+  | Place.control ↦ record s { control = v }
+  | Place.status_enable ↦ record s { status_enable = v }
+  -- Bit 0 of 0x0004 is cleared by writing a one to it, and the rest are read only [spec, table 6].
+  | Place.interrupts ↦ record s { interrupts = Words.clear (bit_and v 1) s.interrupts }
+  | Place.interrupt_enable ↦ record s { interrupt_enable = v }
+  | Place.status ↦ s
+  | Place.f1_info ↦ s
+  | Place.f2_info ↦ s
+  | Place.test_read ↦ s
+  | Place.test_write ↦ record s { test = v }
+  | Place.response_delay f ↦
+      let (zeroth, (first, (second, third))) = s.delays in
+      record s { delays =
+        cond (eqb f 0) (v, (first, (second, third)))
+          (cond (eqb f 1) (zeroth, (v, (second, third)))
+            (cond (eqb f 2) (zeroth, (first, (v, third))) (zeroth, (first, (second, v)))))
+      }
+]
+
+-- ## The step
+--
+-- A transfer, the end of the power-on reset, or the firmware doing something of its own. 4.2.3 gives
+-- the host 50 ms to wait and the note under figure 15 gives the reset 3 ms at most, so when the reset
+-- ends is [open] and an input of its own.
+pub data Input : Type 0 where
+  starts : (noise : ℕ) → Input
+  transfer : Command → (value : ℕ) → Input
+  stirs : (noise : ℕ) → Input
+
+-- Only F0's window is modelled, and only a transfer of exactly one register's width down an
+-- incrementing address. Anything else is nowhere described.
+abbrev pub reaches_f0 : Command → Bool
+reaches_f0 c = eqb c.function Command.interface && c.incrementing
+
+unfoldable pub step : Input → Bus → Option Bus
+step i s = elim i [
+  | Input.starts noise ↦ Words.only_if (not s.started) (some (fresh noise))
+  | Input.stirs noise ↦
+      -- What the firmware does to F0 is its own matter, and the model keeps nothing of it but the
+      -- registers the host owns: 0x0000, 0x0002, 0x0006, 0x0018 and the four delays. The chip's
+      -- processor may write the others [spec, table 6's U].
+      Words.only_if s.started (some (record s {
+        interrupts = Words.field noise 0 16;
+        status = Words.field noise 16 32;
+        f1_info = bit_or 1 (Words.field noise 48 16);
+        f2_info = Words.field noise 64 16;
+      }))
+  | Input.transfer c v ↦
+      cond (reaches_f0 c)
+        (elim (place c.address (Command.bytes c)) [
+          | none ↦ some s  -- an address table 6 documents no register at: the state is unchanged
+          | some p ↦
+              cond c.write (Words.only_if (host_may_write p) (some (put s p v))) (some s)
+        ])
+        -- Past F0 the firmware answers, and the gSPI registers the host owns are untouched.
+        (some s)
+]
+
+-- What the host gets back from a read.
+abbrev pub answer : Bus → Command → Answer
+answer s c =
+    cond (reaches_f0 c)
+      (cond c.write Answer.unknown
+        (cond s.started
+          (elim (place c.address (Command.bytes c)) [
+            | none ↦ Answer.unknown
+            | some p ↦ Answer.gives (held s p)
+          ])
+          Answer.unknown))
+      Answer.unknown
+
+abbrev pub machine : Machine
+machine = record {
+  State = Bus;
+  Input = Input;
+  Output = Bool;
+  initial = initial;
+  step = step;
+  output = λ s. awake s;
+}

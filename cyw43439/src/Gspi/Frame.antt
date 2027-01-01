@@ -1,0 +1,150 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- What one transfer puts on the bus: its sections, in order, and how many bits each takes.
+--
+-- Sections, figures and tables are the *CYW43439 Datasheet*'s (002-30348 Rev. *B, 22 March 2021).
+-- Each rule below carries the mark its source earns it:
+--
+--   [spec]    the datasheet states it. A proof may rest on it.
+--   [driver]  only `cyw43-driver` shows it. It is evidence of how the part is driven, not of what the
+--             part is, and a proof that needs it says so.
+--   [open]    the datasheet allows more than one reading, or contradicts itself. The model allows
+--             every reading, so that a proof covers all of them.
+--
+-- The three kinds of transfer are figure 13's three rows, which figure 14 repeats with the status
+-- word. A write carries the host's data after the command; a write/read takes the device's data after
+-- a fixed delay; a read is a command whose data comes back after a delay the datasheet does not fix.
+--
+-- **What this file does not model.** Which byte of a 32-bit quantity goes on the wire first. Table 6
+-- gives a word length (0x0000 bit 0) and an endianness (bit 1) and never says what arrangement either
+-- value produces, and a 32-bit command in 16-bit word mode is two words whose order is nowhere
+-- stated. `cyw43-driver` has two code paths for it, one for before the word length is set and one for
+-- after, which is evidence that the order differs between them -- and evidence of a host's choice, not
+-- of a rule. Until a document settles it, a frame here has a length and an order of sections, and no
+-- order of bytes. See `docs/COVERAGE.md`.
+use Peripherals.Words
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Path use refl, ◌≡◌
+
+pub data Kind : Type 0 where
+  writes : Kind  -- figure 10, and figure 13's first row
+  writes_reads : Kind  -- figure 11, and figure 13's second row
+  reads : Kind  -- figure 13's third row
+
+-- What the gSPI interface's own registers hold of the bus's shape. The response delay is the one of
+-- the four at 0x001C to 0x001F that belongs to the transfer's function [spec, table 6].
+pub record Setting : Type 0 where
+  pub wide : Bool  -- 0x0000 bit 0: words of 32 bits, not 16 [spec, table 6]
+  pub big_endian : Bool  -- 0x0000 bit 1 [spec, table 6]
+  pub fast : Bool  -- 0x0000 bit 4: the device drives on the rising edge, not the falling [spec]
+  pub status : Bool  -- 0x0002 bit 0: a status word follows a transfer [spec, table 6]
+  pub delay : ℕ  -- bytes of delay before the device's data [spec, table 6]
+
+-- The defaults of table 6: 16-bit words, little-endian, high-speed mode, status on. The delay is the
+-- function's own, and table 6 gives F1's as 4 bytes and the other three as none.
+abbrev pub after_reset : (delay : ℕ) → Setting
+after_reset d =
+    record { wide = false; big_endian = false; fast = true; status = true; delay = d }
+
+abbrev pub word_bits : Setting → ℕ
+word_bits c = cond c.wide 32 16
+
+abbrev pub word_bytes : Setting → ℕ
+word_bytes c = cond c.wide 4 2
+
+-- ## The edges
+--
+-- 18.3's first sentence: the device always samples on the rising edge of the clock, whatever 0x0000
+-- bit 4 says. So the bit settles only which edge the device *drives* on, and the host's own edges
+-- follow from 4.2.1: it puts the first bit out half a clock before the first active edge after CS
+-- falls, and the rest on falling edges; it reads on rising edges.
+
+abbrev pub device_samples_on_rising : Bool
+device_samples_on_rising = true  -- [spec, 18.3]
+
+abbrev pub device_drives_on_rising : Setting → Bool
+device_drives_on_rising c = c.fast  -- [spec, table 6, 0x0000 bit 4]
+
+abbrev pub host_drives_on_rising : Setting → Bool
+host_drives_on_rising c = false  -- [spec, 4.2.1 "Write"]
+
+-- ## The sections
+
+pub data Section : Type 0 where
+  commanding : Section  -- the command, on MOSI [spec, 4.2.1]
+  waiting : (bits : ℕ) → Section  -- the response delay, in which neither side carries data [spec]
+  carrying : (bits : ℕ) → Section  -- the data [spec, figures 13 and 14]
+  telling : Section  -- the status word, on MISO [spec, figure 14]
+  released : Section  -- CS goes high and the host pauses for a time nothing fixes [open, 4.2.1]
+
+abbrev pub command_bits : ℕ
+command_bits = 32  -- [spec, 4.2.1 "Command Structure"]
+
+abbrev pub status_bits : ℕ
+status_bits = 32  -- [spec, figure 14]
+
+-- The data of a transfer takes whole words, so a byte count that does not fill its last word is
+-- rounded up. The datasheet counts the length in bytes (figure 12) and says that a frame is aligned
+-- to 16 or 32 bits (4.2), and nowhere says which of the two gives way; `cyw43-driver` rounds the
+-- length up to four bytes, and 0x0002 has a bit, undocumented in table 6, that counts the length in
+-- words instead. So the rounding is [driver].
+abbrev pub data_words : Setting → (bytes : ℕ) → ℕ
+data_words c n = (n + word_bytes c - 1) / word_bytes c
+
+abbrev pub data_bits : Setting → (bytes : ℕ) → ℕ
+data_bits c n = data_words c n * word_bits c
+
+-- `apart` is the reading of a read in which CS goes high between the command and the data, as 4.2.1
+-- says under "Read"; the other reading is note 58's, where CS stays low for the whole transaction.
+-- Both are allowed, since the two places say opposite things [open].
+unfoldable pub sections : Setting → Kind → (apart : Bool) → (bytes : ℕ) → List Section
+sections c k apart n =
+    let ending : List Section = cond c.status [ telling ] [] in
+    let answering : List Section = waiting (8 * c.delay) ∷ carrying (data_bits c n) ∷ ending in
+    elim k [
+      | Kind.writes ↦ commanding ∷ carrying (data_bits c n) ∷ ending
+      | Kind.writes_reads ↦ commanding ∷ answering
+      | Kind.reads ↦ commanding ∷ cond apart (released ∷ answering) answering
+    ]
+
+abbrev pub section_bits : Section → ℕ
+section_bits s = elim s [
+  | Section.commanding ↦ command_bits
+  | Section.waiting b ↦ b
+  | Section.carrying b ↦ b
+  | Section.telling ↦ status_bits
+  | Section.released ↦ 0  -- no clock runs while CS is high
+]
+
+unfoldable pub total : List Section → ℕ
+total [] = 0
+total (s ∷ rest) = section_bits s + total rest
+
+-- The bits the host clocks for one transfer.
+abbrev pub bits : Setting → Kind → (apart : Bool) → (bytes : ℕ) → ℕ
+bits c k apart n = total (sections c k apart n)
+
+-- ## What a frame comes to
+--
+-- The sections add up to a command, a delay where the device answers, the data, and the status where
+-- it is on. CS going high in the middle of a read costs no clocks, so the two readings of a read are
+-- the same length, and a read is as long as a write/read of the same size.
+abbrev pub closed : Setting → Kind → (bytes : ℕ) → ℕ
+closed c k n =
+    command_bits + elim k [ Kind.writes ↦ 0 | _ ↦ 8 * c.delay ] + data_bits c n
+    + Words.flag c.status status_bits
+
+pub counted : (c : Setting) (k : Kind) (apart : Bool) (n : ℕ) → bits c k apart n ≡ closed c k n
+unfolding sections total
+counted c k apart n = go k apart c.status refl
+  where
+    go : (k : Kind) (apart telling : Bool) → c.status ≡ telling → bits c k apart n ≡ closed c k n
+    go Kind.writes _ true e = rw e omega
+    go Kind.writes _ false e = rw e omega
+    go Kind.writes_reads _ true e = rw e omega
+    go Kind.writes_reads _ false e = rw e omega
+    go Kind.reads false true e = rw e omega
+    go Kind.reads false false e = rw e omega
+    go Kind.reads true true e = rw e omega
+    go Kind.reads true false e = rw e omega
