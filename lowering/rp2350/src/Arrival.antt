@@ -1,0 +1,201 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- From the chip's reset to the program's first function, whatever the devices do in between.
+use ArmM.Base.Bits
+from ArmM.State.Core use Core
+use ArmM.World.Board
+from ArmM.World.Board use Choice, Machine
+from ArmM.World.Store use Tree
+use BarePlatform.Calls
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from RP2350.Bus use World
+use RP2350.Chip as Bare
+use RP2350Devices.Chip as Whole
+from RP2350Devices.Devices use Devices
+use ThumbLowering.Aboard
+from ThumbLowering.Aboard use At, Host, Untroubled
+use ThumbLowering.Arriving
+from ThumbLowering.Arriving use Far
+from ThumbLowering.Bytes use read_number
+from ThumbLowering.Ground use Ground, Here, core_of
+from ThumbLowering.Linking use written
+from ThumbLowering.Logs use Answers, Good, given_by
+use ThumbLowering.Placing
+from ThumbLowering.Walking use Ready, all_bytes
+from ThumbLowering.World use Places, covers
+from ThumbOnRp2350.Board use Fit, Shows, chip, host
+from ThumbOnRp2350.Happenings use No_copies, On_ring, Unlocked
+from ThumbOnRp2350.Processor use places, sites, sram
+use ThumbOnRp2350.Releasing
+from ThumbOnRp2350.Releasing use Starting, may_give, platform
+from ThumbOnRp2350.Startup use Plan, Ready_to_go, starts_up, startup
+use ThumbOnRp2350.Waking
+from ThumbOnRp2350.Waking use
+    awake, bytes_of, first_here, keeps_flash, keeps_sram, layout, small_bytes, start, wakes
+from native.Bool use eqb, eqb-eq-true_iff, leb, leb-eq-false_iff
+from std.Bool use Bool, and-false, false, true, true≢false
+from std.List use List, [], ◌++◌
+from std.Logic use inl, inr
+from std.Path use refl, sym, ◌≡◌
+
+-- The chip just before. Its reset leaves the devices so.
+pub record Fresh (s : World Devices) : Type 0 where
+  pub trusted : s.rcp.first.alarm ≡ false
+  pub not_urgent : s.private.first.nmi ≡ 0
+  pub unlocked : Unlocked s.devices
+  pub no_copies : No_copies s.devices
+  pub on_ring : On_ring s.devices.clocks
+
+-- The halfword at an address, as a fetch sees it.
+abbrev pub half_of : (ℕ → ℕ) → ℕ → ℕ
+half_of bytes at = read_number bytes at 2 % 0x10000
+
+-- The start of an image, in flash: two words, and the startup code. It ends before the program's own.
+pub record Front (flash_has sram_has : Tree) (p : Plan) (end : ℕ) : Type 0 where
+  pub stack : read_number (bytes_of flash_has sram_has) 0x10000000 4 < 2 ^ 32
+  pub first : read_number (bytes_of flash_has sram_has) 0x10000004 4 ≡ start + 1
+  pub lies :
+      Placing.lying (half_of (bytes_of flash_has sram_has)) start (written start (startup start p))
+      ≡ true
+  pub fits : Placing.all_fitting start (startup start p) ≡ true
+  pub long_enough : start + all_bytes (startup start p) ≤ end
+  pub before : end ≤ p.entry
+  pub in_flash : end ≤ 0x12000000
+  pub room : covers sram p.base 4 ≡ true
+  pub small : (p.entry < 2 ^ 32) × (p.limit < 2 ^ 32) × (p.home < 2 ^ 32)
+
+module _ (crystal_hertz : ℕ) (s : World Devices) (old : Core) (p : Plan) (end : ℕ)
+    (front : Front s.flash s.sram p end) (fresh : Fresh s) where
+  abbrev bytes0 : ℕ → ℕ
+  bytes0 = bytes_of s.flash s.sram
+
+  some_code : 0x10000008 ≤ end
+  some_code = omega front.long_enough
+
+  abbrev pub here : Places
+  here = places (layout end front.in_flash)
+
+  abbrev pub own_host :
+      Host (chip crystal_hertz) here platform Fit (Shows Starting) (λ _. true) may_give
+  own_host = host crystal_hertz (layout end front.in_flash) (Releasing.manner crystal_hertz)
+
+  abbrev pub over : ℕ → Bool
+  over pc = eqb pc p.entry
+
+  abbrev stack : ℕ
+  stack = read_number bytes0 0x10000000 4
+
+  ready : Ready here (half_of bytes0) start (startup start p)
+  ready =
+      Placing.ready_so here (half_of bytes0) start (startup start p) front.lies front.fits
+        (omega, front.long_enough) omega
+
+  far : (answers : Answers)
+      → Good platform answers
+      → (n : ℕ) → Far own_host over (first_here old) bytes0 (Ready_to_go p bytes0) answers n
+  unfolding Bits.of Whole.chip Bare.chip Bare.processor
+  far answers good n =
+      let it =
+        starts_up (sites (layout end front.in_flash)) p n (first_here old)
+          (record { bytes = bytes0; touched = []; answers = answers })
+          (record { same = λ _ _. refl; small = small_bytes s.flash s.sram }) ready (refl, refl)
+          (λ log. (good log Calls.word Releasing.done).0) front.room front.small refl in
+      record {
+        steps = it.steps;
+        z = it.y;
+        u = it.v;
+        goes = it.goes;
+        given = it.given;
+        far = elim it.far [
+          | inl out ↦ inl ((eqb-eq-true_iff it.y.pc.val p.entry).1 out.there, out)
+          | inr more ↦ inr more
+        ];
+      }
+
+  ends_apart : (pc : ℕ) → over pc ≡ true → covers here.code pc 2 ≡ false
+  ends_apart pc there =
+      rw
+        ((leb-eq-false_iff (pc + 2) end).1
+          (omega (front.before, (eqb-eq-true_iff pc p.entry).0 there)))
+        (and-false (leb 0x10000000 pc))
+
+  abbrev first_core : Core
+  first_core = awake (Bits.word stack) old
+
+  first_ground : Ground ((chip crystal_hertz).processor 0) first_core.system first_core.regs here
+  first_ground = own_host.ground {b = first_core} (Waking.fit (Bits.word stack) old)
+
+  well : Aboard.Goes_well own_host over (first_here old) bytes0
+  well =
+      Arriving.well own_host over (first_here old) bytes0 (Ready_to_go p bytes0) far ends_apart
+        {b = first_core} first_ground
+
+  -- The chip right after its reset.
+  abbrev pub reset : Machine (World Devices)
+  reset = Whole.start_after crystal_hertz (Bits.word 0x10000000) s old
+
+  at_reset : At own_host over (first_here old) bytes0 reset
+  unfolding Whole.start_after Whole.chip Bare.chip
+  at_reset = record {
+    world = s;
+    me = _;
+    others = _;
+    is = refl;
+    idle = (refl, tt);
+    even = refl;
+    bytes = bytes0;
+    log = [];
+    shown = record {
+      flash_is = keeps_flash s.flash s.sram;
+      sram_is = keeps_sram s.flash s.sram;
+      trusted = fresh.trusted;
+      not_urgent = fresh.not_urgent;
+      as_expected = record {
+        unlocked = fresh.unlocked;
+        no_copies = fresh.no_copies;
+        on_ring = fresh.on_ring;
+        ready = λ never. absurd (true≢false (sym never));
+      };
+    };
+    possible = tt;
+    place =
+        Aboard.settled own_host over (first_here old) bytes0 (Waking.warm old) first_core 0 _ bytes0
+          [] (Waking.fit (Bits.word stack) old) tt
+          λ answers _ _. record {
+            z = first_here old;
+            u = record { bytes = bytes0; touched = []; answers = answers };
+            gets = Untroubled.starts;
+            given = tt;
+            left = wakes end front.in_flash some_code old bytes0 stack answers refl front.first;
+          };
+  }
+
+  -- Whatever happens: the startup code still runs, or it got to the program, as the program expects it.
+  pub data Arrived (history : List Choice) : Type 0 where
+    on_its_way :
+        At own_host over (first_here old) bytes0 (Board.moves (chip crystal_hertz) history reset)
+        → Arrived history
+    arrives : (first rest : List Choice)
+        → history ≡ first ++ rest
+        → (at : At own_host over
+            (first_here old)
+            bytes0
+            (Board.moves (chip crystal_hertz) first reset))
+          (y : Here) (c : Core)
+        → at.me.running ≡ Board.between (core_of c y)
+        → Fit c
+        → Ready_to_go p bytes0 y
+            (record { bytes = at.bytes; touched = at.log; answers = given_by platform at.log })
+        → Arrived history
+
+  pub from_reset : (history : List Choice) → Arrived history
+  unfolding well
+  from_reset history =
+      elim (Aboard.after own_host over (first_here old) bytes0 well history reset at_reset
+        (Aboard.always_fair own_host over (first_here old) bytes0 well (λ _. refl) history)) [
+          | Aboard.goes_on now ↦ on_its_way now
+          | Aboard.got_there first rest is now there ↦
+              let (y, c, running, fine, ready) =
+                Arriving.arrives own_host over (first_here old) bytes0 (Ready_to_go p bytes0) far
+                  ends_apart {b = first_core} first_ground now.place there now.possible in
+              arrives first rest is now y c running fine ready
+        ]

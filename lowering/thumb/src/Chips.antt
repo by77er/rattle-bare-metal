@@ -13,7 +13,7 @@ from RattleLanguage.Types use Concrete
 from RattleLanguage.Value use Callee, Value
 from RattleMachine.Thread use Caller, Computation
 use ThumbLowering.Aboard
-from ThumbLowering.Aboard use At, Host, Place, Untroubled
+from ThumbLowering.Aboard use At, Gives_only, Host, Place, Untroubled
 from ThumbLowering.Correct use Started, Under_way, calling, safe
 from ThumbLowering.Devices use seen, seen_join
 from ThumbLowering.Ground use Ground, Here, core_of
@@ -24,10 +24,10 @@ from ThumbLowering.Reaches use End, aborted, faulted, returned
 from ThumbLowering.States use Ended, Frame, Returned, Running, done, stopped, wrong
 from ThumbLowering.Threads use Finishes, Moves
 from ThumbLowering.Walking use Goes, Once, goes_grow, stays, steps_on
-from ThumbLowering.World use Goes_on, Places, Touch, World, covers, only_grows
+from ThumbLowering.World use Goes_on, Places, Touch, World, covers, gave, only_grows, took
 from native.Bool use eqb, eqb-eq-true_iff
 from std.Bool use Bool, false, true, true≢false, ◌||◌
-from std.List use List, [], append_assoc, ◌++◌
+from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
 from std.Logic use inl, inr, ◌⊎◌
 from std.Option use some-injective
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
@@ -56,7 +56,7 @@ mod _ {i : Implementation} {places : Places} {over : ℕ → Bool} where
         ap (λ (p : (Unit × Core) × World). p.1) same)
 
   -- A run from a place that is no end, to an end or for longer than `n` steps in all, has a next step.
-  one_more : {n k more : ℕ} {y z : Here} {v u : World}
+  pub one_more : {n k more : ℕ} {y z : Here} {v u : World}
       → Goes i places more y v z u
       → over y.pc.val ≡ false
       → k ≡ n + more
@@ -70,7 +70,7 @@ mod _ {i : Implementation} {places : Places} {over : ℕ → Bool} where
 
   -- What is left of a run, after the part that an untroubled one has made. It has to get to an end, or
   -- to be as long.
-  remaining : {b : Core} {n k : ℕ} {x y z : Here} {w v u : World}
+  pub remaining : {b : Core} {n k : ℕ} {x y z : Here} {w v u : World}
       → Ground i b.system b.regs places
       → Untroubled i places over n x w y v
       → Goes i places k x w z u
@@ -107,6 +107,15 @@ mod _ {i : Implementation} {places : Places} {over : ℕ → Bool} where
       shorter (inr more) = inr (omega more)
 
 -- ## A program on a chip
+
+-- Compiled code may write anything to the registers that it may use.
+abbrev pub anything_goes : (address size value : ℕ) → Bool
+anything_goes _ _ _ = true
+
+all_of_them : (log : List Touch) → Gives_only anything_goes log
+all_of_them [] = tt
+all_of_them (took _ _ _ ∷ log) = all_of_them log
+all_of_them (gave _ _ _ ∷ log) = (refl, all_of_them log)
 
 -- The same program with other answers of its devices.
 abbrev pub with_answers : (g : Running) (answers : Answers) → Good g.chip answers → Running
@@ -413,7 +422,8 @@ mod _ (g : Running) (first : Instance) (top : Frame g first) (home : ℕ) where
 
       mod _ {S : Type 0} {chip : Chip S} {fit : Core → Type 0}
           {shows : S → (ℕ → ℕ) → List Touch → Type 0} {allowed : ℕ → Bool}
-          (host : Host chip g.places g.chip fit shows allowed) (same : chip.processor 0 ≡ g.i) where
+          (host : Host chip g.places g.chip fit shows allowed anything_goes)
+          (same : chip.processor 0 ≡ g.i) where
         -- The processor is in the code, or at an end of it, and the chip's world shows what it did.
         abbrev pub On_course : Machine S → Type 0
         On_course = At host is_end x0 bytes0
@@ -424,7 +434,7 @@ mod _ (g : Running) (first : Instance) (top : Frame g first) (home : ℕ) where
               goes_well answers good n y v
                 (subst (λ i. Untroubled i g.places is_end n x0 (start_of answers) y v) same gets)
                 going in
-            (z, u, subst (λ i. Once i g.places y v z u) (sym same) once)
+            (z, u, subst (λ i. Once i g.places y v z u) (sym same) once, all_of_them u.touched)
 
         some_answers : (log : List Touch)
             → Possible g.chip log
@@ -450,9 +460,9 @@ mod _ (g : Running) (first : Instance) (top : Frame g first) (home : ℕ) where
             let (answers, good, agrees) = some_answers log possible in
             let it = mid answers good agrees in
             let grown = only_grows g.places rest _ _ it.u it.left in
-            so_far_at answers good (suc n) it.z it.u log grown.more
-              (subst (λ i. Untroubled i g.places is_end (suc n) x0 (start_of answers) it.z it.u)
-                same (Untroubled.then_on it.gets it.going it.once))
+            so_far_at answers good n it.z it.u log grown.more
+              (subst (λ i. Untroubled i g.places is_end n x0 (start_of answers) it.z it.u) same
+                it.gets)
               grown.is
 
         fate :

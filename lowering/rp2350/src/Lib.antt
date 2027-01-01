@@ -2,5 +2,10 @@
 -- Compiled Rattle on the Raspberry Pi RP2350's Arm processors.
 pub mod Processor
 pub mod Happenings
-pub mod Registers
 pub mod Board
+pub mod Registers
+pub mod Releasing
+pub mod Startup
+pub mod Waking
+pub mod Arrival
+pub mod Booting

@@ -10,7 +10,7 @@ use ThumbLowering.Assembly
 from ThumbLowering.Ground use Ground, Here, Sites, core_of
 from ThumbLowering.Ops use
     Coded, Fits, Loaded, Needs, Op, byte, device, does, effect, encoding, framed, halves, is_wide,
-    jump, leave, lift, near, op_steps, pair, product, shift, sized, skip, slot, sum
+    jump, leave, lift, near, op_steps, pair, product, settle, shift, sized, skip, slot, sum
 from ThumbLowering.Reaching use covered
 from ThumbLowering.Steps use past
 from ThumbLowering.World use
@@ -67,6 +67,7 @@ next_kept (framed d) x w _ = refl
 next_kept (sized d) x w _ = refl
 next_kept (product d) x w _ = refl
 next_kept (lift d) x w _ = refl
+next_kept (settle l d) x w _ = refl
 next_kept (leave d) x w never = absurd never
 next_kept (skip c) x w never = absurd never
 next_kept (jump to) x w never = absurd never
@@ -197,6 +198,7 @@ only_more (framed d) x w = goes_nowhere w
 only_more (sized d) x w = goes_nowhere w
 only_more (product d) x w = goes_nowhere w
 only_more (lift d) x w = goes_nowhere w
+only_more (settle l d) x w = goes_nowhere w
 only_more (leave d) x w = goes_nowhere w
 only_more (skip c) x w = goes_nowhere w
 only_more (jump to) x w = goes_nowhere w

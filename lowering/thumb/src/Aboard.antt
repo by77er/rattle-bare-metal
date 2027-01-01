@@ -18,7 +18,7 @@ from ThumbLowering.Ground use Ground, Here, core_of
 from ThumbLowering.Logs use
     Agrees, Answers, Good, Good_answer, Possible, given_agrees, given_by, given_good
 from ThumbLowering.Walking use Once
-from ThumbLowering.World use Places, Touch, World, covers, gave, is_whole, serve, took
+from ThumbLowering.World use Places, Touch, World, covers, gave, is_whole, only_grows, serve, took
 from native.Bits use
     bit_and-mod-two-pow, bit_or-mod-two-pow, bit_xor-mod-two-pow, zero-bit_and, zero-bit_or,
     zero-bit_xor
@@ -29,11 +29,26 @@ from std.Logic use inl, inr, ◌⊎◌
 from std.Option use Option, none, none-ne-some, some, some-injective
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
+-- The program writes nothing else to devices.
+abbrev pub Gives_only : (may_give : (address size value : ℕ) → Bool) → List Touch → Type 0
+Gives_only may_give [] = Unit
+Gives_only may_give (took _ _ _ ∷ log) = Gives_only may_give log
+Gives_only may_give (gave address size value ∷ log) =
+    (may_give address size value ≡ true) × Gives_only may_give log
+
+pub later_given : (may_give : (address size value : ℕ) → Bool) (more log : List Touch)
+    → Gives_only may_give (more ++ log)
+    → Gives_only may_give log
+later_given may_give [] log all = all
+later_given may_give (took _ _ _ ∷ more) log all = later_given may_give more log all
+later_given may_give (gave _ _ _ ∷ more) log (_, all) = later_given may_give more log all
+
 -- How the rest of the machine has to behave. `fit` is about a processor's state beside what compiled
 -- code changes, and `shows` says that the chip's world has these bytes after this log.
+-- It only has to take the writes to devices that `may_give` names.
 pub record Host {S : Type 0} (chip : Chip S) (places : Places) (platform : Calls.Chip)
     (fit : Core → Type 0) (shows : S → (ℕ → ℕ) → List Touch → Type 0) (allowed : ℕ → Bool)
-    : Type 0 where
+    (may_give : (address size value : ℕ) → Bool) : Type 0 where
   pub ground : {b : Core} → fit b → Ground (chip.processor 0) b.system b.regs places
   -- What arrives between two instructions leaves it fit.
   pub delivers : {b : Core} (q : Processor) (x : Here)
@@ -79,6 +94,7 @@ pub record Host {S : Type 0} (chip : Chip S) (places : Places) (platform : Calls
       → shows s bytes log
       → is_whole x.address.val x.size ≡ true
       → (places.devices x.address.val x.size && places.fits x) ≡ true
+      → may_give x.address.val x.size v ≡ true
       → (after : S) × (chip.device.write (Requester.processor 0) x v s ≡ (Reply.answers tt, after))
         × shows after bytes (gave x.address.val x.size v ∷ log)
   -- What happens by itself.
@@ -146,7 +162,8 @@ module _ {S : Type 0} (chip : Chip S) where
 
 module _ {S : Type 0} {chip : Chip S} {places : Places} {platform : Calls.Chip}
     {fit : Core → Type 0} {shows : S → (ℕ → ℕ) → List Touch → Type 0} {allowed : ℕ → Bool}
-    (host : Host chip places platform fit shows allowed) (over : ℕ → Bool) (x0 : Here)
+    {may_give : (address size value : ℕ) → Bool}
+    (host : Host chip places platform fit shows allowed may_give) (over : ℕ → Bool) (x0 : Here)
     (bytes0 : ℕ → ℕ) where
   abbrev i : Implementation
   i = chip.processor 0
@@ -165,18 +182,16 @@ module _ {S : Type 0} {chip : Chip S} {places : Places} {platform : Calls.Chip}
       → Good platform answers
       → (n : ℕ) (y : Here) (v : World) → Gets answers n y v
       → over y.pc.val ≡ false
-      → (z : Here) × (u : World) × Once i places y v z u
+      → (z : Here) × (u : World) × Once i places y v z u × Gives_only may_give u.touched
 
-  -- In the middle of a step, with `rest` still to do.
+  -- In the middle of a step, with `rest` still to do. After it the code is at `z`, `n` steps from its
+  -- start. What the processor does before the first step counts as such a middle too.
   pub record Mid (answers : Answers) (n : ℕ) (b : Core) (rest : Prog (Unit × Core)) (bytes : ℕ → ℕ)
       (log : List Touch) : Type 0 where
-    pub y : Here
-    pub v : World
     pub z : Here
     pub u : World
-    pub gets : Gets answers n y v
-    pub going : over y.pc.val ≡ false
-    pub once : Once i places y v z u
+    pub gets : Gets answers n z u
+    pub given : Gives_only may_give u.touched
     pub left : serve places rest (world_of answers bytes log) ≡ some ((tt, core_of b z), u)
 
   abbrev pub For_all : List Touch → (Answers → Type 0) → Type 0
@@ -204,7 +219,8 @@ module _ {S : Type 0} {chip : Chip S} {places : Places} {platform : Calls.Chip}
         })
         same
 
-  settled : (start b : Core) (n : ℕ) (rest : Prog (Unit × Core)) (bytes : ℕ → ℕ) (log : List Touch)
+  pub settled :
+      (start b : Core) (n : ℕ) (rest : Prog (Unit × Core)) (bytes : ℕ → ℕ) (log : List Touch)
       → fit b
       → Possible platform log
       → For_all log (λ answers. Mid answers n b rest bytes log)
@@ -222,7 +238,7 @@ module _ {S : Type 0} {chip : Chip S} {places : Places} {platform : Calls.Chip}
       let c_is : core_of b one.z ≡ c =
         ap (λ (p : (Unit × Core) × World). p.0.1) (sym (some-injective _ _ one.left)) in
       subst (λ r. Place (Running.between r) bytes log) c_is
-        (Place.between (suc n) one.z fine λ answers good agrees.
+        (Place.between n one.z fine λ answers good agrees.
           let it = mid answers good agrees in
           let ends_so = some-injective _ _ it.left in
           let z_is : it.z ≡ one.z =
@@ -230,9 +246,8 @@ module _ {S : Type 0} {chip : Chip S} {places : Places} {platform : Calls.Chip}
               (ap (λ (p : (Unit × Core) × World). p.0.1) (sym ends_so) ∙ sym c_is) in
           let u_is : it.u ≡ world_of answers bytes log =
             ap (λ (p : (Unit × Core) × World). p.1) (sym ends_so) in
-          subst (λ z. Gets answers (suc n) z (world_of answers bytes log)) z_is
-            (subst (λ u. Gets answers (suc n) it.z u) u_is
-              (Untroubled.then_on it.gets it.going it.once)))
+          subst (λ z. Gets answers n z (world_of answers bytes log)) z_is
+            (subst (λ u. Gets answers n it.z u) u_is it.gets))
 
   -- ## The machine
 
@@ -372,13 +387,10 @@ module _ {S : Type 0} {chip : Chip S} {places : Places} {platform : Calls.Chip}
         ≡ serve places rest' (world_of answers bytes' log')
       → Mid answers n b rest' bytes' log'
   onwards it same = record {
-    y = it.y;
-    v = it.v;
     z = it.z;
     u = it.u;
     gets = it.gets;
-    going = it.going;
-    once = it.once;
+    given = it.given;
     left = sym same ∙ it.left;
   }
 
@@ -454,7 +466,7 @@ module _ {S : Type 0} {chip : Chip S} {places : Places} {platform : Calls.Chip}
           Board.go_on chip 0 luck start
             (ask (Request.write x v) k)
             (record { world = world; processors = me ∷ others }))
-  unfolding serve
+  unfolding serve onwards
   answered_write world me others start b n luck x v k bytes log idle even shown possible fine mid
         true true _ whole r_is _ =
       let (world', is, shown') = host.stores x v shown whole r_is in
@@ -464,7 +476,17 @@ module _ {S : Type 0} {chip : Chip S} {places : Places} {platform : Calls.Chip}
           λ answers good agrees. onwards (mid answers good agrees) (rw (whole, r_is) refl))
   answered_write world me others start b n luck x v k bytes log idle even shown possible fine mid
         true false true whole r_is d_is =
-      let (world', is, shown') = host.gives x v shown whole d_is in
+      let one =
+        mid (given_by platform log) (given_good platform log possible)
+          (given_agrees platform log) in
+      let goes_on =
+        onwards {rest' = k true} {bytes' = bytes} {log' = gave x.address.val x.size v ∷ log} one
+          (rw (whole, r_is, d_is) refl) in
+      let grown = only_grows places (k true) _ _ one.u goes_on.left in
+      let (right, _) =
+        later_given may_give grown.more (gave x.address.val x.size v ∷ log)
+          (subst (Gives_only may_give) grown.is one.given) in
+      let (world', is, shown') = host.gives x v shown whole d_is right in
       subst At (sym (after_write world world' me others start luck x v k is)) (
         resumed world' me _ start b n _ bytes (gave x.address.val x.size v ∷ log)
           (still_idle x others idle) even shown' possible fine
@@ -506,17 +528,15 @@ module _ {S : Type 0} {chip : Chip S} {places : Places} {platform : Calls.Chip}
             shown = shown;
             possible = possible;
             place =
-                settled (core_of c y) c n (Step.step i (core_of c y)) bytes log fit_c possible
+                settled (core_of c y) c (suc n) (Step.step i (core_of c y)) bytes log fit_c possible
                   λ answers good agrees.
-                    let (z, u, once) = well answers good n y _ (gets answers good agrees) going in
+                    let (z, u, once, given) =
+                      well answers good n y _ (gets answers good agrees) going in
                     record {
-                      y = y;
-                      v = world_of answers bytes log;
                       z = z;
                       u = u;
-                      gets = gets answers good agrees;
-                      going = going;
-                      once = once;
+                      gets = Untroubled.then_on (gets answers good agrees) going once;
+                      given = given;
                       left = once.makes c (host.ground fit_c);
                     };
           })
@@ -736,6 +756,19 @@ module _ {S : Type 0} {chip : Chip S} {places : Places} {platform : Calls.Chip}
     abbrev pub Fair : List Choice → Type 0
     Fair [] = Unit
     Fair (x ∷ rest) = fair x × Fair rest
+
+    -- Where a chip's devices may do anything.
+    pub always_fair : ((n : ℕ) → allowed n ≡ true) → (history : List Choice) → Fair history
+    always_fair all [] = tt
+    always_fair all (x ∷ rest) = (one x, always_fair all rest)
+      where
+        one : (x : Choice) → fair x
+        one (Choice.run _ _) = tt
+        one (Choice.tick _ _) = tt
+        one (Choice.advance n) = all n
+        one (Choice.transfer _) = tt
+        one (Choice.event _) = tt
+        one (Choice.lose _) = tt
 
     -- After some moves, the processor is in the middle of the code, or it has been at an end.
     pub data Outcome (history : List Choice) (m : Machine S) : Type 0 where

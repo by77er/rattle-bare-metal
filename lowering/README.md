@@ -33,6 +33,8 @@ It takes Rattle's MIR straight to Thumb, for targets with 32- or 64-bit pointers
 | `Stores` | That a chip's memory, kept as words, holds the bytes that the proof speaks of | proved |
 | `Logs`, `Aboard` | One processor of a whole machine that runs compiled code, while devices and interrupt lines act in between | proved |
 | `Chips` | That a compiled program on such a machine does what MIR may do | proved |
+| `Arriving` | The same machine for code written by hand, which ends somewhere | proved |
+| `Placing` | Whether the halfwords in memory are some code, as a computation | proved |
 | `Examples` | The code of two small functions, one of which calls itself | |
 
 ## What is proved
@@ -56,19 +58,18 @@ So far the compiler takes:
 
 It gives no code for anything else, such as division, shifts, casts, fields, switches and calls through pointers. Those come next.
 
-Proved means that AnTT checks it, with no axiom. It is about the Arm model, which was compared with simulators and not with a chip. What the theorems ask of the chip is a premise (`Running` in [`States`](thumb/src/States.antt), and `Host` in [`Aboard`](thumb/src/Aboard.antt)). [`rp2350`](rp2350) has its own part below. No startup code sets anything up yet.
+Proved means that AnTT checks it, with no axiom. It is about the Arm model, which was compared with simulators and not with a chip. What the theorems ask of the chip is a premise (`Running` in [`States`](thumb/src/States.antt), and `Host` in [`Aboard`](thumb/src/Aboard.antt)). [`rp2350`](rp2350) has its own part below.
 
 ## On the RP2350
 
-[`rp2350`](rp2350) shows that the model of this chip, with all devices it has so far, keeps the promises of `Host` ([`Board`](rp2350/src/Board.antt)). That holds as long as:
+[`rp2350`](rp2350) has the code that starts a program on this chip, and a theorem about the whole of it, from the chip's reset on: `whole_story` in [`Booting`](rp2350/src/Booting.antt). Take a compiled program whose first function has no arguments and is never at fault, an image of it in flash, and any order of the chip's moves, while its clocks, UARTs, PIO and other devices do what the model lets them. Then the startup code still runs, and has used nothing but the reset controller. Or the program runs, and all that `on_chip` says holds: its accesses so far are how a run of MIR begins, and it ends only as MIR can.
 
-- **Processor:** it is as a reset leaves it, which [`Processor`](rp2350/src/Processor.antt) proves: Secure, privileged, with the MPU, the SAU and all interrupts off. The other processor is off.
-- **Memory:** code is in the first 32 MB of flash, and data is in the SRAM.
-- **Registers:** the program uses only those in [`Registers`](rp2350/src/Registers.antt), a word at a time: the GPIO's inputs, outputs and output enables, and the raw time of `TIMER0`.
-- **Timer:** startup code has brought `TIMER0` out of its reset.
-- **DMA:** startup code leaves the DMA in its reset, because it would move data on its own.
+- **Startup:** [`Startup`](rp2350/src/Startup.antt) is written by hand. It lets `TIMER0` out of its reset, waits until it is ready, sets the limit of the stack, and goes to the first function.
+- **Registers:** the program uses only those in [`Registers`](rp2350/src/Registers.antt), a word at a time: the GPIO's inputs, outputs and output enables, and the raw time of `TIMER0`. What one answers isn't promised, so a program must be right for any answer.
+- **The chip before:** as its reset leaves it, which the boot ROM may change in ways that the model doesn't have yet. The DMA stays in its reset, because it would move data on its own, and the other processor stays off.
+- **Memory:** code is in the first 32 MB of flash, and the stack is in the SRAM. A program has no statics yet.
 
-Everything else on the chip may act as the model lets it, such as clocks, UARTs and PIO. What a register answers isn't promised, so a program must be right for any answer. Registers that only take writes, such as those that set and clear GPIO bits, can't be listed yet, because Rattle's platform has one list for reads and writes.
+Registers that only take writes, such as those that set and clear GPIO bits, can't be listed yet, because Rattle's platform has one list for reads and writes.
 
 ## What is tested
 

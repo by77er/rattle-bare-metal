@@ -4,18 +4,27 @@
 use ArmM.Base.Bits
 from ArmM.Machine.Request use Access, MemoryType, Purpose
 from ArmM.World.Device use Reply, Requester
+use BarePlatform.Calls
 from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
 use RP2350.Bus
 from RP2350.Bus use World
 use RP2350.Sio
 use RP2350Devices.Block
+use RP2350Devices.Chip as Whole
 use RP2350Devices.Devices as Periphery
 from RP2350Devices.Devices use Devices
 use RP2350Devices.Timer
-from ThumbOnRp2350.Happenings use Settled
+from ThumbLowering.Devices use Fitted
+from ThumbLowering.Logs use given_by, given_good
+from ThumbLowering.World use Area, Touch
+from ThumbOnRp2350.Board use Manner, both
+from ThumbOnRp2350.Happenings use No_copies, Ready, Unlocked
+use ThumbOnRp2350.Processor
+from ThumbOnRp2350.Processor use Layout, Registers, fits, places
 from native.Bool use eqb, eqb-eq-true_iff
-from std.Bool use Bool, false, true, ◌||◌
-from std.Path use refl, subst, sym, ◌≡◌
+from std.Bool use Bool, false, true, true≢false, ◌&&◌, ◌||◌
+from std.List use List, []
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
 abbrev pub gpio_in : ℕ
 gpio_in = 0xd0000004
@@ -102,6 +111,18 @@ answer_is (Reply.refuses, s) never = absurd never
 answer_is (Reply.stalls, s) never = absurd never
 answer_is (Reply.unmodelled, s) never = absurd never
 
+pub words : (a : ℕ) → listed a ≡ true → (a % 4 ≡ 0) × (a < 2 ^ 32)
+words a one = elim (which a one) [
+  | in_low is ↦ (omega is, omega is)
+  | in_high is ↦ (omega is, omega is)
+  | out_low is ↦ (omega is, omega is)
+  | out_high is ↦ (omega is, omega is)
+  | enable_low is ↦ (omega is, omega is)
+  | enable_high is ↦ (omega is, omega is)
+  | time_high is ↦ (omega is, omega is)
+  | time_low is ↦ (omega is, omega is)
+]
+
 -- Accesses as compiled code makes them.
 pub record Usual (x : Access) : Type 0 where
   pub four : x.size ≡ 4
@@ -109,8 +130,101 @@ pub record Usual (x : Access) : Type 0 where
   pub privileged : x.privileged ≡ true
   pub for_data : x.purpose ≡ Purpose.data_access
 
+-- Each of the registers is a word. What a read gives isn't promised.
+abbrev pub has : (address size : ℕ) → Bool
+has address size = eqb size 4 && listed address
+
+pub some_value : (w : Calls.Width) → 0 < Calls.limit w
+some_value Calls.byte = omega
+some_value Calls.half = omega
+some_value Calls.word = omega
+
+-- Any number can be in them.
+abbrev pub platform : Calls.Chip
+platform = record {
+  has = λ r. has r.address r.width;
+  answers = λ _ _ _. true;
+  can_answer = λ _ w _. (0, some_value w, refl);
+}
+
+pub there : (address size : ℕ)
+    → has address size ≡ true
+    → (0x40000000 ≤ address) × (address + size ≤ 0xd0040000)
+there address size one =
+    let (four, known) = both _ _ one in
+    let (low, high) = where_they_are address known in
+    (low, omega (high, (eqb-eq-true_iff size 4).0 four))
+
+pub usual : (x : Access) → fits x ≡ true → x.size ≡ 4 → Usual x
+usual x right four =
+    let (one, main) = both (x.to_secure && x.privileged) _ right in
+    let (secure, privileged) = both x.to_secure x.privileged one in
+    record {
+      four = four;
+      secure = secure;
+      privileged = privileged;
+      for_data = by_purpose x.purpose main;
+    }
+  where
+    by_purpose : (why : Purpose) → Processor.is_data why ≡ true → why ≡ Purpose.data_access
+    by_purpose Purpose.data_access _ = refl
+    by_purpose Purpose.fetching never = absurd (true≢false (sym never))
+    by_purpose Purpose.stacking never = absurd (true≢false (sym never))
+    by_purpose Purpose.vector_read never = absurd (true≢false (sym never))
+
+known : (x : Access)
+    → has x.address.val x.size && fits x ≡ true
+    → (listed x.address.val ≡ true) × Usual x
+known x all =
+    let (it, right) = both (has x.address.val x.size) _ all in
+    let (four, one) = both (eqb x.size 4) _ it in
+    (one, usual x right ((eqb-eq-true_iff x.size 4).0 four))
+
+abbrev pub registers : Registers
+registers = record { has = has; there = there }
+
+-- What startup code leaves, and nothing changes: the timer runs or can run, and the DMA is held in reset.
+pub record Settled (d : Devices) (log : List Touch) : Type 0 where
+  pub ready : Ready d
+  pub unlocked : Unlocked d
+  pub no_copies : No_copies d
+
 small : (v : ℕ) → v % 256 ^ 4 < 256 ^ 4
 small v = omega
+
+-- Such an access, written out.
+unfoldable pub plain : (address : ℕ) → MemoryType → Bool → Access
+plain address kind ordered = record {
+  address = Bits.word address;
+  size = 4;
+  to_secure = true;
+  privileged = true;
+  purpose = Purpose.data_access;
+  kind = kind;
+  ordered = ordered;
+}
+
+pub written_out : (x : Access) → Usual x → plain x.address.val x.kind x.ordered ≡ x
+unfolding plain
+written_out x it = λ i. record x {
+  address = Bits.of-val x.address i;
+  size = sym it.four i;
+  to_secure = sym it.secure i;
+  privileged = sym it.privileged i;
+  purpose = sym it.for_data i;
+}
+
+pub fitted : (code : Area) (in_flash : (0x10000000 ≤ code.start) × (code.end ≤ 0x12000000))
+    → let layout : Layout = record { code = code; in_flash = in_flash; registers = registers } in
+      Fitted platform (places layout) (given_by platform [])
+fitted code in_flash = record {
+  there = λ w address one.
+      let (four, known) = both (eqb (Calls.bytes w) 4) _ one in
+      let four : Calls.bytes w ≡ 4 = (eqb-eq-true_iff _ _).0 four in
+      let (whole, low) = words address known in
+      (one, subst (λ n. address % n ≡ 0) (sym four) whole, low);
+  answers_as = λ w address touched _. given_good platform [] tt touched w address;
+}
 
 module _ (crystal_hertz : ℕ) where
   abbrev pub writing : Access → ℕ → World Devices → Reply Unit × World Devices
@@ -118,18 +232,6 @@ module _ (crystal_hertz : ℕ) where
 
   abbrev pub reading : Access → World Devices → Reply ℕ × World Devices
   reading x s = (Periphery.bus crystal_hertz).read (Requester.processor 0) x s
-
-  -- Such an access, written out.
-  plain : (address : ℕ) → MemoryType → Bool → Access
-  plain address kind ordered = record {
-    address = Bits.word address;
-    size = 4;
-    to_secure = true;
-    privileged = true;
-    purpose = Purpose.data_access;
-    kind = kind;
-    ordered = ordered;
-  }
 
   abbrev pub Reads_well : Access → World Devices → Type 0
   Reads_well x s = Answered x.size (reading x s).0 × ((reading x s).1 ≡ s)
@@ -139,7 +241,7 @@ module _ (crystal_hertz : ℕ) where
   Writes_well x v s = writing x v s ≡ (Reply.answers tt, record s { sio = (writing x v s).1.sio })
 
   read_plain : (a : ℕ) (kind : MemoryType) (ordered : Bool) (s : World Devices)
-      → Settled s.devices
+      → Ready s.devices × Unlocked s.devices
       → Which a
       → Reads_well (plain a kind ordered) s
   unfolding plain Periphery.bus Periphery.read Periphery.place Periphery.read_place Periphery.admits
@@ -158,13 +260,13 @@ module _ (crystal_hertz : ℕ) where
       subst (λ n. Reads_well (plain n kind ordered) s) (sym is) (small _, refl)
   read_plain a kind ordered s settled (time_high is) =
       subst (λ n. Reads_well (plain n kind ordered) s) (sym is)
-        (rw settled.ready (small _), rw settled.ready refl)
+        (rw settled.0 (small _), rw settled.0 refl)
   read_plain a kind ordered s settled (time_low is) =
       subst (λ n. Reads_well (plain n kind ordered) s) (sym is)
-        (rw settled.ready (small _), rw settled.ready refl)
+        (rw settled.0 (small _), rw settled.0 refl)
 
   write_plain : (a : ℕ) (kind : MemoryType) (ordered : Bool) (v : ℕ) (s : World Devices)
-      → Settled s.devices
+      → Ready s.devices × Unlocked s.devices
       → Which a
       → Writes_well (plain a kind ordered) v s
   unfolding plain Periphery.bus Periphery.write Periphery.place Periphery.write_place
@@ -182,25 +284,13 @@ module _ (crystal_hertz : ℕ) where
   write_plain a kind ordered v s settled (enable_high is) =
       subst (λ n. Writes_well (plain n kind ordered) v s) (sym is) refl
   write_plain a kind ordered v s settled (time_high is) =
-      subst (λ n. Writes_well (plain n kind ordered) v s) (sym is)
-        (rw (settled.ready, settled.unlocked) refl)
+      subst (λ n. Writes_well (plain n kind ordered) v s) (sym is) (rw (settled.0, settled.1) refl)
   write_plain a kind ordered v s settled (time_low is) =
-      subst (λ n. Writes_well (plain n kind ordered) v s) (sym is)
-        (rw (settled.ready, settled.unlocked) refl)
-
-  written_out : (x : Access) → Usual x → plain x.address.val x.kind x.ordered ≡ x
-  unfolding plain
-  written_out x it = λ i. record x {
-    address = Bits.of-val x.address i;
-    size = sym it.four i;
-    to_secure = sym it.secure i;
-    privileged = sym it.privileged i;
-    purpose = sym it.for_data i;
-  }
+      subst (λ n. Writes_well (plain n kind ordered) v s) (sym is) (rw (settled.0, settled.1) refl)
 
   pub reads_well : (x : Access) (s : World Devices)
       → Usual x
-      → Settled s.devices
+      → Ready s.devices × Unlocked s.devices
       → listed x.address.val ≡ true
       → Reads_well x s
   reads_well x s it settled one =
@@ -209,9 +299,39 @@ module _ (crystal_hertz : ℕ) where
 
   pub writes_well : (x : Access) (v : ℕ) (s : World Devices)
       → Usual x
-      → Settled s.devices
+      → Ready s.devices × Unlocked s.devices
       → listed x.address.val ≡ true
       → Writes_well x v s
   writes_well x v s it settled one =
       subst (λ x. Writes_well x v s) (written_out x it)
         (write_plain x.address.val x.kind x.ordered v s settled (which x.address.val one))
+
+  pub manner : Manner crystal_hertz registers platform (λ _ _ _. true) Settled
+  unfolding Whole.chip
+  manner = record {
+    lasts = λ kept settled. record {
+      ready = kept.ready settled.ready;
+      unlocked = kept.unlocked settled.unlocked;
+      no_copies = kept.no_copies settled.no_copies;
+    };
+    no_copies = λ settled. settled.no_copies;
+    takes = λ x s log settled one.
+        let (one, usual) = known x one in
+        let (answers, same) = reads_well x s usual (settled.ready, settled.unlocked) one in
+        let (value, low, is) = answer_is {size = x.size} (reading x s) answers in
+        (value, s.devices, is ∙ ap (λ s. (Reply.answers value, s)) same,
+          λ w width. (subst (λ n. value < 256 ^ n) (sym width) low, refl),
+          record {
+            ready = settled.ready;
+            unlocked = settled.unlocked;
+            no_copies = settled.no_copies;
+          });
+    gives = λ x v s log settled one _.
+        let (one, usual) = known x one in
+        (s.devices, _, writes_well x v s usual (settled.ready, settled.unlocked) one,
+          record {
+            ready = settled.ready;
+            unlocked = settled.unlocked;
+            no_copies = settled.no_copies;
+          });
+  }

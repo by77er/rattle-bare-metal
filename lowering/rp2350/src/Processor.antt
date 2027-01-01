@@ -35,16 +35,19 @@ from std.Path use refl, sym, ◌≡◌
 abbrev pub flash : Area
 flash = record { start = 0x10000000; end = 0x12000000 }
 
+-- The registers that a program may use, out of all between the peripherals and the SIO.
+pub record Registers : Type 0 where
+  pub has : (address size : ℕ) → Bool
+  pub there : (address size : ℕ)
+      → has address size ≡ true
+      → (0x40000000 ≤ address) × (address + size ≤ 0xd0040000)
+
 -- What a program has of the chip.
 pub record Layout : Type 0 where
   -- Its code is somewhere in flash. What starts it and what it stops at are outside of that.
   pub code : Area
   pub in_flash : (0x10000000 ≤ code.start) × (code.end ≤ 0x12000000)
-  -- The registers that it may use, out of all between the peripherals and the SIO.
-  pub has : (address size : ℕ) → Bool
-  pub there : (address size : ℕ)
-      → has address size ≡ true
-      → (0x40000000 ≤ address) × (address + size ≤ 0xd0040000)
+  pub registers : Registers
 
 -- Its ten banks together.
 abbrev pub sram : Area
@@ -58,7 +61,7 @@ abbrev pub fits : Access → Bool
 fits x = x.to_secure && x.privileged && is_data x.purpose
 
 abbrev pub places : Layout → Places
-places g = record { code = g.code; ram = sram; devices = g.has; fits = fits }
+places g = record { code = g.code; ram = sram; devices = g.registers.has; fits = fits }
 
 -- What ends before all devices start has none of their registers in it.
 below : (a : Area) (at size : ℕ)
@@ -85,8 +88,8 @@ sites g = record {
   code_fits = omega g.in_flash;
   ram_fits = omega;
   devices_apart = λ at size some inside.
-      (below g.code at size some (omega g.in_flash) (g.there at size inside).0,
-        below sram at size some omega (g.there at size inside).0);
+      (below g.code at size some (omega g.in_flash) (g.registers.there at size inside).0,
+        below sram at size some omega (g.registers.there at size inside).0);
   apart = inl (omega g.in_flash);
 }
 
@@ -217,7 +220,7 @@ module _ (g : Layout) (s : System) (r : Regs) (plain : Plain s r) where
     ram_in_one_region = clear;
     code_normal = λ at inside. and-false _;
     ram = opens (covers sram) λ at size inside. omega (covered sram at.val size inside);
-    devices = opens g.has λ at size inside. omega (g.there at.val size inside);
+    devices = opens g.registers.has λ at size inside. omega (g.registers.there at.val size inside);
     fits = λ x secure privileged why.
         rw (secure, privileged, why, plain.secure, plain.privileged) refl;
     ram_normal = λ writes at size inside.

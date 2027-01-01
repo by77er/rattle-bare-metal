@@ -511,6 +511,14 @@ leave_code d = 0x4687 + number d * 8
 abbrev pub lift_instr : Reg → Instr
 lift_instr d = Instr.alu Alu.add false frame frame (Operand.shifted d Shift.lsl 0)
 
+-- Puts the frame, or the limit, where a register says.
+abbrev pub settle_code : (of_limit : Bool) → Low → ℕ
+settle_code of_limit d = cond of_limit 0x4681 0x4683 + number d * 8
+
+abbrev pub settle_instr : (of_limit : Bool) → Reg → Instr
+settle_instr of_limit d =
+    Instr.move false false (cond of_limit limit frame) (Operand.shifted d Shift.lsl 0)
+
 -- Goes to an address.
 abbrev pub leave_instr : Reg → Instr
 leave_instr d = Instr.move false false Reg.pc (Operand.shifted d Shift.lsl 0)
@@ -527,6 +535,26 @@ lift_means = elim [
   | t6 ↦ refl
   | t7 ↦ refl
 ]
+
+pub settle_means : (of_limit : Bool) (d : Low)
+    → meaning false (settle_code of_limit d) ≡ Decoded.instruction (settle_instr of_limit (reg d))
+unfolding Narrow.decode Rows.first_of Rows.fits Reg.named
+settle_means true t0 = refl
+settle_means true t1 = refl
+settle_means true t2 = refl
+settle_means true t3 = refl
+settle_means true t4 = refl
+settle_means true t5 = refl
+settle_means true t6 = refl
+settle_means true t7 = refl
+settle_means false t0 = refl
+settle_means false t1 = refl
+settle_means false t2 = refl
+settle_means false t3 = refl
+settle_means false t4 = refl
+settle_means false t5 = refl
+settle_means false t6 = refl
+settle_means false t7 = refl
 
 pub leave_means :
     (d : Low) → meaning false (leave_code d) ≡ Decoded.instruction (leave_instr (reg d))

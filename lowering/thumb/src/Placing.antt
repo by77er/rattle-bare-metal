@@ -1,0 +1,137 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Code in memory. Where the halfwords of some instructions lie, and the numbers in them fit, a processor
+-- can run them. Both can be computed for a given program.
+from ArmM.Syntax.Instr use Cond
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from ThumbLowering.Assembly use Real
+from ThumbLowering.Linking use written
+from ThumbLowering.Ops use
+    Coded, Fits, Op, byte, device, encoding, framed, is_wide, jump, leave, lift, near, pair,
+    product, settle, shift, sized, skip, slot, sum
+from ThumbLowering.Reaching use covering
+from ThumbLowering.Walking use Ready, all_bytes, bytes_in
+from ThumbLowering.World use Places
+from native.Bool use eqb, eqb-eq-true_iff, leb, leb-eq-true_iff, ltb, ltb-eq-true_iff
+from std.Bool use Bool, cond, false, true, true≢false, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use refl, subst, sym, ◌≡◌
+
+-- ## That numbers fit
+
+abbrev pub is_real : Cond → Bool
+is_real c = elim c [ Cond.al ↦ false | _ ↦ true ]
+
+abbrev pub fitting : (at : ℕ) → Op → Bool
+fitting at = elim [
+  | byte _ _ n ↦ ltb n 256
+  | shift _ _ _ k ↦ ltb k 31
+  | slot _ _ k ↦ ltb k 1024
+  | near _ _ _ _ k ↦ ltb k 32
+  | skip c ↦ is_real c && (eqb (at % 2) 0 && ltb (at + 6) (2 ^ 32))
+  | jump to ↦
+      leb (at + 4) (to + 2 ^ 24)
+      && (ltb to (at + 4 + 2 ^ 24)
+          && (eqb (to % 2) 0 && (eqb (at % 2) 0 && (ltb to (2 ^ 32) && ltb (at + 4) (2 ^ 32)))))
+  | _ ↦ true
+]
+
+both : (a b : Bool) → (a && b) ≡ true → (a ≡ true) × (b ≡ true)
+both true b is = (refl, is)
+both false b is = absurd (true≢false (sym is))
+
+real_so : (c : Cond) → is_real c ≡ true → Real c
+real_so Cond.eq _ = tt
+real_so Cond.ne _ = tt
+real_so Cond.cs _ = tt
+real_so Cond.cc _ = tt
+real_so Cond.mi _ = tt
+real_so Cond.pl _ = tt
+real_so Cond.vs _ = tt
+real_so Cond.vc _ = tt
+real_so Cond.hi _ = tt
+real_so Cond.ls _ = tt
+real_so Cond.ge _ = tt
+real_so Cond.lt _ = tt
+real_so Cond.gt _ = tt
+real_so Cond.le _ = tt
+real_so Cond.al never = absurd (true≢false (sym never))
+
+below : (a b : ℕ) → ltb a b ≡ true → a < b
+below a b is = (ltb-eq-true_iff a b).0 is
+
+pub fits_so : (at : ℕ) (op : Op) → fitting at op ≡ true → Fits at op
+fits_so at (byte _ _ n) is = below n 256 is
+fits_so at (shift _ _ _ k) is = below k 31 is
+fits_so at (slot _ _ k) is = below k 1024 is
+fits_so at (near _ _ _ _ k) is = below k 32 is
+fits_so at (skip c) is =
+    let (real, rest) = both (is_real c) _ is in
+    let (even, small) = both (eqb (at % 2) 0) _ rest in
+    (real_so c real, (eqb-eq-true_iff _ _).0 even, below _ _ small)
+fits_so at (jump to) is =
+    let (near_by, rest) = both (leb (at + 4) (to + 2 ^ 24)) _ is in
+    let (not_far, rest) = both (ltb to (at + 4 + 2 ^ 24)) _ rest in
+    let (even, rest) = both (eqb (to % 2) 0) _ rest in
+    let (even', rest) = both (eqb (at % 2) 0) _ rest in
+    let (small, small') = both (ltb to (2 ^ 32)) _ rest in
+    ((leb-eq-true_iff _ _).0 near_by, below _ _ not_far, (eqb-eq-true_iff _ _).0 even,
+      (eqb-eq-true_iff _ _).0 even', below _ _ small, below _ _ small')
+fits_so at (pair _ _ _) _ = tt
+fits_so at (sum _ _ _ _) _ = tt
+fits_so at (device _ _ _ _) _ = tt
+fits_so at (framed _) _ = tt
+fits_so at (sized _) _ = tt
+fits_so at (product _) _ = tt
+fits_so at (lift _) _ = tt
+fits_so at (settle _ _) _ = tt
+fits_so at (leave _) _ = tt
+
+abbrev pub all_fitting : (at : ℕ) → List Op → Bool
+all_fitting at [] = true
+all_fitting at (op ∷ rest) = fitting at op && all_fitting (at + bytes_in op) rest
+
+-- ## That the halfwords are there
+
+-- `image` has the halfword at each address.
+abbrev pub lying : (image : ℕ → ℕ) (at : ℕ) → List ℕ → Bool
+lying image at [] = true
+lying image at (h ∷ rest) = eqb (image at) h && lying image (at + 2) rest
+
+mod _ (places : Places) (image : ℕ → ℕ) where
+  -- One instruction, and what is after it.
+  one_there : (wide : Bool) (e at : ℕ) (rest : List ℕ)
+      → lying image at (cond wide [ e / 0x10000, e % 0x10000 ] [ e ] ++ rest) ≡ true
+      → (places.code.start ≤ at) × (at + cond wide 4 2 ≤ places.code.end)
+      → at % 2 ≡ 0
+      → Coded places image at (cond wide [ e / 0x10000, e % 0x10000 ] [ e ])
+        × (lying image (at + cond wide 4 2) rest ≡ true)
+  one_there true e at rest there (low, high) even =
+      let (first, others) = both (eqb (image at) (e / 0x10000)) _ there in
+      let (second, more) = both (eqb (image (at + 2)) (e % 0x10000)) _ others in
+      (((eqb-eq-true_iff _ _).0 first, covering places.code at 2 low (omega high), even,
+          ((eqb-eq-true_iff _ _).0 second, covering places.code (at + 2) 2 (omega low) (omega high),
+          omega even, tt)),
+        subst (λ n. lying image n rest ≡ true) {x = at + 2 + 2} omega more)
+  one_there false e at rest there (low, high) even =
+      let (first, more) = both (eqb (image at) e) _ there in
+      (((eqb-eq-true_iff _ _).0 first, covering places.code at 2 low high, even, tt), more)
+
+  pub ready_so : (at : ℕ) (ops : List Op)
+      → lying image at (written at ops) ≡ true
+      → all_fitting at ops ≡ true
+      → (places.code.start ≤ at) × (at + all_bytes ops ≤ places.code.end)
+      → at % 2 ≡ 0
+      → Ready places image at ops
+  ready_so at [] _ _ _ _ = tt
+  ready_so at (op ∷ rest) there fits inside even =
+      let (fit, others) = both (fitting at op) _ fits in
+      let (coded, more) =
+        one_there (is_wide op) (encoding at op) at (written (at + bytes_in op) rest) there
+          (inside.0, omega inside.1) even in
+      (coded, fits_so at op fit,
+        ready_so (at + bytes_in op) rest more others (omega inside.0, omega inside.1)
+          (stays_even (is_wide op)))
+    where
+      stays_even : (wide : Bool) → (at + cond wide 4 2) % 2 ≡ 0
+      stays_even true = omega even
+      stays_even false = omega even

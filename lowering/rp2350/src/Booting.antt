@@ -1,0 +1,375 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- A program on the whole chip, from its reset on.
+use ArmM.Base.Bits
+from ArmM.State.Core use Core
+use ArmM.World.Board
+from ArmM.World.Board use Choice, Machine
+from ArmM.World.Store use Tree
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌≤◌
+from RP2350.Bus use World
+use RP2350.Chip as Bare
+use RP2350Devices.Chip as Whole
+from RP2350Devices.Devices use Devices
+from RattleDenotation.Context use concrete
+from RattleDenotation.Operations use call
+from RattleDenotation.Program use Program
+from RattleLanguage.Syntax use
+    AbortKind, heap_overflow, local_types, stack_overflow, table_overflow, type_overflow, user_abort
+from RattleLanguage.Target use little_endian
+from RattleLanguage.Types use Concrete
+from RattleLanguage.Value use Callee
+from RattleMachine.Thread use Computation
+from RattleTrees.Node use op
+from RattleTrees.Tree use node, pure
+use ThumbLowering.Aboard
+from ThumbLowering.Aboard use At, Host, Place, Untroubled
+from ThumbLowering.Bytes use read_back, read_number, write_number
+use ThumbLowering.Chips
+use ThumbLowering.Commands
+from ThumbLowering.Compile use Labels
+use ThumbLowering.Correct
+from ThumbLowering.Ground use Ground, Here, core_of
+from ThumbLowering.Homes use lay_out
+from ThumbLowering.Instances use Instance, context_in, whole
+use ThumbLowering.Linking
+from ThumbLowering.Linking use Part, all_ops, linked, parts, place, written
+from ThumbLowering.Logs use Answers, given_by
+from ThumbLowering.Matching use homes_from
+from ThumbLowering.Ops use Loaded, Op
+from ThumbLowering.Paths use Stage
+use ThumbLowering.Placing
+from ThumbLowering.Reaches use faulted
+from ThumbLowering.Registers use upper
+from ThumbLowering.States use Frame, Running, outermost
+from ThumbLowering.Threads use Finishes
+from ThumbLowering.Walking use Ready, all_bytes
+use ThumbLowering.World as Model
+from ThumbLowering.World use Area, covers
+use ThumbOnRp2350.Arrival
+from ThumbOnRp2350.Arrival use Fresh, Front, from_reset, half_of
+from ThumbOnRp2350.Board use Fit, Shows, chip, host
+from ThumbOnRp2350.Processor use Layout, ground, places, sites, sram
+use ThumbOnRp2350.Registers
+from ThumbOnRp2350.Registers use Settled
+from ThumbOnRp2350.Releasing use is_out
+from ThumbOnRp2350.Startup use Plan, Ready_to_go
+use ThumbOnRp2350.Waking
+from ThumbOnRp2350.Waking use awake, bytes_of, first_here, small_bytes
+from native.Bool use eqb, eqb-eq-true_iff, leb-eq-false_iff
+from std.Bool use Bool, false, true, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inr
+from std.Option use none-ne-some, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+one_of :
+    (pc n : ℕ) {b : Bool} {P : Type 0} → (eqb pc n || b) ≡ true → (pc ≡ n → P) → (b ≡ true → P) → P
+one_of pc n {b = b} {P = P} one this other = by_case (eqb pc n) refl one
+  where
+    by_case : (e : Bool) → eqb pc n ≡ e → (e || b) ≡ true → P
+    by_case true is _ = this ((eqb-eq-true_iff pc n).0 is)
+    by_case false _ rest = other rest
+
+-- ## The program, compiled
+
+pub record Compiled : Type 0 where
+  pub program : Program
+  pub little : program.declarations.target.endianness ≡ little_endian
+  pub callees : List Callee  -- all functions that it has, with their type arguments
+  pub them : List Part
+  pub compiled : parts program.declarations program.functions callees ≡ some them
+  -- The first function, without arguments.
+  pub main : Callee
+  pub first : Instance
+  pub main_is : linked program.declarations program.functions callees main ≡ some first
+  pub result : Concrete
+  pub result_is :
+      concrete (context_in program.declarations first) first.function.result ≡ some result
+  pub planned :
+      lay_out
+        (context_in program.declarations first)
+        homes_from
+        (first.function.result ∷ local_types first.function)
+      ≡ some (first.homes, first.extent)
+
+-- Where an abort stays for ever, by its kind. The first function returns to `home`.
+abbrev pub stops_from : (home : ℕ) → AbortKind → ℕ
+stops_from home = elim [
+  | user_abort ↦ home + 4
+  | stack_overflow ↦ home + 8
+  | heap_overflow ↦ home + 12
+  | type_overflow ↦ home + 16
+  | table_overflow ↦ home + 20
+]
+
+-- Where its parts are.
+pub record Image (c : Compiled) : Type 0 where
+  pub home : ℕ  -- the end of the startup code
+  pub begin : ℕ  -- of the program's own code
+  pub stack : Area
+
+module _ (c : Compiled) where
+  abbrev pub labels_of : Image c → (begin : ℕ) → Labels
+  labels_of it begin = outermost (stops_from it.home) (place begin c.them)
+
+  abbrev pub code_of : Image c → List Op
+  code_of it = all_ops it.begin (labels_of it it.begin) c.them
+
+  abbrev pub plan_of : Image c → Plan
+  plan_of it = record {
+    entry = place it.begin c.them c.main;
+    base = it.stack.start;
+    limit = it.stack.end;
+    home = it.home;
+  }
+
+  pub record Flashed (it : Image c) (flash_has sram_has : Tree) : Type 0 where
+    pub front : Front flash_has sram_has (plan_of it) it.home
+    pub apart : it.home + 24 ≤ it.begin
+    pub lies :
+        Placing.lying
+          (half_of (bytes_of flash_has sram_has))
+          it.begin
+          (written it.begin (code_of it))
+        ≡ true
+    pub fits : Placing.all_fitting it.begin (code_of it) ≡ true
+    pub even : (it.begin % 2 ≡ 0) × (it.home % 2 ≡ 0)
+    pub in_flash : it.begin + all_bytes (code_of it) ≤ 0x12000000
+    pub stack_in_ram : (sram.start ≤ it.stack.start) × (it.stack.end ≤ sram.end)
+    pub room : covers it.stack it.stack.start (whole c.first) ≡ true
+
+-- What a thread does that runs the program.
+abbrev pub calls_main : Compiled → Computation
+calls_main c = node (op (inr (call c.main [] c.result)) pure)
+
+module _ (crystal_hertz : ℕ) (c : Compiled) (it : Image c) (s : World Devices) (old : Core)
+    (flashed : Flashed c it s.flash s.sram) (fresh : Fresh s) where
+  abbrev pub bytes0 : ℕ → ℕ
+  bytes0 = bytes_of s.flash s.sram
+
+  abbrev pub its : Layout
+  its = record {
+    code = record { start = it.begin; end = it.begin + all_bytes (code_of c it) };
+    in_flash = (omega (flashed.front.long_enough, flashed.apart), flashed.in_flash);
+    registers = Registers.registers;
+  }
+
+  -- The memory once the startup code is through.
+  abbrev pub bytes1 : ℕ → ℕ
+  bytes1 = write_number bytes0 it.stack.start 4 it.home
+
+  abbrev pub image : ℕ → ℕ
+  image = half_of bytes0
+
+  pub ready : Ready (places its) image it.begin (code_of c it)
+  ready =
+      Placing.ready_so (places its) image it.begin (code_of c it) flashed.lies flashed.fits
+        (omega, omega) flashed.even.0
+
+  loaded : (answers : Answers)
+      → Loaded (places its) image (record { bytes = bytes1; touched = []; answers = answers })
+  loaded answers =
+      Commands.still_loaded (sites its)
+        {w = record { bytes = bytes0; touched = []; answers = answers }} it.stack.start 4 it.home
+        flashed.front.room (record { same = λ _ _. refl; small = small_bytes s.flash s.sram })
+
+  abbrev pub At_start : Machine (World Devices) → Type 0
+  At_start =
+      At (Arrival.own_host crystal_hertz s old (plan_of c it) it.home flashed.front fresh)
+        (Arrival.over crystal_hertz s old (plan_of c it) it.home flashed.front fresh)
+        (first_here old) bytes0
+
+  pub same_chip : (chip crystal_hertz).processor 0 ≡ Bare.processor
+  unfolding Whole.chip Bare.chip
+  same_chip = refl
+
+  -- The program on this chip, when the startup code left the processor at `y`.
+  module _ (y : Here) (v : Model.World) (left : Ready_to_go (plan_of c it) bytes0 y v) where
+    abbrev pub answers : Answers
+    answers = given_by Registers.platform []
+
+    abbrev pub g : Running
+    g = record {
+      program = c.program;
+      little = c.little;
+      i = Bare.processor;
+      places = places its;
+      image = image;
+      sites = sites its;
+      chip = Registers.platform;
+      answers = answers;
+      fitted = Registers.fitted its.code its.in_flash;
+      stack = it.stack;
+      in_ram = flashed.stack_in_ram;
+      low = omega flashed.stack_in_ram;
+      above = upper y;
+      limit =
+          ap (λ (v : Bits.Word). v.val) left.limit
+          ∙ Bits.val-of-small 32 it.stack.end (omega flashed.stack_in_ram);
+      stops = stops_from it.home;
+      linked = linked c.program.declarations c.program.functions c.callees;
+      entry = place it.begin c.them;
+      lies =
+          Linking.lies_there c.program.declarations c.program.functions c.callees (places its) image
+            it.begin (stops_from it.home) c.them c.compiled ready;
+    }
+
+    abbrev pub top : Frame g c.first
+    top = record {
+      planned = c.planned;
+      base = it.stack.start;
+      room = flashed.room;
+      lent = λ _. false;
+      own = λ _ _ _. refl;
+      free = λ _ _. refl;
+      before = bytes1;
+    }
+
+    abbrev pub nothing_yet : Stage
+    nothing_yet = record { memory = []; touched = [] }
+
+    pub starts :
+        Correct.Started g c.first top it.home c.main [] c.result nothing_yet y
+          (record { bytes = bytes1; touched = []; answers = answers })
+    starts = record {
+      linked_is = c.main_is;
+      at = left.there;
+      result_is = c.result_is;
+      entered = record {
+        upper_is = λ i. record (upper y) { g11 = left.frame i };
+        loaded = loaded answers;
+        holds = record {
+          place = λ id block at is _. absurd (none-ne-some _ is);
+          same = λ id block at n provenance is _ _. absurd (none-ne-some _ is);
+          apart = λ id other block another at is _ _ _. absurd (none-ne-some _ is);
+        };
+        below = λ _ _ _. refl;
+        seen_is = refl;
+        answers_are = refl;
+        back_is = read_back bytes0 it.stack.start it.home flashed.front.small.2;
+        even = flashed.even.1;
+        small = flashed.front.small.2;
+        given = λ j home v nans encoded _ none_such. absurd (none-ne-some _ none_such);
+      };
+    }
+
+    -- What MIR says that the program does.
+    abbrev pub over : ℕ → Bool
+    over = Chips.is_end g c.first top it.home
+
+    abbrev pub own_host :
+        Host
+          (chip crystal_hertz)
+          g.places g.chip Fit
+          (Shows Settled)
+          (λ _. true)
+          Chips.anything_goes
+    own_host = host crystal_hertz its (Registers.manner crystal_hertz)
+
+    pub ends_apart : (pc : ℕ) → over pc ≡ true → covers g.places.code pc 2 ≡ false
+    ends_apart pc there =
+        rw ((leb-eq-false_iff it.begin pc).1 (omega (flashed.apart, first_ones))) refl
+      where
+        first_ones : pc ≤ it.home + 20
+        first_ones =
+            one_of pc it.home there (λ is. omega is)
+              λ rest.
+                one_of pc (it.home + 4) rest (λ is. omega is)
+                  λ rest.
+                    one_of pc (it.home + 8) rest (λ is. omega is)
+                      λ rest.
+                        one_of pc (it.home + 12) rest (λ is. omega is)
+                          λ rest.
+                            one_of pc (it.home + 16) rest (λ is. omega is)
+                              λ last. omega ((eqb-eq-true_iff pc (it.home + 20)).0 last)
+
+    -- The chip as the startup code leaves it.
+    pub handed_over : (m : Machine (World Devices)) (b : Core) (at : At_start m)
+        → at.me.running ≡ Board.between (core_of b y)
+        → Fit b
+        → (at.bytes ≡ bytes1) × (is_out at.log ≡ true)
+        → At own_host over y bytes1 m
+    handed_over m b at running fine (bytes_are, out) = record {
+      world = at.world;
+      me = at.me;
+      others = at.others;
+      is = at.is;
+      idle = at.idle;
+      even = at.even;
+      bytes = bytes1;
+      log = [];
+      shown =
+          subst (λ bytes. Shows Settled at.world bytes []) bytes_are
+            (record {
+              flash_is = at.shown.flash_is;
+              sram_is = at.shown.sram_is;
+              trusted = at.shown.trusted;
+              not_urgent = at.shown.not_urgent;
+              as_expected = record {
+                ready = at.shown.as_expected.ready out;
+                unlocked = at.shown.as_expected.unlocked;
+                no_copies = at.shown.as_expected.no_copies;
+              };
+            });
+      possible = tt;
+      place =
+          subst (λ r. Place own_host over y bytes1 r bytes1 []) (sym running)
+            (Place.between {b = b} 0 y fine λ _ _ _. Untroubled.starts);
+    }
+
+    -- A processor that is out of its reset can run it.
+    abbrev pub some_core : Core
+    some_core = awake (Bits.word (read_number bytes0 0x10000000 4)) old
+
+    pub grounded : Ground g.i some_core.system some_core.regs g.places
+    grounded = ground its some_core.system some_core.regs (Waking.fit _ old)
+
+    -- It can't go wrong in MIR. That is what verifying it shows.
+    module _
+        (sound : (stage : Stage)
+          → ¬ Finishes c.program Registers.platform nothing_yet
+              (calls_main c)
+              [] stage faulted) where
+      abbrev pub Verdict : List Choice → Machine (World Devices) → Type 0
+      Verdict =
+          Chips.Verdict g c.first top it.home c.main [] c.result nothing_yet y bytes1 starts sound
+            ends_apart {b = some_core} grounded own_host same_chip
+
+      pub told : (history : List Choice) (m : Machine (World Devices))
+          → At own_host over y bytes1 m
+          → Verdict history m
+      told history m at =
+          Chips.on_chip g c.first top it.home c.main [] c.result nothing_yet y bytes1 starts sound
+            ends_apart {b = some_core} grounded own_host same_chip history m at
+            (Aboard.always_fair own_host over y bytes1
+              (Chips.well g c.first top it.home c.main [] c.result nothing_yet y bytes1 starts sound
+                ends_apart {b = some_core} grounded own_host same_chip)
+              (λ _. refl) history)
+
+  module _
+      (sound : (stage : Stage)
+        → ¬ Finishes c.program Registers.platform
+            (record { memory = []; touched = [] })
+            (calls_main c)
+            [] stage faulted) where
+    abbrev pub reset : Machine (World Devices)
+    reset = Whole.start_after crystal_hertz (Bits.word 0x10000000) s old
+
+    -- After any history of the whole chip, the startup code still runs, and has used nothing but the
+    -- reset controller. Or the program runs, and does what MIR says.
+    pub data Story (history : List Choice) : Type 0 where
+      starting : At_start (Board.moves (chip crystal_hertz) history reset) → Story history
+      running : (first rest : List Choice)
+          → history ≡ first ++ rest
+          → (y : Here) (v : Model.World) (left : Ready_to_go (plan_of c it) bytes0 y v)
+          → Verdict y v left sound rest (Board.moves (chip crystal_hertz) first reset)
+          → Story history
+
+    pub whole_story : (history : List Choice) → Story history
+    whole_story history =
+        elim (from_reset crystal_hertz s old (plan_of c it) it.home flashed.front fresh history) [
+          | Arrival.on_its_way now ↦ starting now
+          | Arrival.arrives first rest is at y b runs fine left ↦ running first rest is y _ left (
+              told y _ left sound rest _
+                (handed_over y _ left _ b at runs fine (left.bytes, left.out)))
+        ]

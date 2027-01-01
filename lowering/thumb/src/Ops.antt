@@ -18,13 +18,14 @@ use ThumbLowering.Assembly
 from ThumbLowering.Assembly use
     Byte_op, Low, Pair, Real, Way, byte_code, byte_instr, bytes_of, codes_few, conditions_few, few,
     framed_code, framed_instr, jump_code, leave_code, leave_instr, lift_code, lift_instr, near_code,
-    near_instr, next, pair_code, pair_instr, product_code, product_instr, reg, shift_code,
-    shift_instr, sized_code, sized_instr, skip_code, slot_code, slot_instr, sum_code, sum_instr
+    near_instr, next, pair_code, pair_instr, product_code, product_instr, reg, settle_code,
+    settle_instr, shift_code, shift_instr, sized_code, sized_instr, skip_code, slot_code,
+    slot_instr, sum_code, sum_instr
 from ThumbLowering.Bytes use read_number, write_number
 use ThumbLowering.Effects
 from ThumbLowering.Effects use
     Effect, after_byte, after_framed, after_leave, after_lift, after_pair, after_product,
-    after_shift, after_sized, after_sum, get_low, put, val
+    after_settle, after_shift, after_sized, after_sum, get_low, put, val
 from ThumbLowering.Ground use Ground, Here, core_of, narrow_fetched, wide_fetched
 from ThumbLowering.Reaching use covered
 from ThumbLowering.Steps use meaning, past, steps, trying
@@ -47,6 +48,7 @@ pub data Op : Type 0 where
   sized : Low → Op
   product : Low → Op  -- of it and its neighbour
   lift : Low → Op  -- the frame, by so much
+  settle : (of_limit : Bool) → Low → Op  -- the frame or the limit, at what a register has
   leave : Low → Op  -- for the address in a register
   skip : Cond → Op  -- past the next instruction, which is wide
   jump : (to : ℕ) → Op
@@ -71,6 +73,7 @@ encoding at = elim [
   | sized d ↦ sized_code d
   | product d ↦ product_code d
   | lift d ↦ lift_code d
+  | settle l d ↦ settle_code l d
   | leave d ↦ leave_code d
   | skip c ↦ skip_code c
   | jump to ↦ jump_code (distance at to)
@@ -89,6 +92,7 @@ instr at = elim [
   | sized d ↦ sized_instr (reg d)
   | product d ↦ product_instr d
   | lift d ↦ lift_instr (reg d)
+  | settle l d ↦ settle_instr l (reg d)
   | leave d ↦ leave_instr (reg d)
   | skip c ↦ Instr.branch c (Rows.signed_offset 9 2)
   | jump to ↦ Instr.branch Cond.al (Rows.signed_offset 25 (distance at to))
@@ -129,6 +133,7 @@ means at (framed d) _ = Assembly.framed_means d
 means at (sized d) _ = Assembly.sized_means d
 means at (product d) _ = Assembly.product_means d
 means at (lift d) _ = Assembly.lift_means d
+means at (settle l d) _ = Assembly.settle_means l d
 means at (leave d) _ = Assembly.leave_means d
 means at (skip c) (real, _, _) = Assembly.skip_means c real
 means at (jump to) (_, _, even, even', _, small) =
@@ -180,6 +185,8 @@ provided a at (framed d) main = simp (or_true, main)
 provided a at (sized d) main = simp (or_true, main)
 provided a at (product d) main = simp (or_true, main)
 provided a at (lift d) main = simp (or_true, main)
+provided a at (settle true d) main = simp (or_true, main)
+provided a at (settle false d) main = simp (or_true, main)
 provided a at (leave d) main = simp (or_true, main)
 provided a at (skip c) main = simp (or_true, main)
 provided a at (jump to) main = simp (or_true, main)
@@ -225,6 +232,7 @@ effect op x w = elim op [
   | sized d ↦ (after_sized x d, w)
   | product d ↦ (after_product x d, w)
   | lift d ↦ (after_lift x d, w)
+  | settle l d ↦ (after_settle x l d, w)
   | leave d ↦ (after_leave x d, w)
   | skip c ↦ (cond (Common.holds c x.flags) (record x { next = Bits.word (x.pc.val + 6) }) x, w)
   | jump to ↦ (record x { next = Bits.word to }, w)
@@ -324,6 +332,8 @@ kinds at (framed d) _ = omega (few d)
 kinds at (sized d) _ = omega (few d)
 kinds at (product d) _ = omega (few d, few (next d))
 kinds at (lift d) _ = omega (few d)
+kinds at (settle true d) _ = omega (few d)
+kinds at (settle false d) _ = omega (few d)
 kinds at (leave d) _ = omega (few d)
 kinds at (skip c) _ = omega (conditions_few c)
 kinds at (jump to) _ =
@@ -380,6 +390,7 @@ mod _ {i : Implementation} {b : Core} {places : Places}
   runs (sized d) x w small needs fits = Effects.sized_effect places i b w x d
   runs (product d) x w small needs fits = Effects.product_effect places i b w x d
   runs (lift d) x w small needs fits = Effects.lift_effect places i b w x d
+  runs (settle l d) x w small needs fits = Effects.settle_effect places i b w x l d
   runs (leave d) x w small needs fits = Effects.leave_effect places i b w x d
   runs (skip c) x w small needs fits =
       Effects.branch_effect places i b w x c (Rows.signed_offset 9 2)

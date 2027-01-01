@@ -1,5 +1,6 @@
 -- SPDX-License-Identifier: Apache-2.0
--- The RP2350 with its devices keeps what compiled code asks of a chip.
+-- The RP2350 with its devices keeps what compiled code asks of a chip, whatever registers the code may
+-- use, if those keep what is asked of them (`Manner`).
 use ArmM.Base.Bits
 use ArmM.Exception.Faults
 from ArmM.Machine.Request use Access, Purpose
@@ -16,6 +17,7 @@ from Prim.Native.Nat use bit_or, suc, zero, ℕ, ◌%◌, ◌+◌, ◌<◌, ◌^
 use RP2350.Bus
 from RP2350.Bus use World
 from RP2350.Chip use arch
+from RP2350.Sio use Sio
 use RP2350Devices.Chip as Whole
 use RP2350Devices.Clocks
 use RP2350Devices.Devices as Periphery
@@ -23,87 +25,45 @@ from RP2350Devices.Devices use Devices
 from ThumbLowering.Aboard use Host
 from ThumbLowering.Bytes use outside, read_number, same_read
 from ThumbLowering.Ground use Here, core_of
+from ThumbLowering.Logs use Good_answer
 from ThumbLowering.Reaching use covered, covering
 from ThumbLowering.Stores use Keeps, loaded, stored
-from ThumbLowering.World use Area, Touch, covers, is_size, is_whole
-from ThumbOnRp2350.Happenings use Settled, leaves
-use ThumbOnRp2350.Processor
-from ThumbOnRp2350.Processor use Plain, after_tick, fits, flash, ground, places, sram
-use ThumbOnRp2350.Registers
-from ThumbOnRp2350.Registers use answer_is, listed, reading, reads_well, where_they_are, writes_well
+from ThumbLowering.World use Area, Touch, covers, gave, is_size, is_whole, took
+from ThumbOnRp2350.Happenings use Kept, No_copies, leaves
+from ThumbOnRp2350.Processor use
+    Layout, Plain, Registers, after_tick, fits, flash, ground, places, sram
 from native.Bits use bit_and-zero
 from native.Bool use eqb, eqb-eq-true_iff, leb, leb-eq-false_iff, leb-eq-true_iff, ltb-eq-true_iff
 from std.Bool use Bool, and-false, cond, false, not, true, true≢false, ◌&&◌, ◌||◌
-from std.List use List
+from std.List use List, ◌∷◌
 from std.Logic use inl, inr, ◌⊎◌
 from std.Option use Option, none
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
--- Each of the registers is a word. What a read gives isn't promised.
-abbrev pub has : (address size : ℕ) → Bool
-has address size = eqb size 4 && listed address
-
-pub some_value : (w : Calls.Width) → 0 < Calls.limit w
-some_value Calls.byte = omega
-some_value Calls.half = omega
-some_value Calls.word = omega
-
-abbrev pub platform : Calls.Chip
-platform = record {
-  has = λ r. has r.address r.width;
-  answers = λ _ _ _. true;
-  can_answer = λ _ w _. (0, some_value w, refl);
-}
-
-both : (a b : Bool) → (a && b) ≡ true → (a ≡ true) × (b ≡ true)
+pub both : (a b : Bool) → (a && b) ≡ true → (a ≡ true) × (b ≡ true)
 both true b is = (refl, is)
 both false b is = absurd (true≢false (sym is))
 
-pub there : (address size : ℕ)
-    → has address size ≡ true
-    → (0x40000000 ≤ address) × (address + size ≤ 0xd0040000)
-there address size one =
-    let (four, known) = both _ _ one in
-    let (low, high) = where_they_are address known in
-    (low, omega (high, (eqb-eq-true_iff size 4).0 four))
-
--- A program with its code here, and with those registers.
-abbrev pub layout :
-    (code : Area) → (0x10000000 ≤ code.start) × (code.end ≤ 0x12000000) → Processor.Layout
-layout code in_flash = record { code = code; in_flash = in_flash; has = has; there = there }
-
 -- The first 32 MB of the flash, as the chip keeps them.
-abbrev own_flash : Area
+abbrev pub own_flash : Area
 own_flash = record { start = 0; end = 0x2000000 }
 
-pub record Shows (s : World Devices) (bytes : ℕ → ℕ) (log : List Touch) : Type 0 where
+-- What a program expects of the devices, `settled`, after what it has done with them so far.
+abbrev pub Expects : Type 1
+Expects = Devices → List Touch → Type 0
+
+pub record Shows (settled : Expects) (s : World Devices) (bytes : ℕ → ℕ) (log : List Touch)
+    : Type 0 where
   pub flash_is : Keeps own_flash s.flash λ at. bytes (0x10000000 + at)
   pub sram_is : Keeps sram s.sram bytes
   pub trusted : s.rcp.first.alarm ≡ false
   pub not_urgent : s.private.first.nmi ≡ 0
-  pub settled : Settled s.devices
+  pub as_expected : settled s.devices log
 
 abbrev pub Fit : Core → Type 0
 Fit b = Plain b.system b.regs
 
 -- ## What arrives between two instructions
-
-usual : (x : Access) → fits x ≡ true → x.size ≡ 4 → Registers.Usual x
-usual x right four =
-    let (one, main) = both (x.to_secure && x.privileged) _ right in
-    let (secure, privileged) = both x.to_secure x.privileged one in
-    record {
-      four = four;
-      secure = secure;
-      privileged = privileged;
-      for_data = by_purpose x.purpose main;
-    }
-  where
-    by_purpose : (why : Purpose) → Processor.is_data why ≡ true → why ≡ Purpose.data_access
-    by_purpose Purpose.data_access _ = refl
-    by_purpose Purpose.fetching never = absurd (true≢false (sym never))
-    by_purpose Purpose.stacking never = absurd (true≢false (sym never))
-    by_purpose Purpose.vector_read never = absurd (true≢false (sym never))
 
 -- ## Memory
 
@@ -203,29 +163,44 @@ here x fine = record {
   no_faults = fine.no_faults;
 }
 
--- What was done at the devices isn't told here.
-logged : {s : World Devices} {bytes : ℕ → ℕ} {log log' : List Touch}
-    → Shows s bytes log
-    → Shows s bytes log'
-logged shown = record {
+-- Devices moved, and nothing else.
+devices_moved : {settled : Expects} {s : World Devices} {bytes : ℕ → ℕ} {log log' : List Touch}
+    → Shows settled s bytes log
+    → (d : Devices) (sio : Sio) → settled d log'
+    → Shows settled (record s { devices = d; sio = sio }) bytes log'
+devices_moved shown d sio settled' = record {
   flash_is = shown.flash_is;
   sram_is = shown.sram_is;
   trusted = shown.trusted;
   not_urgent = shown.not_urgent;
-  settled = shown.settled;
+  as_expected = settled';
 }
-
-known : (x : Access)
-    → has x.address.val x.size && fits x ≡ true
-    → (listed x.address.val ≡ true) × Registers.Usual x
-known x all =
-    let (it, right) = both (has x.address.val x.size) _ all in
-    let (four, one) = both (eqb x.size 4) _ it in
-    (one, usual x right ((eqb-eq-true_iff x.size 4).0 four))
 
 module _ (crystal_hertz : ℕ) where
   abbrev pub chip : Board.Chip (World Devices)
   chip = Whole.chip crystal_hertz
+
+  -- The devices do as a program expects, whatever else happens, if it writes only what it may.
+  pub record Manner (registers : Registers) (platform : Calls.Chip)
+      (may_give : (address size value : ℕ) → Bool) (settled : Expects) : Type 0 where
+    pub lasts : {d e : Devices} {log : List Touch} → Kept d e → settled d log → settled e log
+    pub no_copies : {d : Devices} {log : List Touch} → settled d log → No_copies d
+    pub takes : (x : Access) (s : World Devices) (log : List Touch)
+        → settled s.devices log
+        → registers.has x.address.val x.size && fits x ≡ true
+        → (value : ℕ) × (d : Devices) × (chip.device.read (Requester.processor 0) x s
+            ≡ (Reply.answers value, record s { devices = d }))
+          × ((w : Calls.Width)
+              → Calls.bytes w ≡ x.size
+              → Good_answer platform log w x.address.val value)
+          × settled d (took x.address.val x.size value ∷ log)
+    pub gives : (x : Access) (v : ℕ) (s : World Devices) (log : List Touch)
+        → settled s.devices log
+        → registers.has x.address.val x.size && fits x ≡ true
+        → may_give x.address.val x.size v ≡ true
+        → (d : Devices) × (sio : Sio) × (chip.device.write (Requester.processor 0) x v s
+            ≡ (Reply.answers tt, record s { devices = d; sio = sio }))
+          × settled d (gave x.address.val x.size v ∷ log)
 
   abbrev Delivers : Core → Here → Core → Type 0
   Delivers b x c = (d : Core) × (c ≡ core_of d x) × Fit d
@@ -274,8 +249,9 @@ module _ (crystal_hertz : ℕ) where
   unfolding Whole.chip Board.deliver RP2350.Chip.chip RP2350.Chip.processor
   delivers b q x even fine = rw even (woken {b = b} q.woken (asked b _ x fine))
 
-  reads_flash : {s : World Devices} {bytes : ℕ → ℕ} {log : List Touch} (x : Access)
-      → Shows s bytes log
+  reads_flash :
+      {settled : Expects} {s : World Devices} {bytes : ℕ → ℕ} {log : List Touch} (x : Access)
+      → Shows settled s bytes log
       → is_whole x.address.val x.size ≡ true
       → covers flash x.address.val x.size ≡ true
       → chip.device.read (Requester.processor 0) x s
@@ -296,8 +272,9 @@ module _ (crystal_hertz : ℕ) where
           (same_read {f = λ at. bytes (0x10000000 + at)} {g = bytes} (x.address.val % 0x4000000)
             x.address.val x.size λ i _. ap bytes omega))
 
-  reads_sram : {s : World Devices} {bytes : ℕ → ℕ} {log : List Touch} (x : Access)
-      → Shows s bytes log
+  reads_sram :
+      {settled : Expects} {s : World Devices} {bytes : ℕ → ℕ} {log : List Touch} (x : Access)
+      → Shows settled s bytes log
       → is_whole x.address.val x.size ≡ true
       → covers sram x.address.val x.size ≡ true
       → chip.device.read (Requester.processor 0) x s
@@ -325,28 +302,30 @@ module _ (crystal_hertz : ℕ) where
           at_sram x.address.val low (omega (some, high)))
         refl
 
-  rests : {s : World Devices} (n : ℕ) → Settled s.devices → chip.device.wants n s ≡ none
+  rests : {s : World Devices} (n : ℕ) → No_copies s.devices → chip.device.wants n s ≡ none
   unfolding Whole.chip Periphery.bus Periphery.dma_wants
-  rests {s} n settled =
-      rw settled.no_copies.1 (by_case (Clocks.system_runs crystal_hertz s.devices.clocks))
+  rests {s} n held = rw held.1 (by_case (Clocks.system_runs crystal_hertz s.devices.clocks))
     where
       by_case : (b : Bool) → cond {A = Option Transfer} b none none ≡ none
       by_case true = refl
       by_case false = refl
 
-  pub host : (code : Area) (in_flash : (0x10000000 ≤ code.start) × (code.end ≤ 0x12000000))
-      → Host chip (places (layout code in_flash)) platform Fit Shows λ _. true
+  pub host :
+      {platform : Calls.Chip} {may_give : (address size value : ℕ) → Bool} {settled : Expects}
+      (g : Layout)
+      → Manner g.registers platform may_give settled
+      → Host chip (places g) platform Fit (Shows settled) (λ _. true) may_give
   unfolding Whole.chip Periphery.bus RP2350.Chip.chip RP2350.Chip.processor Board.tick_once
-  host code in_flash = record {
-    ground = λ {b} fine. ground (layout code in_flash) b.system b.regs fine;
+  host g manner = record {
+    ground = λ {b} fine. ground g b.system b.regs fine;
     delivers = λ {b} q x even fine. delivers b q x even fine;
     ticks = λ {b} secure x fine.
         (b, ap Running.between (after_tick secure (core_of b x) (here {b = b} x fine)), fine);
     loads = λ x shown whole inside. elim inside [
       | inl inside ↦ (_,
           reads_flash x shown whole (
-            covering flash x.address.val x.size (omega (in_flash, covered code _ _ inside))
-              (omega (in_flash, covered code _ _ inside))),
+            covering flash x.address.val x.size (omega (g.in_flash, covered g.code _ _ inside))
+              (omega (g.in_flash, covered g.code _ _ inside))),
           shown)
       | inr inside ↦ (_, reads_sram x shown whole inside, shown)
     ];
@@ -360,24 +339,14 @@ module _ (crystal_hertz : ℕ) where
           sram_is = stored sram _ bytes x.address.val x.size v omega shown.sram_is whole inside;
           trusted = shown.trusted;
           not_urgent = shown.not_urgent;
-          settled = shown.settled;
+          as_expected = shown.as_expected;
         });
-    takes = λ {s} x shown whole one.
-        let (one, usual) = known x one in
-        let (answers, same) = reads_well crystal_hertz x s usual shown.settled one in
-        let (value, low, is) = answer_is {size = x.size} (reading crystal_hertz x s) answers in
-        (value, s, is ∙ ap (λ s. (Reply.answers value, s)) same,
-          λ w width. (subst (λ n. value < 256 ^ n) (sym width) low, refl), logged shown);
-    gives = λ {s} x v shown whole one.
-        let (one, usual) = known x one in
-        (_, writes_well crystal_hertz x v s usual shown.settled one,
-          record {
-            flash_is = shown.flash_is;
-            sram_is = shown.sram_is;
-            trusted = shown.trusted;
-            not_urgent = shown.not_urgent;
-            settled = shown.settled;
-          });
+    takes = λ {s} {bytes} {log} x shown whole one.
+        let (value, d, is, good, settled') = manner.takes x s log shown.as_expected one in
+        (value, _, is, good, devices_moved shown d s.sio settled');
+    gives = λ {s} {bytes} {log} x v shown whole one may.
+        let (d, sio, is, settled') = manner.gives x v s log shown.as_expected one may in
+        (_, is, devices_moved shown d sio settled');
     advances = λ n _ shown.
         let left = leaves crystal_hertz (Periphery.happening n) _ in
         record {
@@ -385,8 +354,8 @@ module _ (crystal_hertz : ℕ) where
           sram_is = subst (λ t. Keeps sram t _) (sym left.sram) shown.sram_is;
           trusted = ap (λ (r : Bus.Two _). r.first.alarm) left.rcp ∙ shown.trusted;
           not_urgent = ap (λ (r : Bus.Two _). r.first.nmi) left.private ∙ shown.not_urgent;
-          settled = left.settled shown.settled;
+          as_expected = manner.lasts left.kept shown.as_expected;
         };
     calm = λ {s} shown. (rw (shown.trusted, shown.not_urgent, bit_and-zero _) refl,
-        λ n. rests {s = s} n shown.settled);
+        λ n. rests {s = s} n (manner.no_copies shown.as_expected));
   }

@@ -1,0 +1,255 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- What startup code does with devices: it lets the first timer out of its reset, and waits until the
+-- timer is ready.
+use ArmM.Base.Bits
+use ArmM.Base.List
+from ArmM.Machine.Request use Access, MemoryType
+from ArmM.World.Device use Reply
+use BarePlatform.Calls
+from Prim.Native.Nat use bit_and, bit_xor, ℕ, ◌%◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+use RP2350.Bus
+from RP2350.Bus use World
+use RP2350.Registers as Own
+use RP2350Devices.Block
+use RP2350Devices.Chip as Whole
+use RP2350Devices.Clocks as Timing
+from RP2350Devices.Clocks use Clocks
+use RP2350Devices.Devices as Periphery
+from RP2350Devices.Devices use Devices
+use RP2350Devices.Resets
+use RP2350Devices.Timer
+from ThumbLowering.World use Touch, gave, took
+from ThumbOnRp2350.Board use Manner, both
+from ThumbOnRp2350.Happenings use No_copies, On_ring, Ready, Unlocked
+from ThumbOnRp2350.Processor use Registers, fits
+from ThumbOnRp2350.Registers use Usual, plain, reading, some_value, usual, writing, written_out
+from native.Bits use test_bit, test_bit-bit_and, test_bit-bit_xor, test_bit_def
+from native.Bool use eqb, eqb-eq-true_iff
+from std.Bool use Bool, cond, false, true, true≢false, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- RESETS, where a write clears the bits that it has, and RESET_DONE.
+abbrev pub clears : ℕ
+clears = 0x40023000
+
+abbrev pub done : ℕ
+done = 0x40020008
+
+-- TIMER0.
+abbrev pub its_bit : ℕ
+its_bit = 0x800000
+
+abbrev pub has : (address size : ℕ) → Bool
+has address size = eqb size 4 && (eqb address clears || eqb address done)
+
+data Which (a : ℕ) : Type 0 where
+  at_clears : a ≡ clears → Which a
+  at_done : a ≡ done → Which a
+
+which : (a : ℕ) → (eqb a clears || eqb a done) ≡ true → Which a
+which a one = by_case (eqb a clears) refl one
+  where
+    by_case : (b : Bool) → eqb a clears ≡ b → (b || eqb a done) ≡ true → Which a
+    by_case true is _ = at_clears ((eqb-eq-true_iff a clears).0 is)
+    by_case false _ other = at_done ((eqb-eq-true_iff a done).0 other)
+
+pub there : (address size : ℕ)
+    → has address size ≡ true
+    → (0x40000000 ≤ address) × (address + size ≤ 0xd0040000)
+there address size one =
+    let (four, known) = both _ _ one in
+    let four : size ≡ 4 = (eqb-eq-true_iff size 4).0 four in
+    elim (which address known) [
+      | at_clears is ↦ (omega is, omega (is, four))
+      | at_done is ↦ (omega is, omega (is, four))
+    ]
+
+abbrev pub registers : Registers
+registers = record { has = has; there = there }
+
+abbrev pub platform : Calls.Chip
+platform = record {
+  has = λ r. has r.address r.width;
+  answers = λ _ _ _. true;
+  can_answer = λ _ w _. (0, some_value w, refl);
+}
+
+abbrev pub may_give : (address size value : ℕ) → Bool
+may_give address _ value = eqb address clears && eqb value its_bit
+
+-- The last access said that the timer is ready.
+abbrev pub is_out : List Touch → Bool
+is_out [] = false
+is_out (gave _ _ _ ∷ _) = false
+is_out (took address _ value ∷ _) = eqb address done && List.has value 23
+
+pub record Starting (d : Devices) (log : List Touch) : Type 0 where
+  pub unlocked : Unlocked d
+  pub no_copies : No_copies d
+  pub on_ring : On_ring d.clocks
+  pub ready : is_out log ≡ true → Ready d
+
+in_word : (v : ℕ) → v % 256 ^ 4 < 256 ^ 4
+in_word v = omega
+
+bit_kept : (v : ℕ) → List.has (v / 1 % 256 ^ 4) 23 ≡ true → List.has v 23 ≡ true
+unfolding List.has
+bit_kept v on =
+    (eqb-eq-true_iff _ 1).1 (omega ((eqb-eq-true_iff (v / 1 % 256 ^ 4 / 2 ^ 23 % 2) 1).0 on))
+
+known : (x : Access)
+    → has x.address.val x.size && fits x ≡ true
+    → ((eqb x.address.val clears || eqb x.address.val done) ≡ true) × Usual x
+known x all =
+    let (it, right) = both (has x.address.val x.size) _ all in
+    let (four, one) = both (eqb x.size 4) _ it in
+    (one, usual x right ((eqb-eq-true_iff x.size 4).0 four))
+
+module _ (crystal_hertz : ℕ) where
+  abbrev Takes : Access → World Devices → Type 0
+  Takes x s =
+      (value : ℕ) × (value < 256 ^ x.size)
+      × (reading crystal_hertz x s ≡ (Reply.answers value, s))
+      × ((eqb x.address.val done && List.has value 23) ≡ true → Ready s.devices)
+
+  take_plain : (a : ℕ) (kind : MemoryType) (ordered : Bool) (s : World Devices)
+      → Which a
+      → Takes (plain a kind ordered) s
+  unfolding plain Periphery.bus Periphery.read Periphery.place Periphery.read_place Periphery.admits
+      Bus.bus Bus.place Resets.read Block.at Bits.of Periphery.forbids
+  take_plain a kind ordered s (at_clears is) =
+      subst (λ n. Takes (plain n kind ordered) s) (sym is)
+        (_, in_word _, refl, λ never. absurd (true≢false (sym never)))
+  take_plain a kind ordered s (at_done is) =
+      subst (λ n. Takes (plain n kind ordered) s) (sym is)
+        (_, in_word _, refl, bit_kept s.devices.resets.ready)
+
+  sounds : (c : Clocks) → On_ring c → Timing.sound crystal_hertz c ≡ true
+  unfolding Timing.sound Timing.system_runs Timing.reference_runs
+  sounds c it = by_now c.system.now refl
+    where
+      by_now : (now : Option ℕ) → c.system.now ≡ now → Timing.sound crystal_hertz c ≡ true
+      by_now none is =
+          rw (it.now, it.asked, is, it.peripheral.1, it.stream.1, it.usb.1, it.adc.1) refl
+      by_now (some n) is = by_zero (eqb n 0) refl
+        where
+          by_zero : (b : Bool) → eqb n 0 ≡ b → Timing.sound crystal_hertz c ≡ true
+          by_zero true zero =
+              rw (it.now, it.asked, is, zero, it.peripheral.1, it.stream.1, it.usb.1, it.adc.1) refl
+          by_zero false zero =
+              rw (it.now, it.asked, is, zero, it.other, it.peripheral.1, it.stream.1, it.usb.1,
+                  it.adc.1)
+                refl
+
+  -- The registers of the reset controller after that write.
+  abbrev held_after : ℕ → ℕ
+  held_after held = bit_and 0x1fffffff (bit_and held (bit_xor its_bit 0xffffffff))
+
+  abbrev released : Devices → Devices
+  released d =
+      let held : ℕ = held_after d.resets.held in
+      Periphery.restart (record d {
+        resets = record d.resets { held = held; ready = Block.clear d.resets.ready held };
+      })
+
+  still_held : (held : ℕ) → List.has held 2 ≡ true → List.has (held_after held) 2 ≡ true
+  unfolding List.has test_bit
+  still_held held is =
+      rw (← test_bit_def (held_after held) 2,
+          test_bit-bit_and 0x1fffffff (bit_and held (bit_xor its_bit 0xffffffff)) 2,
+          test_bit-bit_and held (bit_xor its_bit 0xffffffff) 2, test_bit_def held 2, is)
+        refl
+
+  still_off :
+      (ready held : ℕ) → List.has ready 2 ≡ false → List.has (Block.clear ready held) 2 ≡ false
+  unfolding List.has
+  still_off ready held is =
+      rw (← test_bit_def (Block.clear ready held) 2, test_bit-bit_xor ready (bit_and ready held) 2,
+          test_bit-bit_and ready held 2, test_bit_def ready 2, is)
+        refl
+
+  ring_after : (d : Devices) → On_ring d.clocks → On_ring (released d).clocks
+  unfolding Periphery.restart
+  ring_after d it = record {
+    asked = it.asked;
+    now = it.now;
+    other = it.other;
+    peripheral = it.peripheral;
+    stream = it.stream;
+    usb = it.usb;
+    adc = it.adc;
+  }
+
+  give_plain : (kind : MemoryType) (ordered : Bool) (s : World Devices)
+      → On_ring s.devices.clocks
+      → writing crystal_hertz (plain clears kind ordered) its_bit s
+        ≡ (Reply.answers tt, record s { devices = released s.devices })
+  unfolding plain Periphery.bus Periphery.write Periphery.place Periphery.write_place
+      Periphery.admits Bus.bus Bus.place Resets.write Block.at Bits.of Periphery.forbids Own.way_of
+      Own.apply
+  give_plain kind ordered s on_ring = rw (sounds _ (ring_after s.devices on_ring)) refl
+
+  unlocked_after : (d : Devices) → Unlocked d → Unlocked (released d)
+  unfolding Periphery.restart
+  unlocked_after d it = by_case (List.has (held_after d.resets.held) 23)
+    where
+      by_case : (b : Bool) → (cond b Timer.initial d.timer0).locked ≡ false
+      by_case true = refl
+      by_case false = it
+
+  gives_it : (x : Access) (v : ℕ) (s : World Devices)
+      → Usual x
+      → x.address.val ≡ clears
+      → v ≡ its_bit
+      → On_ring s.devices.clocks
+      → writing crystal_hertz x v s ≡ (Reply.answers tt, record s { devices = released s.devices })
+  gives_it x v s it at what on_ring =
+      subst
+        (λ x.
+          writing crystal_hertz x v s
+          ≡ (Reply.answers tt, record s { devices = released s.devices }))
+        (ap (λ n. plain n x.kind x.ordered) (sym at) ∙ written_out x it)
+        (subst
+          (λ v.
+            writing crystal_hertz (plain clears x.kind x.ordered) v s
+            ≡ (Reply.answers tt, record s { devices = released s.devices }))
+          (sym what) (give_plain x.kind x.ordered s on_ring))
+
+  pub manner : Manner crystal_hertz registers platform may_give Starting
+  unfolding Whole.chip Periphery.restart
+  manner = record {
+    lasts = λ kept starting. record {
+      unlocked = kept.unlocked starting.unlocked;
+      no_copies = kept.no_copies starting.no_copies;
+      on_ring = kept.on_ring starting.on_ring;
+      ready = λ out. kept.ready (starting.ready out);
+    };
+    no_copies = λ starting. starting.no_copies;
+    takes = λ x s log starting one.
+        let (one, usual) = known x one in
+        let (value, low, is, shows) =
+          subst (λ x. Takes x s) (written_out x usual)
+            (take_plain x.address.val x.kind x.ordered s (which x.address.val one)) in
+        (value, s.devices, is, λ w width. (subst (λ n. value < 256 ^ n) (sym width) low, refl),
+          record {
+            unlocked = starting.unlocked;
+            no_copies = starting.no_copies;
+            on_ring = starting.on_ring;
+            ready = shows;
+          });
+    gives = λ x v s log starting one may.
+        let (_, usual) = known x one in
+        let (at, what) = both (eqb x.address.val clears) _ may in
+        let at : x.address.val ≡ clears = (eqb-eq-true_iff _ _).0 at in
+        let what : v ≡ its_bit = (eqb-eq-true_iff _ _).0 what in
+        (released s.devices, s.sio, gives_it x v s usual at what starting.on_ring,
+          record {
+            unlocked = unlocked_after s.devices starting.unlocked;
+            no_copies = (still_held s.devices.resets.held starting.no_copies.0,
+                still_off s.devices.resets.ready _ starting.no_copies.1);
+            on_ring = ring_after s.devices starting.on_ring;
+            ready = λ never. absurd (true≢false (sym never));
+          });
+  }

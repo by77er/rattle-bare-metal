@@ -1,0 +1,99 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Code that isn't from the compiler, on a whole chip, such as the code that starts a program. It is
+-- enough to run it alone, with any answers of its devices.
+from ArmM.State.Core use Core
+use ArmM.World.Board
+from ArmM.World.Board use Chip
+use BarePlatform.Calls
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌≤◌
+use ThumbLowering.Aboard
+from ThumbLowering.Aboard use Gives_only, Host, Place, Untroubled, later_given
+from ThumbLowering.Chips use one_more, remaining
+from ThumbLowering.Ground use Ground, Here, core_of
+from ThumbLowering.Logs use Answers, Good, Possible, given_agrees, given_by, given_good
+from ThumbLowering.Walking use Goes, goes_grow, stays, steps_on
+from ThumbLowering.World use Places, Touch, World, covers
+from std.Bool use Bool, false, true, true≢false
+from std.List use List, []
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use refl, subst, sym, ◌∙◌, ◌≡◌
+
+module _ {S : Type 0} {chip : Chip S} {places : Places} {platform : Calls.Chip}
+    {fit : Core → Type 0} {shows : S → (ℕ → ℕ) → List Touch → Type 0} {allowed : ℕ → Bool}
+    {may_give : (address size value : ℕ) → Bool}
+    (host : Host chip places platform fit shows allowed may_give) (over : ℕ → Bool) (x0 : Here)
+    (bytes0 : ℕ → ℕ) (Lands : Here → World → Type 0) where
+  abbrev start_of : Answers → World
+  start_of answers = record { bytes = bytes0; touched = []; answers = answers }
+
+  -- It gets to an end, or it runs for `n` steps or more.
+  pub record Far (answers : Answers) (n : ℕ) : Type 0 where
+    pub steps : ℕ
+    pub z : Here
+    pub u : World
+    pub goes : Goes (chip.processor 0) places steps x0 (start_of answers) z u
+    pub given : Gives_only may_give u.touched
+    pub far : ((over z.pc.val ≡ true) × Lands z u) ⊎ (n ≤ steps)
+
+  module _ (far : (answers : Answers) → Good platform answers → (n : ℕ) → Far answers n)
+      (ends_apart : (pc : ℕ) → over pc ≡ true → covers places.code pc 2 ≡ false) {b : Core}
+      (ground : Ground (chip.processor 0) b.system b.regs places) where
+    abbrev far_enough : (n k : ℕ) {z : Here} {u : World}
+        → ((over z.pc.val ≡ true) × Lands z u) ⊎ (suc n ≤ k)
+        → (over z.pc.val ≡ true) ⊎ (suc n ≤ k)
+    far_enough n k (inl (there, _)) = inl there
+    far_enough n k (inr more) = inr more
+
+    enough : (n k : ℕ) {t : Bool} → (t ≡ true) ⊎ (suc n ≤ k) → (t ≡ true) ⊎ (n ≤ k)
+    enough n k (inl there) = inl there
+    enough n k (inr more) = inr (omega more)
+
+    pub well : Aboard.Goes_well host over x0 bytes0
+    well answers good n y v gets going =
+        let it = far answers good (suc n) in
+        let long = far_enough n it.steps {z = it.z} {u = it.u} it.far in
+        let (more, k_is, rest) = remaining {b = b} ground gets it.goes (enough n it.steps long) in
+        let (less, to, after, once, _, others) = one_more {over = over} rest going k_is long in
+        let grown = goes_grow others in
+        (to, after, once,
+          later_given may_give grown.more after.touched
+            (subst (Gives_only may_give) grown.is it.given))
+
+    lands : (answers : Answers)
+        → Good platform answers
+        → (n : ℕ) (y : Here) (v : World)
+        → Untroubled (chip.processor 0) places over n x0 (start_of answers) y v
+        → over y.pc.val ≡ true
+        → Lands y v
+    lands answers good n y v gets there =
+        let it = far answers good (suc n) in
+        let long = far_enough n it.steps {z = it.z} {u = it.u} it.far in
+        let (more, k_is, rest) = remaining {b = b} ground gets it.goes (enough n it.steps long) in
+        by_rest it.steps it.z it.u it.far more k_is rest
+      where
+        by_rest : (k : ℕ) (z : Here) (u : World)
+            → ((over z.pc.val ≡ true) × Lands z u) ⊎ (suc n ≤ k)
+            → (more : ℕ) → k ≡ n + more
+            → Goes (chip.processor 0) places more y v z u
+            → Lands y v
+        by_rest k z u (inl (_, it)) more k_is stays = it
+        by_rest k z u (inr longer) more k_is stays = absurd (omega (longer, k_is))
+        by_rest k z u _ more k_is (steps_on once _) =
+            absurd (true≢false (sym once.from_code ∙ ends_apart y.pc.val there))
+
+    pub arrives :
+        {r : Board.Running} {bytes : ℕ → ℕ} {log : List Touch}
+        (place : Place host over x0 bytes0 r bytes log)
+        → Aboard.Ended host over x0 bytes0 well place
+        → Possible platform log
+        → (y : Here) × (c : Core) × (r ≡ Board.between (core_of c y))
+          × fit c
+          × Lands y (record { bytes = bytes; touched = log; answers = given_by platform log })
+    unfolding Aboard.Ended
+    arrives {bytes = bytes} {log = log} (Place.between {b = c} n y fine gets) there possible = (y,
+        c, refl, fine,
+        lands (given_by platform log) (given_good platform log possible) n y _
+          (gets (given_by platform log) (given_good platform log possible)
+            (given_agrees platform log))
+          there)
+    arrives (Place.within n _ _) never _ = absurd never

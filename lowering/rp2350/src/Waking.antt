@@ -1,0 +1,120 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- The chip comes out of its reset. Processor 0 reads where to start from the flash, and then runs the
+-- startup code.
+use ArmM.Base.Bits
+from ArmM.Base.Bits use Word
+use ArmM.Base.List
+use ArmM.Exception.Entry
+use ArmM.Machine.Prog
+use ArmM.Reset
+from ArmM.State.Core use Core
+use ArmM.State.Regs
+from ArmM.World.Store use Tree
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+use RP2350.Chip as Bare
+from ThumbLowering.Bytes use read_number
+from ThumbLowering.Ground use Here, core_of
+from ThumbLowering.Logs use Answers
+from ThumbLowering.Reaching use covered, covering
+from ThumbLowering.Stores use Keeps, digit, word_at
+use ThumbLowering.World as Model
+from ThumbLowering.World use covers, serve
+from ThumbOnRp2350.Board use Fit, own_flash
+from ThumbOnRp2350.Processor use Layout, after_reset, flash, places, sram
+use ThumbOnRp2350.Releasing
+from native.Bool use leb, leb-eq-false_iff
+from std.Bool use Bool, and-false, cond, false, true
+from std.List use []
+from std.Option use some
+from std.Path use refl, ◌≡◌
+
+-- The bytes that the processor finds in both memories.
+abbrev pub bytes_of : (flash_has sram_has : Tree) → ℕ → ℕ
+bytes_of f r at =
+    cond (covers flash at 1) (digit (word_at f (at - 0x10000000)) (at % 4))
+      (cond (covers sram at 1) (digit (word_at r at) (at % 4)) 0)
+
+-- Where the startup code begins, after the two words of the vector table.
+abbrev pub start : ℕ
+start = 0x10000008
+
+abbrev pub layout : (end : ℕ) → end ≤ 0x12000000 → Layout
+layout end small = record {
+  code = record { start = 0x10000000; end = end };
+  in_flash = (omega, small);
+  registers = Releasing.registers;
+}
+
+abbrev pub warm : Core → Core
+warm old = Reset.warm Bare.arch (Bits.word 0x10000000) old
+
+-- The processor at the first instruction, by what the reset left in its registers.
+abbrev pub first_here : Core → Here
+first_here old = record {
+  general = old.regs.general;
+  flags = (warm old).regs.flags;
+  lr = (warm old).regs.lr;
+  pc = Bits.word start;
+  next = Bits.word start;
+}
+
+abbrev pub awake : (stack : Word) → Core → Core
+awake stack old =
+    let c : Core = warm old in record c { regs = Regs.set_sp_of c.regs c.regs.secure stack }
+
+module _ (end : ℕ) (small : end ≤ 0x12000000) (some_code : 0x10000008 ≤ end) where
+  pub wakes : (old : Core) (bytes : ℕ → ℕ) (stack : ℕ) (answers : Answers)
+      → read_number bytes 0x10000000 4 ≡ stack
+      → read_number bytes 0x10000004 4 ≡ start + 1
+      → let w : Model.World = record { bytes = bytes; touched = []; answers = answers } in
+        serve (places (layout end small)) (Reset.start Bare.processor (warm old)) w
+        ≡ some ((tt, core_of (awake (Bits.word stack) old) (first_here old)), w)
+  unfolding serve Reset.start Reset.warm Reset.initial Reset.initial_system Entry.read_vector
+      Prog.bind Bare.processor Model.is_whole Bits.of Regs.word_flags Regs.set_sp_of
+      ArmM.Base.List.repeat Bits.bit
+  wakes old bytes stack answers stack_is start_is =
+      rw (covering (layout end small).code 0x10000000 4 omega omega,
+          covering (layout end small).code 0x10000004 4 omega some_code, stack_is, start_is)
+        refl
+
+-- It is fit to run code, whatever was in it before.
+pub fit : (stack : Word) (old : Core) → Fit (awake stack old)
+unfolding Regs.set_sp_of Reset.warm Reset.initial Reset.initial_system
+fit stack old =
+    let plain = after_reset (Bits.word 0x10000000) old in
+    record {
+      secure = plain.secure;
+      privileged = plain.privileged;
+      no_protection = plain.no_protection;
+      no_attribution = plain.no_attribution;
+      unaligned = plain.unaligned;
+      no_interrupts = plain.no_interrupts;
+      no_timers = plain.no_timers;
+      no_faults = plain.no_faults;
+    }
+
+-- Of the first bytes, each is where the chip's memories have it.
+pub keeps_flash : (f r : Tree) → Keeps own_flash f λ at. bytes_of f r (0x10000000 + at)
+keeps_flash f r at inside =
+    let (_, high) = covered own_flash at 1 inside in
+    rw (covering flash (0x10000000 + at) 1 omega (omega high))
+      λ i. digit (word_at f (at_is i)) (rest_is i)
+  where
+    at_is : 0x10000000 + at - 0x10000000 ≡ at
+    at_is = omega
+
+    rest_is : (0x10000000 + at) % 4 ≡ at % 4
+    rest_is = omega
+
+pub keeps_sram : (f r : Tree) → Keeps sram r (bytes_of f r)
+keeps_sram f r at inside =
+    let (low, _) = covered sram at 1 inside in
+    rw ((leb-eq-false_iff (at + 1) 0x12000000).1 omega, and-false (leb 0x10000000 at), inside) refl
+
+pub small_bytes : (f r : Tree) (at : ℕ) → bytes_of f r at < 256
+small_bytes f r at = by_case (covers flash at 1) (covers sram at 1)
+  where
+    by_case : (a b : Bool) {x y n : ℕ} → cond a (x / n % 256) (cond b (y / n % 256) 0) < 256
+    by_case true _ = omega
+    by_case false true = omega
+    by_case false false = omega
