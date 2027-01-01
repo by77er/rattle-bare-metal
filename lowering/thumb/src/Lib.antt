@@ -23,3 +23,4 @@ pub mod Matching
 pub mod Numbers
 pub mod Wides
 pub mod Arithmetic
+pub mod Operators

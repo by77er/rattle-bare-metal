@@ -155,7 +155,7 @@ mod _ (target : Target) where
     pub few : value_number v < 256 ^ size
     pub is : encoded ≡ digits (value_number v) from
 
-  whole_bytes : (ty : IntTy) → 2 ^ width ty ≡ 256 ^ (width ty / 8)
+  pub whole_bytes : (ty : IntTy) → 2 ^ width ty ≡ 256 ^ (width ty / 8)
   whole_bytes = elim [ RattleLanguage.Syntax.u8 ↦ refl | _ ↦ refl ]
 
   mod _ (little : target.endianness ≡ little_endian) where

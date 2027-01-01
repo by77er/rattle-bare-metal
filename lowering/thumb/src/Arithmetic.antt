@@ -138,6 +138,10 @@ turned two a = record {
 turned one a = record {
   low = binary Terms.add (binary Terms.shift_left a.low (Terms.number 24)) (Terms.number top); high = zero_term }
 
+-- How much larger that makes them.
+abbrev pub scale : Span → ℕ
+scale = elim [ one ↦ 2 ^ 24 | two ↦ 2 ^ 16 | _ ↦ 1 ]
+
 abbrev pub negated : Term → Term
 negated t = binary Terms.subtract (Terms.number 1) t
 
@@ -392,3 +396,56 @@ mod _ (base : ℕ) (places : Places) (bytes : ℕ → ℕ) where
     below_good one it = (with_both Terms.is_below 4 it.a_low it.b_low omega omega omega, alone ltb one it (not_eight one tt))
     below_good two it = (with_both Terms.is_below 4 it.a_low it.b_low omega omega omega, alone ltb two it (not_eight two tt))
     below_good four it = (with_both Terms.is_below 4 it.a_low it.b_low omega omega omega, alone ltb four it (not_eight four tt))
+
+  -- One of two numbers that are compared.
+  pub record Ordered (span : Span) (w : Wide) (n : ℕ) : Type 0 where
+    pub low : Good (elim span [ eight ↦ 1 | _ ↦ 3 ]) w.low
+    pub high : Good 2 w.high
+    pub alone : ¬ (span ≡ eight) → value base bytes w.high ≡ 0
+    pub is : number_at base places bytes w ≡ n
+
+  pub comparable : {a b : Wide} {x y : ℕ} (span : Span) → Ordered span a x → Ordered span b y → Comparable span a b
+  comparable span a b = record {
+    a_low = a.low; a_high = a.high; b_low = b.low; b_high = b.high; a_narrow = a.alone; b_narrow = b.alone;
+  }
+
+  pub more_room : {t : Term} {d : ℕ} (n : ℕ) → d ≤ n → Good d t → Good n t
+  more_room n more it = record { reads = it.reads; few = it.few; deep = omega (more, it.deep) }
+
+  pub as_it_is : (a : Wide) (span : Span) → Light a → number_at base places bytes a < 256 ^ length_of span
+      → Ordered span a (number_at base places bytes a)
+  as_it_is a one it few = record {
+    low = more_room 3 omega it.low; high = more_room 2 omega it.high; alone = λ _. omega few; is = refl }
+  as_it_is a two it few = record {
+    low = more_room 3 omega it.low; high = more_room 2 omega it.high; alone = λ _. omega few; is = refl }
+  as_it_is a four it few = record {
+    low = more_room 3 omega it.low; high = more_room 2 omega it.high; alone = λ _. omega few; is = refl }
+  as_it_is a eight it few = record {
+    low = it.low; high = more_room 2 omega it.high; alone = λ never. absurd (never refl); is = refl }
+
+  pub turned_round : (a : Wide) (span : Span) → Light a → number_at base places bytes a < 256 ^ length_of span
+      → Ordered span (turned span a) (scale span * ((number_at base places bytes a + 256 ^ length_of span / 2) % 256 ^ length_of span))
+  turned_round a one it few = record {
+    low = with_both Terms.add 3 (with_both Terms.shift_left 2 it.low (a_number 24) omega omega omega) (a_number top) omega omega omega;
+    high = more_room 2 omega (a_number 0);
+    alone = λ _. refl;
+    is = omega (few, it.low.few);
+  }
+  turned_round a two it few = record {
+    low = with_both Terms.add 3 (with_both Terms.shift_left 2 it.low (a_number 16) omega omega omega) (a_number top) omega omega omega;
+    high = more_room 2 omega (a_number 0);
+    alone = λ _. refl;
+    is = omega (few, it.low.few);
+  }
+  turned_round a four it few = record {
+    low = with_both Terms.add 3 it.low (a_number top) omega omega omega;
+    high = more_room 2 omega (a_number 0);
+    alone = λ _. refl;
+    is = omega (few, it.low.few);
+  }
+  turned_round a eight it few = record {
+    low = it.low;
+    high = with_both Terms.add 2 it.high (a_number top) omega omega omega;
+    alone = λ never. absurd (never refl);
+    is = omega (it.low.few, it.high.few);
+  }
