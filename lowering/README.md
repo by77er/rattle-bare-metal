@@ -21,8 +21,8 @@ It takes Rattle's MIR straight to Thumb, for targets with 32- or 64-bit pointers
 | `Homes`, `Matching` | Where each local lives, and when the chip's memory shows what MIR has | proved |
 | `Numbers`, `Wides`, `Arithmetic`, `Operators`, `Operands` | Rattle's numbers and operators on them, in one or two words | proved |
 | `Shifts`, `Shifting`, `Dividing`, `Extending`, `Further`, `Converting` | More of them: shifts, division, minimum and maximum, negation and casts | proved |
-| `Layouts` | That a layout is the same one at any greater depth, that a field's layout is the layout of its own type, and that a field of a value that memory shows is shown itself, at its own offset | proved |
-| `Reading`, `Putting`, `Addressing`, `Straight`, `Transfers` | Operands, places, assignments, loads and stores | proved |
+| `Layouts` | That a layout is the same one at any greater depth, that a field's layout is the layout of its own type, that a type with a shape is as big as the shape, and that a field of a value that memory shows is shown itself, at its own offset | proved |
+| `Reading`, `Putting`, `Addressing`, `Straight`, `Filling`, `Transfers` | Operands, places, assignments, loads and stores | proved |
 | `Devices`, `Touching` | Calls of [`platform`](../platform) that read or write a device register, as one load or store each | proved |
 | `Branching` | Jumps, tests, and runs that are known only for so many steps | proved |
 | `Switching` | Whether a number is one of a switch arm's keys, as a term | proved |
@@ -61,9 +61,10 @@ So far the compiler takes:
 - loads and stores through pointers, also of fields of structs and enums, of elements of arrays and vectors, and so many steps further on;
 - reads and writes of device registers of 8, 16 and 32 bits, for a target whose system calls are `platform`'s;
 - a field of a struct, an enum or an array that a local holds, by `extract`;
+- making a struct, an array, a vector or an enum's untagged variant out of numbers, by `construct`;
 - conditions, switches on an integer, blocks, loops, returns and aborts.
 
-It gives no code for anything else, such as saturating arithmetic, rotations, counting bits, dividing 64-bit numbers, floats, making a struct or an enum or asking which variant one holds, and calls through pointers. Those come next.
+It gives no code for anything else, such as saturating arithmetic, rotations, counting bits, dividing 64-bit numbers, floats, making a tagged variant of an enum or asking which variant one holds, and calls through pointers. Those come next.
 
 Proved means that AnTT checks it, with no axiom. It is about the Arm model, which was compared with simulators and not with a chip. What the theorems ask of the chip is a premise (`Running` in [`States`](thumb/src/States.antt), and `Host` in [`Aboard`](thumb/src/Aboard.antt)). [`rp2350`](rp2350) has its own part below.
 
@@ -89,7 +90,7 @@ Registers that only take writes, such as those that set and clear GPIO bits, can
 
 [`tests/qemu.py`](tests/qemu.py) makes random programs, compiles them with the compiler that the proof is about, and runs the code on QEMU's Cortex-M33 (`mps2-an505`). A program has up to four functions, which call each other and themselves, one of them generic. The test compares where the code ends, its result, every local of the first function and memory with a small interpreter of MIR, written separately, and checks that nothing outside the room for frames was written. Half the programs have 32-bit pointers and half 64-bit ones, and a third have little room, so that some run out of it.
 
-In the last runs, 1920 programs all agreed, and about one in six ran out of room where it should. The last 320 also have array elements and steps through pointers. None has fields of structs or enums yet, which are only proved: the generated programs have no type definitions, so nothing in them has a field. Each always ends, after at most 4000 statements.
+In the last runs, 1920 programs all agreed, and about one in six ran out of room where it should. The last 320 also have array elements and steps through pointers. None has fields of structs or enums yet, nor makes one, which are only proved: the generated programs have no type definitions, so nothing in them has a field. Each always ends, after at most 4000 statements.
 
 Switches are in the generator, in its own interpreter and in its printer, but no run has included them yet. The compiler does make code for them, which the generated programs show.
 

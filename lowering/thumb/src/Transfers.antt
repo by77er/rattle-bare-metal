@@ -1,28 +1,30 @@
 -- SPDX-License-Identifier: Apache-2.0
 -- Loads and stores of MIR, as commands.
 from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
-from RattleDenotation.Context use Action, gives, performs, with_layout
+from RattleDenotation.Context use Action, concrete, gives, performs, with_layout
 from RattleDenotation.Denotation use
     Flow, choose_nans, finish_with, normally, or_fault, run_action, run_statement
 from RattleDenotation.Expressions use
     Locals, evaluate, needed_align, read, store_action, with_place
 from RattleDenotation.Operations use Call, Op, on_memory
 from RattleLanguage.Bytes use Bytes
-from RattleLanguage.Layout use layout_of
+from RattleLanguage.Layout use layout_of, shape_of
 from RattleLanguage.Layout.Scalars use Layout, is_byte
-from RattleLanguage.Layout.Shapes use Field
+from RattleLanguage.Layout.Shapes use
+    Field, Shape, encode_fields, encode_variant, is_number, tag_of_variant, with_tag
 use RattleLanguage.MemoryOp
-from RattleLanguage.Options use bind, only_if
+from RattleLanguage.Options use bind, only_if, traverse
 from RattleLanguage.Proofs.Bytes use same_type_iff
 from RattleLanguage.Proofs.Copying use copies_lose, ignores_nans
 from RattleLanguage.Proofs.Information use ByteBelow
 from RattleLanguage.Proofs.Options use bind_found, only_if_found
 use RattleLanguage.Syntax
-from RattleLanguage.Syntax use Local, Operand, Place, Rvalue, Statement
+from RattleLanguage.Syntax use Local, Operand, Place, Rvalue, Statement, Ty
 from RattleLanguage.Target use Target, little_endian
-from RattleLanguage.Types use Concrete, same_type
+from RattleLanguage.Types use Concrete, same_type, variants_of
 from RattleLanguage.Value use
-    Byte, Pointer, Provenance, Value, Values, aggregate, byte, from_values, has_nan, uninit, unit
+    Byte, Pointer, Provenance, Value, Values, aggregate, byte, from_values, has_nan, to_values,
+    uninit, unit
 from RattleMemory.Memory use Memory, perform_memory
 from RattleMemory.Result use undefined
 from RattleTrees.Node use choose, fault, op, ret, ω, ◌⊕◌
@@ -36,21 +38,24 @@ from ThumbLowering.Copies use Keeps, Steady, copy, copying
 from ThumbLowering.Homes use Home, HasValue, at_home, has_still
 from ThumbLowering.Matching use
     IsHome, Matches, Setting, Taken, field_steady, home_apart, home_steady, plan
-from ThumbLowering.Layouts use extracted, field_held
+from ThumbLowering.Filling use Filled, all_laid, fills
+from ThumbLowering.Layouts use
+    aggregate_is, aggregate_size, extracted, field_held, field_laid, good_shape
 from ThumbLowering.Numbers use Span, length_of, number_of, numeric
 from ThumbLowering.Putting use PutsValue, away, numeric_size, put, put_right
 from ThumbLowering.Reaches use
     Reaches, chooses, ends, faulted, faults, faults-bind, misuses, reaches-bind, remembers, returned
 from ThumbLowering.Reading use is_read
 from ThumbLowering.Straight use
-    Agrees, assigns_binary, assigns_cast, assigns_operand, assigns_unary, compute, finishes,
-    shows_all, straight
+    Agrees, assigns_binary, assigns_cast, assigns_operand, assigns_unary, compute, fields_code,
+    finishes, shows_all, straight
 from ThumbLowering.Terms use Term
 from ThumbLowering.Wides use fetch, fetches, put_number, puts
 from native.Bool use eqb, eqb-eq-true_iff
 from native.List use get_elem?
 from native.Nat use mod-eq_of_lt, suc_inj
 from std.Bool use Bool, cond, false, false≢true, not, true
+from std.List use List
 from std.Logic use inl, inr, ◌⊎◌
 from std.Option use Option, none, none-ne-some, some, some-injective
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
@@ -567,6 +572,195 @@ mod _ (s : Setting) (little : s.context.declarations.target.endianness ≡ littl
       by_found source field kind (some _) type_is source_is held command_is differ given =
           faulting (ap (λ (u : Option Value). bind u (extracting variant index)) given)
 
+  -- ## A struct, an array or an enum's untagged variant
+
+  assigns_construct :
+      {bytes : ℕ → ℕ} {locals : Locals} {blocks : Memory} (x : Local) (home : Home) (ty : Ty)
+      (variant : ℕ) (sources : List Operand) (c : Command)
+      → IsHome s (suc x) home
+      → compute s.context s.homes home x (Rvalue.construct ty variant sources) ≡ some c
+      → Matches s bytes locals blocks
+      → Agrees s little
+          (run_statement s.context s.types
+            (Statement.assign x (Rvalue.construct ty variant sources)) locals)
+          c bytes blocks
+  assigns_construct {bytes} {locals} {blocks} x home ty variant sources c home_is compiled matches =
+      let (own, own_is, after_own) = bind_found (concrete s.context ty) _ compiled in
+      let (_, same, after_same) = bind_found (only_if (same_type home.type own) tt) _ after_own in
+      let (shape, shape_is, after_shape) =
+        bind_found (shape_of s.context.declarations own) _ after_same in
+      by_tag own shape (tag_of_variant shape variant) own_is
+        ((same_type_iff home.type own).0 (only_if_found (same_type home.type own) tt same).0)
+        shape_is refl after_shape
+    where
+      -- MIR is at fault, whatever the code does.
+      faulting : evaluate s.context locals (Rvalue.construct ty variant sources) ≡ none
+          → Agrees s little
+              (run_statement s.context s.types
+                (Statement.assign x (Rvalue.construct ty variant sources)) locals)
+              c bytes blocks
+      faulting is = inl (blocks,
+          faults-bind (finish_with s.context s.types locals x)
+            (faults (ap (λ (a : Option Action). root (run_action a)) is ∙ root-node fault)))
+
+      -- MIR hands the made value to the assignment, and the code has put it in the home.
+      giving : (v : Value)
+          → evaluate s.context locals (Rvalue.construct ty variant sources) ≡ gives v
+          → PutsValue s little (s.base + home.offset) home.layout v bytes c
+          → Agrees s little
+              (run_statement s.context s.types
+                (Statement.assign x (Rvalue.construct ty variant sources)) locals)
+              c bytes blocks
+      giving v is puts =
+          subst (λ (t : Tree (Op ⊕ Call) Flow). Agrees s little t c bytes blocks)
+            (sym
+              (ap (λ (a : Option Action). run_action a >>= finish_with s.context s.types locals x) is
+                ∙ pure-bind v _))
+            (finishes s little {bytes = bytes} {locals = locals} {blocks = blocks} x home v c home_is
+              matches puts)
+
+      -- What MIR reads for the fields, once the code has written them all.
+      evaluated : (own : Concrete) (found : Option (List Value))
+          → concrete s.context ty ≡ some own
+          → traverse (read s.context locals) sources ≡ found
+          → evaluate s.context locals (Rvalue.construct ty variant sources)
+            ≡ bind found λ vs. gives (aggregate own variant (to_values vs))
+      evaluated own found own_is read_all =
+          ap
+            (λ (u : Option Concrete).
+              bind u λ o.
+                bind (traverse (read s.context locals) sources) λ vs.
+                  gives (aggregate o variant (to_values vs)))
+            own_is
+          ∙ ap
+            (λ (u : Option (List Value)). bind u λ vs. gives (aggregate own variant (to_values vs)))
+            read_all
+
+      -- The fields written one by one leave the whole value in the home.
+      puts_whole : (own : Concrete) (shape : Shape) (fields : List Field) (vals : List Value)
+          → home.type ≡ own
+          → shape_of s.context.declarations own ≡ some shape
+          → tag_of_variant shape variant ≡ none
+          → get_elem? shape.variants variant ≡ some fields
+          → Filled s little home fields vals bytes c
+          → PutsValue s little (s.base + home.offset) home.layout
+              (aggregate own variant (to_values vals)) bytes c
+      puts_whole own shape fields vals type_is shape_is no_tag fields_is filled = record {
+        roomy = filled.roomy;
+        can = filled.can;
+        kept = filled.kept;
+        small = filled.small;
+        shows = λ nans encoded is. record {
+          nans = nans;
+          encoded = encoded;
+          is = is;
+          shown =
+              let (_, encodes) =
+                aggregate_is s.context.declarations own home.layout shape nans own variant
+                  (to_values vals) encoded
+                  (subst (λ (t : Concrete). layout_of s.context.declarations t ≡ some home.layout)
+                    type_is ((plan s).each (suc x) home home_is).laid)
+                  shape_is is in
+              let variant_is :
+                  encode_variant s.context.declarations.target own shape nans variant
+                    (to_values vals)
+                  ≡ some encoded =
+                sym
+                  (ap
+                    (λ (b : Bool).
+                      cond b
+                        (encode_variant s.context.declarations.target own shape nans variant
+                          (to_values vals))
+                        none)
+                    ((same_type_iff own own).1 refl))
+                ∙ encodes in
+              let (fs, fs_is, more) = bind_found (get_elem? shape.variants variant) _ variant_is in
+              let (plain, plain_is, tagged) =
+                bind_found (encode_fields nans fs (to_values vals)) _ more in
+              filled.shows nans encoded (
+                subst (λ (l : List Field). encode_fields nans l (to_values vals) ≡ some plain)
+                  (some-injective _ _ (sym fs_is ∙ fields_is)) plain_is
+                ∙ ap some
+                    (only_if_found (is_number variant shape.untagged) plain
+                      (sym
+                        (ap
+                          (λ (t : Option ℕ).
+                            with_tag s.context.declarations.target own shape variant plain t)
+                          no_tag)
+                      ∙ tagged)).1);
+        };
+      }
+
+      -- Whether MIR can read every field's operand.
+      by_values : (own : Concrete) (shape : Shape) (fields : List Field)
+          (types : List (List Concrete)) (row : List Concrete) (found : Option (List Value))
+          → concrete s.context ty ≡ some own
+          → home.type ≡ own
+          → shape_of s.context.declarations own ≡ some shape
+          → tag_of_variant shape variant ≡ none
+          → get_elem? shape.variants variant ≡ some fields
+          → variants_of s.context.declarations own ≡ some types
+          → get_elem? types variant ≡ some row
+          → fields_code s.context s.homes home x fields row sources ≡ some c
+          → traverse (read s.context locals) sources ≡ found
+          → Agrees s little
+              (run_statement s.context s.types
+                (Statement.assign x (Rvalue.construct ty variant sources)) locals)
+              c bytes blocks
+      by_values own shape fields types row none own_is type_is shape_is no_tag fields_is types_is
+            row_is code empty =
+          faulting (evaluated own none own_is empty)
+      by_values own shape fields types row (some vals) own_is type_is shape_is no_tag fields_is
+            types_is row_is code read_all =
+          let laid_own : layout_of s.context.declarations own ≡ some home.layout =
+            subst (λ (t : Concrete). layout_of s.context.declarations t ≡ some home.layout) type_is
+              ((plan s).each (suc x) home home_is).laid in
+          let size_same : home.layout.size ≡ shape.size =
+            aggregate_size s.context.declarations own home.layout shape laid_own shape_is in
+          let good =
+            (good_shape s.context.declarations own shape shape_is).variant variant fields
+              fields_is in
+          giving (aggregate own variant (to_values vals))
+            (evaluated own (some vals) own_is read_all)
+            (puts_whole own shape fields vals type_is shape_is no_tag fields_is
+              (fills s little {bytes = bytes} {locals = locals} x home fields row sources vals c
+                home_is good.apart
+                (λ i covered. subst (λ (k : ℕ). i < k) (sym size_same) (good.inside i covered))
+                (all_laid s little fields row
+                  λ index field own_field found at_row.
+                    field_laid s.context.declarations own shape types variant index fields field row
+                      own_field shape_is types_is fields_is found row_is at_row)
+                code read_all matches.small
+                λ z other w differ other_is has. matches.shown z other w other_is has))
+
+      -- Whether this variant is the one that needs no tag of its own.
+      by_tag : (own : Concrete) (shape : Shape) (tag : Option ℕ)
+          → concrete s.context ty ≡ some own
+          → home.type ≡ own
+          → shape_of s.context.declarations own ≡ some shape
+          → tag_of_variant shape variant ≡ tag
+          → elim tag [
+              | none ↦
+                  bind (get_elem? shape.variants variant) λ fields.
+                    bind (variants_of s.context.declarations own) λ types.
+                      bind (get_elem? types variant)
+                        λ row. fields_code s.context s.homes home x fields row sources
+              | some _ ↦ none
+            ] ≡ some c
+          → Agrees s little
+              (run_statement s.context s.types
+                (Statement.assign x (Rvalue.construct ty variant sources)) locals)
+              c bytes blocks
+      by_tag own shape none own_is type_is shape_is no_tag code =
+          let (fields, fields_is, after_fields) =
+            bind_found (get_elem? shape.variants variant) _ code in
+          let (types, types_is, after_types) =
+            bind_found (variants_of s.context.declarations own) _ after_fields in
+          let (row, row_is, command) = bind_found (get_elem? types variant) _ after_types in
+          by_values own shape fields types row (traverse (read s.context locals) sources) own_is
+            type_is shape_is no_tag fields_is types_is row_is command refl
+      by_tag own shape (some n) own_is type_is shape_is has_tag code = absurd (none-ne-some c code)
+
   -- ## Stores
 
   -- MIR chooses the bits of a value's NaNs, if it has any. They can be those that the chip has.
@@ -887,6 +1081,9 @@ mod _ (s : Setting) (little : s.context.declarations.target.endianness ≡ littl
       by_rvalue home home_is (Rvalue.load place) computing =
           assigns_load {bytes = bytes} {locals = locals} {blocks = blocks} x home place c home_is
             computing matches
+      by_rvalue home home_is (Rvalue.construct ty variant sources) computing =
+          assigns_construct {bytes = bytes} {locals = locals} {blocks = blocks} x home ty variant
+            sources c home_is computing matches
       by_rvalue home home_is (Rvalue.extract o variant index) computing =
           assigns_extract {bytes = bytes} {locals = locals} {blocks = blocks} x home o variant index
             c home_is computing matches

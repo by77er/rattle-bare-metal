@@ -1,0 +1,299 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Writing the fields of a struct, an array or an enum's untagged variant into a local's home, one
+-- field after another. Each field is a number, so each can be put under the `nans` that the whole
+-- value chooses for it; a field that had to be copied could only be shown under its source's own.
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleDenotation.Expressions use Locals, read
+from RattleLanguage.Bytes use Bytes, in_range, overwrite
+from RattleLanguage.Layout use layout_of
+from RattleLanguage.Layout.Shapes use Field, encode_fields, field_range
+from RattleLanguage.Options use bind, only_if, traverse
+from RattleLanguage.Proofs.Bytes use overwrite_inside, overwrite_outside
+from RattleLanguage.Proofs.Layout use Covered
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
+from RattleLanguage.Syntax use Local, Operand
+from RattleLanguage.Target use Target, little_endian
+from RattleLanguage.Types use Concrete
+from RattleLanguage.Value use Provenance, Value, byte, no_values, to_values, uninit
+from ThumbLowering.Blocks use Shown, never_byte
+from ThumbLowering.Bytes use compare
+from ThumbLowering.Commands use CanRun, Command, Roomy, after, nothing, ◌⨾◌
+from ThumbLowering.Copies use Keeps
+from ThumbLowering.Homes use HasValue, Home, at_home, has_still
+from ThumbLowering.Layouts use covers
+from ThumbLowering.Matching use IsHome, Setting, field_steady, home_apart
+from ThumbLowering.Numbers use numeric
+from ThumbLowering.Putting use WritesBytes, put, writes_right
+from ThumbLowering.Reading use Shows, is_read
+from ThumbLowering.Straight use fields_code
+from native.List use get_elem?
+from std.Bool use Bool, false, false≢true, not, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some, none-ne-some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ (s : Setting) (little : s.context.declarations.target.endianness ≡ little_endian) where
+  abbrev target : Target
+  target = s.context.declarations.target
+
+  -- ## Where a field's bytes lie
+
+  -- A byte that one of a field's is at least at its start.
+  pub from_field : (field : Field) (i : ℕ)
+      → in_range (field_range field) i ≡ true
+      → field.offset ≤ i
+  from_field field i here = grind_qf only here
+
+  -- And is one of the field's own, counted from there.
+  pub in_field : (field : Field) (i : ℕ)
+      → in_range (field_range field) i ≡ true
+      → i - field.offset < field.layout.size
+  in_field field i here = grind_qf only here
+
+  -- A byte outside the home is outside a field of it, which is also true of a field of no size.
+  pub keeps_field : (home : Home) (field : Field) (o : ℕ)
+      → (0 < field.layout.size → field.offset + field.layout.size ≤ home.layout.size)
+      → (o < s.base + home.offset) ⊎ (s.base + home.offset + home.layout.size ≤ o)
+      → (o < s.base + home.offset + field.offset)
+        ⊎ (s.base + home.offset + field.offset + field.layout.size ≤ o)
+  keeps_field home field o fits outside = by_size (compare 0 field.layout.size)
+    where
+      by_size : (0 < field.layout.size) ⊎ (field.layout.size ≤ 0)
+          → (o < s.base + home.offset + field.offset)
+            ⊎ (s.base + home.offset + field.offset + field.layout.size ≤ o)
+      by_size (inl room) = elim outside [
+        | inl before ↦ inl (omega before)
+        | inr past ↦ inr (omega (past, fits room))
+      ]
+      by_size (inr empty) = elim (compare o (s.base + home.offset + field.offset)) [
+        | inl before ↦ inl before
+        | inr past ↦ inr (omega (past, empty))
+      ]
+
+  -- A byte of the home that the field does not cover is outside the field's own bytes.
+  pub field_missed : (home : Home) (field : Field) (i : ℕ)
+      → in_range (field_range field) i ≡ false
+      → (s.base + home.offset + i < s.base + home.offset + field.offset)
+        ⊎ (s.base + home.offset + field.offset + field.layout.size ≤ s.base + home.offset + i)
+  field_missed home field i missed = by_order (compare i field.offset)
+    where
+      beyond : field.offset ≤ i → field.offset + field.layout.size ≤ i
+      beyond past = grind_qf only (missed, past)
+
+      by_order : (i < field.offset) ⊎ (field.offset ≤ i)
+          → (s.base + home.offset + i < s.base + home.offset + field.offset)
+            ⊎ (s.base + home.offset + field.offset + field.layout.size ≤ s.base + home.offset + i)
+      by_order (inl before) = inl (omega before)
+      by_order (inr past) = inr (omega (beyond past))
+
+  -- Writing a field of one local's home leaves another local's home alone.
+  pub other_kept : (z x : Local) (other home : Home) (field : Field) (i : ℕ)
+      → ¬ (suc z ≡ suc x)
+      → IsHome s (suc z) other
+      → IsHome s (suc x) home
+      → (0 < field.layout.size → field.offset + field.layout.size ≤ home.layout.size)
+      → i < other.layout.size
+      → (s.base + other.offset + i < s.base + home.offset + field.offset)
+        ⊎ (s.base + home.offset + field.offset + field.layout.size ≤ s.base + other.offset + i)
+  other_kept z x other home field i differ other_is home_is fits less =
+      keeps_field home field (s.base + other.offset + i) fits
+        (elim (home_apart s (suc z) (suc x) other home differ other_is home_is) [
+          | inl before ↦ inl (omega (before, less))
+          | inr past ↦ inr (omega past)
+        ])
+
+  -- ## What the writes leave behind
+
+  -- Every local but one is shown in memory, which is all that the sources of the fields need.
+  abbrev pub Others : (x : Local) (bytes : ℕ → ℕ) (locals : Locals) → Type 0
+  Others x bytes locals = (z : Local) (other : Home) (w : Value)
+      → ¬ (suc z ≡ suc x)
+      → IsHome s (suc z) other
+      → locals z ≡ some w
+      → HasValue bytes (s.base + other.offset) other.layout w
+
+  -- The layout of each field is the layout of its own type.
+  abbrev pub Laid : List Field → List Concrete → Type 0
+  Laid (field ∷ fields) (ty ∷ types) =
+      (layout_of s.context.declarations ty ≡ some field.layout) × Laid fields types
+  Laid _ _ = Unit
+
+  -- Each field's layout is the layout of its own type, taken index by index.
+  pub all_laid : (fields : List Field) (types : List Concrete)
+      → ((index : ℕ) (field : Field) (own : Concrete)
+          → get_elem? fields index ≡ some field
+          → get_elem? types index ≡ some own
+          → layout_of s.context.declarations own ≡ some field.layout)
+      → Laid fields types
+  all_laid (field ∷ fields) (ty ∷ types) each =
+      (each 0 field ty refl refl, all_laid fields types λ index a b. each (suc index) a b)
+  all_laid _ _ each = tt
+
+  pub record Filled (home : Home) (fields : List Field) (vals : List Value) (bytes : ℕ → ℕ)
+      (c : Command) : Type 0 where
+    pub roomy : Roomy c
+    pub can : CanRun s.base s.places c bytes
+    pub kept : Keeps s.base s.places (s.base + home.offset) home.layout.size bytes
+        (after s.base c bytes)
+    pub small : (k : ℕ) → after s.base c bytes k < 256
+    -- A byte of the home that no field covers is left alone.
+    pub spare : (i : ℕ)
+        → ¬ Covered target fields i
+        → after s.base c bytes (s.base + home.offset + i) ≡ bytes (s.base + home.offset + i)
+    pub shows : (nans : ℕ) (encoded : Bytes)
+        → encode_fields nans fields (to_values vals) ≡ some encoded
+        → Shown (after s.base c bytes) (s.base + home.offset) home.layout.size encoded
+
+  -- With no fields left, nothing of the value is written and nothing of it is claimed.
+  nothing_shown : (bytes : ℕ → ℕ) (at size : ℕ) (fields : List Field) (nans : ℕ) (encoded : Bytes)
+      → encode_fields nans fields no_values ≡ some encoded
+      → Shown bytes at size encoded
+  nothing_shown bytes at size [] nans encoded is = λ i n p less same.
+      absurd (never_byte n p (ap (λ (f : Bytes). f i) (some-injective _ _ is) ∙ same))
+  nothing_shown bytes at size (field ∷ fields) nans encoded is = absurd (none-ne-some _ is)
+
+  -- A field that memory shows, and the rest of the value around it, show the whole of it.
+  shown_fields : (home : Home) (field : Field) (fields : List Field)
+      (own_bytes rest_bytes encoded : Bytes) (middle changed : ℕ → ℕ)
+      → RattleLanguage.Proofs.Layout.Apart target (field ∷ fields)
+      → overwrite (field_range field) own_bytes rest_bytes ≡ encoded
+      → Shown middle (s.base + home.offset + field.offset) field.layout.size own_bytes
+      → Shown changed (s.base + home.offset) home.layout.size rest_bytes
+      → ((i : ℕ) → ¬ Covered target fields i
+          → changed (s.base + home.offset + i) ≡ middle (s.base + home.offset + i))
+      → Shown changed (s.base + home.offset) home.layout.size encoded
+  shown_fields home field fields own_bytes rest_bytes encoded middle changed apart whole own_shown
+        rest_shown spare =
+      λ i n p less same. by_where (in_range (field_range field) i) i n p refl less same
+    where
+      by_where : (b : Bool) (i n : ℕ) (p : Provenance)
+          → in_range (field_range field) i ≡ b
+          → i < home.layout.size
+          → encoded i ≡ byte n p
+          → changed (s.base + home.offset + i) ≡ n
+      by_where true i n p here less same =
+          spare i (λ covered. false≢true (sym (apart.0 i covered) ∙ here))
+          ∙ subst (λ k. middle k ≡ n) (omega (from_field field i here))
+              (own_shown (i - field.offset) n p (in_field field i here)
+                (sym
+                  (subst
+                    (λ k. overwrite (field_range field) own_bytes rest_bytes k
+                      ≡ own_bytes (i - field.offset))
+                    (omega (from_field field i here))
+                    (overwrite_inside (field_range field) own_bytes rest_bytes (i - field.offset)
+                      (in_field field i here)))
+                ∙ ap (λ (f : Bytes). f i) whole ∙ same))
+      by_where false i n p missed less same =
+          rest_shown i n p less
+            (sym (overwrite_outside (field_range field) own_bytes rest_bytes i missed)
+              ∙ ap (λ (f : Bytes). f i) whole ∙ same)
+
+  -- ## Writing them all
+
+  pub fills : {bytes : ℕ → ℕ} {locals : Locals} (x : Local) (home : Home) (fields : List Field)
+      (types : List Concrete) (sources : List Operand) (vals : List Value) (c : Command)
+      → IsHome s (suc x) home
+      → RattleLanguage.Proofs.Layout.Apart target fields
+      → ((i : ℕ) → Covered target fields i → i < home.layout.size)
+      → Laid fields types
+      → fields_code s.context s.homes home x fields types sources ≡ some c
+      → traverse (read s.context locals) sources ≡ some vals
+      → ((k : ℕ) → bytes k < 256)
+      → Others x bytes locals
+      → Filled home fields vals bytes c
+  fills {bytes} {locals} x home (field ∷ fields) (ty ∷ types) (o ∷ sources) vals c home_is apart
+        inside laid compiled read_all small others =
+      let (span, span_is, after_span) = bind_found (numeric target ty) _ compiled in
+      let (_, clear, after_clear) = bind_found (only_if (not (is_read o x)) tt) _ after_span in
+      let clear_is : not (is_read o x) ≡ true = (only_if_found (not (is_read o x)) tt clear).0 in
+      let (first, put_is, after_put) =
+        bind_found
+          (put s.context s.homes ty field.layout.size (λ i. at_home home (field.offset + i)) o) _
+          after_clear in
+      let (rest, rest_is, whole) =
+        bind_found (fields_code s.context s.homes home x fields types sources) _ after_put in
+      let (v, given, after_v) = bind_found (read s.context locals o) _ read_all in
+      let (more_vals, read_rest, all_vals) =
+        bind_found (traverse (read s.context locals) sources) _ after_v in
+      let fits : 0 < field.layout.size → field.offset + field.layout.size ≤ home.layout.size =
+        λ room.
+          omega
+            (inside (field.offset + (field.layout.size - 1))
+              (covers target (field ∷ fields) 0 field (field.layout.size - 1) refl (omega room)),
+              room) in
+      let for_o : Shows s little (is_read o) bytes locals = record {
+        small = small;
+        shown = λ z other w used other_is has.
+            others z other w
+              (λ both.
+                false≢true (sym (ap not (sym (ap (is_read o) (omega both)) ∙ used)) ∙ clear_is))
+              other_is has;
+      } in
+      let writes =
+        writes_right s little {bytes = bytes} {locals = locals} ty field.layout span
+          (λ i. at_home home (field.offset + i)) (s.base + home.offset + field.offset) o first v
+          span_is laid.0 put_is for_o given
+          (field_steady s (suc x) home field.offset field.layout.size
+            (s.base + home.offset + field.offset) field.layout.size bytes home_is fits) in
+      let next : Others x (after s.base first bytes) locals =
+        λ z other w differ other_is has.
+          has_still {bytes = bytes} {changed = after s.base first bytes}
+            (λ i less.
+              writes.kept (s.base + other.offset + i)
+                (other_kept z x other home field i differ other_is home_is fits less))
+            (others z other w differ other_is has) in
+      let rest_filled =
+        fills {bytes = after s.base first bytes} {locals = locals} x home fields types sources
+          more_vals rest home_is apart.1 (λ i covered. inside i (inr covered)) laid.1 rest_is
+          read_rest writes.small next in
+      subst (λ (cmd : Command). Filled home (field ∷ fields) vals bytes cmd)
+        (some-injective _ _ whole)
+        (subst (λ (l : List Value). Filled home (field ∷ fields) l bytes (first ⨾ rest))
+          (some-injective _ _ all_vals)
+          (record {
+            roomy = (writes.roomy, rest_filled.roomy);
+            can = (writes.can, rest_filled.can);
+            kept = λ k out.
+                rest_filled.kept k out ∙ writes.kept k (keeps_field home field k fits out);
+            small = rest_filled.small;
+            spare = λ i absent.
+                rest_filled.spare i (λ covered. absent (inr covered))
+                ∙ writes.kept (s.base + home.offset + i)
+                    (field_missed home field i
+                      (by_cover i (in_range (field_range field) i) absent refl));
+            shows = λ nans encoded is.
+                let (own_bytes, own_is, after_own) =
+                  bind_found (field.layout.encode (nans / 256 ^ field.offset) v) _ is in
+                let (rest_bytes, rest_encodes, combined) =
+                  bind_found (encode_fields nans fields (to_values more_vals)) _ after_own in
+                shown_fields home field fields own_bytes rest_bytes encoded
+                  (after s.base first bytes) (after s.base rest (after s.base first bytes)) apart
+                  (some-injective _ _ combined)
+                  (writes.shown (nans / 256 ^ field.offset) own_bytes own_is)
+                  (rest_filled.shows nans rest_bytes rest_encodes)
+                  (λ k none_of. rest_filled.spare k none_of);
+          }))
+    where
+      by_cover : (i : ℕ) (b : Bool)
+          → ¬ Covered target (field ∷ fields) i
+          → in_range (field_range field) i ≡ b
+          → in_range (field_range field) i ≡ false
+      by_cover i true absent is = absurd (absent (inl is))
+      by_cover i false absent is = is
+  fills {bytes} {locals} x home _ _ (o ∷ sources) vals c home_is apart inside laid compiled
+        read_all small others = absurd (none-ne-some _ compiled)
+  fills {bytes} {locals} x home fields types [] vals c home_is apart inside laid compiled read_all
+        small others =
+      subst (λ (cmd : Command). Filled home fields vals bytes cmd) (some-injective _ _ compiled)
+        (subst (λ (l : List Value). Filled home fields l bytes nothing)
+          (some-injective _ _ read_all)
+          (record {
+            roomy = tt;
+            can = tt;
+            kept = λ _ _. refl;
+            small = small;
+            spare = λ _ _. refl;
+            shows = λ nans encoded is.
+                nothing_shown bytes (s.base + home.offset) home.layout.size fields nans encoded is;
+          }))

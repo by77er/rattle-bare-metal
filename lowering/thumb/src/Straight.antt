@@ -6,8 +6,9 @@ from RattleDenotation.Denotation use
     Flow, finish_with, normally, or_fault, run_action, run_statement
 from RattleDenotation.Expressions use Locals, cast_by, evaluate, gives_in, read, read_as, update
 from RattleDenotation.Operations use Call, Op
-from RattleLanguage.Layout use layout_of
+from RattleLanguage.Layout use layout_of, shape_of
 from RattleLanguage.Layout.Scalars use Layout
+from RattleLanguage.Layout.Shapes use Field, tag_of_variant
 from RattleLanguage.Operators use
     binary_mode, binary_value, cast_value, truncated_value, unary_mode, unary_value
 from RattleLanguage.Options use bind, only_if
@@ -16,14 +17,14 @@ from RattleLanguage.Syntax use
     BinaryOp, Local, Mode, Operand, Rvalue, Statement, Ty, UnaryOp, any_nan, saturating, strict,
     wrapping
 from RattleLanguage.Target use Target, little_endian
-from RattleLanguage.Types use Concrete, same_type, scalar
+from RattleLanguage.Types use Concrete, same_type, scalar, variants_of
 from RattleLanguage.Value use Value
 from RattleMemory.Memory use Memory
 from RattleTrees.Node use fault, ret, ◌⊕◌
 from RattleTrees.Proofs.Tree use pure-bind, root-node
 from RattleTrees.Tree use Tree, root, ◌>>=◌
 from ThumbLowering.Addressing use is_from, place_terms
-from ThumbLowering.Commands use CanRun, Command, Roomy, after, nothing
+from ThumbLowering.Commands use CanRun, Command, Roomy, after, nothing, ◌⨾◌
 from ThumbLowering.Converting use
     cast_operate, cast_right, truncated_right, unary_operate, unary_right
 from ThumbLowering.Copies use copy
@@ -74,6 +75,20 @@ abbrev pub source_home : List Home → Operand → Option Home
 source_home homes (Operand.copy x) = get_elem? homes (suc x)
 source_home homes (Operand.constant _ _) = none
 
+-- The code that writes each field of a value into a local's home. Every field has to be a number,
+-- since only those can be put under a `nans` that the whole value chooses.
+abbrev pub fields_code : Context → List Home → (home : Home) (target : Local)
+    → List Field → List Concrete → List Operand → Option Command
+fields_code context homes home target (field ∷ fields) (ty ∷ types) (o ∷ sources) =
+    bind (numeric context.declarations.target ty) λ _.
+      bind (only_if (not (is_read o target)) tt) λ _.
+        bind (put context homes ty field.layout.size (λ i. at_home home (field.offset + i)) o)
+          λ first.
+            bind (fields_code context homes home target fields types sources)
+              λ rest. some (first ⨾ rest)
+fields_code context homes home target _ _ (o ∷ sources) = none
+fields_code context homes home target _ _ std.List.[] = some nothing
+
 mod _ (context : Context) (homes : List Home) where
   -- From one operand that is a number, and what computes the result from it.
   abbrev from_one : Home → Operand → ((own : Ty) → Wide → Option Wide) → Option Command
@@ -115,6 +130,19 @@ mod _ (context : Context) (homes : List Home) where
           bind (only_if (same_type home.type own) tt) λ _.
             only_if (not (is_read o target))
               (copy home.layout.size (at_home home) λ i. at_home source (field.offset + i))
+  -- A struct, an array or an enum's untagged variant, made of numbers.
+  compute home target (Rvalue.construct ty variant sources) =
+      bind (concrete context ty) λ own.
+        bind (only_if (same_type home.type own) tt) λ _.
+          bind (shape_of context.declarations own) λ shape.
+            elim (tag_of_variant shape variant) [
+              | none ↦
+                  bind (get_elem? shape.variants variant) λ fields.
+                    bind (variants_of context.declarations own) λ types.
+                      bind (get_elem? types variant)
+                        λ row. fields_code context homes home target fields row sources
+              | some _ ↦ none
+            ]
   compute home target _ = none
 
   -- There is none for control flow, and for what isn't compiled yet.
