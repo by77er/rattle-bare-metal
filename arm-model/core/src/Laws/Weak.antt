@@ -3,12 +3,12 @@
 -- processor reads back its own last write, a view never goes back, a barrier is a barrier, a
 -- store-release taken by a load-acquire hands over everything its processor had observed, and an
 -- address dependency orders the access that depends on it and nothing else.
-from Prim.Native.Nat use suc, zero, max, ℕ, ◌-◌, ◌+◌, ◌<◌, ◌≤◌, ◌^◌
+from Prim.Native.Nat use suc, zero, max, ℕ, ◌-◌, ◌%◌, ◌+◌, ◌/◌, ◌<◌, ◌≤◌, ◌^◌
 use ArmM.World.Store
 from ArmM.World.Store use Tree
 from ArmM.World.Weak use Memory, View, Write
 use ArmM.World.Weak
-from ArmM.Laws.Store use get-blank, get-set, get-set_other
+from ArmM.Laws.Store use Fits, get-blank, get-set, get-set_other, part-with
 from native.Bool use eqb, eqb-eq-false_iff, eqb-eq-true_iff, leb, leb-eq-false_iff, leb-eq-true_iff
 from native.Nat use add-zero, le-max_left, le-max_right, max-eq_right, zero-max, zero-mod
 from std.Bool use Bool, cond, false, true
@@ -205,6 +205,34 @@ reads-written m v p a value luck ordered taken hv =
     mine = (Weak.written m v p a value ordered).1
     at_a : Weak.position mine a ≡ m.now
     at_a = ap (max v.frontier) (get-set Store.depth v.ahead a m.now) ∙ max-eq_right hv
+
+-- ## The accesses the machine makes
+
+-- However luck falls, a processor reads back the bytes it stored last. `reads-written` says it reads
+-- back the word; this says the part of it comes out as it went in.
+pub reads_part-writes_part : (m : Memory) (v : View) (p at size value luck luck_back : ℕ)
+    (ordered taken : Bool) → v.frontier ≤ m.now → Fits at size
+    → (Weak.reads_part (Weak.writes_part m v p at size value luck ordered).0
+        (Weak.writes_part m v p at size value luck ordered).1 at size luck_back taken).0
+      ≡ value % 256 ^ size
+reads_part-writes_part m v p at size value luck luck_back ordered taken hv fits =
+    ap (λ w. Store.part w at size)
+        (reads-written m v p (at / 4) (Store.with_part rest at size value) luck_back ordered taken hv)
+      ∙ part-with rest at size value fits
+  where
+    rest : ℕ
+    rest = Weak.held m (at / 4) (Weak.looks_at m v (at / 4) luck)
+
+-- A processor that looks at the present moment reads the bytes the board's one memory holds there. It
+-- is `held-now` at the size the machine asks in.
+pub reads_part-now : (m : Memory) (v : View) (at size luck : ℕ) (ordered : Bool)
+    → at / 4 < 2 ^ Store.depth → Addressed m.writes → Below m.now m.writes
+    → Weak.looks_at m v (at / 4) luck ≡ m.now
+    → (Weak.reads_part m v at size luck ordered).0 ≡ Store.read (Weak.settled m) at size
+unfolding Store.read
+reads_part-now m v at size luck ordered ha all below pinned =
+    ap (λ s. Store.part (Weak.held m (at / 4) s) at size) pinned
+      ∙ ap (λ w. Store.part w at size) (held-now m (at / 4) ha all below)
 
 -- ## A view never goes back
 

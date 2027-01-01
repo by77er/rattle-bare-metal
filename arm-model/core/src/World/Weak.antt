@@ -27,7 +27,7 @@
 -- `ArmM.Laws.Weak` proves what this comes to. What is still missing is in `docs/SCOPE.md`: a board that
 -- serves requests against this in place of one tree, and the proof over lists of choices that every run
 -- of `ArmM.World.Board` is a run of this too.
-from Prim.Native.Nat use suc, zero, max, ℕ, ◌-◌, ◌%◌, ◌+◌
+from Prim.Native.Nat use suc, zero, max, ℕ, ◌-◌, ◌%◌, ◌+◌, ◌/◌
 use ArmM.World.Store
 from ArmM.World.Store use Tree
 from native.Bool use eqb, leb
@@ -174,6 +174,31 @@ looks_at_after m v from a luck = from_moment m (position_after v from a) luck
 -- A read whose address came from a read that looked at `from`.
 abbrev pub depends : Memory → View → (from a luck : ℕ) → (ordered : Bool) → ℕ × View
 depends m v from a luck ordered = read_at m v a (looks_at_after m v from a luck) ordered
+
+-- ## The accesses the machine makes
+
+-- The machine asks for 1, 2 or 4 bytes at a multiple of that (`ArmM.Laws.Store.Fits`), never across two
+-- words, so an access is one word of this memory and a part of it. `Store.part` and `Store.with_part`
+-- cut the part out and put it back, exactly as they do for the board's one tree.
+
+-- `size` bytes at `at`, as this processor may see them: the word through its view, then the part.
+abbrev pub reads_part : Memory → View → (at size luck : ℕ) → (ordered : Bool) → ℕ × View
+reads_part m v at size luck ordered =
+    let whole : ℕ × View = reads m v (at / 4) luck ordered in
+    (Store.part whole.0 at size, whole.1)
+
+-- A store of fewer than four bytes has to say what the rest of the word holds, since memory is a word
+-- at a time, so it keeps the rest as some moment this processor may look at had them. Two processors
+-- that write different bytes of one word can therefore lose each other's byte here, which the
+-- architecture does not allow. That is this memory allowing more than the chip does, not less, so a
+-- proof about it still holds of the chip; it is a gap in what can be proved, and `docs/SCOPE.md` says
+-- so. The read takes no view: a store observes nothing, and a processor this memory made observe more
+-- than it had to would be held back by a later barrier that the architecture would not hold back.
+abbrev pub writes_part : Memory → View → (p at size value luck : ℕ) → (ordered : Bool)
+    → Memory × View
+writes_part m v p at size value luck ordered =
+    let rest : ℕ = held m (at / 4) (looks_at m v (at / 4) luck) in
+    written m v p (at / 4) (Store.with_part rest at size value) ordered
 
 -- ## The one memory that `ArmM.World.Board` keeps
 

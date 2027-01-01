@@ -104,7 +104,7 @@ Kept w v size r =
       % 256 ^ size
     ≡ v % 256 ^ size
 
-part-with : (w a size v : ℕ) → Fits a size
+pub part-with : (w a size v : ℕ) → Fits a size
     → Store.part (Store.with_part w a size v) a size ≡ v % 256 ^ size
 part-with w a size v byte = go (a % 4) omega
   where
