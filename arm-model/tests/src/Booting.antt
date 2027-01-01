@@ -1,0 +1,47 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- The chip with devices that a test supplies, which starts both processors in its boot ROM.
+from Prim.Native.Nat use ℕ
+use ArmM.Base.Bits
+from ArmM.Base.Bits use Word
+use ArmM.Base.List
+from ArmM.State.Regs use General
+use ArmM.World.Board
+from ArmM.World.Board use Choice, Machine
+from ArmM.World.Device use Device
+use ArmM.World.Store
+from ArmM.World.Store use Tree
+from RP2350.Bus use World
+use RP2350.Chip
+from std.Bool use Bool
+
+zeros : General
+zeros = let z : Word = Bits.word 0 in record {
+  g0 = z; g1 = z; g2 = z; g3 = z; g4 = z; g5 = z; g6 = z; g7 = z; g8 = z; g9 = z; g10 = z; g11 = z;
+  g12 = z;
+}
+
+pub record Entry (P : Type 0) : Type 0 where
+  pub blank : Tree
+  pub load : Tree → (address value : ℕ) → Tree
+  pub read : Tree → (address size : ℕ) → ℕ
+  -- `inputs` is what the pins show, as the SIO numbers them.
+  pub power_on : (rom flash sram : Tree) → (inputs : ℕ) → P → Machine (World P)
+  pub move : Choice → Machine (World P) → Machine (World P)
+  pub run : ℕ → ℕ → Choice
+  pub tick : ℕ → Bool → Choice
+  pub event : ℕ → Choice
+  pub restart : ℕ → ℕ → Choice
+  pub advance : ℕ → Choice
+
+pub chip : (P : Type 0) → Device P → Entry P
+chip P devices = record {
+  blank = Tree.blank;
+  load = λ t at v. Store.write t at 4 v;
+  read = Store.read;
+  power_on = λ rom flash sram inputs ready.
+    let w : World P = Chip.world devices rom flash sram ready in
+    Chip.power_on devices (record w { sio = record w.sio { inputs = inputs } }) zeros
+      (List.repeat 32 (Bits.word 0));
+  move = Board.move (Chip.chip devices);
+  run = Choice.run; tick = Choice.tick; event = Choice.event; restart = Choice.restart; advance = Choice.advance;
+}

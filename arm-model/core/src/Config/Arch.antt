@@ -88,6 +88,9 @@ module _ (a : Arch) where
   abbrev pub is_m7 : Bool
   is_m7 = eqb part 0xc27
 
+  abbrev pub is_m33 : Bool
+  is_m33 = eqb part 0xd21
+
   -- Stack limit registers: Mainline has them in both states, Baseline in Secure state only.
   abbrev pub has_stack_limits : (secure : Bool) → Bool
   has_stack_limits secure = elim a.version [

@@ -366,5 +366,6 @@ module _ (crystal_hertz : ℕ) where
           as_expected = manner.lasts left.kept shown.as_expected;
         };
     calm = λ {s} shown. (rw (shown.trusted, shown.not_urgent, bit_and-zero _) refl,
-        (λ n. rests {s = s} n (manner.no_copies shown.as_expected), shown.no_debugger));
+        (refl,
+          (λ n. rests {s = s} n (manner.no_copies shown.as_expected), shown.no_debugger)));
   }

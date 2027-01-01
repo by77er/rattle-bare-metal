@@ -729,6 +729,7 @@ module _ (m : Memory) (stored : Stored m.flash) where
   touches f f' s s' sn sn' n (Running.waiting c) h = absurd h
   touches f f' s s' sn sn' n (Running.stopped why) h = absurd h
   touches f f' s s' sn sn' n Running.off h = absurd h
+  touches f f' s s' sn sn' n (Running.held old) h = absurd h
   touches f f' s s' sn sn' n (Running.within c (ask (Request.read x) go)) h = absurd h
 
   polls :
@@ -760,6 +761,7 @@ module _ (m : Memory) (stored : Stored m.flash) where
   polls f f' s sn sn' Yes No n (Running.waiting c) h = absurd h
   polls f f' s sn sn' Yes No n (Running.stopped why) h = absurd h
   polls f f' s sn sn' Yes No n Running.off h = absurd h
+  polls f f' s sn sn' Yes No n (Running.held old) h = absurd h
   polls f f' s sn sn' Yes No n (Running.within c (ask (Request.write x v) go)) h = absurd h
 
   pub step_touch :
@@ -838,6 +840,7 @@ module _ (m : Memory) (stored : Stored m.flash) where
   loads f s ok n (Running.waiting c) h = absurd h
   loads f s ok n (Running.stopped why) h = absurd h
   loads f s ok n Running.off h = absurd h
+  loads f s ok n (Running.held old) h = absurd h
   loads f s ok n (Running.within c (ask (Request.write x v) go)) h = absurd h
 
   stores : (f f' : Seen) (s s' : Settings) (sn : Sane f s) (sn' : Sane f' s')
@@ -870,6 +873,7 @@ module _ (m : Memory) (stored : Stored m.flash) where
   stores f f' s s' sn sn' same n (Running.waiting c) h = absurd h
   stores f f' s s' sn sn' same n (Running.stopped why) h = absurd h
   stores f f' s s' sn sn' same n Running.off h = absurd h
+  stores f f' s s' sn sn' same n (Running.held old) h = absurd h
   stores f f' s s' sn sn' same n (Running.within c (ask (Request.read x) go)) h = absurd h
 
   pub step_load : (f : Seen) (s : Settings) (ok : all (checks f s) ≡ true) (k : ℕ) (r : Running)

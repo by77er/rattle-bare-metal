@@ -1094,4 +1094,5 @@ module _ (crystal_hertz : ℕ) where
     served = λ n a s. record s { devices = dma_served n a s.devices };
     inspects = rest.inspects;
     inspected = rest.inspected;
+    holds = rest.holds;
   }

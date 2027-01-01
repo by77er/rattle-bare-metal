@@ -38,7 +38,7 @@ Left out:
 | Part | State | Where the facts come from |
 |---|---|---|
 | Settings of the processors | 52 interrupts, 16 priorities, 8 + 8 MPU regions, 8 SAU regions, DSP, single-precision floats | datasheet 3.7.2 |
-| Address map | ROM, the three windows on the flash, SRAM, SIO, private registers. The range 0x40000000 to 0x5fffffff is a parameter. Nothing runs from outside the memories, as the chip doesn't connect fetches there. | datasheet 2.2, 10.2.2 |
+| Address map | ROM, the three windows on the flash, the window that looks after its cache, SRAM, SIO, private registers. The range 0x40000000 to 0x5fffffff is a parameter. Nothing runs from outside the memories, as the chip doesn't connect fetches there. | datasheet 2.2, 10.2.2 |
 | Fixed attributes | the whole map, with the parts of the ROM that differ between fetches and data | datasheet 10.2.2 |
 | SIO | processor number, GPIO outputs, enables and inputs, FIFOs, doorbells, spinlocks with erratum RP2350-E2, a second set for Non-secure code, interpolators, TMDS encoders, the timer that RISC-V specifies, interrupts 25 to 29 | datasheet 3.1, and the DVI 1.0 specification for TMDS |
 | GPIO coprocessor | every operation that the datasheet lists | datasheet 3.6.1 |
@@ -53,12 +53,14 @@ Left out, and stopping the model:
 
 - The trace macrocell (ETM) and the cross trigger (CTI): their registers read as after a reset, and turning either on stops the model. How the two processors' triggers are connected isn't published at hand.
 - The identification registers of the debug ports, accesses through them that pack several into one, and the rest of the window from 0x40140000, with the funnel for trace.
-- Any access to the SIO that isn't described, such as a read from an empty FIFO, or from an interpolator whose mask ends before it begins.
-- The flash cache's maintenance and memory. Writes through the flash windows go nowhere, as after a reset, even if the program opens them. Address translation stands as after a reset, too.
+- Any access to the SIO that isn't described, such as a read from an interpolator whose mask ends before it begins.
+- The flash cache's memory, and lines pinned in it. To drop a line or write it back does nothing that shows, as the cache never holds anything but what the flash does. Writes through the flash windows go nowhere, as after a reset, even if the program opens them. Address translation stands as after a reset, too.
 - The sharing of GPIO pins between the security states, which starts with none for Non-secure code.
 - All other devices, until they are plugged in as a parameter. The access control (`ACCESSCTRL`) is one of them, so ROM, flash and SRAM are open to all, as they are after a reset.
 
-The boot ROM's program isn't included. `RP2350.Chip.power_on` starts both processors in a ROM that you supply. `start_at` starts processor 0 from a vector table with every other register as after a reset, where a real boot ROM leaves some of them changed: at least the MPU, the SAU, the redundancy coprocessor and CPACR.
+The boot ROM's program isn't included, but [it runs](../tests/bootrom.py): compiled from Raspberry Pi's source, it finds an image by its block of metadata, checks its hash or signature, loads it and starts it, with simple stand-ins for the devices that it uses. `RP2350.Chip.power_on` starts both processors in a ROM that you supply. `start_at` starts processor 0 from a vector table with every other register as after a reset, where a real boot ROM leaves some of them changed: at least the MPU, the SAU, the redundancy coprocessor and CPACR.
+
+**Resets while it runs:** code asks for one of its processor with `AIRCR.SYSRESETREQ`, and a device can hold a processor in reset (`Device.holds`). Either comes as a `Choice.restart` at any later point, even within an instruction. The chip's private registers and coprocessors start afresh with it (`Chip.restarts`), and R0 to R12 and the floats hold anything.
 
 A reset leaves many registers open. `ArmM.Reset.initial` puts zeros there, which is handy to run. A proof that must hold for any start uses `ArmM.Reset.warm`, which keeps what the registers held before.
 

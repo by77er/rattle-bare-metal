@@ -159,6 +159,7 @@ module _ (m : Memory) (stored : Stored m.flash) where
           got e = cc only e
       at true _ Bus.Place.flash _ false _ h = absurd (none_is h)
       at true _ Bus.Place.rom _ _ _ h = absurd (none_is h)
+      at true _ Bus.Place.upkeep _ _ _ h = absurd (none_is h)
       at true _ Bus.Place.sram _ _ _ h = absurd (none_is h)
       at true _ Bus.Place.devices _ _ _ h = absurd (none_is h)
       at true _ Bus.Place.ports _ _ _ h = absurd (none_is h)
@@ -209,6 +210,7 @@ module _ (m : Memory) (stored : Stored m.flash) where
   at_rest f s d o sane k (Choice.advance _) e = absurd (cc only e)
   at_rest f s d o sane k (Choice.transfer _) _ = rests_at f s d o sane k
   at_rest f s d o sane k (Choice.inspect _ _) _ = rests_at f s d o sane k
+  at_rest f s d o sane k (Choice.restart _ _) _ = rests_at f s d o sane k
   at_rest f s d o sane k (Choice.event _) _ = rests_at f s d o sane k
   at_rest f s d o sane k (Choice.lose _) _ = rests_at f s d o sane k
 
@@ -221,6 +223,10 @@ module _ (m : Memory) (stored : Stored m.flash) where
       both_none : {A : Type 0} (b : Bool) → cond {A = Option A} b none none ≡ none
       both_none true = refl
       both_none false = refl
+
+  held_at : (s : Settings) (d : Moving) (p : ℕ) → chip.device.holds p (build m s d) ≡ false
+  unfolding Model
+  held_at s d p = refl
 
   unasked_at : (s : Settings) (d : Moving) (n : ℕ) → chip.device.inspects n (build m s d) ≡ none
   unfolding Model
@@ -249,6 +255,7 @@ module _ (m : Memory) (stored : Stored m.flash) where
         λ (d, e, k) p. rw e (easy_at s d (Stays.spared {s = s} {d = d} sane.spare k.base.down) p);
     alone =
         λ (d, e, k) n. rw e (alone_at s d (Stays.spared {s = s} {d = d} sane.spare k.base.down) n);
+    held = λ (d, e, k) p. rw e (held_at s d p);
     unasked = λ (d, e, k) n. rw e (unasked_at s d n);
     reads = λ (d, e, k) x v found. rw e (reads s d x v found);
     rests = λ (d, e, k) x own. rw e (at_rest f s d _ sane k x own);

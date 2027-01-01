@@ -62,6 +62,8 @@ It breaks code written for 0.1.0:
 - `Device.inspects` and `Device.inspected`, `Requester.debugger` and `Choice.inspect`, for devices that debug a processor
 - the field `ports` in the world of `RP2350`, and `Private.answered`
 
+[The chip's boot ROM](tests/bootrom.py) runs on it, compiled from its source. For that came `Reply.varies`, with which a device leaves the value of an answer open, and `Place.upkeep`. Resets while the model runs added `Device.holds`, `Chip.vectors`, `Chip.restarts`, `Choice.restart` and `Running.held`.
+
 ## Sources
 
 The rules follow Arm's [manuals](docs/CHECKED.md) for Armv8-M, Armv7-M and Armv6-M, in words and definitions of their own. Nothing of its text or pseudocode is copied. Facts about the chip come from the *RP2350 Datasheet*, and from Raspberry Pi's `pico-sdk` and boot ROM sources. Licence: Apache-2.0.

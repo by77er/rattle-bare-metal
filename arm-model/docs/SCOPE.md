@@ -61,11 +61,12 @@ The goal is the whole RP2350 but its Hazard3 (RISC-V) processors. Two things sta
 
 A debugger that hangs on the chip's pins isn't part of the model. What one does is the same as what a processor does to the other through the chip's own ports, so a chip layer can add it as a device.
 
+The boot ROM's code isn't included either, since it is a program and not a part of the processors. The model [runs it](../tests/bootrom.py) from its published source.
+
 These are still missing, and are being added in this order:
 
-1. The boot ROM's code. It is ordinary code that the model could run, but no image of it is included.
-2. A memory system that is as weak as Arm allows, beside the present one.
-3. Time: cycles, wait states and bus priority. A run says which steps happen, not when.
+1. A memory system that is as weak as Arm allows, beside the present one.
+2. Time: cycles, wait states and bus priority. A run says which steps happen, not when.
 
 Devices outside the processors are [a library of their own](../chips/rp2350/devices).
 

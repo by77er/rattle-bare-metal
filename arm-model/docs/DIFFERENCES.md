@@ -16,6 +16,7 @@ No real processor was at hand. Three tools stood in: LLVM 18 for encodings, Unic
 | `dcp.py` | the SDK's 40 routines for the double-precision coprocessor, with exact arithmetic | 12,000 results, with 1,300 interrupts that use it meanwhile: all right |
 | `sio.py` | the SIO's interpolators, TMDS encoder and timer, with the values that the datasheet prints, and with a second description on random accesses | 4,700 values: all the same |
 | `board.py` | two C programs for both processors of the RP2350, in random orders, with the results that they should have. In one of them processor 0 debugs processor 1 through its port. | 12 orders of each: all right |
+| `bootrom.py` | the RP2350's boot ROM, compiled from Raspberry Pi's source, which both processors run from reset to an image in flash, with what the image should find. The image then asks the ROM from Secure and Non-secure code, and wakes the second processor. | a plain image, one with a hash and a part for the RAM, a wrong hash, an image that resets its processor once, a restart by the watchdog, and the button for USB: all right |
 | `debug.py` | random watchpoints with a second description of what Arm's manual says they find, and breakpoints and stepping by DebugMonitor with known results | 24,000 watchpoints, and 30 runs of the rest: all right |
 
 A test leaves a case out where the model stops, and accepts the simulator's value where the architecture leaves one open.
@@ -63,6 +64,8 @@ LLVM:
 - takes BXNS, BLXNS and TT for processors without the Security Extension
 
 ## Mistakes found so far
+
+**By the boot ROM, since 0.2.0.** The numbers of MPU and SAU regions didn't ignore the upper bits of what is written. A read from the SIO's empty FIFO, the flash cache's maintenance and Non-secure code that uses the redundancy coprocessor's counter stopped the model, and the boot ROM does all three.
 
 **By `debug.py`, since 0.2.0.** When DebugMonitor stepped code, each step ended with the return from its handler, before any instruction had run.
 

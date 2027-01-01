@@ -237,7 +237,8 @@ read_word p secure o s =
       (cond (at o 0x058)
         (elim mine.incoming [
           -- The value of such a read isn't documented.
-          | [] ↦ (Reply.unmodelled, s)
+          | [] ↦ (Reply.varies (λ n. n % 0x100000000),
+            keep (put_side p (record mine { read_empty = true }) set))
           | v ∷ rest ↦
             (Reply.answers v, keep (put_side p (record mine { incoming = rest }) set))
         ])
@@ -324,7 +325,11 @@ unfoldable pub read : (p : ℕ) → Access → Sio → Reply ℕ × Sio
 read p x s =
     cond (is_second x && not x.to_secure) (Reply.refuses, s) (cond (is_beyond x) (Reply.unmodelled, s)
       (let r = read_word p (x.to_secure && not (is_second x)) (Registers.offset x) s in
-        (elim r.0 [ Reply.answers v ↦ Reply.answers (Registers.narrow x v) | other_ ↦ other_ ], r.1)))
+        (elim r.0 [
+          | Reply.answers v ↦ Reply.answers (Registers.narrow x v)
+          | Reply.varies of ↦ Reply.varies (λ n. Registers.narrow x (of n))
+          | other_ ↦ other_
+        ], r.1)))
 
 unfoldable pub write : (p : ℕ) → Access → ℕ → Sio → Reply Unit × Sio
 write p x v s =

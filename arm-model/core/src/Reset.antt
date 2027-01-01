@@ -135,6 +135,7 @@ warm a vectors old =
           monitor = bit_and d.monitor 0x1000ff1;
           waiting = 0;
           stepped = 0;
+          resets = false;
         }
     tick : Tick → Tick
     tick k = record k { enabled = false; interrupts = false; source = false; flagged = false }

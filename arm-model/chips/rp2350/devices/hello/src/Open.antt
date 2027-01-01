@@ -460,6 +460,8 @@ pub unfolding Model = (
     M39.serve_device,
     M39.serve_inspection,
     M39.tick_once,
+    M39.started,
+    M39.reset_processor,
     M39.move,
     M39.moves,
     M39.reset,

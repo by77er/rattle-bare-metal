@@ -59,7 +59,7 @@ Not checked, because the model doesn't have it or stops there:
 | Subject | Section | Checked |
 |---|---|---|
 | Settings of the processors | 3.7.2 | yes |
-| Address map, ROM, flash windows, SRAM | 2.2, 4.1, 4.2, 4.4 | yes. Writes through the flash windows after a program opens them, and the cache's own memory, aren't modelled. |
+| Address map, ROM, flash windows, cache maintenance, SRAM | 2.2, 4.1, 4.2, 4.4 | yes. Writes through the flash windows after a program opens them, pinned lines and the cache's own memory aren't modelled. |
 | Fixed security attributes, and no code from devices | 10.2.2 | yes |
 | Exclusives between the processors | 2.1.6 | yes |
 | SIO: GPIO, FIFOs, doorbells, spinlocks, both sets | 3.1.1 to 3.1.6, 3.1.11 | yes, with erratum RP2350-E2 |
@@ -102,4 +102,7 @@ The model takes what Arm's design of that number does, if its reference manual s
 - **Whether a random number is taken before or after the generator moves on.** The model takes it before.
 - **Which value an identification register has where the datasheet prints a decimal number as if it were hexadecimal**, as it does for ID_ISAR0 and ID_PFR1. The model takes the manual of Cortex-M33 and the header of `pico-sdk`.
 - **The debug ports' identification registers** and some bits of CSW after a reset. The datasheet names the part, CoreSight SoC-600M, and leaves the rest to Arm. The registers' places come from Arm's manual for a close relative, and the model stops where that doesn't help.
-- **A read from an empty FIFO**, and registers beyond the SIO's list. The model stops.
+- **A read from an empty FIFO** may give any value. Registers beyond the SIO's list stop the model.
+- **What Non-secure code does to the counter of the redundancy coprocessor.** The datasheet says that such code can't raise a fault, and the ROM lets it run code that sets and checks the counter. So the model leaves the counter alone.
+- **That a reset of processor 0 clears the salts of both redundancy coprocessors.** The datasheet doesn't say so, but the boot ROM sets both again after such a reset, which would fail otherwise, and a comment in its source warns of it.
+- **MPU_RNR keeps three bits** on the RP2350, by the header of `pico-sdk`, so a larger number picks a region by its low bits. The boot ROM relies on that.

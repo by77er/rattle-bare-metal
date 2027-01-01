@@ -7,6 +7,8 @@ from ArmM.Machine.Prog use Prog, ask, done, ends
 from ArmM.Machine.Request use Access, Request
 from ArmM.Machine.Sem use Implementation
 from ArmM.State.Core use Core
+use ArmM.State.Debug
+from ArmM.State.Debug use Debug
 use ArmM.Step
 use ArmM.World.Board
 from ArmM.World.Board use Chip, Choice, Machine, Processor, Running
@@ -23,7 +25,7 @@ from native.Bits use
     bit_and-mod-two-pow, bit_or-mod-two-pow, bit_xor-mod-two-pow, zero-bit_and, zero-bit_or,
     zero-bit_xor
 from native.Bool use eqb
-from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.Bool use Bool, cond, false, false≢true, not, true, ◌&&◌, ◌||◌
 from std.List use List, [], ◌++◌, ◌∷◌
 from std.Logic use inl, inr, ◌⊎◌
 from std.Option use Option, none, none-ne-some, some, some-injective
@@ -116,7 +118,8 @@ pub record Host {S : Type 0} (chip : Chip S) (places : Places) (platform : Calls
   pub calm : {s : S} {bytes : ℕ → ℕ} {log : List Touch}
       → shows s bytes log
       → (chip.urgent 0 s ≡ false)
-        × (((n : ℕ) → chip.device.wants n s ≡ none) × ((n : ℕ) → chip.device.inspects n s ≡ none))
+        × ((chip.device.holds 0 s ≡ false)
+          × (((n : ℕ) → chip.device.wants n s ≡ none) × ((n : ℕ) → chip.device.inspects n s ≡ none)))
 
 -- A run that hasn't been at an end before.
 pub data Untroubled (i : Implementation) (places : Places) (over : ℕ → Bool)
@@ -127,6 +130,19 @@ pub data Untroubled (i : Implementation) (places : Places) (over : ℕ → Bool)
       → over y.pc.val ≡ false
       → Once i places y v z u
       → Untroubled i places over (suc n) x w z u
+
+-- ## Resets
+
+unasked : (d : Debug) → Debug.is_idle d ≡ true → d.resets ≡ false
+unfolding Debug.is_idle
+unasked d idle =
+    go (Debug.has d.halting 0 || d.halted || d.breaks) d.resets (eqb (bit_and d.monitor 0x1040000) 0)
+      (eqb d.waiting 0) (eqb d.stepped 0) idle
+  where
+    go : (q r x y z : Bool) → (not (q || r) && x && y && z) ≡ true → r ≡ false
+    go q false x y z h = refl
+    go true true x y z h = absurd (false≢true h)
+    go false true x y z h = absurd (false≢true h)
 
 -- ## The other processors
 
@@ -208,13 +224,17 @@ module _ {S : Type 0} {chip : Chip S} {places : Places} {platform : Calls.Chip}
   abbrev pub For_all : List Touch → (Answers → Type 0) → Type 0
   For_all log P = (answers : Answers) → Good platform answers → Agrees answers log → P answers
 
+  -- The step began where no reset was on its way.
+  abbrev pub Fits : (start b : Core) → Type 0
+  Fits start b = fit b × (start.system.debug.resets ≡ false)
+
   pub data Place : Running → (bytes : ℕ → ℕ) (log : List Touch) → Type 0 where
     between : {bytes : ℕ → ℕ} {log : List Touch} {b : Core} (n : ℕ) (y : Here)
         → fit b
         → For_all log (λ answers. Gets answers n y (world_of answers bytes log))
         → Place (Running.between (core_of b y)) bytes log
     within : {bytes : ℕ → ℕ} {log : List Touch} {b start : Core} {rest : Prog (Unit × Core)} (n : ℕ)
-        → fit b
+        → Fits start b
         → For_all log (λ answers. Mid answers n b rest bytes log)
         → Place (Running.within start rest) bytes log
 
@@ -232,7 +252,7 @@ module _ {S : Type 0} {chip : Chip S} {places : Places} {platform : Calls.Chip}
 
   pub settled :
       (start b : Core) (n : ℕ) (rest : Prog (Unit × Core)) (bytes : ℕ → ℕ) (log : List Touch)
-      → fit b
+      → Fits start b
       → Possible platform log
       → For_all log (λ answers. Mid answers n b rest bytes log)
       → Place (Board.settle chip start rest) bytes log
@@ -249,7 +269,7 @@ module _ {S : Type 0} {chip : Chip S} {places : Places} {platform : Calls.Chip}
       let c_is : core_of b one.z ≡ c =
         ap (λ (p : (Unit × Core) × World). p.0.1) (sym (some-injective _ _ one.left)) in
       subst (λ r. Place (Running.between r) bytes log) c_is
-        (Place.between n one.z fine λ answers good agrees.
+        (Place.between n one.z fine.0 λ answers good agrees.
           let it = mid answers good agrees in
           let ends_so = some-injective _ _ it.left in
           let z_is : it.z ≡ one.z =
@@ -319,7 +339,7 @@ module _ {S : Type 0} {chip : Chip S} {places : Places} {platform : Calls.Chip}
       → me.arrived % 2 ≡ 0
       → shows world bytes log
       → Possible platform log
-      → fit b
+      → Fits start b
       → For_all log (λ answers. Mid answers n b rest bytes log)
       → At (record {
         world = world;
@@ -439,7 +459,7 @@ module _ {S : Type 0} {chip : Chip S} {places : Places} {platform : Calls.Chip}
       → me.arrived % 2 ≡ 0
       → shows world bytes log
       → Possible platform log
-      → fit b
+      → Fits start b
       → For_all log (λ answers. Mid answers n b (ask (Request.read x) k) bytes log)
       → (whole c r d : Bool) → is_whole x.address.val x.size ≡ whole
       → covers places.code x.address.val x.size ≡ c
@@ -501,7 +521,7 @@ module _ {S : Type 0} {chip : Chip S} {places : Places} {platform : Calls.Chip}
       → me.arrived % 2 ≡ 0
       → shows world bytes log
       → Possible platform log
-      → fit b
+      → Fits start b
       → For_all log (λ answers. Mid answers n b (ask (Request.write x v) k) bytes log)
       → (whole r d : Bool) → is_whole x.address.val x.size ≡ whole
       → covers places.ram x.address.val x.size ≡ r
@@ -565,7 +585,8 @@ module _ {S : Type 0} {chip : Chip S} {places : Places} {platform : Calls.Chip}
             shown = shown;
             possible = possible;
             place =
-                settled (core_of c y) c (suc n) (Step.step i (core_of c y)) bytes log fit_c possible
+                settled (core_of c y) c (suc n) (Step.step i (core_of c y)) bytes log
+                  (fit_c, unasked _ (host.ground fit_c).undebugged) possible
                   λ answers good agrees.
                     let (z, u, once, given) =
                       well answers good n y _ (gets answers good agrees) going in
@@ -586,7 +607,7 @@ module _ {S : Type 0} {chip : Chip S} {places : Places} {platform : Calls.Chip}
         → me.arrived % 2 ≡ 0
         → shows world bytes log
         → Possible platform log
-        → fit b
+        → Fits start b
         → For_all log (λ answers. Mid answers n b rest bytes log)
         → At (Board.run_processor chip 0 luck (record { world = world; processors = me ∷ others }))
     unfolding Board.run_processor Board.go_on List.nth List.replace serve
@@ -696,7 +717,8 @@ module _ {S : Type 0} {chip : Chip S} {places : Places} {platform : Calls.Chip}
     other_move : (m : Machine S) (x : Choice) (at : At m)
         → fair x
         → At (Board.move chip x m) ⊎ Ended at.place
-    unfolding Board.move Board.run_processor Board.serve_device Board.serve_inspection List.nth List.replace
+    unfolding Board.move Board.run_processor Board.serve_device Board.serve_inspection Board.reset_processor
+        List.nth List.replace
     other_move m (Choice.run zero luck) at _ = elim (own_move m luck at) [
       | inl after ↦ inl (heard _ after)
       | inr end ↦ inr end
@@ -744,11 +766,29 @@ module _ {S : Type 0} {chip : Chip S} {places : Places} {platform : Calls.Chip}
     other_move m (Choice.transfer n) at _ = inl (
         heard _ (
           subst (λ o. At (Board.serve_device chip n o)) (sym at.is)
-            (rw ((host.calm at.shown).1.0 n) (subst At at.is at))))
+            (rw ((host.calm at.shown).1.1.0 n) (subst At at.is at))))
     other_move m (Choice.inspect n luck) at _ = inl (
         heard _ (
           subst (λ o. At (Board.serve_inspection chip n luck o)) (sym at.is)
-            (rw ((host.calm at.shown).1.1 n) (subst At at.is at))))
+            (rw ((host.calm at.shown).1.1.1 n) (subst At at.is at))))
+    other_move m (Choice.restart zero luck) at _ = inl (
+        heard _ (
+          subst (λ n. At (Board.reset_processor chip 0 luck n)) (sym at.is)
+            (subst At (sym (stays at.place refl)) (subst At at.is at))))
+      where
+        stays : {r : Running} {bytes : ℕ → ℕ} {log : List Touch}
+            → Place r bytes log
+            → at.me.running ≡ r
+            → Board.reset_processor chip 0 luck
+                (record { world = at.world; processors = at.me ∷ at.others })
+              ≡ record { world = at.world; processors = at.me ∷ at.others }
+        stays (Place.between n y fine gets) is =
+            rw (is, (host.calm at.shown).1.0, unasked _ (host.ground fine).undebugged) refl
+        stays (Place.within n fine mid) is = rw (is, (host.calm at.shown).1.0, fine.1) refl
+    other_move m (Choice.restart (suc p) luck) at _ = inl (
+        heard _ (
+          subst (λ n. At (Board.reset_processor chip (suc p) luck n)) (sym at.is)
+            (rw (idle_at at.others p at.idle) (subst At at.is at))))
     other_move m (Choice.event zero) at _ = inl (
         heard _ (
           subst (λ n. At (Board.update chip 0 (λ q. record q { woken = true }) n)) (sym at.is)
@@ -809,6 +849,7 @@ module _ {S : Type 0} {chip : Chip S} {places : Places} {platform : Calls.Chip}
         one (Choice.advance n) = all n
         one (Choice.transfer _) = tt
         one (Choice.inspect _ _) = tt
+        one (Choice.restart _ _) = tt
         one (Choice.event _) = tt
         one (Choice.lose _) = tt
 

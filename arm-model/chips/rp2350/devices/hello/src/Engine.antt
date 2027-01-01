@@ -46,6 +46,7 @@ abbrev pub calm : Core → Bool
 calm c =
     eqb c.regs.exception 0
     && elim c.activity [ Activity.running ↦ true | _ ↦ false ]
+    && not c.system.debug.resets
     && not (Banked.at c.system.ticks true).enabled
     && not (Banked.at c.system.ticks false).enabled
 
@@ -122,6 +123,7 @@ module _ {S O : Type 0} (chip : Chip S) where
       pub silent : {w : S} {o : O} → P w o → (p : ℕ) → chip.device.lines p w ≡ 0
       pub easy : {w : S} {o : O} → P w o → (p : ℕ) → chip.urgent p w ≡ false
       pub alone : {w : S} {o : O} → P w o → (n : ℕ) → chip.device.wants n w ≡ none
+      pub held : {w : S} {o : O} → P w o → (p : ℕ) → chip.device.holds p w ≡ false
       pub unasked : {w : S} {o : O} → P w o → (n : ℕ) → chip.device.inspects n w ≡ none
       pub reads : {w : S} {o : O}
           → P w o
@@ -186,6 +188,29 @@ module _ {S O : Type 0} (chip : Chip S) where
           go (Running.waiting c) secure f = absurd (cc only f)
           go (Running.stopped why) secure f = absurd (cc only f)
           go Running.off secure f = absurd (cc only f)
+          go (Running.held old) secure f = absurd (cc only f)
+
+      -- Nobody asks for a reset.
+      stays : (w : S) (o : O) (b : Bool) (a : ℕ) (k : Bool) (p luck : ℕ)
+          → fine r ≡ true
+          → ((p : ℕ) → chip.device.holds p w ≡ false)
+          → Board.reset_processor chip p luck (scene r b a k w o).0 ≡ (scene r b a k w o).0
+      unfolding Board.reset_processor List.nth
+      stays w o b a k zero luck f on = go r f
+        where
+          none_asked : (c : Core) → calm c ≡ true → c.system.debug.resets ≡ false
+          none_asked c f = off _ (parts _ _ (parts _ _ (parts _ _ f).0).0).1
+          go : (q : Running)
+              → fine q ≡ true
+              → Board.reset_processor chip 0 luck (scene q b a k w o).0 ≡ (scene q b a k w o).0
+          go (Running.between c) f = rw (on 0, none_asked c f) refl
+          go (Running.within c p) f = rw (on 0, none_asked c f) refl
+          go (Running.waiting c) f = absurd (cc only f)
+          go (Running.stopped why) f = absurd (cc only f)
+          go Running.off f = absurd (cc only f)
+          go (Running.held old) f = absurd (cc only f)
+      stays w o b a k (suc zero) luck f on = refl
+      stays w o b a k (suc (suc p)) luck f on = refl
 
       others : (n : ℕ)
           → fine r ≡ true
@@ -217,6 +242,8 @@ module _ {S O : Type 0} (chip : Chip S) where
           rw (steady.alone p q) (idle n w o p lives (Choice.transfer q) refl b a k)
       others n f lives turn w o p b a k (Choice.inspect q luck) e =
           rw (steady.unasked p q) (idle n w o p lives (Choice.inspect q luck) refl b a k)
+      others n f lives turn w o p b a k (Choice.restart q luck) e =
+          rw (stays w o b a k q luck f (steady.held p)) (idle n w o p lives (Choice.restart q luck) refl b a k)
       others n f lives turn w o p b a k (Choice.event zero) e =
           idle n w o p lives (Choice.event zero) refl true a k
       others n f lives turn w o p b a k (Choice.event (suc zero)) e =
@@ -409,6 +436,7 @@ module _ {S O : Type 0} (chip : Chip S) where
       through (suc k) (Running.waiting c) check n next = next λ _. false
       through (suc k) (Running.stopped why) check n next = next λ _. false
       through (suc k) Running.off check n next = next λ _. false
+      through (suc k) (Running.held old) check n next = next λ _. false
 
       -- What has to be known where the processor has come to an access of a device.
       unfoldable pub Reach : ℕ → Running → Type 0
@@ -439,6 +467,7 @@ module _ {S O : Type 0} (chip : Chip S) where
       reach n (Running.waiting c) h = absurd h
       reach n (Running.stopped why) h = absurd h
       reach n Running.off h = absurd h
+      reach n (Running.held old) h = absurd h
 
       -- From `r` on, `k` steps of the code lead to an access of a device. What holds after that for `n`
       -- moves holds here for one more.

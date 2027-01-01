@@ -46,7 +46,7 @@ pub record World (P : Type 0) : Type 0 where
 
 -- The parts of the address map.
 pub data Place : Type 0 where
-  rom flash sram devices sio private ports : Place
+  rom flash upkeep sram devices sio private ports : Place
   empty : Place  -- an error of the bus
   uncovered : Place
 
@@ -63,8 +63,9 @@ place x =
           (cond (at 0x40000000 0x5fffffff) Place.devices
             (cond (at 0xd0000000 0xd003ffff) Place.sio
               (cond (at 0xe0080000 0xe0083fff) Place.private
+              (cond (at 0x18000000 0x1bffffff) Place.upkeep
                 (cond (at 0x10000000 0x1fffffff || at 0xd0040000 0xdfffffff || at 0xe0084000 0xe00fefff)
-                  Place.uncovered Place.empty)))))))
+                  Place.uncovered Place.empty))))))))
 
 -- With time, the register about deep sleep answers.
 abbrev pub answer_sleep : {P : Type 0} → World P → World P
@@ -116,6 +117,7 @@ module _ {P : Type 0} (devices : Device P) where
       | Option.none ↦ (Reply.refuses, s)
     ]
     | Place.empty ↦ (Reply.refuses, s)
+    | Place.upkeep ↦ (Reply.unmodelled, s)
     | Place.uncovered ↦ (Reply.unmodelled, s)
   ])
 
@@ -140,14 +142,23 @@ module _ {P : Type 0} (devices : Device P) where
     | Place.rom ↦ (Device.accepts, s)
     | Place.flash ↦ (cond (shuts_out x) Reply.refuses Device.accepts, s)
     | Place.empty ↦ (Reply.refuses, s)
+    | Place.upkeep ↦ (maintain x, s)
     | Place.uncovered ↦ (Reply.unmodelled, s)
   ]
     where
+      -- The low bits choose what to do with a line of the flash's cache (4.4.1.1). The cache never
+      -- holds anything but what the flash does, as nothing here writes that, so to drop a line or to
+      -- write it back shows nothing. Pinned lines aren't covered.
+      maintain : Access → Reply Unit
+      maintain x = cond (not x.to_secure) Reply.refuses
+          (cond (ltb (x.address.val % 8) 4) Device.accepts Reply.unmodelled)
+
       taken : Reply ℕ → Reply Unit
       taken r = elim r [
         | Reply.answers _ ↦ Device.accepts
         | Reply.refuses ↦ Reply.refuses
         | Reply.stalls ↦ Reply.stalls
+        | Reply.varies _ ↦ Device.accepts
         | Reply.unmodelled ↦ Reply.unmodelled
       ]
 
@@ -160,6 +171,7 @@ module _ {P : Type 0} (devices : Device P) where
   unfolding read write Sio.tick
   bus = record {
     read = read; write = write; lines = lines;
+    holds = λ p s. devices.holds p s.devices;
     -- The SIO's timer moves with two clocks, which are as free here as the devices are.
     advance = λ n s.
         cond (ltb (n % 4) 2) (answer_sleep (record s { sio = Sio.tick (eqb (n % 4) 0) s.sio }))

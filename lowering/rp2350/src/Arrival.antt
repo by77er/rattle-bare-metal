@@ -144,7 +144,7 @@ module _ (crystal_hertz : ℕ) (s : World Devices) (old : Core) (p : Plan) (end 
   reset = Whole.start_after crystal_hertz (Bits.word 0x10000000) s old
 
   at_reset : At own_host over (first_here old) bytes0 reset
-  unfolding Whole.start_after Whole.chip Bare.chip
+  unfolding Whole.start_after Whole.chip Bare.chip ArmM.Reset.warm
   at_reset = record {
     world = s;
     me = _;
@@ -174,7 +174,7 @@ module _ (crystal_hertz : ℕ) (s : World Devices) (old : Core) (p : Plan) (end 
     possible = tt;
     place =
         Aboard.settled own_host over (first_here old) bytes0 (Waking.warm old) first_core 0 _ bytes0
-          [] (Waking.fit (Bits.word stack) old undebugged) tt
+          [] (Waking.fit (Bits.word stack) old undebugged, refl) tt
           λ answers _ _. record {
             z = first_here old;
             u = record { bytes = bytes0; touched = []; answers = answers };

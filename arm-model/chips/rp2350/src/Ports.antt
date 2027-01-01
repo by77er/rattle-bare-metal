@@ -57,8 +57,8 @@ through s o to value =
     let size : ℕ = cond (eqb o 0xd0c) (2 ^ (s.control % 8)) 4 in
     let steps : ℕ = s.control / 16 % 4 in
     let hides : Bool = has s.control 16 in
-    -- What an error hands back is unknown, so a hidden one of a read isn't followed.
-    let wrong : Reply ℕ = cond hides (elim value [ some _ ↦ Reply.answers 0 | none ↦ Reply.unmodelled ]) Reply.refuses in
+    -- What a hidden error of a read hands back is unknown.
+    let wrong : Reply ℕ = cond hides (Reply.varies (λ n. n % 0x100000000)) Reply.refuses in
     elim s.answer [
       | some (some v) ↦ (Reply.answers v, record s {
         answer = none;

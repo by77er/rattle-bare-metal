@@ -31,6 +31,7 @@ banded d = record d {
     (cond (eqb x.size 4)
       (let r = d.read who (byte x) s in (elim r.0 [
         | Reply.answers v ↦ Reply.answers (v / 2 ^ place_of x.address.val % 2)
+        | Reply.varies of ↦ Reply.varies (λ n. of n / 2 ^ place_of x.address.val % 2)
         | other ↦ other
       ], r.1))
       (Reply.unmodelled, s))
@@ -41,6 +42,7 @@ banded d = record d {
         | Reply.answers old ↦ d.write who (byte x) (replaced (place_of x.address.val) v old) r.1
         | Reply.refuses ↦ (Reply.refuses, r.1)
         | Reply.stalls ↦ (Reply.stalls, r.1)
+        | Reply.varies _ ↦ (Reply.unmodelled, r.1)
         | Reply.unmodelled ↦ (Reply.unmodelled, r.1)
       ])
       (Reply.unmodelled, s))

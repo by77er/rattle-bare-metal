@@ -101,23 +101,25 @@ module _ {S : Type 0} (chip : Chip S) (p : ℕ) where
   unfolding Fine
   answered m a after h = h
 
-  from_device_fine : {A B : Type 0} (good : A → Machine S → Board.Served chip B) (refused : B)
+  from_device_fine : {A B : Type 0} (good : A → Machine S → Board.Served chip B) (refused : B) (luck : ℕ)
       (m : Machine S) (r : Reply A × S)
       → ((a : A) (after : Machine S) → Undisturbed m after → Fine m (good a after))
-      → Fine m (Board.from_device chip good refused m r)
+      → Fine m (Board.from_device chip good refused luck m r)
   unfolding Fine Board.from_device
-  from_device_fine good refused m (Reply.answers a, s) h = h a _ (still m.processors)
-  from_device_fine good refused m (Reply.refuses, s) h = still m.processors
-  from_device_fine good refused m (Reply.stalls, s) h = still m.processors
-  from_device_fine good refused m (Reply.unmodelled, s) h = tt
+  from_device_fine good refused luck m (Reply.answers a, s) h = h a _ (still m.processors)
+  from_device_fine good refused luck m (Reply.refuses, s) h = still m.processors
+  from_device_fine good refused luck m (Reply.stalls, s) h = still m.processors
+  from_device_fine good refused luck m (Reply.varies of, s) h = h (of luck) _ (still m.processors)
+  from_device_fine good refused luck m (Reply.unmodelled, s) h = tt
 
-  from_coprocessor_fine : {A B : Type 0} (good : A → B) (refused : B) (m : Machine S)
-      (r : Reply A × S) → Fine m (Board.from_coprocessor chip good refused m r)
+  from_coprocessor_fine : {A B : Type 0} (good : A → B) (refused : B) (luck : ℕ) (m : Machine S)
+      (r : Reply A × S) → Fine m (Board.from_coprocessor chip good refused luck m r)
   unfolding Fine Board.from_coprocessor
-  from_coprocessor_fine good refused m (Reply.answers a, s) = still m.processors
-  from_coprocessor_fine good refused m (Reply.refuses, s) = still m.processors
-  from_coprocessor_fine good refused m (Reply.stalls, s) = still m.processors
-  from_coprocessor_fine good refused m (Reply.unmodelled, s) = tt
+  from_coprocessor_fine good refused luck m (Reply.answers a, s) = still m.processors
+  from_coprocessor_fine good refused luck m (Reply.refuses, s) = still m.processors
+  from_coprocessor_fine good refused luck m (Reply.stalls, s) = still m.processors
+  from_coprocessor_fine good refused luck m (Reply.varies of, s) = still m.processors
+  from_coprocessor_fine good refused luck m (Reply.unmodelled, s) = tt
 
   either : {A : Type 0} {m : Machine S} (b : Bool) (x y : Board.Served chip A)
       → Fine m x → Fine m y → Fine m (cond b x y)
@@ -138,32 +140,32 @@ module _ {S : Type 0} (chip : Chip S) (p : ℕ) where
   from_there (Board.Served.abandoned after) h f = then h f
   from_there Board.Served.unknown h f = tt
 
-  read_fine : (x : Access) (marks : Bool) (m : Machine S) → Fine m (Board.serve_read chip p x marks m)
+  read_fine : (luck : ℕ) (x : Access) (marks : Bool) (m : Machine S) → Fine m (Board.serve_read chip p luck x marks m)
   unfolding Board.serve_read
-  read_fine x marks m = from_device_fine _ _ m _ λ v after h. answered m _ _
+  read_fine luck x marks m = from_device_fine _ _ _ m _ λ v after h. answered m _ _
       (either_machine m marks _ after (then h (replaced after.processors _)) h)
 
-  write_fine : (x : Access) (v : ℕ) (m : Machine S) → Fine m (Board.serve_write chip p x v m)
+  write_fine : (luck : ℕ) (x : Access) (v : ℕ) (m : Machine S) → Fine m (Board.serve_write chip p luck x v m)
   unfolding Board.serve_write
-  write_fine x v m = from_device_fine _ _ m _ λ _ after h. answered m _ _ (then h (stored p x after))
+  write_fine luck x v m = from_device_fine _ _ _ m _ λ _ after h. answered m _ _ (then h (stored p x after))
 
   write_exclusive_fine :
-      (x : Access) (v : ℕ) (m : Machine S) → Fine m (Board.serve_write_exclusive chip p x v m)
+      (luck : ℕ) (x : Access) (v : ℕ) (m : Machine S) → Fine m (Board.serve_write_exclusive chip p luck x v m)
   unfolding Board.serve_write_exclusive
-  write_exclusive_fine x v m =
+  write_exclusive_fine luck x v m =
       from_there _ (either_machine m (Board.is_shared x) _ m
           (replaced m.processors _) (still m.processors))
         (either _ _ _ (answered _ _ _ (still _))
-          (from_device_fine _ _ _ _ λ _ after h. answered _ _ _ (then h (stored p x after))))
+          (from_device_fine _ _ _ _ _ λ _ after h. answered _ _ _ (then h (stored p x after))))
 
   pub serve_fine : (luck : ℕ) (q : Request) (m : Machine S) → Fine m (Board.serve chip p luck q m)
   unfolding Board.serve Board.serve_read_exclusive
-  serve_fine luck (Request.read x) m = read_fine x false m
-  serve_fine luck (Request.write x v) m = write_fine x v m
+  serve_fine luck (Request.read x) m = read_fine luck x false m
+  serve_fine luck (Request.write x v) m = write_fine luck x v m
   serve_fine luck (Request.read_exclusive x) m =
-      either _ _ _ (read_fine x false m) (either _ _ _ (read_fine x true m)
-        (from_there _ (replaced m.processors _) (read_fine x false _)))
-  serve_fine luck (Request.write_exclusive x v) m = write_exclusive_fine x v m
+      either _ _ _ (read_fine luck x false m) (either _ _ _ (read_fine luck x true m)
+        (from_there _ (replaced m.processors _) (read_fine luck x false _)))
+  serve_fine luck (Request.write_exclusive x v) m = write_exclusive_fine luck x v m
   serve_fine luck Request.clear_exclusive m = answered m _ m (still m.processors)
   serve_fine luck (Request.barrier which option) m = answered m _ m (still m.processors)
   serve_fine luck Request.send_event m =
@@ -171,9 +173,9 @@ module _ {S : Type 0} (chip : Chip S) (p : ℕ) where
   serve_fine luck (Request.any bound) m = answered m _ m (still m.processors)
   serve_fine luck (Request.unknown r usual) m = answered m _ m (still m.processors)
   serve_fine luck (Request.unknown_float r usual) m = answered m _ m (still m.processors)
-  serve_fine luck (Request.coprocessor secure op crd) m = from_coprocessor_fine _ _ m _
-  serve_fine luck (Request.to_coprocessor secure op values) m = from_coprocessor_fine _ _ m _
-  serve_fine luck (Request.from_coprocessor secure op count) m = from_coprocessor_fine _ _ m _
+  serve_fine luck (Request.coprocessor secure op crd) m = from_coprocessor_fine _ _ _ m _
+  serve_fine luck (Request.to_coprocessor secure op values) m = from_coprocessor_fine _ _ _ m _
+  serve_fine luck (Request.from_coprocessor secure op count) m = from_coprocessor_fine _ _ _ m _
 
   -- ## A move
 
@@ -232,6 +234,7 @@ module _ {S : Type 0} (chip : Chip S) (p : ℕ) where
       wakes c (some _) = replaced m.processors _
       go : (r : Running) → Undisturbed m (elim r as (λ _. Machine S) [
           | Running.off ↦ m
+          | Running.held _ ↦ m
           | Running.stopped _ ↦ m
           | Running.within start rest ↦ Board.go_on chip p luck start rest m
           | Running.between c0 ↦
@@ -250,6 +253,7 @@ module _ {S : Type 0} (chip : Chip S) (p : ℕ) where
             ]
         ])
       go Running.off = still m.processors
+      go (Running.held _) = still m.processors
       go (Running.stopped _) = still m.processors
       go (Running.within start rest) = go_on_fine luck start rest m
       go (Running.between c) = replaced m.processors _
@@ -273,6 +277,48 @@ module _ {S : Type 0} (chip : Chip S) (p : ℕ) where
         (Board.update chip p
           (λ x. record x { running = Board.tick_once chip (chip.processor p).arch secure x.running })
           m))
+
+  -- And for a reset of it alone.
+  resets : (luck : ℕ) (m : Machine S) → Undisturbed m (Board.reset_processor chip p luck m)
+  unfolding Board.reset_processor
+  resets luck m = go (Board.processor m p).running
+    where
+      on : Bool
+      on = chip.device.holds p m.world
+      stops : (c : Core) (b : Bool)
+          → Undisturbed m (cond b
+            (Board.update chip p (λ _. Board.fresh (Running.held c))
+              (record m { world = chip.restarts p m.world }))
+            m)
+      stops c true = replaced m.processors _
+      stops c false = still m.processors
+      go : (r : Running) → Undisturbed m (elim r as (λ _. Machine S) [
+          | Running.between c ↦ cond (on || c.system.debug.resets)
+            (Board.update chip p (λ _. Board.fresh (Running.held c))
+              (record m { world = chip.restarts p m.world })) m
+          | Running.within c _ ↦ cond (on || c.system.debug.resets)
+            (Board.update chip p (λ _. Board.fresh (Running.held c))
+              (record m { world = chip.restarts p m.world })) m
+          | Running.waiting c ↦ cond (on || c.system.debug.resets)
+            (Board.update chip p (λ _. Board.fresh (Running.held c))
+              (record m { world = chip.restarts p m.world })) m
+          | Running.held old ↦ cond on m
+            (Board.update chip p (λ _. Board.fresh (Board.started chip p luck old)) m)
+          | Running.stopped _ ↦ m
+          | Running.off ↦ m
+        ])
+      go (Running.between c) = stops c (on || c.system.debug.resets)
+      go (Running.within c _) = stops c (on || c.system.debug.resets)
+      go (Running.waiting c) = stops c (on || c.system.debug.resets)
+      go (Running.held old) =
+          either_machine m on m _ (still m.processors) (replaced m.processors _)
+      go (Running.stopped _) = still m.processors
+      go Running.off = still m.processors
+
+  pub restart-undisturbed :
+      (luck : ℕ) (m : Machine S) → Undisturbed m (Board.move chip (Choice.restart p luck) m)
+  unfolding Board.move
+  restart-undisturbed luck m = then (resets luck m) (heard (Board.reset_processor chip p luck m))
 
   pub event-undisturbed : (m : Machine S) → Undisturbed m (Board.move chip (Choice.event p) m)
   unfolding Board.move

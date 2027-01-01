@@ -43,6 +43,8 @@ pub record Debug : Type 0 where
   -- bit 1 for DebugMonitor. Bit 2 says that the instruction was Secure code, bit 3 that there was one, and bit 4 that
   -- DebugMonitor was stepping when it began.
   pub stepped : ℕ
+  -- Code has asked for a reset with AIRCR.SYSRESETREQ, and runs on until it comes.
+  pub resets : Bool
   pub stimulus : ℕ  -- ITM_TER
   pub reserved : ℕ  -- ITM_TPR
   pub tracing : ℕ  -- ITM_TCR
@@ -56,11 +58,11 @@ has = List.has
 abbrev pub is_watching : Debug → Bool
 is_watching d = has d.monitor 24
 
--- Whether nothing here takes part in running code: no debugger has turned itself on, and no breakpoint,
--- watchpoint, counter or stepping is on.
+-- Whether nothing here takes part in running code: no debugger has turned itself on, no breakpoint,
+-- watchpoint, counter or stepping is on, and no reset is on its way.
 unfoldable pub is_idle : Debug → Bool
 is_idle d =
-    not (has d.halting 0 || d.halted || d.breaks) && eqb (bit_and d.monitor 0x1040000) 0
+    not (has d.halting 0 || d.halted || d.breaks || d.resets) && eqb (bit_and d.monitor 0x1040000) 0
       && eqb d.waiting 0 && eqb d.stepped 0
 
 abbrev nothing : Comparator
@@ -71,6 +73,6 @@ initial breakpoints watchpoints = record {
   signals = 15; halting = 0; halted = false; secure_since = false; sticky = 18; status = 0; unsure = 0;
   monitor = 0; monitor_secure = false; authority = 0; bank = 0; transfer = 0; breaks = false;
   breakpoints = List.repeat breakpoints 0; watch = 0; cycles = 0; counts = List.repeat 5 0;
-  counted = 0; comparators = List.repeat watchpoints nothing; waiting = 0; stepped = 0; stimulus = 0;
-  reserved = 0; tracing = 0; kept = [];
+  counted = 0; comparators = List.repeat watchpoints nothing; waiting = 0; stepped = 0; resets = false;
+  stimulus = 0; reserved = 0; tracing = 0; kept = [];
 }

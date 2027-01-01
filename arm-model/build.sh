@@ -28,6 +28,7 @@ compile() {  # OUT FILE NAME
 compile decode Decoding decode_any
 compile provided Decoding provided
 compile board Board chip
+compile booting Booting chip
 compile samples Samples sample
 for processor in m0 m3 m4 m7 m33 an505; do compile $processor Running $processor; done
 cp out/m33.js out/run.js

@@ -109,6 +109,15 @@ module _ {P : Type 0} (devices : Device P) where
     processor = λ _. processor;
     device = Bus.bus devices;
     coprocessors = coprocessors;
+    vectors = λ _. Bits.word 0;
+    -- Its private registers start afresh, and so do its coprocessors. With processor 0, which gives both
+    -- their salts, processor 1 loses its salt, too: the boot ROM sets both again, and would fail otherwise.
+    restarts = λ p s. let fresh = Banked.both (Dcp.initial 0) in record s {
+      private = Bus.put s.private p Private.initial;
+      rcp = cond (eqb p 0) (record { first = Rcp.initial; second = Rcp.initial })
+        (Bus.put s.rcp p Rcp.initial);
+      dcp = Bus.put s.dcp p fresh;
+    };
     urgent = λ p s.
       (Bus.of s.rcp p).alarm || Private.urgent (Bus.lines devices p s) (Bus.of s.private p);
     watches = Device.within 0x20000000 0x20081fff;

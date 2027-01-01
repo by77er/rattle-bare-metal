@@ -6,7 +6,7 @@
 from Prim.Native.Nat use suc, zero, ℕ, bit_and, bit_or, bit_xor, min, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
 use ArmM.Base.Bits
 use ArmM.Base.List
-from ArmM.Config.Arch use Arch, Protection, has_double, has_floats, has_floats_v5, is_m0plus, is_m7, is_mainline, is_v6, is_v7, is_v8
+from ArmM.Config.Arch use Arch, Protection, has_double, has_floats, has_floats_v5, is_m0plus, is_m33, is_m7, is_mainline, is_v6, is_v7, is_v8
 use ArmM.Exception.Authority
 use ArmM.Exception.Priority
 from ArmM.Exception.Priority use Exception
@@ -337,13 +337,15 @@ module _ (i : Implementation) (core : Core) (secure : Bool) where
   unfoldable pub open_bits : (offset : ℕ) → ℕ
   open_bits o =
       cond (eqb o 0xd04) (0x800000 + b2n (eqb core.regs.exception 0 && is_mainline a) 0x800)
+        -- Until the reset comes, the bit that asked for it may be read either way.
+        (cond (eqb o 0xd0c && s.debug.resets) (4 + b2n (is_v6 a) 0xffff0000)
         (cond (not (is_mainline a)) (b2n (is_v6 a && eqb o 0xd0c) 0xffff0000)
         -- Armv7-M promises nothing for FPCAR once the floats are saved.
         (cond (is_v7 a && eqb o 0xf38 && has_floats a && not (has s.float_context.secure 0 || has s.float_context.nonsecure 0))
           0xfffffff8
         (cond (eqb o 0xd34 && not (has (Banked.at s.fault_status secure) 7)) 0xffffffff
         (cond (eqb o 0xd38 && reaches && not (has s.bus_status 7)) 0xffffffff
-        (cond (eqb o 0xde8 && secure && not (has s.secure_status 6)) 0xffffffff 0)))))
+        (cond (eqb o 0xde8 && secure && not (has s.secure_status 6)) 0xffffffff 0))))))
 
   -- Reading the control register of SysTick clears its flag.
   unfoldable pub after_read : (offset : ℕ) → Core
@@ -431,10 +433,13 @@ module _ (i : Implementation) (core : Core) (secure : Bool) where
   write_aircr x =
       cond (not (eqb (x / 0x10000) 0x5fa)) (cond (is_v6 a) none (some core))
         -- The two lowest bits are for debuggers.
-        (cond ((not (is_v8 a) && not (eqb (x % 4) 0)) || (has x 2 && (secure || not s.reset_secure_only || not a.security))
-            || (secure && a.security && has x 13 && has x 14)) none
+        (cond ((not (is_v8 a) && not (eqb (x % 4) 0)) || (secure && a.security && has x 13 && has x 14)) none
           (let t : System = record s {
               group = Banked.put s.group secure (cond (is_mainline a) (x / 256 % 8) 0);
+              -- The outside decides when the reset comes.
+              debug = record s.debug {
+                resets = s.debug.resets || (has x 2 && (secure || not s.reset_secure_only || not a.security));
+              };
             } in
             with_system (cond (secure && a.security)
               (record t {
@@ -607,7 +612,9 @@ module _ (i : Implementation) (core : Core) (secure : Bool) where
       units =
           cond (is 0xd94) (with_mpu (record mpu { control = cond (eqb region_count 0) 0 (x % 8) }))
             (cond (is 0xd98) (cond (eqb region_count 0) (some core)
-              (cond (ltb x region_count) (with_mpu (record mpu { number = x })) none))
+              (cond (ltb (x % 256) region_count) (with_mpu (record mpu { number = x % 256 }))
+                -- The Cortex-M33 keeps no more bits than its eight regions need.
+                (cond (is_m33 a && eqb region_count 8) (with_mpu (record mpu { number = x % 8 })) none)))
             (cond (within 0xd9c 0xdbb o)
               (write_region ((o - 0xd9c) / 8) (eqb ((o - 0xd9c) / 4 % 2) 1) x)
             (cond (is 0xdc0) (with_mpu (record mpu { attributes = set_bytes mpu.attributes 0 x }))
@@ -616,8 +623,8 @@ module _ (i : Implementation) (core : Core) (secure : Bool) where
             (cond (is 0xdd0) (with_system (record s {
               sau = record s.sau { enabled = has x 0 && not (eqb a.attribution 0); all_nonsecure = has x 1 };
             }))
-            (cond (is 0xdd8) (cond (eqb a.attribution 0) (some core) (cond (ltb x a.attribution)
-              (with_system (record s { sau = record s.sau { number = x } })) none))
+            (cond (is 0xdd8) (cond (eqb a.attribution 0) (some core) (cond (ltb (x % 256) a.attribution)
+              (with_system (record s { sau = record s.sau { number = x % 256 } })) none))
             (cond (is 0xddc) (sau_region λ r. record r { base = Bits.word (x / 32 * 32) })
             (cond (is 0xde0) (sau_region λ r. record r { limit = Bits.word (clear x 0x1c) })
             (cond (is 0xde4) (with_system (record s { secure_status = clear s.secure_status x }))

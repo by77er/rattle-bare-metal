@@ -198,14 +198,13 @@ operate op crd s = cond (s.alarm || is_panic op crd) (Reply.stalls, s)
 
 -- ## For Non-secure code
 
--- It learns nothing and can't raise a fault (3.6.3.2). What such code does to the counter and to the
--- random generator isn't said.
+-- It learns nothing and can't raise a fault (3.6.3.2): what it reads is zero, and what it writes is
+-- ignored. So the counter must stay as Secure code left it, or the next check would fail.
 unfoldable pub take_outside : CoprocessorOp → List Word → Reply Unit
 unfolding parity
 take_outside op values = elim values [
   | _ ∷ [] ↦ cond (parity op.opc1 (op.opc2 % 2) && leb op.opc1 6)
-    (cond (eqb op.opc1 4 || eqb op.opc1 5) Reply.unmodelled
-      (cond (eqb op.opc1 0 || untagged op) Device.accepts Reply.refuses))
+    (cond (eqb op.opc1 0 || eqb op.opc1 4 || eqb op.opc1 5 || untagged op) Device.accepts Reply.refuses)
     Reply.refuses
   | _ ↦ cond (parity op.opc1 (op.crm / 8) && leb op.opc1 8 && eqb (op.crm % 8) 0) Device.accepts
     (cond (eqb op.opc1 8 && eqb op.crm 1) Device.accepts Reply.refuses)
@@ -215,5 +214,4 @@ unfoldable pub give_outside : CoprocessorOp → (count : ℕ) → Reply (List Wo
 unfolding parity
 give_outside op count =
     cond (not (eqb count 1) || not (parity op.opc1 (op.opc2 % 2)) || not (leb op.opc1 2)) Reply.refuses
-      (cond (eqb op.opc1 2) Reply.unmodelled
-        (cond (eqb op.opc1 0 || untagged op) (Reply.answers (Bits.word 0 ∷ [])) Reply.refuses))
+      (cond (eqb op.opc1 0 || untagged op) (Reply.answers (Bits.word 0 ∷ [])) Reply.refuses)
