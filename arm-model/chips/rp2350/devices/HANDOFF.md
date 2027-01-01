@@ -54,6 +54,8 @@ Not part of this, since they belong to the processors and the model in [`..`](..
 
 ### What chip-level resets need from the core
 
+**This is in the core now:** `Device.holds` and `Choice.restart`, as [the model's handoff](../../../HANDOFF.md#what-to-know-before-you-change-something) says. What follows was written before that.
+
 Nothing in `arm-model/core` lets a device reset a processor. `Device` could get `resets : (p : ℕ) → S → Bool`, with a processor at `Running.off` for as long as that holds, and then a choice that starts it from the ROM with anything in the registers that a reset leaves alone. Everything else, such as the SIO, a device can reset itself, because it works on the whole `World Devices`.
 
 A watchdog that can fire breaks what `lowering/rp2350/src/Happenings.antt` says every move keeps (`Kept`: blocks stay out of their resets), and the same in `hello/src/Stays.antt`. Both then need to know that the watchdog is off. Until all that is there, let the model stop where a watchdog that could reset something is switched on. Nothing outside this folder has to change for that.
