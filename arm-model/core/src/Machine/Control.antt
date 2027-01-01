@@ -6,7 +6,7 @@
 from Prim.Native.Nat use suc, zero, ℕ, bit_and, bit_or, bit_xor, min, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
 use ArmM.Base.Bits
 use ArmM.Base.List
-from ArmM.Config.Arch use Arch, Protection, has_double, has_floats, has_floats_v5, is_mainline, is_v8
+from ArmM.Config.Arch use Arch, Protection, has_double, has_floats, has_floats_v5, is_m0plus, is_m7, is_mainline, is_v6, is_v7, is_v8
 use ArmM.Exception.Priority
 from ArmM.Exception.Priority use Exception
 from ArmM.Machine.Sem use Implementation
@@ -49,6 +49,17 @@ is_identity o = within 0xd40 0xd87 o || within 0xfb8 0xfff o
 abbrev pub is_debug : (offset : ℕ) → Bool
 is_debug o = within 0x1c 0x1f o || within 0xd30 0xd33 o || within 0xd3c 0xd3f o || within 0xdf0 0xe0f o
     || within 0xfb0 0xfb7 o
+
+-- Registers that the processor lacks, whose reads and writes promise nothing in the older versions.
+abbrev pub is_missing : Arch → (offset : ℕ) → Bool
+is_missing a o =
+    let o : ℕ = o / 4 * 4 in
+    (eqb a.ticks 0 && within 0x10 0x1b o)
+      || (is_v6 a && not (eqb o 8 || within 0x10 0x1f o || eqb o 0x100 || eqb o 0x180 || eqb o 0x200 || eqb o 0x280
+        || within 0x400 0x41f o || within 0xd00 0xd17 o || within 0xd1c 0xd27 o || within 0xd90 0xda3 o
+        || is_debug o || is_identity o))
+      || (is_v7 a && (eqb o 0 || eqb o 0xc || within 0x340 0x3ff o || eqb o 0xd8c || within 0xdbc 0xdef o
+        || within 0xf04 0xf33 o || (is_m7 a && within 0xf90 0xfaf o)))
 
 module _ (i : Implementation) (core : Core) (secure : Bool) where
   -- `secure` is the view: which copies the access reaches.
@@ -109,6 +120,16 @@ module _ (i : Implementation) (core : Core) (secure : Bool) where
       go (suc fuel) k v acc = go fuel (suc k) (v / 256)
           (cond (has lanes k && may (first + k)) (List.replace acc (first + k) (real_priority v)) acc)
 
+  -- Whether a write changes a priority that `counts`.
+  moves : (counts : ℕ → Bool) → List ℕ → (first lanes value : ℕ) → Bool
+  moves counts l first lanes value = go 4 0 value
+    where
+      go : ℕ → ℕ → ℕ → Bool
+      go zero k v = false
+      go (suc fuel) k v =
+          (has lanes k && counts (first + k) && not (eqb (List.nth l (first + k) 0) (real_priority v)))
+            || go fuel (suc k) (v / 256)
+
   may_interrupt : ℕ → Bool
   may_interrupt n =
       ltb n a.interrupts && (secure || not a.security || has s.interrupts.nonsecure n)
@@ -130,15 +151,15 @@ module _ (i : Implementation) (core : Core) (secure : Bool) where
 
   -- (bit, exception) pairs for the active, pending and enabled exceptions
   active_bits : List (ℕ × ℕ)
-  active_bits =
-      [ (0, 4), (1, 5), (2, 3), (3, 6), (4, 7), (5, 2), (7, 11), (8, 12), (10, 14), (11, 15) ]
+  active_bits = cond (is_v6 a) [] [ (0, 4), (1, 5), (2, 3), (3, 6), (4, 7), (5, 2), (7, 11), (8, 12), (10, 14), (11, 15) ]
   pending_bits : List (ℕ × ℕ)
   pending_bits = [ (12, 6), (13, 4), (14, 5), (15, 11), (20, 7), (21, 3) ]
   enabled_bits : List (ℕ × ℕ)
   enabled_bits = [ (16, 4), (17, 5), (18, 6), (19, 7) ]
 
   shows : ℕ → Bool
-  shows n = (is_mainline a || eqb n 2 || eqb n 3 || leb 11 n)
+  -- Before Armv8-M, HardFault, NMI and SecureFault don't show.
+  shows n = (is_v8 a || not (eqb n 2 || eqb n 3 || eqb n 7)) && (is_mainline a || eqb n 2 || eqb n 3 || leb 11 n)
       && cond (eqb n 5 || eqb n 2) reaches (cond (eqb n 7) secure (cond (eqb n 12) (is_mainline a && monitors) true))
 
   -- The copy that holds what the view shows of exception `n`.
@@ -170,9 +191,10 @@ module _ (i : Implementation) (core : Core) (secure : Bool) where
   abbrev mpu_region : ℕ → Region
   mpu_region n = List.nth mpu.regions n nothing
 
-  -- RBAR_A1 to A3 replace the low two bits of the region's number.
+  -- RBAR_A1 to A3 replace the low two bits of the region's number. In Armv7-M they are only the same
+  -- register again.
   abbrev alias : ℕ → ℕ
-  alias k = cond (eqb k 0) mpu.number (mpu.number / 4 * 4 + k)
+  alias k = cond (eqb k 0 || not (is_v8 a)) mpu.number (mpu.number / 4 * 4 + k)
 
   -- Four bytes of SHPR, each from the copy that holds its exception.
   system_priorities : (first : ℕ) → ℕ
@@ -292,7 +314,7 @@ module _ (i : Implementation) (core : Core) (secure : Bool) where
             (cond (is 0xd98) mpu.number
             (cond (within 0xd9c 0xdbb o)
               (let r : Region = mpu_region (alias ((o - 0xd9c) / 8)) in
-                cond (eqb ((o - 0xd9c) / 4 % 2) 0) r.base.val r.limit.val)
+                cond (eqb ((o - 0xd9c) / 4 % 2) 0) (r.base.val + cond (is_v8 a) 0 (mpu.number % 16)) r.limit.val)
             (cond (is 0xdc0) (bytes 0)
             (cond (is 0xdc4) (bytes 4)
             (cond (not secure) 0
@@ -315,10 +337,13 @@ module _ (i : Implementation) (core : Core) (secure : Bool) where
   unfoldable pub open_bits : (offset : ℕ) → ℕ
   open_bits o =
       cond (eqb o 0xd04) (0x800000 + b2n (eqb core.regs.exception 0 && is_mainline a) 0x800)
-        (cond (not (is_mainline a && is_v8 a)) 0
+        (cond (not (is_mainline a)) (b2n (is_v6 a && eqb o 0xd0c) 0xffff0000)
+        -- Armv7-M promises nothing for FPCAR once the floats are saved.
+        (cond (is_v7 a && eqb o 0xf38 && has_floats a && not (has s.float_context.secure 0 || has s.float_context.nonsecure 0))
+          0xfffffff8
         (cond (eqb o 0xd34 && not (has (Banked.at s.fault_status secure) 7)) 0xffffffff
         (cond (eqb o 0xd38 && reaches && not (has s.bus_status 7)) 0xffffffff
-        (cond (eqb o 0xde8 && secure && not (has s.secure_status 6)) 0xffffffff 0))))
+        (cond (eqb o 0xde8 && secure && not (has s.secure_status 6)) 0xffffffff 0)))))
 
   -- Reading the control register of SysTick clears its flag.
   unfoldable pub after_read : (offset : ℕ) → Core
@@ -353,27 +378,50 @@ module _ (i : Implementation) (core : Core) (secure : Bool) where
   any_odd m [] = false
   any_odd m (r ∷ rest) = is_odd m r || any_odd m rest
 
+  -- The same for regions by size: a size below the least, subregions of a small one, a base that isn't a
+  -- multiple of the size, and reserved codes for access and type. Armv6-M has no TEX.
+  is_odd_size : Region → Bool
+  is_odd_size r =
+      let size : ℕ = Bits.field r.limit 1 5 in
+      let tex : ℕ = Bits.field r.limit 19 3 in
+      let c : Bool = Bits.bit r.limit 17 in
+      let b : Bool = Bits.bit r.limit 16 in
+      Bits.bit r.limit 0
+        && (ltb size (cond (is_v6 a) 7 4)
+          || (ltb size 7 && not (eqb (Bits.field r.limit 8 8) 0))
+          || not (eqb (r.base.val % 2 ^ (size + 1)) 0)
+          || eqb (Bits.field r.limit 24 3) 4
+          || cond (is_v6 a) (not (eqb tex 0))
+            ((eqb tex 1 && not (beq c b)) || (eqb tex 2 && (c || b)) || eqb tex 3))
+
+  any_odd_size : List Region → Bool
+  any_odd_size [] = false
+  any_odd_size (r ∷ rest) = is_odd_size r || any_odd_size rest
+
   -- The MPU as a write leaves it. It stops the model if the unit then is on with such a region, or off
   -- with HFNMIENA set.
   with_mpu : Mpu → Option Core
   with_mpu m =
       let is_on : Bool = has m.control 0 in
-      let by_limits : Bool =
-          elim a.protection [ Protection.by_limit _ _ ↦ true | _ ↦ false ] in
-      cond ((has m.control 1 && not is_on) || (is_on && by_limits && any_odd m m.regions)) none
+      let has_odd : Bool = elim a.protection [
+        | Protection.by_limit _ _ ↦ any_odd m m.regions
+        | Protection.by_size _ ↦ any_odd_size m.regions
+        | Protection.unprotected ↦ false
+      ] in
+      cond ((has m.control 1 && not is_on) || (is_on && has_odd)) none
         (with_system (record s { mpu = Banked.put s.mpu secure m }))
 
   write_icsr : ℕ → Option Core
   write_icsr x =
       let one : ℕ → ℕ → ℕ → ℕ → ℕ =
         λ n up down mask. cond (has x up) (List.with mask n) (cond (has x down) (List.without mask n) mask) in
-      let g : Faults = record f { pending = one 15 26 25 (one 14 28 27 f.pending) } in
+      let g : Faults = record f { pending = cond (eqb a.ticks 0) (λ p. p) (one 15 26 25) (one 14 28 27 f.pending) } in
       let nmi_to : Bool = copy 2 in
       let t : System = record s { faults = Banked.put s.faults secure g } in
       let n : Faults = Banked.at t.faults nmi_to in
       let clash : ℕ → ℕ → Bool = λ up down. has x up && has x down in
       -- Setting and clearing at once leaves an unknown state.
-      cond (clash 26 25 || clash 28 27 || (reaches && clash 31 30)) none (cond reaches
+      cond (clash 26 25 || clash 28 27 || (reaches && clash 31 30) || (not (is_v8 a) && has x 30)) none (cond reaches
         (with_system
           (record t { faults = Banked.put t.faults nmi_to (record n { pending = one 2 31 30 n.pending }) }))
         (with_system t))
@@ -381,8 +429,9 @@ module _ (i : Implementation) (core : Core) (secure : Bool) where
   -- A write counts only with the key. A request to reset is left to the machine, which sees `none`.
   write_aircr : ℕ → Option Core
   write_aircr x =
-      cond (not (eqb (x / 0x10000) 0x5fa)) (some core)
-        (cond ((has x 2 && (secure || not s.reset_secure_only || not a.security))
+      cond (not (eqb (x / 0x10000) 0x5fa)) (cond (is_v6 a) none (some core))
+        -- The two lowest bits are for debuggers.
+        (cond ((not (is_v8 a) && not (eqb (x % 4) 0)) || (has x 2 && (secure || not s.reset_secure_only || not a.security))
             || (secure && a.security && has x 13 && has x 14)) none
           (let t : System = record s {
               group = Banked.put s.group secure (cond (is_mainline a) (x / 256 % 8) 0);
@@ -395,13 +444,22 @@ module _ (i : Implementation) (core : Core) (secure : Bool) where
 
   -- `across`: Secure code writes to the Non-secure copy. That alone can end a HardFault or an NMI.
   write_shcsr : (across : Bool) → ℕ → Option Core
-  write_shcsr across x = with_system (record s {
+  write_shcsr across x = cond (is_v7 a && raises) none (with_system (record s {
     faults = record { secure = new true; nonsecure = new false };
-  })
+    }))
     where
       may_end : ℕ → Bool
       may_end n = cond (eqb n 3) (across && not (has x 2))
           (cond (eqb n 2) (across && s.faults_nonsecure && not (has x 5)) true)
+      -- Armv7-M promises nothing if that makes an exception pending that can't be taken at once.
+      raises : Bool
+      raises = go pending_bits
+        where
+          go : List (ℕ × ℕ) → Bool
+          go [] = false
+          go ((b, n) ∷ rest) = (has x b && shows n && not (has s.faults.nonsecure.pending n)
+              && not (ltb (Priority.priority a s true (record { number = n; secure = false }))
+                (Priority.execution_priority a s core.regs))) || go rest
       new : Bool → Faults
       new c = let g : Faults = Banked.at s.faults c in record g {
         active = scatter may_end c active_bits g.active x;
@@ -411,10 +469,14 @@ module _ (i : Implementation) (core : Core) (secure : Bool) where
 
   -- `first`, `lanes` and `value` as in `set_four`
   write_priorities : (first lanes value : ℕ) → Option Core
-  write_priorities first lanes value = with_system (record s {
+  write_priorities first lanes value = cond (is_v6 a && disturbs) none (with_system (record s {
     faults = record { secure = new true; nonsecure = new false };
-  })
+    }))
     where
+      -- Armv6-M promises nothing for an exception that is active, or that a program could switch off.
+      disturbs : Bool
+      disturbs = moves (λ k. may_system k && (has s.faults.nonsecure.active (k + 4)
+          || (eqb k 11 && s.ticks.nonsecure.interrupts))) s.faults.nonsecure.priorities first lanes value
       new : Bool → Faults
       new c = let g : Faults = Banked.at s.faults c in record g {
         priorities = set_four g.priorities (λ k. may_system k && beq (copy (k + 4)) c) first lanes value;
@@ -427,25 +489,31 @@ module _ (i : Implementation) (core : Core) (secure : Bool) where
   -- One region register. `k` picks an alias of the region's number.
   write_region : (k : ℕ) (is_limit : Bool) → ℕ → Option Core
   write_region k is_limit x =
-      let n : ℕ = alias k in
+      -- With VALID, a write to MPU_RBAR of the older versions picks the region itself.
+      let picks : Bool = not (is_v8 a) && not is_limit && has x 4 in
+      let n : ℕ = cond picks (x % 16) (alias k) in
       let r : Region = mpu_region n in
-      with_mpu (record mpu {
+      let count : ℕ = List.length mpu.regions in
+      cond (eqb count 0) (some core) (cond (picks && leb count n) none (with_mpu (record mpu {
+        number = cond picks n mpu.number;
         regions = List.replace mpu.regions n
-          (cond is_limit (record r { limit = Bits.word (real_limit x) }) (record r { base = Bits.word x }));
-      })
+          (cond is_limit (record r { limit = Bits.word (real_limit x) })
+            (record r { base = Bits.word (cond (is_v8 a) x (x / 32 * 32)) }));
+      })))
 
   -- `lanes` has a bit for each byte written, and `value` stands at its place in the word. The
   -- result is `none` where the model doesn't follow, as for a reset.
   unfoldable pub write : (across : Bool) → (offset lanes value : ℕ) → Option Core
   unfolding visible set_word clear_word set_four may_interrupt monitors may_system active_bits pending_bits
-      enabled_bits shows scatter nothing is_odd any_odd with_mpu write_icsr write_aircr write_shcsr write_priorities write_region
+      enabled_bits shows scatter moves nothing is_odd any_odd is_odd_size any_odd_size with_mpu write_icsr write_aircr write_shcsr write_priorities write_region
   write across o lanes x =
       let k : ℕ = o / 4 % 16 in
       let n : Interrupts = s.interrupts in
       let bank : ℕ → ℕ → Bool = λ first count. within first (first + 4 * count - 1) o in
       cond (bank 0x400 124)
-        (with_interrupts
-          (record n { priorities = set_four n.priorities may_interrupt (o - 0x400) lanes x }))
+        (cond (is_v6 a && moves (λ j. has (bit_or n.enabled n.active) j) n.priorities (o - 0x400) lanes x) none
+          (with_interrupts
+            (record n { priorities = set_four n.priorities may_interrupt (o - 0x400) lanes x })))
         (cond (within 0xd18 0xd23 o)
           (write_priorities (o - 0xd18) lanes x)
         (cond (eqb o 0xd28) (with_system (record s {
@@ -472,7 +540,7 @@ module _ (i : Implementation) (core : Core) (secure : Bool) where
       low =
           -- CPPWR lets the state of coprocessors be lost, which the model doesn't follow.
           cond (is 0xc && not (eqb x 0) && is_v8 a) none
-          (cond (is 0x8) (cond (secure || not a.security) (with_system (record s { auxiliary = x })) (some core))
+          (cond (is 0x8) (cond ((secure || not a.security) && not (is_m0plus a)) (with_system (record s { auxiliary = x })) (some core))
             (cond (is 0x10) (with_tick (record tick {
               enabled = has x 0; interrupts = has x 1; source = has x 2;
             }))
@@ -481,7 +549,7 @@ module _ (i : Implementation) (core : Core) (secure : Bool) where
             (cond (is 0xd04) (write_icsr x)
             (cond (is 0xd08)
               (cond a.movable_vectors (with_system (record s {
-                vectors = Banked.put s.vectors secure (Bits.word (x / 128 * 128));
+                vectors = Banked.put s.vectors secure (Bits.word (let g : ℕ = cond (is_m0plus a) 256 128 in x / g * g));
               })) (some core))
             (cond (is 0xd0c) (write_aircr x)
             (cond (is 0xd10) (with_system (record s {
@@ -490,7 +558,9 @@ module _ (i : Implementation) (core : Core) (secure : Bool) where
             (cond (is 0xd14) (with_system (record s {
               configuration = cond (is_mainline a)
                 (with_ignored (Banked.put s.configuration secure
-                  (cond (is_v8 a) (0x201 + bit_and x 0x41a) (bit_and x 0x21b))))
+                  (cond (is_v8 a) (0x201 + bit_and x 0x41a)
+                    -- Cortex-M7 always aligns the stack, and its caches and branch prediction have bits.
+                    (cond (is_m7 a) (0x40200 + bit_and x 0x3001b) (bit_and x 0x21b)))))
                 s.configuration;
             }))
             (cond (is 0xd24) (write_shcsr across x)

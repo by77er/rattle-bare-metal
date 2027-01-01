@@ -4,7 +4,7 @@ from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^�
 use ArmM.Base.Bits
 from ArmM.Base.Bits use Word
 use ArmM.Base.List
-from ArmM.Config.Arch use Arch, has_floats, is_mainline, is_v8
+from ArmM.Config.Arch use Arch, has_floats, is_mainline, is_v7, is_v8
 use ArmM.Exception.Priority
 from ArmM.Exec.Common use After, below_limit, finish
 from ArmM.Machine.Prog use Fault, Unknown
@@ -136,7 +136,7 @@ write_special k mask rn = do
     (stuck Unknown.unpredictable_instruction)
   cond (ltb k 8)
     (when (ltb k 4) (change_regs λ q.
-      let new : Flags = Regs.word_flags x in
+      let new : Flags = Regs.real_flags (is_mainline i.arch) i.arch.dsp (Regs.word_flags x) in
       let some_flags : Flags = cond (List.has mask 1) (record new { ge = q.flags.ge }) q.flags in
       record q {
         flags = cond (List.has mask 0 && i.arch.dsp) (record some_flags { ge = new.ge }) some_flags;
@@ -183,7 +183,14 @@ hint h = elim h [
 ]
 
 unfoldable pub barrier : Barrier → ℕ → Sem Unit
-barrier which option = do call (Request.barrier which option); skip
+barrier which option = do
+  i ← implementation
+  r ← regs
+  -- Armv7-M wants ISB at the end of an IT block, if it is in one. `block` has moved on already.
+  when (is_v7 i.arch && not (eqb r.block 0) && elim which [ Barrier.isb ↦ true | _ ↦ false ])
+    (stuck Unknown.unpredictable_instruction)
+  call (Request.barrier which option)
+  skip
 
 -- ## Security
 

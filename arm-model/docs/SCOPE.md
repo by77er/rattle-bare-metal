@@ -33,8 +33,8 @@ The versions are not subsets of each other, so `Arch` works in two ways.
 |---|---|---|
 | Cortex-M33, M35P | v8-M Mainline | nothing in the core; its own settings |
 | Cortex-M23 | v8-M Baseline | tests of its security |
-| Cortex-M0, M0+ | v6-M | tests of the MPU. The RP2040 would add a chip layer of its own, a small one. |
-| Cortex-M3, M4 | v7-M, v7E-M | bit-banding; tests of the MPU |
+| Cortex-M0, M0+ | v6-M | tests of the MPU on that version. The RP2040 would add a chip layer of its own, a small one. |
+| Cortex-M3, M4 | v7-M, v7E-M | nothing in the core; a chip's own memory map |
 | Cortex-M7 | v7E-M | as M4, and also caches and TCMs |
 | Cortex-M52, M55, M85 | v8.1-M | vectors (MVE), low-overhead loops, PXN and more. Not planned here. |
 
@@ -61,11 +61,10 @@ The goal is the whole RP2350 but its Hazard3 (RISC-V) processors. Two things sta
 
 These are still missing, and are being added in this order:
 
-1. The boot ROM's code. It is ordinary code that the model could run, but no image of it is included.
-2. Debug: halting, breakpoints, watchpoints and trace. Until then the debugger is assumed absent. Power states below ordinary sleep come with it.
+1. Debug: halting, breakpoints, watchpoints and trace. Until then the debugger is assumed absent. Power states below ordinary sleep come with it.
+2. The boot ROM's code. It is ordinary code that the model could run, but no image of it is included.
 3. A memory system that is as weak as Arm allows, beside the present one.
-4. What Arm's manuals for Armv6-M and Armv7-M say differently. They have been read, but about 70 points aren't changed yet.
-5. Time: cycles, wait states and bus priority. A run says which steps happen, not when.
+4. Time: cycles, wait states and bus priority. A run says which steps happen, not when.
 
 Devices outside the processors are [a library of their own](../chips/rp2350/devices).
 
@@ -94,7 +93,7 @@ It would also need things that this model doesn't give: a statement of what can 
 |---|---|
 | Proved | Theorems that AnTT checks, listed in `docs/THEOREMS.md`. They are about the model. |
 | Tested | That the model agrees with other tools: LLVM for encodings, QEMU and Unicorn for behaviour. |
-| Assumed | That the model agrees with the chip, and for Armv6-M and Armv7-M with their manuals. No RP2350 was at hand, so nothing has been compared with one. |
+| Assumed | That the model agrees with the chip. No RP2350 was at hand, so nothing has been compared with one. |
 | Read | That the model says what Arm's manual and the chip's datasheet say. The rules were compared one by one, by reading, and `docs/CHECKED.md` lists which. |
 
 QEMU and Unicorn share code, so they count as one witness, and QEMU has known gaps for this processor. Where they differ from Arm's manual the model follows the manual and `docs/DIFFERENCES.md` says so.
@@ -103,4 +102,5 @@ QEMU and Unicorn share code, so they count as one witness, and QEMU has known ga
 
 - *Armv8-M Architecture Reference Manual*, Arm DDI 0553B.y. Arm doesn't permit copying it, so the rules here are in words of their own and refer to it by name.
 - *RP2350 Datasheet*, Raspberry Pi, build of 19 November 2026, and the headers of `pico-sdk` (BSD-3-Clause).
+- The same manuals for Armv7-M (DDI 0403E.e) and Armv6-M (DDI 0419E), and the technical reference manuals of Arm's processors. `docs/CHECKED.md` names them.
 - The structure follows Rattle's `x86-model` (Apache-2.0).

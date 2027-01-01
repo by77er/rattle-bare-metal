@@ -1,9 +1,9 @@
 -- SPDX-License-Identifier: Apache-2.0
 -- What differs between M-profile processors. Some settings add an instruction or a register. Others
 -- choose between rules, since the versions of the architecture are not subsets of each other.
-from Prim.Native.Nat use ℕ, ◌%◌
+from Prim.Native.Nat use ℕ, ◌%◌, ◌/◌
 from native.Bool use eqb, leb
-from std.Bool use Bool, false, true, not, ◌&&◌, ◌||◌
+from std.Bool use Bool, cond, false, true, not, ◌&&◌, ◌||◌
 from std.Path use ◌≡◌
 
 pub data Version : Type 0 where
@@ -66,6 +66,20 @@ module _ (a : Arch) where
   abbrev pub has_double : Bool
   has_double = elim a.floats [ double ↦ true | _ ↦ false ]
 
+  -- The number of the design. The model knows by it what Arm settled for its own processors, where the
+  -- architecture leaves a choice.
+  abbrev pub part : ℕ
+  part = a.cpuid / 16 % 0x1000
+
+  abbrev pub is_m0plus : Bool
+  is_m0plus = eqb part 0xc60
+
+  abbrev pub is_m3_or_m4 : Bool
+  is_m3_or_m4 = eqb part 0xc23 || eqb part 0xc24
+
+  abbrev pub is_m7 : Bool
+  is_m7 = eqb part 0xc27
+
   -- Stack limit registers: Mainline has them in both states, Baseline in Secure state only.
   abbrev pub has_stack_limits : (secure : Bool) → Bool
   has_stack_limits secure = elim a.version [
@@ -83,7 +97,7 @@ module _ (a : Arch) where
       && leb a.attribution 8
       && elim a.protection [
         | unprotected ↦ true
-        | by_size n ↦ not is_v8 && (eqb n 8 || (is_v7 && eqb n 16))
+        | by_size n ↦ not is_v8 && a.unprivileged && (eqb n 8 || (is_v7 && eqb n 16))
         | by_limit s ns ↦ is_v8 && allowed s && allowed ns && (a.security || eqb s 0)
       ]
       -- DSP and floats need the Main Extension.
@@ -95,7 +109,7 @@ module _ (a : Arch) where
       && elim a.version [
         | v6 ↦ eqb a.priority_bits 2 && leb a.interrupts 32
         | v8_base ↦ eqb a.priority_bits 2 && leb a.interrupts 240
-        | _ ↦ leb 3 a.priority_bits && leb a.priority_bits 8 && leb a.interrupts 480
+        | _ ↦ leb 3 a.priority_bits && leb a.priority_bits 8 && leb a.interrupts (cond is_v7 496 480)
       ]
       && elim a.version [
         | v6 ↦ leb a.ticks 1

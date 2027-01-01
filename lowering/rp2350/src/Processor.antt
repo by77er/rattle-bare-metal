@@ -2,6 +2,7 @@
 -- The RP2350's processors can run compiled code. They start in Secure state, privileged, with the MPU
 -- and the SAU off, and no interrupt enabled. As long as that stays so, code runs from flash, memory for
 -- data is the SRAM, and all devices can be reached.
+use ArmM.Base.Bits
 from ArmM.Base.Bits use Word
 use ArmM.Base.List
 use ArmM.Exception.Faults
@@ -9,7 +10,7 @@ use ArmM.Exception.Priority
 use ArmM.Machine.Memory
 use ArmM.Machine.Protection
 from ArmM.Machine.Protection use Attribution, Wish
-from ArmM.Machine.Request use Access, Purpose
+from ArmM.Machine.Request use Access, MemoryType, Purpose
 from ArmM.Machine.Sem use Fixed
 use ArmM.Outside
 use ArmM.Reset
@@ -28,7 +29,7 @@ from native.Bool use eqb, leb, leb-eq-false_iff, ltb-eq-false_iff, ltb-eq-true_i
 from std.Bool use Bool, and-false, cond, false, not, true, ◌&&◌, ◌||◌
 from std.Logic use inl
 from std.Option use none
-from std.Path use refl, ◌≡◌
+from std.Path use refl, sym, ◌≡◌
 
 -- The first window on the flash, without the 16 MB behind it that the chip's model leaves open.
 abbrev pub flash : Area
@@ -81,7 +82,6 @@ pub sites : (g : Layout) → Sites Chip.processor (places g)
 unfolding Chip.processor
 sites g = record {
   mainline = refl;
-  ram_in_one_region = one_region;
   code_fits = omega g.in_flash;
   ram_fits = omega;
   devices_apart = λ at size some inside.
@@ -163,8 +163,42 @@ module _ (g : Layout) (s : System) (r : Regs) (plain : Plain s r) where
           not (List.has s.mpu.secure.control 1)
           && Priority.wants_negative Chip.processor.arch s (record r { secure = true }) true))
 
+  -- All of the SRAM is one kind of memory.
+  one_kind : (writes : Bool) (at : Word)
+      → (0x20000000 ≤ at.val) × (at.val < 0x40000000)
+      → Memory.kind_at Chip.processor s r writes (Memory.usual r) at ≡ MemoryType.normal false
+  unfolding Memory.kind_at Protection.by_default Protection.default_kind Memory.usual
+  one_kind writes at (low, high) =
+      rw
+        (by_map
+            (record {
+              writes = writes;
+              fetches = false;
+              privileged = Regs.privileged_in r r.secure;
+            })
+            at,
+          (ltb-eq-true_iff at.val 0x40000000).1 high, (ltb-eq-false_iff at.val 0x20000000).1 low)
+        refl
+
+  clear : (writes : Bool) (at : Word) (size : ℕ)
+      → size ≤ 4
+      → covers sram at.val size ≡ true
+      → Memory.is_unclear Chip.processor s r writes (Memory.usual r) at size ≡ false
+  unfolding Memory.is_unclear Memory.mixes
+  clear writes at size small inside =
+      let (low, high) = covered sram at.val size inside in
+      let none_between : size / 32 ≡ 0 = omega small in
+      let first : at.val + 0 ≡ (Bits.word (at.val + 0)).val = sym (Bits.val-of-small 32 (at.val + 0) (omega high)) in
+      let last : at.val + (size - 1) ≡ (Bits.word (at.val + (size - 1))).val =
+        sym (Bits.val-of-small 32 (at.val + (size - 1)) (omega (small, high))) in
+      rw (one_region at size inside, none_between,
+          one_kind writes (Bits.word (at.val + 0)) (omega (first, low, high)),
+          one_kind writes (Bits.word (at.val + (size - 1))) (omega (last, low, high, small)),
+          one_kind writes at (omega (low, high)))
+        refl
+
   pub ground : Ground Chip.processor s r (places g)
-  unfolding Protection.by_default Protection.default_kind
+  unfolding Protection.by_default Protection.default_kind Chip.processor
   ground = record {
     quiet = none_due _;
     code_own = λ at inside. owned true at (omega (g.in_flash, covered g.code at.val 2 inside));
@@ -180,6 +214,8 @@ module _ (g : Layout) (s : System) (r : Regs) (plain : Plain s r) where
             (ltb-eq-true_iff at.val 0x40000000).1
               (omega (g.in_flash, covered g.code at.val 2 inside)))
           refl;
+    ram_in_one_region = clear;
+    code_normal = λ at inside. and-false _;
     ram = opens (covers sram) λ at size inside. omega (covered sram at.val size inside);
     devices = opens g.has λ at size inside. omega (g.there at.val size inside);
     fits = λ x secure privileged why.

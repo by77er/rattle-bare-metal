@@ -4,7 +4,7 @@ from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌^◌
 use ArmM.Base.Bits
 from ArmM.Base.Bits use Word, ◌⊞◌, ◌⊟◌
 use ArmM.Base.List
-from ArmM.Config.Arch use is_v8
+from ArmM.Config.Arch use is_v6, is_v8
 use ArmM.Exec.Common
 from ArmM.Exec.Common use
     After, branch_exchange, branch_plain, check_base, check_span, check_store, finish, holds, is_pc, is_sp
@@ -56,7 +56,9 @@ load size is_signed unprivileged rt place = do
   o ← as_code
   x ← locate place
   -- The PC takes only aligned words.
-  when (is_pc rt && not (eqb (x.val % 4) 0)) (stuck Unknown.unpredictable_instruction)
+  when (is_pc rt) do
+    when (not (eqb (x.val % 4) 0)) (stuck Unknown.unpredictable_instruction)
+    Memory.plain_for_code o x
   v ← Memory.read (record o { privileged = o.privileged && not unprivileged }) x (bytes size)
   let w : Word = cond is_signed (Bits.sign_extend 32 (Bits.of (8 * bytes size) v)) (Bits.word v)
   cond (is_pc rt) (branch_exchange false w) (finish (set rt w))
@@ -99,7 +101,7 @@ load_two rt rt2 place = do
   when (elim place [ Place.literal _ _ ↦ not (eqb (r.pc.val % 4) 0) | _ ↦ false ])
     (stuck Unknown.unpredictable_instruction)
   x ← locate place
-  Memory.within_region x 8
+  Memory.within_region false o x 8
   on_fault (undo r [ rt, rt2 ]) do
     v ← Memory.read_aligned o x 4
     w ← Memory.read_aligned o (Memory.plus x 4) 4
@@ -115,7 +117,7 @@ store_two rt rt2 place = do
   r ← regs
   x ← locate place
   check_place r place
-  Memory.within_region x 8
+  Memory.within_region true o x 8
   Memory.write_aligned o x 4 v.val
   Memory.write_aligned o (Memory.plus x 4) 4 w.val
 
@@ -133,7 +135,7 @@ load_many down writeback rn list = do
   let low : Word = cond down (x ⊟ Bits.word (span list)) x
   let new : Word = cond down low (x ⊞ Bits.word (span list))
   when writeback do check_span rn x new; set rn new
-  Memory.within_region low (span list)
+  Memory.within_region false o low (span list)
   on_fault (undo before (others list)) (go o list low)
   where
     -- The base keeps its value.
@@ -145,7 +147,7 @@ load_many down writeback rn list = do
     go o (r ∷ rest) at = do
       v ← Memory.read_aligned o at 4
       -- The PC comes last.
-      cond (is_pc r) (branch_exchange false (Bits.word v)) do
+      cond (is_pc r) (do Memory.plain_for_code o at; branch_exchange false (Bits.word v)) do
         set r (Bits.word v)
         go o rest (Memory.plus at 4)
 
@@ -156,7 +158,7 @@ store_many down writeback rn list = do
   let low : Word = cond down (x ⊟ Bits.word (span list)) x
   let new : Word = cond down low (x ⊞ Bits.word (span list))
   when writeback (check_span rn x new)
-  Memory.within_region low (span list)
+  Memory.within_region true o low (span list)
   go o true list low
   when writeback (set rn new)
   where
@@ -242,7 +244,7 @@ branch_to links to_nonsecure rm = do
   x ← get rm
   r ← regs
   i ← implementation
-  when (is_v8 i.arch && (is_pc rm || is_sp rm)) (stuck Unknown.unpredictable_instruction)
+  when ((is_v8 i.arch && (is_pc rm || is_sp rm)) || (is_v6 i.arch && is_pc rm)) (stuck Unknown.unpredictable_instruction)
   when (to_nonsecure && not r.secure) (fail Fault.undefined_instruction)
   cond (not links) (branch_exchange to_nonsecure x) (finish
     (cond (to_nonsecure && not (Bits.bit x 0)) (call_nonsecure x) do

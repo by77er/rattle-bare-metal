@@ -1,11 +1,12 @@
 # Which rules were checked against the manuals
 
-For version 0.2.0, the model was read against two manuals, rule by rule, and what differed was changed.
+The model was read against these manuals, rule by rule, and what differed was changed: for version 0.2.0 the first two, and since then the older versions of the architecture.
 
 - **Arm:** *Armv8-M Architecture Reference Manual*, DDI 0553B.y
+- **Older versions:** *Armv7-M*, DDI 0403E.e, and *Armv6-M*, DDI 0419E, with the technical reference manuals of Cortex-M0+ r0p1, M3 r2p1, M4 r0p1 and M7 r1p1 for what these leave to Arm's own designs
 - **Chip:** *RP2350 Datasheet*, build of 19 November 2026
 
-This was reading, not proof: someone can have misread a rule on either side. Where the manual calls something UNPREDICTABLE, the model should stop. Where it calls a value UNKNOWN, the model should ask for any value or stop. Where it offers a choice, the model should allow every choice or stop. Settings for Cortex-M0, M0+, M3, M4 and M7 need the manuals of Armv6-M and Armv7-M, which weren't at hand.
+This was reading, not proof: someone can have misread a rule on either side. Where the manual calls something UNPREDICTABLE, the model should stop. Where it calls a value UNKNOWN, the model should ask for any value or stop. Where it offers a choice, the model should allow every choice or stop.
 
 ## Arm's manual
 
@@ -40,12 +41,16 @@ Not checked, because the model doesn't have it or stops there:
 
 ## Settings of other processors
 
-| Subject | Checked |
+| Subject | Checked against |
 |---|---|
-| Armv8-M Baseline (Cortex-M23) | against the same manual, where it names Baseline |
-| Armv6-M, Armv7-M: regions by size, EXC_RETURN, faults, unaligned accesses, absent instructions | no. They rest on general knowledge, LLVM and QEMU. |
-| Which instructions each processor has | against LLVM only |
-| FPCCR's bit 10 for Armv7-M, the MVFR registers | no |
+| Armv8-M Baseline (Cortex-M23) | DDI 0553B.y, where it names Baseline |
+| Armv7-M: modes and registers, reset, priorities, entry and return, derived and late exceptions, lockup, floats and their lazy saving | B1 |
+| Armv7-M: memory model, alignment, device memory, bit-banding | A3, B2, and for bit-banding the manual of Cortex-M3, 3.7 |
+| Armv7-M: system registers, SysTick, NVIC, regions by size | B3 |
+| Armv7-M: instructions that Armv8-M changed, with their UNPREDICTABLE cases | A5, A7 |
+| Armv6-M: the same subjects | A3, A5, A6, B1, B3 |
+| Which instructions each processor has | A5 of each manual, and against LLVM |
+| The MVFR registers | no |
 
 ## The RP2350 datasheet
 
@@ -63,6 +68,19 @@ Not checked, because the model doesn't have it or stops there:
 | Redundancy coprocessor, with the canary and random functions | 3.6.3 | yes |
 | Access control of devices (`ACCESSCTRL`) | 10.6 | not modelled |
 | Errata | appendix D | those that touch the parts above |
+
+### Where the older manuals leave a choice
+
+The model takes what Arm's design of that number does, if its reference manual says so (`Arch.part`), and otherwise allows each choice or stops:
+
+- **MMFAR and BFAR** are one register on Cortex-M3 and M4. A new fault there makes the address of the other kind invalid, which is how the model reads that the two marks exclude each other.
+- **After a lockup**, Armv7-M fetches the same instruction again and again, so the model may try it again at any moment. The address that an NMI then saves is that of the instruction or 0xFFFFFFFE. What IPSR and FAULTMASK show during it is as before the fault, though the manual lets them change.
+- **A fault of stacking with the same group priority** as the exception that is taken may come first or second.
+- **Returns that fail:** Armv6-M promises nothing for nearly all of them, and the model stops. Armv7-M puts a frame with a wrong exception number back on the stack. The model follows that for frames without floats, and stops for the others.
+- **Armv7-M contradicts itself** on whether HardFault ends with the return of another exception. The model stops there.
+- **Unaligned accesses to device memory** stop the model for Armv7-M, and fault on Cortex-M7.
+- **Registers that a version lacks** stop the model, as reads and writes of them promise nothing there.
+- **Changing MPU_RBAR before MPU_RASR** while the region and the MPU are on stops the model if the base doesn't fit the old size in between.
 
 ## What can't be read from a manual
 

@@ -1,0 +1,71 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Bit-banding on examples that the manual of Cortex-M3 gives, each checked by computing.
+from Prim.Native.Nat use ℕ
+use ArmM.Base.Bits
+from ArmM.Machine.Request use Access, MemoryType, Purpose
+use ArmM.World.Banding
+use ArmM.World.Device
+from ArmM.World.Device use Device, Reply, Requester
+use ArmM.World.Store
+from ArmM.World.Store use Tree
+from std.Bool use Bool, false, true
+from std.Path use refl, ◌≡◌
+
+abbrev memory : Device Tree
+memory = Banding.banded Device.ram
+
+abbrev word : (at : ℕ) → Access
+word at = record {
+  address = Bits.word at; size = 4; to_secure = false; privileged = true; purpose = Purpose.data_access;
+  kind = MemoryType.normal false; ordered = false;
+}
+
+abbrev byte : (at : ℕ) → Access
+byte at = record (word at) { size = 1 }
+
+abbrev code : (at : ℕ) → Access
+code at = record (word at) { purpose = Purpose.fetching }
+
+abbrev cpu : Requester
+cpu = Requester.processor 0
+
+-- A tree with the given byte at an address.
+abbrev holding : (at value : ℕ) → Tree
+holding at v = Store.write Tree.blank at 1 v
+
+abbrev reads : Access → Tree → Reply ℕ
+reads x s = (memory.read cpu x s).0
+
+abbrev after : (at value : ℕ) → Tree → Tree
+after at v s = (memory.write cpu (word at) v s).1
+
+-- The four aliases that the manual works out.
+last_byte_low : reads (word 0x23ffffe0) (holding 0x200fffff 0x01) ≡ Reply.answers 1
+unfolding Banding.banded Bits.of Store.read Store.get Store.write Store.set
+last_byte_low = refl
+
+last_byte_high : reads (word 0x23fffffc) (holding 0x200fffff 0x80) ≡ Reply.answers 1
+unfolding Banding.banded Bits.of Store.read Store.get Store.write Store.set
+last_byte_high = refl
+
+first_byte_low : reads (word 0x22000000) (holding 0x20000000 0xfe) ≡ Reply.answers 0
+unfolding Banding.banded Bits.of Store.read Store.get Store.write Store.set
+first_byte_low = refl
+
+first_byte_high : reads (word 0x2200001c) (holding 0x20000000 0x80) ≡ Reply.answers 1
+unfolding Banding.banded Bits.of Store.read Store.get Store.write Store.set
+first_byte_high = refl
+
+-- Only the lowest bit of the value counts, and the other bits of the byte stay.
+sets : reads (byte 0x40000003) (after 0x42000068 0xff (holding 0x40000003 0x81)) ≡ Reply.answers 0x85
+unfolding Banding.banded Bits.of Store.read Store.get Store.write Store.set
+sets = refl
+
+clears : reads (byte 0x40000003) (after 0x42000068 0x0e (holding 0x40000003 0xff)) ≡ Reply.answers 0xfb
+unfolding Banding.banded Bits.of Store.read Store.get Store.write Store.set
+clears = refl
+
+-- Code isn't fetched through an alias.
+fetches : reads (code 0x22000000) (Store.write Tree.blank 0x22000000 4 0xbf00bf00) ≡ Reply.answers 0xbf00bf00
+unfolding Banding.banded Bits.of Store.read Store.get Store.write Store.set
+fetches = refl

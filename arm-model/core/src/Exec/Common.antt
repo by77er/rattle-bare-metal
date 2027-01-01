@@ -148,7 +148,7 @@ function_return = do
   let sp : Word = Regs.sp_of r true
   let o : Origin = record {
     from_secure = true; privileged = Regs.privileged_in r true; purpose = Purpose.stacking;
-    why = MemoryFault.on_unstacking; ordered = false; negative = none;
+    why = MemoryFault.on_unstacking; ordered = false; negative = none; whole = none;
   }
   when (not (eqb (sp.val % 8) 0)) (stuck Unknown.unpredictable_instruction)
   back ← Memory.read_aligned o sp 4

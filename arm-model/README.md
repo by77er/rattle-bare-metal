@@ -55,8 +55,8 @@ It breaks code written for 0.1.0:
 - `Exception.Entry` and `Exception.Return` have other parts, though `Entry.take` and `Step.step` keep their types.
 - Where code may run is `Protection.may_run` for a region, and `default_runs` only for the default map.
 
-**Since 0.2.0, and not yet released:** the double-precision coprocessor, and the interpolators, TMDS encoder and platform timer of the SIO. It will be 0.3.0, as it breaks code: the world of `RP2350` has a field `dcp`, `Coprocessors.give` takes the value of what is open, and the chip's bus shares `advance` between its devices and the SIO's timer.
+**Since 0.2.0, and not yet released:** the double-precision coprocessor, the interpolators, TMDS encoder and platform timer of the SIO, and what [the manuals of Armv6-M and Armv7-M](docs/CHECKED.md#settings-of-other-processors) say differently. It will be 0.3.0, as it breaks code: the world of `RP2350` has a field `dcp`, `Coprocessors.give` takes the value of what is open, the chip's bus shares `advance` between its devices and the SIO's timer, `Memory.Origin`, `Entry.Link` and some functions for faults have more parts, and accesses to memory of two kinds at once stop.
 
 ## Sources
 
-The rules follow the *Armv8-M Architecture Reference Manual* (Arm DDI 0553B.y), in words and definitions of their own. Nothing of its text or pseudocode is copied. Facts about the chip come from the *RP2350 Datasheet*, and from Raspberry Pi's `pico-sdk` and boot ROM sources. Licence: Apache-2.0.
+The rules follow Arm's [manuals](docs/CHECKED.md) for Armv8-M, Armv7-M and Armv6-M, in words and definitions of their own. Nothing of its text or pseudocode is copied. Facts about the chip come from the *RP2350 Datasheet*, and from Raspberry Pi's `pico-sdk` and boot ROM sources. Licence: Apache-2.0.

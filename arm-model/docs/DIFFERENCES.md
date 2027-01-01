@@ -9,6 +9,8 @@ No real processor was at hand. Three tools stood in: LLVM 18 for encodings, Unic
 | `single.py` | one instruction or IT block from a random state, with Unicorn | 9,000 for Cortex-M33, 20,000 of floats, and 25,000 for M0, M3, M4 and M7: none unexplained |
 | `lockstep.py` | every register after every step of random programs with faults, interrupts and changes of security state, with QEMU's `mps2-an505` | 2,300 programs of about 150 steps, half of them with floats: none unexplained |
 | `one.py` | a compiled C program with two threads, supervisor calls and faults, with QEMU | Cortex-M0, M3, M4, M7 and M33, each at four levels of optimization: all results the same |
+| `PROGRAM=regions one.py` | random MPU regions of every size, set up in each way that Armv7-M has, with accesses at their edges and both kinds of stack alignment, with QEMU | 11 programs of 960 accesses each, on Cortex-M3, M4 and M7: all the same |
+| `src/Banding.antt` | bit-banding, on the examples that Arm gives for Cortex-M3 and a few more | AnTT computes them: all right |
 | `hardware/simulator.py` | short programs with every register compared, in a form that [a Pico 2 can run too](../tests/hardware/README.md), with QEMU | 2,400 programs: all the same |
 | `agree.py` | the compiled model, which the other tests run, with AnTT's own evaluation of single steps | 800 steps: all the same |
 | `dcp.py` | the SDK's 40 routines for the double-precision coprocessor, with exact arithmetic | 12,000 results, with 1,300 interrupts that use it meanwhile: all right |
@@ -19,7 +21,7 @@ A test leaves a case out where the model stops, and accepts the simulator's valu
 
 Those are the runs on version 0.2.0, or close to its end. Version 0.1.0 passed larger ones of `single.py`: over 220,000, and 50,000 of floats.
 
-None of the tests runs code from a region above 0x40000000, or checks the MPU of Armv6-M and Armv7-M.
+None of the tests runs code from a region above 0x40000000, or checks the MPU of Armv6-M.
 
 ## Where the model follows the manual and a simulator doesn't
 
@@ -41,6 +43,8 @@ QEMU:
 - answers 0 to a read of a part of a system register that only takes words. The model stops, as this is UNPREDICTABLE.
 - loses the last value of a register if a trapped division should have overwritten it, unless it runs one instruction at a time
 
+- forgets that a subregion smaller than 1 KB is off, until a register of the MPU is written
+
 Unicorn:
 
 - doesn't check that LDM, STM, LDRD and the like are aligned, and keeps the two lowest bits of SP
@@ -55,6 +59,8 @@ LLVM:
 - takes BXNS, BLXNS and TT for processors without the Security Extension
 
 ## Mistakes found so far
+
+**By reading the older manuals, in 0.2.0.** About 70 points differed for Cortex-M0 to M7. The ones that matter most to a user: MPU_RBAR ignored its VALID bit and region number, which is the usual way to set regions up, its copies picked other regions, and some cached memory counted as device memory. New floats lost the flags of FPSCR, and the address of a fault could be read while it was invalid.
 
 **By the tests, before 0.1.0.** Compiled C showed that subtractions of some constants were read as float instructions, which the random tests had excused as floats without access. One run of `board.py` that never ended was right, since the test program could sleep through its last interrupt.
 

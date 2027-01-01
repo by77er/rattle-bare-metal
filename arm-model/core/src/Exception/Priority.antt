@@ -55,7 +55,7 @@ is_banked n = eqb n 3 || eqb n 4 || eqb n 6 || eqb n 11 || eqb n 14 || eqb n 15
 
 -- Whether the processor has an exception of this number (0 stands for none).
 abbrev pub exists : Arch → ℕ → Bool
-exists a n = leb n 3 || eqb n 11 || leb 14 n && ltb n (16 + a.interrupts)
+exists a n = leb n 3 || eqb n 11 || (leb 14 n && ltb n (16 + a.interrupts) && not (eqb n 15 && eqb a.ticks 0))
     || (is_mainline a && (eqb n 12 || (leb 4 n && leb n 7)))
 
 module _ (a : Arch) (s : System) where

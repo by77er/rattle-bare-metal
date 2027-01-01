@@ -16,6 +16,7 @@
 | Stack limits | Armv8-M Mainline |
 | NVIC, SysTick, system control space | registers that hold state, and the software trigger register |
 | Sleep | WFI, WFE, SEV, sleep on exit, SEVONPEND |
+| Bit-banding | `ArmM.World.Banding`, for a chip with Cortex-M3 or M4 that has it. Only words of the alias regions are accesses to bits. |
 
 Left out:
 
@@ -23,7 +24,6 @@ Left out:
 - Debug and trace registers, the identification registers other than CPUID and what describes the MPU and SAU, and CPPWR, which can switch a coprocessor off. An access stops the model.
 - Continuing a load or store of several registers that an interrupt cut short. The model never cuts one short itself.
 - A reset that software asks for, through AIRCR. It stops the model.
-- Bit-banding of Cortex-M3 and M4.
 - Caches and tightly coupled memories of Cortex-M7, and all of ACTLR but one bit.
 - Imprecise bus faults: every fault of an access is reported at that access.
 - Time.

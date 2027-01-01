@@ -4,7 +4,7 @@ from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌
 use ArmM.Base.Bits
 from ArmM.Base.Bits use Word
 use ArmM.Base.List
-from ArmM.Config.Arch use Arch, is_v8
+from ArmM.Config.Arch use Arch, is_mainline, is_v7, is_v8
 use ArmM.Exception.Faults
 from ArmM.Exception.Faults use Derived
 use ArmM.Exception.Frames
@@ -22,8 +22,8 @@ use ArmM.State.Regs
 from ArmM.State.Regs use General, Regs
 from ArmM.Syntax.Reg use Reg
 from ArmM.State.System use Faults, System
-from native.Bool use eqb, leb
-from std.Bool use Bool, cond, false, true, not, ◌&&◌, ◌||◌
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, beq, cond, false, true, not, ◌&&◌, ◌||◌
 from std.Option use Option, none, some
 
 -- EXC_RETURN, the value that LR holds in a handler.
@@ -33,6 +33,7 @@ pub record Link : Type 0 where
   pub basic : Bool  -- bit 4: a frame without floats
   pub thread : Bool  -- bit 3
   pub process : Bool  -- bit 2
+  pub odd : Bool  -- bit 1, which only a wrong value has
   pub to_secure : Bool  -- bit 0: whose exception it was
 
 abbrev b2n : Bool → ℕ → ℕ
@@ -41,12 +42,12 @@ b2n b w = cond b w 0
 unfoldable pub link_word : Link → ℕ
 link_word l =
     0xffffff80 + b2n l.from_secure 0x40 + b2n l.saves_rest 0x20 + b2n l.basic 0x10
-      + b2n l.thread 0x8 + b2n l.process 0x4 + b2n l.to_secure 0x1
+      + b2n l.thread 0x8 + b2n l.process 0x4 + b2n l.odd 0x2 + b2n l.to_secure 0x1
 
 unfoldable pub word_link : Word → Link
 word_link x = record {
   from_secure = Bits.bit x 6; saves_rest = Bits.bit x 5; basic = Bits.bit x 4;
-  thread = Bits.bit x 3; process = Bits.bit x 2; to_secure = Bits.bit x 0;
+  thread = Bits.bit x 3; process = Bits.bit x 2; odd = Bits.bit x 1; to_secure = Bits.bit x 0;
 }
 
 abbrev put_control : (secure spsel : Bool) → Regs → Regs
@@ -65,6 +66,7 @@ unfoldable pub read_vector : Exception → Sem (Option Word)
 read_vector e = do
   i ← implementation
   c ← core
+  let note_failure : Core → Core = λ d. failed i.arch d
   let at : Word = Bits.word ((Banked.at c.system.vectors e.secure).val + 4 * e.number)
   let found : Attribution = Protection.attribute i c.system false e.secure at
   cond (not e.secure && found.to_secure)
@@ -78,9 +80,9 @@ read_vector e = do
       | none ↦ do change note_failure; pure none
     ]
   where
-    note_failure : Core → Core
-    note_failure d = record d {
-      system = Faults.record_fault e.secure (Fault.vector_table e.secure) d.system;
+    failed : Arch → Core → Core
+    failed a d = record d {
+      system = Faults.record_fault a e.secure (Fault.vector_table e.secure) d.system;
     }
 
 -- The HardFault that a vector out of reach leads to.
@@ -109,6 +111,7 @@ hide_registers all r =
 -- `all`: R4 to R11 are on the stack as well.
 unfoldable pub blur_registers : (all : Bool) → Sem Unit
 blur_registers all = do
+  i ← implementation
   r ← regs
   let g : General = r.general
   x0 ← unknown Reg.r0 g.g0
@@ -119,7 +122,7 @@ blur_registers all = do
   f ← unknown Reg.pc (Bits.word (Regs.flags_word r.flags))
   change_regs λ q. record q {
     general = record q.general { g0 = x0; g1 = x1; g2 = x2; g3 = x3; g12 = x12 };
-    flags = Regs.word_flags f;
+    flags = Regs.real_flags (is_mainline i.arch) i.arch.dsp (Regs.word_flags f);
   }
   when all do
     x4 ← unknown Reg.r4 g.g4
@@ -229,17 +232,22 @@ enter_handler care tail l e = do
 -- After the first failure only vectors count, and each is a more urgent HardFault or locks the
 -- processor up, so a few attempts are enough.
 unfoldable pub late : (attempts : ℕ) → Exception → Failure → Sem Unit
-late zero e f = change Faults.lock_up
+late zero e f = do i ← implementation; change (Faults.lock_up i.arch)
 late (suc more) e f = do
   i ← implementation
   c ← core
   let x : Derived = f.derived
-  let is_first : Bool = Priority.before i.arch c.system x.exception e
+  let by_rule : Bool = Priority.before i.arch c.system x.exception e
+  -- Armv7-M lets a processor compare group priorities alone, or what it compares otherwise.
+  let by_group : Bool =
+      ltb (Priority.priority i.arch c.system true x.exception) (Priority.priority i.arch c.system true e)
+  luck ← cond (is_v7 i.arch && not (beq by_rule by_group)) (call (Request.any 1)) (pure 0)
+  let is_first : Bool = cond (eqb luck 1) by_group by_rule
   cond (not is_first && (f.is_vector || x.locks))
     (do
       _ ← enter_handler stops_at_none f.tail f.link e
       open_ ← call (Request.any 1)
-      change λ d. Faults.lock_up (record d { regs = record d.regs { thumb = eqb open_ 1 } }))
+      change λ d. Faults.lock_up i.arch (record d { regs = record d.regs { thumb = eqb open_ 1 } }))
     (do
       change (Faults.pend_derived i.arch x)
       let next : Exception = cond is_first x.exception e
@@ -252,7 +260,7 @@ take_after first attempts tail l = do
   i ← implementation
   c ← core
   elim (Priority.due i.arch c.system) [
-    | none ↦ change Faults.lock_up
+    | none ↦ change (Faults.lock_up i.arch)
     | some e ↦ elim first [
       | some d ↦ late attempts e (record { derived = d; is_vector = false; link = l; tail = tail })
       | none ↦ do
@@ -269,11 +277,11 @@ unfoldable pub link_of : Arch → Regs → Link
 link_of a r = cond (is_v8 a)
     (record {
       from_secure = r.secure; saves_rest = true; basic = not r.fpca;
-      thread = not (Regs.handler_mode r); process = false; to_secure = false;
+      thread = not (Regs.handler_mode r); process = false; odd = false; to_secure = false;
     })
     (record {
       from_secure = true; saves_rest = true; basic = not r.fpca;
-      thread = not (Regs.handler_mode r); process = Regs.uses_process r false; to_secure = true;
+      thread = not (Regs.handler_mode r); process = Regs.uses_process r false; odd = false; to_secure = true;
     })
 
 abbrev pub attempts_enough : ℕ

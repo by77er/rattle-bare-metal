@@ -1,0 +1,51 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Bit-banding, which a chip with Cortex-M3 or M4 may have: each word of an alias region of 32 MB stands
+-- for one bit of the lowest 1 MB of SRAM or of the devices. Only accesses to data are aliases.
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+use ArmM.Base.Bits
+from ArmM.Machine.Request use Access, Purpose
+from ArmM.World.Device use Device, Reply, within
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+
+abbrev is_alias : Access → Bool
+is_alias x = (within 0x22000000 0x23ffffff x.address.val || within 0x42000000 0x43ffffff x.address.val)
+    && elim x.purpose [ Purpose.fetching ↦ false | _ ↦ true ]
+
+-- The byte that holds the bit, and the bit's place in it.
+abbrev byte_of : ℕ → ℕ
+byte_of at = at / 0x20000000 * 0x20000000 + at % 0x2000000 / 32
+
+abbrev place_of : ℕ → ℕ
+place_of at = at % 32 / 4
+
+-- What a write leaves of a byte. Only the lowest bit of the value counts.
+abbrev pub replaced : (place bit old : ℕ) → ℕ
+replaced k b old = old - old / 2 ^ k % 2 * 2 ^ k + b % 2 * 2 ^ k
+
+-- The same devices with the alias regions in front. A write reads the byte first, and nothing comes
+-- between. An access of a part of an alias word isn't modelled.
+unfoldable pub banded : {S : Type 0} → Device S → Device S
+banded d = record d {
+  read = λ who x s. cond (is_alias x)
+    (cond (eqb x.size 4)
+      (let r = d.read who (byte x) s in (elim r.0 [
+        | Reply.answers v ↦ Reply.answers (v / 2 ^ place_of x.address.val % 2)
+        | other ↦ other
+      ], r.1))
+      (Reply.unmodelled, s))
+    (d.read who x s);
+  write = λ who x v s. cond (is_alias x)
+    (cond (eqb x.size 4)
+      (let r = d.read who (byte x) s in elim r.0 [
+        | Reply.answers old ↦ d.write who (byte x) (replaced (place_of x.address.val) v old) r.1
+        | Reply.refuses ↦ (Reply.refuses, r.1)
+        | Reply.stalls ↦ (Reply.stalls, r.1)
+        | Reply.unmodelled ↦ (Reply.unmodelled, r.1)
+      ])
+      (Reply.unmodelled, s))
+    (d.write who x v s);
+}
+  where
+    byte : Access → Access
+    byte x = record x { address = Bits.word (byte_of x.address.val); size = 1 }

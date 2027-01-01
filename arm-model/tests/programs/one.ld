@@ -5,7 +5,7 @@ SECTIONS {
   . = DATA;
   .data : { *(.data*) }
   .bss (NOLOAD) : { *(.bss*) *(COMMON) }
-  . = DATA + 0x3000;
+  . = DATA + SPACE;
   stack_top = .;
   /DISCARD/ : { *(.comment) *(.note*) }
 }

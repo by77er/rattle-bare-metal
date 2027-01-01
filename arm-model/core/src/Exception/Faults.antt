@@ -6,7 +6,7 @@ from Prim.Native.Nat use ℕ, bit_and, bit_or, bit_xor, ◌-◌
 use ArmM.Base.Bits
 from ArmM.Base.Bits use Word
 use ArmM.Base.List
-from ArmM.Config.Arch use Arch
+from ArmM.Config.Arch use Arch, is_m3_or_m4, is_v7, is_v8
 use ArmM.Exception.Priority
 from ArmM.Exception.Priority use Exception
 from ArmM.Machine.Prog use Fault, MemoryFault, SecurityFault
@@ -47,9 +47,31 @@ bus_bit why = elim why [ MemoryFault.on_fetch ↦ 0x1 | other ↦ protection_bit
 abbrev is_data : MemoryFault → Bool
 is_data why = elim why [ MemoryFault.on_data ↦ true | _ ↦ false ]
 
+abbrev is_fetch : MemoryFault → Bool
+is_fetch why = elim why [ MemoryFault.on_fetch ↦ true | _ ↦ false ]
+
+abbrev drop_status : (secure : Bool) → (bits : ℕ) → System → System
+drop_status secure bits s = let old : ℕ = Banked.at s.fault_status secure in record s {
+  fault_status = Banked.put s.fault_status secure (bit_xor old (bit_and old bits));
+}
+
+-- The addresses of the last two faults are one register on Cortex-M3 and M4, where only one of them is
+-- valid at a time.
+abbrev note_protection : Arch → (own : Bool) → Word → System → System
+note_protection a own address s =
+    let t : System = record s { memory_fault = Banked.put s.memory_fault own address } in
+    cond (is_m3_or_m4 a)
+      (record t { bus_fault = address; bus_status = bit_and t.bus_status 0x7f }) t
+
+abbrev note_bus : Arch → Word → System → System
+note_bus a address s =
+    let t : System = record s { bus_fault = address } in
+    cond (is_m3_or_m4 a)
+      (drop_status false 0x80 (record t { memory_fault = Banked.put t.memory_fault false address })) t
+
 -- What a fault leaves in the registers.
-unfoldable pub record_fault : (secure : Bool) → Fault → System → System
-record_fault secure f s = elim f [
+unfoldable pub record_fault : Arch → (secure : Bool) → Fault → System → System
+record_fault a secure f s = elim f [
   | Fault.undefined_instruction ↦ mark_status secure 0x10000 s
   | Fault.invalid_state ↦ mark_status secure 0x20000 s
   | Fault.invalid_return to_secure ↦ mark_status (secure || to_secure) 0x40000 s
@@ -59,11 +81,14 @@ record_fault secure f s = elim f [
   | Fault.divide_by_zero ↦ mark_status secure 0x2000000 s
   | Fault.protection why own address ↦
     let t : System = mark_status own (protection_bit why) s in
-    cond (is_data why) (record t { memory_fault = Banked.put t.memory_fault own address }) t
-  | Fault.bus why address ↦ record s {
-    bus_status = bit_or s.bus_status (bus_bit why);
-    bus_fault = cond (is_data why) address s.bus_fault;
-  }
+    cond (is_v7 a)
+      -- Armv7-M keeps an address until a program clears its mark, and a fetch clears it, too.
+      (cond (is_fetch why) (drop_status own 0x80 t)
+        (cond (is_data why && not (List.has (Banked.at s.fault_status own) 7)) (note_protection a own address t) t))
+      (cond (is_data why) (record t { memory_fault = Banked.put t.memory_fault own address }) t)
+  | Fault.bus why address ↦
+    let t : System = record s { bus_status = bit_or s.bus_status (bus_bit why) } in
+    cond (is_data why) (note_bus a address t) t
   | Fault.security why address ↦ elim why [
     | SecurityFault.bad_entry ↦ mark_secure 0x1 s
     | SecurityFault.bad_signature ↦ mark_secure 0x2 s
@@ -158,16 +183,22 @@ pend_derived a d c = record c {
 }
 
 -- A processor that is locked up stands at this address, which an NMI then saves.
-unfoldable pub lock_up : Core → Core
-lock_up c = let at : Word = Bits.word 0xeffffffe in record c {
+unfoldable pub lock_up : Arch → Core → Core
+lock_up a c = let at : Word = Bits.word (cond (is_v8 a) 0xeffffffe 0xfffffffe) in record c {
   activity = Activity.locked_up; regs = record c.regs { pc = at; next = at };
 }
 
 abbrev pub is_locked : Core → Bool
 is_locked c = elim c.activity [ Activity.locked_up ↦ true | _ ↦ false ]
 
+-- Armv7-M stays at the instruction that failed, and tries it again now and then (`Step.step`).
+unfoldable pub lock_here : Arch → Core → Core
+lock_here a c = cond (is_v7 a) (record c {
+    activity = Activity.locked_up; regs = record c.regs { next = c.regs.pc };
+  }) (lock_up a c)
+
 unfoldable pub settle : Arch → Derived → Core → Core
-settle a d c = cond d.locks (lock_up c) (pend_derived a d c)
+settle a d c = cond d.locks (lock_here a c) (pend_derived a d c)
 
 unfoldable pub pend_now : Arch → Exception → Core → Core
 pend_now a e c = settle a (derive a c e) c
@@ -176,18 +207,27 @@ pend_now a e c = settle a (derive a c e) c
 unfoldable pub note : Implementation → Fault → Core → Derived × Core
 note i f c =
     let secure : Bool = c.regs.secure in
-    let d : Core = record c { system = record_fault secure f c.system } in
+    let d : Core = record c { system = record_fault i.arch secure f c.system } in
     (derive i.arch d (exception_of i c.system secure f), d)
 
 -- The registers are those from before the instruction by now.
 unfoldable pub pend_fault : Implementation → Fault → Core → Core
 pend_fault i f c = elim f [
-  | Fault.already_pending ↦ cond (is_locked c) (lock_up c) c
+  | Fault.already_pending ↦ cond (is_locked c) (lock_here i.arch c) c
   | Fault.breakpoint ↦
     let r = note i Fault.breakpoint c in
     let d : Core = settle i.arch r.0 r.1 in
     cond r.0.locks d (record d { system = mark_hard 0x80000000 d.system })
-  | g ↦ let r = note i g c in settle i.arch r.0 r.1
+  | g ↦
+    let r = note i g c in
+    -- The second half of an instruction may have failed.
+    let at : Word = elim g [
+      | Fault.protection MemoryFault.on_fetch _ address ↦ address
+      | Fault.bus MemoryFault.on_fetch address ↦ address
+      | _ ↦ c.regs.pc
+    ] in
+    cond (is_v7 i.arch && r.0.locks) (lock_here i.arch (record r.1 { regs = record r.1.regs { pc = at } }))
+      (settle i.arch r.0 r.1)
 ]
 
 -- The same for a fault of a lazy save, which counts for the code that owned the floats. Whether it can
@@ -195,7 +235,7 @@ pend_fault i f c = elim f [
 unfoldable pub pend_lazy : Implementation → Fault → (secure : Bool) → Core → Core
 pend_lazy i f secure c =
     let a : Arch = i.arch in
-    let s : System = record_fault secure f c.system in
+    let s : System = record_fault a secure f c.system in
     let e : Exception = exception_of i s secure f in
     let bit_of : (copy : Bool) → ℕ → Bool = λ copy n. List.has (Banked.at s.float_context copy) n in
     let is_ready : Bool =
@@ -210,7 +250,7 @@ pend_lazy i f secure c =
         (record { exception = hard; escalated = true; locks = false }) in
     let can : Bool = is_enabled a s d.exception
         && ltb (Priority.priority a s true d.exception) (Priority.execution_priority a s c.regs) in
-    cond (can || bit_of true 4) (pend_derived a d t) (lock_up t)
+    cond (can || bit_of true 4) (pend_derived a d t) (lock_up a t)
 
 -- Combinations of FPCCR's ready bits that only a program can make, and that promise nothing.
 abbrev pub odd_ready_bits : System → (secure : Bool) → Bool

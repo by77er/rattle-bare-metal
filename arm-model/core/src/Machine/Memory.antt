@@ -4,7 +4,7 @@ from Prim.Native.Nat use suc, zero, ℕ, bit_and, bit_xor, ◌%◌, ◌*◌, ◌
 use ArmM.Base.Bits
 from ArmM.Base.Bits use Word
 use ArmM.Base.List
-from ArmM.Config.Arch use is_mainline
+from ArmM.Config.Arch use is_m7, is_mainline, is_v7, is_v8
 use ArmM.Exception.Faults
 use ArmM.Exception.Priority
 use ArmM.Machine.Control
@@ -19,8 +19,9 @@ use ArmM.State.Banked
 from ArmM.State.Core use Core
 use ArmM.State.Regs
 from ArmM.State.Regs use Regs
+from ArmM.State.System use System
 from native.Bool use eqb, ltb
-from std.Bool use Bool, cond, false, true, not, ◌&&◌, ◌||◌
+from std.Bool use Bool, beq, cond, false, true, not, ◌&&◌, ◌||◌
 from std.Option use Option, none, some
 
 -- For whom and why memory is reached.
@@ -32,6 +33,8 @@ pub record Origin : Type 0 where
   pub ordered : Bool
   -- Whether to act as at a negative priority, if not as the processor is now.
   pub negative : Option Bool
+  -- Where the whole access begins, for a part of an unaligned one.
+  pub whole : Option Word
 
 -- As an instruction of the running code.
 unfoldable pub usual : Regs → Origin
@@ -42,6 +45,7 @@ usual r = record {
   why = MemoryFault.on_data;
   ordered = false;
   negative = none;
+  whole = none;
 }
 
 -- The end of the private bus is left to the chip.
@@ -106,7 +110,8 @@ system_read o x size = do
   s ← core
   when (not (may_enter s o x)) (fail (Fault.bus o.why (Bits.word x)))
   let offset : ℕ = x % 4096
-  when (ltb size 4 && not (Control.has_parts i.arch offset)) (stuck Unknown.unpredictable_register)
+  when ((ltb size 4 && not (Control.has_parts i.arch offset)) || Control.is_missing i.arch offset)
+    (stuck Unknown.unpredictable_register)
   when (Control.is_identity offset || Control.is_debug offset) (stuck Unknown.not_modelled)
   let from_word : ℕ → ℕ = λ w. w / 256 ^ (x % 4) % 256 ^ size
   let word : ℕ = offset / 4 * 4
@@ -128,7 +133,8 @@ system_write o x size v = do
   when (not (may_enter s o x)) (fail (Fault.bus o.why (Bits.word x)))
   let offset : ℕ = x % 4096 / 4 * 4
   let lanes : ℕ = (2 ^ size - 1) * 2 ^ (x % 4)
-  when (ltb size 4 && not (Control.has_parts i.arch offset)) (stuck Unknown.unpredictable_register)
+  when ((ltb size 4 && not (Control.has_parts i.arch offset)) || Control.is_missing i.arch offset)
+    (stuck Unknown.unpredictable_register)
   when (Control.is_debug offset) (stuck Unknown.not_modelled)
   let write_as : Bool → Sem Unit = λ view.
       elim (Control.write i s view (o.from_secure && not view) offset lanes (v * 256 ^ (x % 4))) [
@@ -151,10 +157,12 @@ bus_error o address = do
   i ← implementation
   s ← core
   let is_data : Bool = elim o.why [ MemoryFault.on_data ↦ true | _ ↦ false ]
-  let fault : Fault = Fault.bus o.why address
+  -- Armv7-M reports the address that the instruction asked for, even if only a later part fails.
+  let asked : Word = elim o.whole [ some x ↦ cond (is_v7 i.arch) x address | none ↦ address ]
+  let fault : Fault = Fault.bus o.why asked
   cond (is_data && List.has (Banked.at s.system.configuration i.arch.security) 8
       && Priority.wants_negative i.arch s.system s.regs o.from_secure)
-    (change λ c. record c { system = Faults.record_fault o.from_secure fault c.system })
+    (change λ c. record c { system = Faults.record_fault i.arch o.from_secure fault c.system })
     (fail fault)
 
 unfoldable pub read_one : (aligned : Bool) → Origin → Word → (size : ℕ) → Sem ℕ
@@ -193,8 +201,58 @@ write_aligned o address size v =
 abbrev pub crosses : Word → (bytes : ℕ) → Bool
 crosses address bytes = not (eqb (address.val / 0x20000000) ((address.val + (bytes - 1)) / 0x20000000))
 
-abbrev pub within_region : Word → (bytes : ℕ) → Sem Unit
-within_region address bytes = when (crosses address bytes) (stuck Unknown.unpredictable_instruction)
+-- What kind of memory an access finds.
+unfoldable pub kind_at : Implementation → System → Regs → (writes : Bool) → Origin → Word → MemoryType
+kind_at i s r writes o address = (Protection.protect i.arch s (Priority.wants_negative i.arch s r o.from_secure)
+    o.from_secure false (record { writes = writes; fetches = false; privileged = o.privileged }) address).kind
+
+abbrev pub is_device : MemoryType → Bool
+is_device k = elim k [ MemoryType.device ↦ true | MemoryType.normal _ ↦ false ]
+
+abbrev same_kind : MemoryType → MemoryType → Bool
+same_kind a b = elim a [
+  | MemoryType.device ↦ is_device b
+  | MemoryType.normal x ↦ elim b [ MemoryType.device ↦ false | MemoryType.normal y ↦ beq x y ]
+]
+
+-- Whether the bytes of one access lie in different kinds of memory (rule RLTWZ). Kinds change only at
+-- multiples of 32.
+unfoldable pub mixes : Implementation → System → Regs → (writes : Bool) → Origin → Word → (bytes : ℕ) → Bool
+mixes i s r writes o address bytes =
+    let at : ℕ → MemoryType = λ k. kind_at i s r writes o (Bits.word (address.val + k)) in
+    go at (at 0) (bytes / 32) || not (same_kind (at 0) (at (bytes - 1)))
+  where
+    go : (ℕ → MemoryType) → MemoryType → ℕ → Bool
+    go at first zero = false
+    go at first (suc k) = not (same_kind first (at (32 * k))) || go at first k
+
+abbrev pub within_region : (writes : Bool) → Origin → Word → (bytes : ℕ) → Sem Unit
+within_region writes o address bytes = do
+  i ← implementation
+  s ← core
+  when (crosses address bytes || mixes i s.system s.regs writes o address bytes)
+    (stuck Unknown.unpredictable_instruction)
+
+-- An unaligned access that promises nothing: to several kinds of memory, or in the older versions to a
+-- device. Cortex-M7 faults there, as Armv8-M does.
+unfoldable pub is_unclear : Implementation → System → Regs → (writes : Bool) → Origin → Word → (size : ℕ) → Bool
+is_unclear i s r writes o address size =
+    crosses address size || mixes i s r writes o address size
+      || (is_device (kind_at i s r writes o address) && not (is_v8 i.arch || is_m7 i.arch))
+
+-- Neither code nor its addresses come from devices, before Armv8-M.
+abbrev pub plain_for_code : Origin → Word → Sem Unit
+plain_for_code o address = do
+  i ← implementation
+  s ← core
+  when (is_device (kind_at i s.system s.regs false o address) && not (is_v8 i.arch))
+    (stuck Unknown.unpredictable_instruction)
+
+abbrev pub check_unaligned : (writes : Bool) → Origin → Word → (size : ℕ) → Sem Unit
+check_unaligned writes o address size = do
+  i ← implementation
+  s ← core
+  when (is_unclear i s.system s.regs writes o address size) (stuck Unknown.unpredictable_instruction)
 
 -- An access that need not be aligned. If it isn't, it goes byte by byte, unless the processor has
 -- no such accesses or is set to refuse them.
@@ -207,12 +265,12 @@ read o address size =
     cond (is_aligned address size) (read_one true o address size) do
       i ← implementation
       s ← core
-      cond (refuses_unaligned i s) (fail Fault.unaligned) do within_region address size; go size 0
+      cond (refuses_unaligned i s) (fail Fault.unaligned) do check_unaligned false o address size; go size 0
   where
     go : ℕ → ℕ → Sem ℕ
     go zero k = pure 0
     go (suc n) k = do
-      b ← read_one false o (plus address k) 1
+      b ← read_one false (record o { whole = some address }) (plus address k) 1
       rest ← go n (suc k)
       pure (b + 256 * rest)
 
@@ -221,12 +279,12 @@ write o address size v =
     cond (is_aligned address size) (write_one true o address size (v % 256 ^ size)) do
       i ← implementation
       s ← core
-      cond (refuses_unaligned i s) (fail Fault.unaligned) do within_region address size; go size 0 v
+      cond (refuses_unaligned i s) (fail Fault.unaligned) do check_unaligned true o address size; go size 0 v
   where
     go : ℕ → ℕ → ℕ → Sem Unit
     go zero k w = skip
     go (suc n) k w = do
-      write_one false o (plus address k) 1 (w % 256)
+      write_one false (record o { whole = some address }) (plus address k) 1 (w % 256)
       go n (suc k) (w / 256)
 
 -- ## Exclusive accesses

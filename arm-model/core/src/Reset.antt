@@ -5,7 +5,7 @@ from Prim.Native.Nat use ℕ, bit_and, ◌*◌, ◌+◌, ◌/◌
 use ArmM.Base.Bits
 from ArmM.Base.Bits use Word
 use ArmM.Base.List
-from ArmM.Config.Arch use Arch, Protection, has_floats, is_mainline, is_v7
+from ArmM.Config.Arch use Arch, Protection, has_floats, is_m7, is_mainline, is_v6, is_v7
 use ArmM.Exception.Entry
 use ArmM.Exception.Faults
 use ArmM.Exception.Priority
@@ -40,7 +40,7 @@ initial_system a vectors = record {
   prioritize_secure = false; faults_nonsecure = false; reset_secure_only = false;
   sleep = Banked.both 0;
   -- The stack's alignment to 8 bytes is on. Baseline has no unaligned accesses.
-  configuration = Banked.both (cond (is_v7 a) 0x200 (cond (is_mainline a) 0x201 0x208));
+  configuration = Banked.both (cond (is_v7 a) (cond (is_m7 a) 0x40200 0x200) (cond (is_mainline a) 0x201 0x208));
   fault_status = Banked.both 0; bus_status = 0; hard_status = 0;
   memory_fault = Banked.both z; bus_fault = z; secure_status = 0; secure_fault = z;
   auxiliary = 0;
@@ -97,6 +97,8 @@ warm a vectors old =
     let regs : Regs = record c.regs {
         stacks = record { secure = stack r.stacks.secure; nonsecure = stack r.stacks.nonsecure };
         fpscr = r.fpscr;
+        flags = r.flags;
+        lr = cond (is_v6 a) r.lr c.regs.lr;
       } in
     record c {
       regs = regs; before = regs;
@@ -152,7 +154,7 @@ start = do
       change λ c.
         let s : System = c.system in
         let f : Faults = Banked.at s.faults i.arch.security in
-        Faults.lock_up (record c {
+        Faults.lock_up i.arch (record c {
           regs = record c.regs { thumb = eqb open_ 1 };
           system = record s {
             faults = Banked.put s.faults i.arch.security

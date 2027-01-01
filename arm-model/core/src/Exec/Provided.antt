@@ -31,6 +31,27 @@ wide_v8 = [
   (0xffe00080, 0xe8c00080), (0xffffffff, 0xe97fe97f)
 ]
 
+-- Whether an encoding belongs to the processor at all. Otherwise it is undefined, even if the decoder
+-- finds no clear meaning in it.
+unfoldable pub knows : Arch → (is_wide : Bool) → (encoding : ℕ) → Bool
+unfolding any_fits wide_v6 wide_v8
+knows a is_wide w =
+    is_mainline a
+      || cond is_wide (any_fits wide_v6 w || (is_v8 a && any_fits wide_v8 w))
+        -- IT, CBZ and CBNZ
+        (not (eqb (bit_and w 0xff00) 0xbf00 && not (eqb (bit_and w 0xf) 0))
+          && (is_v8 a || not (eqb (bit_and w 0xf500) 0xb100)))
+
+-- Encodings of Armv8-M for which the older versions promise nothing, in place of calling them undefined.
+unfoldable pub is_unclear : Arch → (encoding : ℕ) → Instr → Bool
+is_unclear a w i = not (is_v8 a) && elim i [
+  | Instr.branch_to _ to_nonsecure _ ↦ to_nonsecure
+  | Instr.secure_gateway ↦ is_mainline a
+  | Instr.test_target _ _ _ _ ↦ is_mainline a
+  | Instr.hint _ ↦ eqb (bit_and w 0xff7ff000) 0xf83ff000
+  | _ ↦ false
+]
+
 -- Instructions of the DSP Extension.
 unfoldable pub is_dsp : Instr → Bool
 is_dsp i = elim i [

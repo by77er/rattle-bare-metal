@@ -4,6 +4,7 @@
 from Prim.Native.Nat use ℕ, ◌%◌, ◌^◌
 from ArmM.Base.Bits use Word
 use ArmM.Base.List
+from ArmM.Config.Arch use is_v7
 use ArmM.Exception.Faults
 use ArmM.Exception.Priority
 use ArmM.Laws.Logic
@@ -75,11 +76,11 @@ error-outside i s o at =
         (Priority.wants_negative i.arch s.system s.regs o.from_secure)
   where
     fault : Fault
-    fault = Fault.bus o.why at
+    fault = Fault.bus o.why (elim o.whole [ some x ↦ cond (is_v7 i.arch) x at | none ↦ at ])
     by : (is_data ignores wants : Bool)
         → Safe Outside (λ _. Unit)
           (cond (is_data && ignores && wants)
-            (change λ c. record c { system = Faults.record_fault o.from_secure fault c.system })
+            (change λ c. record c { system = Faults.record_fault i.arch o.from_secure fault c.system })
             (fail fault) i s)
     by true true true = Logic.Safe.result tt
     by true false wants = Logic.Safe.ended

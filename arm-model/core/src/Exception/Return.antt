@@ -1,11 +1,11 @@
 -- SPDX-License-Identifier: Apache-2.0
 -- Ending a handler: check the value that it branched to, and take the state back from the stack, or
 -- go straight to the next handler.
-from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌
+from Prim.Native.Nat use ℕ, bit_and, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌
 use ArmM.Base.Bits
 from ArmM.Base.Bits use Word
 use ArmM.Base.List
-from ArmM.Config.Arch use Arch, has_floats, is_mainline, is_v8
+from ArmM.Config.Arch use Arch, has_floats, is_mainline, is_v6, is_v7, is_v8
 use ArmM.Exception.Entry
 from ArmM.Exception.Entry use Link
 use ArmM.Exception.Faults
@@ -92,7 +92,7 @@ lock_on_return l = do
     block = cond (is_mainline a) (Regs.block_of_status status) 0;
     fpca = not l.basic; sfpa = a.security && eqb sfpa 1;
   }
-  change Faults.lock_up
+  change (Faults.lock_up a)
 
 -- What follows a fault in the course of a return: its handler runs, with the frame still in place.
 unfoldable pub fail_return : Link → Derived → Sem Unit
@@ -114,6 +114,9 @@ exception_return x = do
   when (is_v8 a && (Bits.bit x 1 || (not asked.basic && not (has_floats a))
       || (not a.security && (asked.from_secure || asked.to_secure || not asked.saves_rest))))
     (stuck Unknown.unpredictable_return)
+  -- The older versions want ones in all bits but the last few.
+  when (not (is_v8 a) && not (eqb (x.val / 32) 0x7ffffff && (asked.basic || has_floats a)))
+    (stuck Unknown.unpredictable_return)
   -- Non-secure code can't end a Secure exception. And only a Secure one can leave R4 to R11 to its
   -- handler.
   let cheats : Bool = a.security
@@ -123,6 +126,10 @@ exception_return x = do
   let named : Bool = a.security && l.to_secure
   let was_active : Bool = fits a c0.system number named
       && is_active a c0.system (record { number = number; secure = named })
+  -- Armv7-M says in one place that HardFault always ends if it is the most urgent, and elsewhere that only
+  -- the exception that returns does.
+  when (is_v7 a && not (eqb number 3) && eqb (Priority.active_priority a c0.system) 3)
+    (stuck Unknown.unpredictable_return)
   let ended : Option Exception = ending a c0.system number named
   let clears_mask : Bool = not (eqb c0.regs.exception 2)
       && (not a.security || leb 4 (Priority.active_priority a c0.system))
@@ -141,6 +148,8 @@ exception_return x = do
   let bad : Bool = not was_active || (not (is_v8 a)
       && not (eqb low 1) && not ((eqb low 9 || eqb low 13)
         && (not nested || List.has (Banked.at c1.system.configuration false) 0)))
+  -- Armv6-M promises nothing for a return that doesn't fit what is active.
+  when (is_v6 a && (bad || beq nested l.thread)) (stuck Unknown.unpredictable_return)
   when (is_v8 a || eqb low 9 || eqb low 13) (change_regs λ r. record r {
     control = Banked.put r.control (a.security && l.to_secure)
       (record (Banked.at r.control (a.security && l.to_secure)) { spsel = l.process });
@@ -182,10 +191,12 @@ exception_return x = do
       let at : Word = cond has_rest (Memory.plus at0 0x28) at0
       let layout : Frames.Layout =
           record { floats = not l.basic; all = Frames.saves_all c.system secure }
-      when (not (eqb (at0.val % 8) 0)) (stuck Unknown.unpredictable_return)
+      when (is_v8 a && not (eqb (at0.val % 8) 0)) (stuck Unknown.unpredictable_return)
       found ← attempt (load_words a l.basic o has_rest at0 at)
       elim found [
         | faulted f ↦ do
+          -- Armv6-M locks up here, though the HardFault could be taken, if the frame is on the main stack.
+          when (is_v6 a && not process) (stuck Unknown.unpredictable_return)
           first ← Frames.raised f
           -- A wrong mark ends the return at once. Otherwise the floats are looked at all the same.
           let goes_on : Bool = elim f [ Fault.security _ _ ↦ false | _ ↦ true ]
@@ -194,23 +205,31 @@ exception_return x = do
           fails l both
         | went (rest, frame) ↦ do
           let status : Word = Frames.word_at frame 7
-          let number : ℕ = status.val % 512
+          -- In Armv6-M, a return to unprivileged code ignores the number.
+          let number : ℕ = cond (is_v6 a) (cond privileged (status.val % 64) 0) (status.val % 512)
           let misfit : Bool = beq (not (eqb number 0)) l.thread
+          when (not (is_v8 a) && Bits.bit (Frames.word_at frame 6) 0) (stuck Unknown.unpredictable_return)
+          when (is_v6 a && (misfit || (not l.thread
+              && not (is_active a c.system (record { number = number; secure = false })))))
+            (stuck Unknown.unpredictable_return)
           -- The number in the frame must fit the mode, and belong to an exception that exists.
-          cond (is_v8 a && misfit) (do d ← Frames.raised (Fault.invalid_return false); fails l d) do
+          cond misfit (do
+              first ← cond (is_v8 a) (pure none) (give_back l secure privileged at status frame)
+              second ← Frames.raised (Fault.invalid_return false)
+              both ← Frames.merge first second
+              fails l both) do
             when (is_v8 a && not (Priority.exists a number)) (stuck Unknown.unpredictable_return)
             clash ← cond l.basic (pure none) (take_floats l secure privileged at layout.all)
             elim clash [
               | some d ↦ fail_return l d
               | none ↦ do
-                let above : ℕ = at.val + Frames.size_of layout + cond (Bits.bit status 9) 4 0
+                let top : ℕ = at.val + Frames.size_of layout
+                let pads : Bool = Bits.bit status 9 && eqb (top % 8) 0
+                    && (layout.floats || List.has (Banked.at c.system.configuration secure) 9)
+                let above : ℕ = top + cond pads 4 0
                 change_regs λ r. record (Frames.set_stack_of
                     (fill a has_rest (not l.basic) secure rest frame r) secure process (Bits.word above))
                   { exception = number }
-                when (not (is_v8 a) && misfit) do
-                  failed ← Frames.push_frame
-                  change (Faults.pend_fault i (Fault.invalid_return false))
-                  Entry.take_after failed Entry.attempts_enough false l
             ]
       ]
       where
@@ -232,6 +251,19 @@ exception_return x = do
             (pure [])
           frame ← Frames.pop_words o at 8
           pure (rest, frame)
+        -- Armv7-M takes the whole frame and, if its number is wrong, puts it onto the stack again. The
+        -- model follows that for a frame without floats whose status word is as a processor writes it.
+        give_back : Link → (secure privileged : Bool) → (at status : Word) → List Word → Sem (Option Derived)
+        give_back l secure privileged at status frame = do
+          c ← core
+          let usual : ℕ = 0x1ff + 0xfc00 + 0xff000000
+          let pads : Bool = Bits.bit status 9
+          when (not l.basic || not (eqb (at.val % 8) 0)
+              || (pads && not (List.has (Banked.at c.system.configuration secure) 9))
+              || not (eqb (bit_and status.val (0xfffffdff - usual)) 0))
+            (stuck Unknown.unpredictable_return)
+          Frames.caught (Frames.push_words (Frames.stack_origin secure privileged MemoryFault.on_stacking)
+            at (Frames.values frame))
         fill : Arch → (has_rest floats secure : Bool) → (rest frame : List Word) → Regs → Regs
         fill a has_rest floats secure rest frame r =
             let w : ℕ → Word = Frames.word_at frame in
@@ -246,7 +278,7 @@ exception_return x = do
               }) low;
               lr = w 5;
               pc = target; next = target;
-              flags = cond a.dsp f (record f { ge = Bits.of 4 0 });
+              flags = Regs.real_flags (is_mainline a) a.dsp f;
               thumb = Bits.bit (w 7) 24;
               block = cond (is_mainline a) (Regs.block_of_status (w 7)) 0;
               fpca = floats;

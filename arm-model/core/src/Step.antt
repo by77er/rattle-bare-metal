@@ -4,7 +4,7 @@ from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌
 use ArmM.Base.Bits
 from ArmM.Base.Bits use Word
 use ArmM.Base.List
-from ArmM.Config.Arch use Arch
+from ArmM.Config.Arch use Arch, is_v7, is_v8
 use ArmM.Decode.Narrow
 from ArmM.Decode.Rows use Context, condition
 use ArmM.Decode.Wide
@@ -16,6 +16,7 @@ from ArmM.Exec.Common use After, holds
 use ArmM.Exec.Provided
 use ArmM.Exec.Run
 from ArmM.Machine.Prog use Fault, MemoryFault, SecurityFault, Unknown
+use ArmM.Machine.Memory
 use ArmM.Machine.Protection
 from ArmM.Machine.Protection use Attribution, Permission
 from ArmM.Machine.Request use Purpose, Request
@@ -53,6 +54,7 @@ fetch_half at = do
       (record { writes = false; fetches = true; privileged = Regs.privileged_in r found.to_secure })
       at
   when (not p.allowed) (fail (Fault.protection MemoryFault.on_fetch found.to_secure at))
+  when (Memory.is_device p.kind && not (is_v8 i.arch)) (stuck Unknown.unpredictable_instruction)
   x ← call (Request.read (record {
       address = at; size = 2; to_secure = found.to_secure; privileged = Regs.privileged r;
       purpose = Purpose.fetching; kind = p.kind; ordered = false;
@@ -106,13 +108,13 @@ pub data Resumes : Type 0 where
   faults : Resumes
   unclear : Resumes
 
-abbrev resumes : ℕ → Decoded → Resumes
-resumes state d =
+abbrev resumes : Arch → ℕ → Decoded → Resumes
+resumes a state d =
     cond (in_block state)
       (cond (leb 240 state) Resumes.unclear Resumes.starts)
       (cond (eqb state 0) Resumes.starts
         (elim d [
-          | Decoded.instruction (Instr.breakpoint _) ↦ Resumes.starts
+          | Decoded.instruction (Instr.breakpoint _) ↦ cond (is_v8 a) Resumes.starts Resumes.unclear
           | Decoded.instruction (Instr.load_many _ _ _ _) ↦ Resumes.unclear
           | Decoded.instruction (Instr.store_many _ _ _ _) ↦ Resumes.unclear
           | Decoded.instruction (Instr.float _) ↦ Resumes.unclear
@@ -123,7 +125,7 @@ unfoldable pub run_decoded : (is_wide : Bool) → (encoding : ℕ) → Decoded �
 run_decoded is_wide w d = do
   i ← implementation
   r ← regs
-  elim (resumes r.block d) [
+  elim (resumes i.arch r.block d) [
     | starts ↦ skip
     | faults ↦ fail Fault.invalid_state
     | unclear ↦ stuck Unknown.unpredictable_instruction
@@ -134,11 +136,15 @@ run_decoded is_wide w d = do
     block = advance q.block;
   }
   elim d [
-    | Decoded.unpredictable ↦ stuck Unknown.unpredictable_instruction
+    | Decoded.unpredictable ↦
+      cond (Provided.knows i.arch is_wide w) (stuck Unknown.unpredictable_instruction)
+        (cond ok (fail Fault.undefined_instruction) (pure After.goes_on))
     | Decoded.undefined ↦ cond ok (fail Fault.undefined_instruction) (pure After.goes_on)
     | Decoded.instruction x ↦
       cond (not (ok || ignores_condition x)) (pure After.goes_on)
-        (cond (Provided.provides i.arch is_wide w x) (Run.run x) (fail Fault.undefined_instruction))
+        (cond (Provided.provides i.arch is_wide w x) (Run.run x)
+          (cond (Provided.is_unclear i.arch w x) (stuck Unknown.unpredictable_instruction)
+            (fail Fault.undefined_instruction)))
   ]
 
 unfoldable pub instruction : Sem After
@@ -195,9 +201,11 @@ run_one = do
             && List.has (Banked.at c.system.sleep c.regs.secure) 1)
           (sleep false)
       | After.supervisor_call ↦ do
-        go_to_next
-        change λ c. Faults.pend_now i.arch
-          (record { number = Priority.sv_call; secure = c.regs.secure }) c
+        s ← core
+        let call_ : Priority.Exception = record { number = Priority.sv_call; secure = s.regs.secure }
+        -- Armv7-M locks up at the instruction itself.
+        when (not (is_v7 i.arch && (Faults.derive i.arch s call_).locks)) go_to_next
+        change (Faults.pend_now i.arch call_)
       | After.waits for_event ↦ do go_to_next; sleep for_event
     ]
   ]
@@ -209,7 +217,17 @@ step = do
   elim c.activity [
     | Activity.locked_up ↦
       elim (Priority.preempts i.arch c.system (Priority.execution_priority i.arch c.system c.regs))
-        [ none ↦ skip | some _ ↦ Entry.interrupt ]
+        [ none ↦ cond (is_v7 i.arch) (do
+            -- Armv7-M fetches the instruction that failed again and again, and goes on if it works by now.
+            luck ← call (Request.any 1)
+            when (eqb luck 1 && not (eqb c.regs.pc.val 0xfffffffe)) do
+              change λ d. record d { activity = Activity.running }
+              run_one) skip
+        | some _ ↦ do
+          luck ← cond (is_v7 i.arch) (call (Request.any 1)) (pure 0)
+          -- The address that the frame then holds is this one or that of the instruction.
+          when (eqb luck 1) (change_regs λ r. record r { pc = Bits.word 0xfffffffe; next = Bits.word 0xfffffffe })
+          Entry.interrupt ]
     | Activity.sleeping for_event ↦ sleep for_event
     | Activity.running ↦
       elim (Priority.preempts i.arch c.system (Priority.execution_priority i.arch c.system c.regs)) [

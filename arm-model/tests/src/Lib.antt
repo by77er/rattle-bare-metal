@@ -3,3 +3,4 @@ pub mod Decoding
 pub mod Running
 pub mod Board
 pub mod Samples
+pub mod Banding

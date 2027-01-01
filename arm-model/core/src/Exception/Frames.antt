@@ -68,7 +68,7 @@ merge (some x) (some y) = do
 abbrev pub stack_origin : (secure privileged : Bool) → MemoryFault → Origin
 stack_origin secure privileged why = record {
   from_secure = secure; privileged = privileged; purpose = Purpose.stacking; why = why;
-  ordered = false; negative = none;
+  ordered = false; negative = none; whole = none;
 }
 
 unfoldable pub push_words : Origin → Word → List ℕ → Sem Unit
@@ -248,8 +248,8 @@ push_frame = do
     floats = r.fpca && (r.secure || nonsecure_may a s); all = r.fpca && saves_all s r.secure;
   }
   let sp : Word = Regs.sp_of r r.secure
-  -- Frames start at multiples of 8, unless Armv7-M is set otherwise.
-  let pads : Bool = Bits.bit sp 2 && List.has (Banked.at s.configuration r.secure) 9
+  -- Frames start at multiples of 8, unless Armv7-M is set otherwise and there are no floats.
+  let pads : Bool = Bits.bit sp 2 && (layout.floats || List.has (Banked.at s.configuration r.secure) 9)
   let below : ℕ = size_of layout + cond pads 4 0
   let new : Word = Bits.word (sp.val + (0x100000000 - below))
   let limit : Word = Regs.limit_of r r.secure

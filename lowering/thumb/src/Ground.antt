@@ -3,7 +3,7 @@
 use ArmM.Base.Bits
 from ArmM.Base.Bits use Word
 use ArmM.Base.List
-from ArmM.Config.Arch use is_mainline
+from ArmM.Config.Arch use is_mainline, is_v8
 use ArmM.Decode.Narrow
 use ArmM.Exception.Priority
 use ArmM.Machine.Memory
@@ -56,9 +56,6 @@ is_device k = elim k [ MemoryType.device ↦ true | MemoryType.normal _ ↦ fals
 -- What has to be so of the places, whatever state the processor is in.
 pub record Sites (i : Implementation) (places : Places) : Type 0 where
   pub mainline : is_mainline i.arch ≡ true  -- the large instruction set, with unaligned accesses
-  -- The architecture promises nothing for an unaligned access across such a boundary.
-  pub ram_in_one_region :
-      (at : Word) (size : ℕ) → covers places.ram at.val size ≡ true → Memory.crosses at size ≡ false
   pub code_fits : places.code.end < 2 ^ 32
   pub ram_fits : places.ram.end ≤ 2 ^ 32
   -- A register of a device is nothing else.
@@ -115,6 +112,16 @@ module _ (i : Implementation) (system : System) (regs : Regs) where
         → covers places.ram at.val size ≡ true
         → is_device (permitted writes false at).kind ≡ false
     pub unaligned : List.has (Banked.at system.configuration regs.secure) 3 ≡ false
+    -- The architecture promises nothing for an unaligned access to memory of two kinds, or across some
+    -- boundaries.
+    pub ram_in_one_region : (writes : Bool) (at : Word) (size : ℕ)
+        → size ≤ 4
+        → covers places.ram at.val size ≡ true
+        → Memory.is_unclear i system regs writes (Memory.usual regs) at size ≡ false
+    -- Before Armv8-M, code must not lie in device memory.
+    pub code_normal : (at : Word)
+        → covers places.code at.val 2 ≡ true
+        → (is_device (permitted false true at).kind && not (is_v8 i.arch)) ≡ false
     pub sites : Sites i places
 
 never_both : (a s : Bool) → (a && s && not s) ≡ false
@@ -145,7 +152,8 @@ module _ {i : Implementation} {b : Core} {places : Places}
   unfolding Step.fetch_half serve Prog.bind Priority.wants_negative
   half_fetched x at w inside even =
       rw (ground.code_own at inside, never_both i.arch.security b.regs.secure,
-          never_neither b.regs.secure, ground.code_open at inside, inside, half_whole at.val even)
+          never_neither b.regs.secure, ground.code_open at inside, ground.code_normal at inside,
+          inside, half_whole at.val even)
         refl
 
   abbrev pub half_at : World → ℕ → ℕ

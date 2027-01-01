@@ -1,10 +1,10 @@
 -- SPDX-License-Identifier: Apache-2.0
 -- Instructions of the floating-point extension.
-from Prim.Native.Nat use suc, zero, ℕ, bit_or, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from Prim.Native.Nat use suc, zero, ℕ, bit_and, bit_or, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
 use ArmM.Base.Bits
 from ArmM.Base.Bits use Word, ◌⊞◌, ◌⊟◌
 use ArmM.Base.List
-from ArmM.Config.Arch use Arch, has_double, has_floats, has_floats_v5
+from ArmM.Config.Arch use Arch, has_double, has_floats, has_floats_v5, is_v7
 use ArmM.Exception.Faults
 use ArmM.Exception.Frames
 use ArmM.Exception.Priority
@@ -49,11 +49,12 @@ save_now = do
     from_secure = secure; privileged = privileged;
     purpose = (Frames.stack_origin secure privileged MemoryFault.on_lazy).purpose;
     why = MemoryFault.on_lazy; ordered = false;
-    negative = some (not (Frames.context_bit s true 4));
+    negative = some (not (Frames.context_bit s true 4) || (is_v7 i.arch && Priority.wants_negative i.arch s c.regs false));
+    whole = none;
   }
-  when (Frames.odd_access s secure) (stuck Unknown.unpredictable_register)
+  when (not (is_v7 i.arch) && Frames.odd_access s secure) (stuck Unknown.unpredictable_register)
   let save : Sem Unit = do
-    when (not (Frames.floats_open s secure privileged)) (fail (Fault.no_coprocessor false))
+    when (not (is_v7 i.arch || Frames.floats_open s secure privileged)) (fail (Fault.no_coprocessor false))
     when (i.arch.security && not secure && not (List.has s.nonsecure_coprocessors 10))
       (fail (Fault.no_coprocessor true))
     -- The frame did not fit on the stack, so there is no place for them.
@@ -95,7 +96,9 @@ enter is_provided = do
   when (Frames.context_bit c.system secure 31 && (not r.fpca || (secure && not r.sfpa)))
     (change_regs λ q. record q {
       fpca = true; sfpa = q.sfpa || secure;
-      fpscr = Bits.word (Banked.at c.system.float_defaults secure);
+      -- Armv7-M keeps the bits that have no default.
+      fpscr = Bits.word (Banked.at c.system.float_defaults secure
+        + cond (is_v7 i.arch) (q.fpscr.val - bit_and q.fpscr.val 0x7c00000) 0);
     })
   -- All of this counts even if the instruction then faults.
   keep_registers
@@ -282,7 +285,7 @@ transfer loads first count rn up offset = do
   x ← base_of rn
   r ← regs
   let at : Word = cond up (x ⊞ Bits.word offset) (x ⊟ Bits.word offset)
-  Memory.within_region at (4 * count)
+  Memory.within_region (not loads) (Memory.usual r) at (4 * count)
   cond loads (load_all (Memory.usual r) first count at) (store_from (Memory.usual r) first count at)
 
 unfoldable pub transfer_many :
@@ -294,7 +297,7 @@ transfer_many loads first count down writeback rn = do
   let low : Word = cond down (x ⊟ Bits.word (4 * count)) x
   let new : Word = cond down low (x ⊞ Bits.word (4 * count))
   when writeback (check_span rn x new)
-  Memory.within_region low (4 * count)
+  Memory.within_region (not loads) (Memory.usual r) low (4 * count)
   cond loads (load_all (Memory.usual r) first count low) (store_from (Memory.usual r) first count low)
   when writeback (set rn new)
 
@@ -307,6 +310,8 @@ lazy_store rn = do
   c ← core
   at ← get rn
   let r : Regs = c.regs
+  -- Armv7-M finds an unknown instruction for the floats here.
+  when (is_v7 i.arch) (Coprocessor.check_access 10 (has_floats i.arch))
   when (not r.secure) (fail Fault.undefined_instruction)
   when (has_floats i.arch && r.sfpa) do
     Coprocessor.check_access 10 true
@@ -315,7 +320,7 @@ lazy_store rn = do
     when (not (eqb (at.val % 8) 0)) (fail Fault.unaligned)
     let all : Bool = Frames.saves_all c.system true
     cond (List.has c.system.float_context.secure 30) (Frames.postpone_floats at false) do
-      Memory.within_region at 0x88
+      Memory.within_region true (Memory.usual r) at 0x88
       Frames.save_floats (Memory.usual r) at all
       Frames.blur_floats all
     change_regs λ q. record q { fpca = false }
@@ -326,6 +331,8 @@ lazy_load rn = do
   c ← core
   at ← get rn
   let r : Regs = c.regs
+  -- Armv7-M finds an unknown instruction for the floats here.
+  when (is_v7 i.arch) (Coprocessor.check_access 10 (has_floats i.arch))
   when (not r.secure) (fail Fault.undefined_instruction)
   when (has_floats i.arch && r.sfpa) do
     Coprocessor.check_access 10 true
@@ -334,7 +341,7 @@ lazy_load rn = do
       (change_system (Frames.set_context_bit true 0 false)) do
         when (not (eqb (at.val % 8) 0)) (fail Fault.unaligned)
         let all : Bool = Frames.saves_all c.system true
-        Memory.within_region at 0x88
+        Memory.within_region false (Memory.usual r) at 0x88
         -- A part of them must not stay behind.
         on_fault
           (change_regs λ q. record q {

@@ -19,12 +19,16 @@ from native.Bool use eqb, eqb-eq-true_iff, leb, leb-eq-true_iff
 from std.Bool use Bool, false, not, true, ◌&&◌
 from std.List use ◌∷◌
 from std.Logic use ◌⊎◌
-from std.Option use some
+from std.Option use Option, none, some
 from std.Path use ap, fun_ext, refl, ◌∙◌, ◌≡◌
 
 -- As an instruction of ours asks.
 abbrev pub origin : Regs → Origin
 origin r = record (Memory.usual r) { privileged = (Memory.usual r).privileged && not false }
+
+-- As a part of an unaligned one, which began at `whole`.
+abbrev part_of : Option Word → Regs → Origin
+part_of whole r = record (origin r) { whole = whole }
 
 and_true : (b : Bool) → (b && true) ≡ b
 and_true true = refl
@@ -143,20 +147,43 @@ a_byte at = (eqb-eq-true_iff (at % 1) 0).1 omega
 mod _ {i : Implementation} {b : Core} {places : Places} (ground : Ground i b.system b.regs places)
     (x : Here) where
   -- One aligned access, or a byte of an unaligned one.
+  reads_part : (from : Option Word) (aligned : Bool) (at : Word) (size : ℕ) (w : World)
+      → 0 < size
+      → is_whole at.val size ≡ true
+      → covers places.ram at.val size ≡ true
+      → serve places (Memory.read_one aligned (part_of from (core_of b x).regs) at size i (core_of b x)) w
+        ≡ some ((read_number w.bytes at.val size % 256 ^ size, core_of b x), w)
+  unfolding Memory.read_one Memory.check Memory.judge Memory.usual serve Prog.bind
+      Priority.wants_negative
+  reads_part from aligned at size w some_size whole inside =
+      simp (and_true, ground.ram.plain at size inside)
+        (rw (ground.ram.own at size inside, ground.ram.allowed false at size inside,
+          ground.ram_normal false at size inside, unlike b.regs.secure,
+          not_code {places = places} at.val size ground.sites.apart some_size inside, whole,
+          inside))
+
   pub reads_one : (aligned : Bool) (at : Word) (size : ℕ) (w : World)
       → 0 < size
       → is_whole at.val size ≡ true
       → covers places.ram at.val size ≡ true
       → serve places (Memory.read_one aligned (origin (core_of b x).regs) at size i (core_of b x)) w
         ≡ some ((read_number w.bytes at.val size % 256 ^ size, core_of b x), w)
-  unfolding Memory.read_one Memory.check Memory.judge Memory.usual serve Prog.bind
+  unfolding Memory.usual
+  reads_one = reads_part none
+
+  writes_part : (from : Option Word) (aligned : Bool) (at : Word) (size v : ℕ) (w : World)
+      → is_whole at.val size ≡ true
+      → covers places.ram at.val size ≡ true
+      → serve places
+          (Memory.write_one aligned (part_of from (core_of b x).regs) at size v i (core_of b x))
+          w
+        ≡ some ((tt, core_of b x), record w { bytes = write_number w.bytes at.val size v })
+  unfolding Memory.write_one Memory.check Memory.judge Memory.usual serve Prog.bind
       Priority.wants_negative
-  reads_one aligned at size w some_size whole inside =
+  writes_part from aligned at size v w whole inside =
       simp (and_true, ground.ram.plain at size inside)
-        (rw (ground.ram.own at size inside, ground.ram.allowed false at size inside,
-          ground.ram_normal false at size inside, unlike b.regs.secure,
-          not_code {places = places} at.val size ground.sites.apart some_size inside, whole,
-          inside))
+        (rw (ground.ram.own at size inside, ground.ram.allowed true at size inside,
+          ground.ram_normal true at size inside, unlike b.regs.secure, whole, inside))
 
   pub writes_one : (aligned : Bool) (at : Word) (size v : ℕ) (w : World)
       → is_whole at.val size ≡ true
@@ -165,12 +192,8 @@ mod _ {i : Implementation} {b : Core} {places : Places} (ground : Ground i b.sys
           (Memory.write_one aligned (origin (core_of b x).regs) at size v i (core_of b x))
           w
         ≡ some ((tt, core_of b x), record w { bytes = write_number w.bytes at.val size v })
-  unfolding Memory.write_one Memory.check Memory.judge Memory.usual serve Prog.bind
-      Priority.wants_negative
-  writes_one aligned at size v w whole inside =
-      simp (and_true, ground.ram.plain at size inside)
-        (rw (ground.ram.own at size inside, ground.ram.allowed true at size inside,
-          ground.ram_normal true at size inside, unlike b.regs.secure, whole, inside))
+  unfolding Memory.usual
+  writes_one = writes_part none
 
   -- ## Registers of devices, which have to be aligned
 
@@ -235,6 +258,14 @@ mod _ {i : Implementation} {b : Core} {places : Places} (ground : Ground i b.sys
 
   -- ## Memory
 
+  clear : (writes : Bool) (at : Word) (size : ℕ)
+      → size ≤ 4
+      → covers places.ram at.val size ≡ true
+      → Memory.is_unclear i b.system (core_of b x).regs writes (origin (core_of b x).regs) at size ≡ false
+  unfolding Memory.is_unclear Memory.mixes Memory.kind_at Memory.usual Priority.wants_negative
+  clear writes at size small inside =
+      simp (and_true) (ground.ram_in_one_region writes at size small inside)
+
   -- Inside what is covered, adding to an address never wraps round.
   moved : (at : Word) (size k : ℕ)
       → covers places.ram at.val size ≡ true
@@ -252,12 +283,12 @@ mod _ {i : Implementation} {b : Core} {places : Places} (ground : Ground i b.sys
       → k < size
       → at.val + k ≡ n
       → serve places
-          (Memory.read_one false (origin (core_of b x).regs) (Memory.plus at k) 1 i (core_of b x))
+          (Memory.read_one false (part_of (some at) (core_of b x).regs) (Memory.plus at k) 1 i (core_of b x))
           w
         ≡ some ((w.bytes n, core_of b x), w)
   byte_read at size k n w inside small less is =
       let (same, in_it) = moved at size k inside less in
-      reads_one false (Memory.plus at k) 1 w omega (a_byte _) in_it
+      reads_part (some at) false (Memory.plus at k) 1 w omega (a_byte _) in_it
       ∙ ap (λ n. some ((n, core_of b x), w))
           (omega (small (Memory.plus at k).val) ∙ ap w.bytes (same ∙ is))
 
@@ -279,8 +310,7 @@ mod _ {i : Implementation} {b : Core} {places : Places} (ground : Ground i b.sys
               (whole (w.bytes at.val) (w.bytes (at.val + 1)) (w.bytes (at.val + 1 + 1))
                 (w.bytes (at.val + 1 + 1 + 1)) (small _) (small _) (small _) (small _)))
       by_aligned false e =
-          rw
-            (e, ground.sites.mainline, ground.unaligned, ground.sites.ram_in_one_region at 4 inside)
+          rw (e, ground.sites.mainline, ground.unaligned, clear false at 4 omega inside)
             (goes_on places (part 0 at.val omega omega) (
               goes_on places
                 (goes_on places (part 1 (at.val + 1) omega omega) (
@@ -296,7 +326,7 @@ mod _ {i : Implementation} {b : Core} {places : Places} (ground : Ground i b.sys
               → at.val + k ≡ n
               → serve places
                   (Memory.read_one false
-                    (origin (core_of b x).regs)
+                    (part_of (some at) (core_of b x).regs)
                     (Memory.plus at k)
                     1 i
                     (core_of b x))
@@ -321,8 +351,7 @@ mod _ {i : Implementation} {b : Core} {places : Places} (ground : Ground i b.sys
           ∙ ap (λ n. some ((tt, core_of b x), record w { bytes = write_number w.bytes at.val 4 n }))
               (omega only small))
       by_aligned false e =
-          rw
-            (e, ground.sites.mainline, ground.unaligned, ground.sites.ram_in_one_region at 4 inside)
+          rw (e, ground.sites.mainline, ground.unaligned, clear true at 4 omega inside)
             (goes_on places (part 0 at.val omega omega (v % 256) w) (
               goes_on places (part 1 (at.val + 1) omega omega (v / 256 % 256) _) (
                 goes_on places (part 2 (at.val + 1 + 1) omega omega (v / 256 / 256 % 256) _) (
@@ -337,7 +366,7 @@ mod _ {i : Implementation} {b : Core} {places : Places} (ground : Ground i b.sys
               → (byte : ℕ) (w : World)
               → serve places
                   (Memory.write_one false
-                    (origin (core_of b x).regs)
+                    (part_of (some at) (core_of b x).regs)
                     (Memory.plus at k)
                     1 byte i
                     (core_of b x))
@@ -345,7 +374,7 @@ mod _ {i : Implementation} {b : Core} {places : Places} (ground : Ground i b.sys
                 ≡ some ((tt, core_of b x), record w { bytes = write_number w.bytes n 1 byte })
           part k n less is byte w =
               let (same, in_it) = moved at 4 k inside less in
-              writes_one false (Memory.plus at k) 1 byte w (a_byte _) in_it
+              writes_part (some at) false (Memory.plus at k) 1 byte w (a_byte _) in_it
               ∙ ap
                   (λ n.
                     some ((tt, core_of b x), record w { bytes = write_number w.bytes n 1 byte }))
@@ -392,8 +421,7 @@ mod _ {i : Implementation} {b : Core} {places : Places} (ground : Ground i b.sys
           reads_one true at 2 w omega (size_whole at.val 2 refl e) inside
           ∙ ap (λ n. some ((n, core_of b x), w)) (omega (small at.val, small (at.val + 1))))
       by_aligned false e =
-          rw
-            (e, ground.sites.mainline, ground.unaligned, ground.sites.ram_in_one_region at 2 inside)
+          rw (e, ground.sites.mainline, ground.unaligned, clear false at 2 omega inside)
             (goes_on places (part 0 at.val omega omega)
               (goes_on places (goes_on places (part 1 (at.val + 1) omega omega) refl) refl))
         where
@@ -402,7 +430,7 @@ mod _ {i : Implementation} {b : Core} {places : Places} (ground : Ground i b.sys
               → at.val + k ≡ n
               → serve places
                   (Memory.read_one false
-                    (origin (core_of b x).regs)
+                    (part_of (some at) (core_of b x).regs)
                     (Memory.plus at k)
                     1 i
                     (core_of b x))
@@ -425,8 +453,7 @@ mod _ {i : Implementation} {b : Core} {places : Places} (ground : Ground i b.sys
           writes_one true at 2 (v % 256 ^ 2) w (size_whole at.val 2 refl e) inside
           ∙ ap (λ f. some ((tt, core_of b x), record w { bytes = f })) (two_bytes w.bytes at.val v))
       by_aligned false e =
-          rw
-            (e, ground.sites.mainline, ground.unaligned, ground.sites.ram_in_one_region at 2 inside)
+          rw (e, ground.sites.mainline, ground.unaligned, clear true at 2 omega inside)
             (goes_on places (part 0 at.val omega omega (v % 256) w) (
               goes_on places (part 1 (at.val + 1) omega omega (v / 256 % 256) _) (
                 ap (λ f. some ((tt, core_of b x), record w { bytes = f }))
@@ -438,7 +465,7 @@ mod _ {i : Implementation} {b : Core} {places : Places} (ground : Ground i b.sys
               → (byte : ℕ) (w : World)
               → serve places
                   (Memory.write_one false
-                    (origin (core_of b x).regs)
+                    (part_of (some at) (core_of b x).regs)
                     (Memory.plus at k)
                     1 byte i
                     (core_of b x))
@@ -446,7 +473,7 @@ mod _ {i : Implementation} {b : Core} {places : Places} (ground : Ground i b.sys
                 ≡ some ((tt, core_of b x), record w { bytes = write_number w.bytes n 1 byte })
           part k n less is byte w =
               let (same, in_it) = moved at 2 k inside less in
-              writes_one false (Memory.plus at k) 1 byte w (a_byte _) in_it
+              writes_part (some at) false (Memory.plus at k) 1 byte w (a_byte _) in_it
               ∙ ap
                   (λ n.
                     some ((tt, core_of b x), record w { bytes = write_number w.bytes n 1 byte }))

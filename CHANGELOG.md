@@ -4,7 +4,7 @@ Each library has its own version. See [Versioning](README.md#versioning) for wha
 
 ## arm-model, since 0.2.0
 
-Not released yet. The double-precision coprocessor and the rest of the single-cycle IO block, [which break some code](arm-model/README.md#version). The proof in `rp2350-devices` follows them.
+Not released yet. The double-precision coprocessor, the rest of the single-cycle IO block, bit-banding, and about 70 rules for Cortex-M0 to M7 after reading the older manuals, [which break some code](arm-model/README.md#version). The proofs in `rp2350-devices` and `lowering` follow them. The lowering's `Ground` asks for one more fact, that code doesn't lie in device memory, and a stronger one about the memory for data.
 
 ## rp2350-devices, since 0.2.0
 

@@ -176,6 +176,10 @@ word_flags w = record {
   ge = Bits.slice w 16 4;
 }
 
+-- Q and the GE bits exist only on some processors.
+abbrev pub real_flags : (has_q has_ge : Bool) → Flags → Flags
+real_flags has_q has_ge f = record f { q = has_q && f.q; ge = cond has_ge f.ge (Bits.of 4 0) }
+
 -- ITSTATE is split over two fields.
 unfoldable pub status_word : Regs → ℕ
 status_word r =

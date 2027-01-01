@@ -160,8 +160,8 @@ by_size_rule m w x =
           allowed =
               cond w.writes writes reads
               && (not w.fetches || (not (Bits.bit r.limit 28) && may_run x));
-          -- TEX and B, C: memory is normal if any of TEX's low bit and C is set.
-          kind = cond (Bits.bit r.limit 17 || (Bits.bit r.limit 19 && not (Bits.bit r.limit 16)))
+          -- Bits 21 to 19 are TEX, 17 is C and 16 is B.
+          kind = cond (Bits.bit r.limit 21 || Bits.bit r.limit 17 || (Bits.bit r.limit 19 && not (Bits.bit r.limit 16)))
               (MemoryType.normal (Bits.bit r.limit 18)) MemoryType.device;
           region = some n;
         }

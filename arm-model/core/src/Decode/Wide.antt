@@ -317,6 +317,8 @@ branches = [
       (Instr.write_special (bits w 0 8) (bits w 10 2) (rn w))),
   row 0xffe0d000 0xf3e08000 (λ c w. if_allowed
       (plain (d_of w) && is (n_of w) 15 && not (flag w 20) && not (flag w 13) && special (bits w 0 8)) (Instr.read_special (rd w) (bits w 0 8))),
+  -- CSDB must not stand in an IT block.
+  row 0xffffffff 0xf3af8014 (λ c w. if_allowed (not c.in_block) (Instr.hint Hint.other)),
   row 0xffffff00 0xf3af8000 (λ c w. instruction (Instr.hint (wide_hint (bits w 0 8)))),
   row 0xfffff800 0xf3af8800 (λ c w. unpredictable),
   row 0xffffffff 0xf3bf8f2f (λ c w. instruction Instr.clear_exclusive),
