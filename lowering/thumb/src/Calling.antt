@@ -377,19 +377,17 @@ mod _ (g : Running) (first : Instance) (top : Frame g first) (home : ℕ) (it : 
       by_result (inr did) =
           let (ready_move, ready_copy) =
             ready_apart g.places g.image y.pc.val (moving n) (code_of c) (ready y at) in
-          let moved =
-            moves_frame {b = g.b} g.ground n fr.base y v gave.loaded ready_move (omega some_frame) (
-              ap (λ p. (p + n) % 2 ^ 32) (framed g o.other fr' y gave.upper_is ∙ base_is)
-              ∙ omega (o.small, (covered g.stack fr.base (whole it) fr.room).1, g.low)) in
+          let moved = moves_frame g.sites n fr.base y v gave.loaded ready_move (omega some_frame) (
+            ap (λ p. (p + n) % 2 ^ 32) (framed g o.other fr' y gave.upper_is ∙ base_is)
+            ∙ omega (o.small, (covered g.stack fr.base (whole it) fr.room).1, g.low)) in
           let at_home' : upper moved.y ≡ at_frame g.above fr.base =
             moved.holds ∙ ap (λ u. at_frame u fr.base) gave.upper_is in
           let ran =
-            runs {b = g.b} {image = g.image} g.ground fr.base c moved.y v did.roomy gave.loaded
+            runs {image = g.image} g.sites fr.base c moved.y v did.roomy gave.loaded
               (subst (λ p. Ready g.places g.image p (code_of c)) (sym moved.there) ready_copy)
               did.can (framed g it fr moved.y at_home') in
           before g first top home it fr k (touches_nothing m.touched did.reaches) (
-            later g first top home 0 (moved.steps + ran.steps)
-              (goes_both g.i g.places g.b moved.goes ran.goes) omega
+            later g first top home 0 (moved.steps + ran.steps) (goes_both moved.goes ran.goes) omega
               (followed (normally did.locals) (with_memory m did.new_blocks) ran.y
                 (with_bytes v (after fr.base c v.bytes))
                 (ran.there
@@ -397,7 +395,7 @@ mod _ (g : Running) (first : Instance) (top : Frame g first) (home : ℕ) (it : 
                     ∙ omega (at, past_is, bytes_joined (moving n) (code_of c)),
                   record {
                     upper_is = ran.holds ∙ at_home';
-                    loaded = after_loaded {b = g.b} g.ground fr.base c v gave.loaded did.can;
+                    loaded = after_loaded g.sites fr.base c v gave.loaded did.can;
                     matches = did.matches;
                     seen_is = gave.seen_is;
                     answers_are = gave.answers_are;
@@ -422,7 +420,7 @@ mod _ (g : Running) (first : Instance) (top : Frame g first) (home : ℕ) (it : 
   crosses x name arguments piece o labels k cs locals m x' w values (aborts_are, entry_is) ready
         same followed given =
       by_room (
-        checks_room {b = g.b} g.ground n over fr.base x' w at_base same.loaded ready_check
+        checks_room g.sites n over fr.base x' w at_base same.loaded ready_check
           (omega (o.small, o.small', (covered g.stack fr.base (whole it) fr.room).1, g.low)))
     where
       n : ℕ
@@ -482,10 +480,10 @@ mod _ (g : Running) (first : Instance) (top : Frame g first) (home : ℕ) (it : 
 
       by_room :
           ((fr.base + n < x'.general.g9.val)
-              × Comes g.i g.places g.b x' w
+              × Comes g.i g.places x' w
                   (x'.pc.val + all_bytes (checking n over))
                   λ y. upper y ≡ upper x')
-            ⊎ Comes g.i g.places g.b x' w over (λ y. upper y ≡ upper x')
+            ⊎ Comes g.i g.places x' w over (λ y. upper y ≡ upper x')
           → On g first top home it fr 1
               (after_result x name arguments locals k o.callee values o.to.type >>= k)
               cs m x' w
@@ -558,15 +556,15 @@ mod _ (g : Running) (first : Instance) (top : Frame g first) (home : ℕ) (it : 
           w2 = with_bytes w bytes2
 
           loaded2 : Loaded g.places g.image w2
-          loaded2 = after_loaded {b = g.b} g.ground fr.base o.c w same.loaded passed.can
+          loaded2 = after_loaded g.sites fr.base o.c w same.loaded passed.can
 
           ran :
-              Leads g.i g.places g.b one w
+              Leads g.i g.places one w
                 (one.pc.val + all_bytes (code_of o.c))
                 w2
                 λ y. upper y ≡ upper one
           ran =
-              runs {b = g.b} {image = g.image} g.ground fr.base o.c one w passed.roomy same.loaded
+              runs {image = g.image} g.sites fr.base o.c one w passed.roomy same.loaded
                 (subst (λ p. Ready g.places g.image p (code_of o.c)) (sym one_at) parts.1)
                 passed.can (framed g it fr one one_upper)
 
@@ -623,19 +621,18 @@ mod _ (g : Running) (first : Instance) (top : Frame g first) (home : ℕ) (it : 
           w3 = with_bytes w bytes3
 
           marked :
-              Leads g.i g.places g.b two w2
+              Leads g.i g.places two w2
                 (two.pc.val + all_bytes (marking (whole it) back))
                 w3
                 λ y. upper y ≡ upper two
           marked =
-              marks {b = g.b} g.ground (whole it) back fr.base two w2 (framed g it fr two two_upper)
-                loaded2
+              marks g.sites (whole it) back fr.base two w2 (framed g it fr two two_upper) loaded2
                 (subst (λ p. Ready g.places g.image p (marking (whole it) back)) (sym two_at)
                   leaving.0)
                 back_small slot_inside
 
           loaded3 : Loaded g.places g.image w3
-          loaded3 = still_loaded {b = g.b} g.ground {w = w2} base 4 back slot_inside loaded2
+          loaded3 = still_loaded g.sites {w = w2} base 4 back slot_inside loaded2
 
           three : Here
           three = marked.y
@@ -647,11 +644,11 @@ mod _ (g : Running) (first : Instance) (top : Frame g first) (home : ℕ) (it : 
           three_upper = marked.holds ∙ two_upper
 
           moved :
-              Comes g.i g.places g.b three w3
+              Comes g.i g.places three w3
                 (three.pc.val + all_bytes (moving (whole it)))
                 λ y. upper y ≡ at_frame (upper three) base
           moved =
-              moves_frame {b = g.b} g.ground (whole it) base three w3 loaded3
+              moves_frame g.sites (whole it) base three w3 loaded3
                 (subst (λ p. Ready g.places g.image p (moving (whole it))) (sym three_at) leaving.1)
                 (omega o.small)
                 (ap (λ p. (p + whole it) % 2 ^ 32) (framed g it fr three three_upper)
@@ -660,8 +657,8 @@ mod _ (g : Running) (first : Instance) (top : Frame g first) (home : ℕ) (it : 
           four : Here
           four = moved.y
 
-          jumped : Jumped g.i g.places g.b four w3 (labels.entry o.callee)
-          jumped = jumps {b = g.b} g.ground (labels.entry o.callee) four w3 loaded3 (
+          jumped : Jumped g.i g.places four w3 (labels.entry o.callee)
+          jumped = jumps g.sites (labels.entry o.callee) four w3 loaded3 (
               subst (λ p. Ready g.places g.image p [ jump (labels.entry o.callee) ])
                 (sym (moved.there ∙ ap (λ p. p + all_bytes (moving (whole it))) three_at))
                 leaving.2)
@@ -669,13 +666,10 @@ mod _ (g : Running) (first : Instance) (top : Frame g first) (home : ℕ) (it : 
           steps : ℕ
           steps = checked_it.steps + ran.steps + marked.steps + moved.steps + suc jumped.steps
 
-          goes : Goes g.i g.places g.b steps x' w jumped.y w3
+          goes : Goes g.i g.places steps x' w jumped.y w3
           goes =
-              goes_both g.i g.places g.b
-                (goes_both g.i g.places g.b
-                  (goes_both g.i g.places g.b (goes_both g.i g.places g.b checked_it.goes ran.goes)
-                    marked.goes)
-                  moved.goes)
+              goes_both
+                (goes_both (goes_both (goes_both checked_it.goes ran.goes) marked.goes) moved.goes)
                 jumped.goes
 
           fr' : Frame g o.other

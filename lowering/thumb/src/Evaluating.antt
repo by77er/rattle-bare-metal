@@ -4,7 +4,6 @@ use ArmM.Arith
 use ArmM.Base.Bits
 from ArmM.Base.Bits use Word, ◌⊞◌
 from ArmM.Machine.Sem use Implementation
-from ArmM.State.Core use Core
 use ArmM.Syntax.Instr as Instr
 from ArmM.Syntax.Instr use Shift, Size
 from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
@@ -13,7 +12,7 @@ from ThumbLowering.Assembly use Low, bytes_of, next, number
 from ThumbLowering.Bytes use read_number, read_small
 from ThumbLowering.Computing use Computed, computes, operation, turn, turns, word_sum
 from ThumbLowering.Effects use val
-from ThumbLowering.Ground use Ground, Here
+from ThumbLowering.Ground use Here, Sites
 from ThumbLowering.Ops use Loaded, Needs, Op, byte, does, framed, near, pair, product, shift, sum
 from ThumbLowering.Registers use next_number, put_other, put_same, put_upper
 from ThumbLowering.Steps use past
@@ -107,12 +106,12 @@ after_another first second = record {
   above = second.above ∙ first.above;
 }
 
-mod _ {i : Implementation} {places : Places} {b : Core} where
+mod _ {i : Implementation} {places : Places} where
   -- What came before is only kept, when the same register is computed again.
   pub then_also : {x y : Here} {w : World} {to m n : ℕ} {t : Low}
       → Computed x y t m
-      → Comes i places b y w to (λ z. Computed y z t n)
-      → Comes i places b y w to λ z. Computed x z t n
+      → Comes i places y w to (λ z. Computed y z t n)
+      → Comes i places y w to λ z. Computed x z t n
   then_also first = holding λ _. after_another first
 
 -- ## Constants
@@ -182,33 +181,33 @@ makes_constant t x n small = by_test (ltb n 256) refl
     by_test true e = moves t x n ((ltb-eq-true_iff _ _).0 e)
     by_test false e = makes_long t x n small
 
-mod _ {i : Implementation} {places : Places} {b : Core} {image : ℕ → ℕ}
-    (ground : Ground i b.system b.regs places) (w : World) (loaded : Loaded places image w) where
+mod _ {i : Implementation} {places : Places} {image : ℕ → ℕ} (sites : Sites i places) (w : World)
+    (loaded : Loaded places image w) where
   quietly : (ops : List Op) (x : Here)
       → AllQuiet ops
       → Ready places image x.pc.val ops
-      → (n : ℕ) × Goes i places b n x w (turns ops x) w
+      → (n : ℕ) × Goes i places n x w (turns ops x) w
         × ((turns ops x).pc.val ≡ x.pc.val + all_bytes ops)
-  quietly [] x _ _ = (0, stays i places b, omega)
+  quietly [] x _ _ = (0, stays, omega)
   quietly (op ∷ rest) x (quiet, others) (coded, fits, ready) =
       let there : (does op x w).0.pc.val ≡ x.pc.val + bytes_in op =
-        goes_past {b = b} ground op x w quiet.plain coded in
-      let goes : Goes i places b 1 x w (does op x w).0 (does op x w).1 =
-        one_step {b = b} ground op x w loaded coded fits (quiet.needs places x) in
+        goes_past sites op x w quiet.plain coded in
+      let goes : Goes i places 1 x w (does op x w).0 (does op x w).1 =
+        one_step sites op x w loaded coded fits (quiet.needs places x) in
       let there : (turn op x).pc.val ≡ x.pc.val + bytes_in op =
         ap (λ (p : Here × World). p.0.pc.val) (sym (quiet.same x w)) ∙ there in
-      let goes : Goes i places b 1 x w (turn op x) w =
-        subst (λ (p : Here × World). Goes i places b 1 x w p.0 p.1) (quiet.same x w) goes in
+      let goes : Goes i places 1 x w (turn op x) w =
+        subst (λ (p : Here × World). Goes i places 1 x w p.0 p.1) (quiet.same x w) goes in
       let (n, later, arrives) =
         quietly rest (turn op x) others
           (subst (λ at. Ready places image at rest) (sym there) ready) in
-      (1 + n, goes_both i places b goes later, arrives ∙ ap (λ m. m + all_bytes rest) there ∙ omega)
+      (1 + n, goes_both goes later, arrives ∙ ap (λ m. m + all_bytes rest) there ∙ omega)
 
   pub by_turns : (ops : List Op) (x : Here) (P : Here → Type 0)
       → AllQuiet ops
       → Ready places image x.pc.val ops
       → P (turns ops x)
-      → Comes i places b x w (x.pc.val + all_bytes ops) P
+      → Comes i places x w (x.pc.val + all_bytes ops) P
   by_turns ops x P quiet ready holds =
       let (n, goes, there) = quietly ops x quiet ready in
       record { steps = n; y = turns ops x; goes = goes; there = there; holds = holds }
@@ -222,7 +221,7 @@ mod _ {i : Implementation} {places : Places} {b : Core} {image : ℕ → ℕ}
       → Ready places image x.pc.val [ near true size t t 0 ]
       → (val x t).val ≡ a
       → covers places.ram a (bytes_of size) ≡ true
-      → Comes i places b x w
+      → Comes i places x w
           (x.pc.val + all_bytes [ near true size t t 0 ])
           λ y. Computed x y t (read_number w.bytes a (bytes_of size))
   unfolding Bits.◌⊞◌
@@ -241,10 +240,9 @@ mod _ {i : Implementation} {places : Places} {b : Core} {image : ℕ → ℕ}
         steps = 1;
         y = (does (near true size t t 0) x w).0;
         goes =
-            one_step {b = b} ground (near true size t t 0) x w loaded coded fits
+            one_step sites (near true size t t 0) x w loaded coded fits
               (ap (λ n. covers places.ram n (bytes_of size)) same ∙ inside);
-        there =
-            goes_past {b = b} {image = image} ground (near true size t t 0) x w tt coded ∙ omega;
+        there = goes_past {image = image} sites (near true size t t 0) x w tt coded ∙ omega;
         holds = record {
           is =
               ap (λ (u : Word). u.val) (put_same (past false x) t v)
@@ -262,7 +260,7 @@ mod _ {i : Implementation} {places : Places} {b : Core} {image : ℕ → ℕ}
   mod _ (base : ℕ) where
     abbrev Evaluated : Low → Term → Here → Type 0
     Evaluated t term x =
-        Comes i places b x w (x.pc.val + all_bytes (code t term))
+        Comes i places x w (x.pc.val + all_bytes (code t term))
           λ y. Computed x y t (value base w.bytes term)
 
     pub evaluates : (term : Term) (t : Low) (x : Here)

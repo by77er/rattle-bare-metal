@@ -239,7 +239,7 @@ Needs places op x = elim op [
   | slot _ _ k ↦ covers places.ram (slot_at x k).val 4 ≡ true
   | near _ size _ n k ↦ covers places.ram (near_at size x n k).val (bytes_of size) ≡ true
   | device _ size _ n ↦
-      (covers places.devices (near_at size x n 0).val (bytes_of size) ≡ true)
+      (places.devices (near_at size x n 0).val (bytes_of size) ≡ true)
       × ((near_at size x n 0).val % bytes_of size ≡ 0)
   | _ ↦ Unit
 ]
@@ -338,7 +338,8 @@ mod _ (places : Places) (image : ℕ → ℕ) where
   -- `image` has the program's halfwords by address. These are at `at`, where code may be.
   abbrev pub Coded : (at : ℕ) → List ℕ → Type 0
   Coded at [] = Unit
-  Coded at (h ∷ rest) = (image at ≡ h) × (covers places.code at 2 ≡ true) × Coded (at + 2) rest
+  Coded at (h ∷ rest) =
+      (image at ≡ h) × (covers places.code at 2 ≡ true) × (at % 2 ≡ 0) × Coded (at + 2) rest
 
   pub record Loaded (w : World) : Type 0 where
     pub same :
@@ -400,22 +401,23 @@ mod _ {i : Implementation} {places : Places} {image : ℕ → ℕ} where
       → cond wide ((0xe8000000 ≤ e) × (e < 2 ^ 32)) (e < 0xe800)
       → Coded places image x.pc.val (cond wide [ e / 0x10000, e % 0x10000 ] [ e ])
       → serve places (Step.fetch i (core_of b x)) w ≡ some (((e, wide), core_of b x), w)
-  fetches {b} ground x w false e loaded small (same, inside, _) =
+  fetches {b} ground x w false e loaded small (same, inside, even, _) =
       let it : read_number w.bytes x.pc.val 2 % 0x10000 ≡ e = loaded.same x.pc.val inside ∙ same in
-      narrow_fetched {b = b} ground x w inside (ap Narrow.starts_wide it ∙ is_narrow e small)
+      narrow_fetched {b = b} ground x w inside even (ap Narrow.starts_wide it ∙ is_narrow e small)
       ∙ ap (λ n. some (((n, false), core_of b x), w)) it
-  fetches {b} ground x w true e loaded (big, small) (first, inside, (second, inside', _)) =
+  fetches {b} ground x w true e loaded (big, small)
+        (first, inside, even, (second, inside', even', _)) =
       let it : read_number w.bytes x.pc.val 2 % 0x10000 ≡ e / 0x10000 =
         loaded.same x.pc.val inside ∙ first in
       let after : (Bits.word (x.pc.val + 2)).val ≡ x.pc.val + 2 =
         Bits.val-of-small 32 (x.pc.val + 2)
-          (omega ((covered places.code (x.pc.val + 2) 2 inside').1, ground.code_fits)) in
+          (omega ((covered places.code (x.pc.val + 2) 2 inside').1, ground.sites.code_fits)) in
       let other : read_number w.bytes (Bits.word (x.pc.val + 2)).val 2 % 0x10000 ≡ e % 0x10000 =
         ap (λ n. read_number w.bytes n 2 % 0x10000) after
         ∙ loaded.same (x.pc.val + 2) inside'
         ∙ second in
-      wide_fetched {b = b} ground x w inside (ap (λ n. covers places.code n 2) after ∙ inside')
-        (ap Narrow.starts_wide it ∙ begins_wide (e / 0x10000) omega)
+      wide_fetched {b = b} ground x w inside even (ap (λ n. covers places.code n 2) after ∙ inside')
+        (ap (λ n. n % 2) after ∙ even') (ap Narrow.starts_wide it ∙ begins_wide (e / 0x10000) omega)
       ∙ (λ k. some (((it k * 0x10000 + other k, true), core_of b x), w))
       ∙ ap (λ n. some (((n, true), core_of b x), w)) omega
 
@@ -432,5 +434,5 @@ mod _ {i : Implementation} {places : Places} {image : ℕ → ℕ} where
         {e = encoding x.pc.val op} ground
         (fetches {b = trying b x} ground x w (is_wide op) (encoding x.pc.val op) loaded
           (kinds x.pc.val op fits) coded)
-        (means x.pc.val op fits) (provided i.arch x.pc.val op ground.mainline)
+        (means x.pc.val op fits) (provided i.arch x.pc.val op ground.sites.mainline)
         (runs {b = trying b x} ground op (past (is_wide op) x) w loaded.small needs fits)

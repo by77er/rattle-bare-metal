@@ -10,7 +10,7 @@ RATTLE_SEMANTICS=${RATTLE_SEMANTICS:-$ANTT_HOME/../rattle/logic/semantics}
 mkdir -p ../.deps
 ln -sfn "$(realpath "$ANTT_HOME")/lib" ../.deps/antt-lib
 ln -sfn "$(realpath "$RATTLE_SEMANTICS")" ../.deps/rattle-semantics
-for project in thumb; do
+for project in thumb rp2350; do
   echo "== lowering/$project"
   (cd "$project" && "${ANTT:-antt}" check "$@" src)
 done

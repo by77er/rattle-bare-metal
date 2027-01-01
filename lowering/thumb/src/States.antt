@@ -3,7 +3,6 @@
 -- that the two go on together.
 use ArmM.Base.Bits
 from ArmM.Machine.Sem use Implementation
-from ArmM.State.Core use Core
 from BarePlatform.Calls use Chip
 from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
 from RattleDenotation.Context use Context, concrete, has_type
@@ -24,7 +23,7 @@ from ThumbLowering.Bytes use read_number
 from ThumbLowering.Compile use Labels, Piece, body_code, function_code, looped
 from ThumbLowering.Devices use Fitted, seen
 from ThumbLowering.Frames use at_frame
-from ThumbLowering.Ground use Ground, Here
+from ThumbLowering.Ground use Here, Sites
 from ThumbLowering.Homes use HasValue, Home, lay_out
 from ThumbLowering.Instances use Found, Instance, context_in, whole
 from ThumbLowering.Matching use Before, IsHome, Matches, Setting, Taken, homes_from
@@ -51,10 +50,9 @@ pub record Running : Type 0 where
   pub program : Program
   pub little : program.declarations.target.endianness ≡ little_endian
   pub i : Implementation
-  pub b : Core  -- for all that compiled code never changes
   pub places : Places
   pub image : ℕ → ℕ
-  pub ground : Ground i b.system b.regs places
+  pub sites : Sites i places
   pub chip : Chip
   pub answers : List Touch → (address size : ℕ) → ℕ
   pub fitted : Fitted chip places answers
@@ -106,7 +104,7 @@ setting g it fr = record {
   own = fr.own;
   free = fr.free;
   before = fr.before;
-  low = g.ground.ram_fits;
+  low = g.sites.ram_fits;
 }
 
 -- A loop, from the locals that a round starts with.
@@ -125,7 +123,7 @@ mod _ (g : Running) where
   body_piece it = body_code (context_at it) it.homes (whole it) g.linked
 
   abbrev pub Steps : ℕ → Here → World → Here → World → Type 0
-  Steps = Goes g.i g.places g.b
+  Steps = Goes g.i g.places
 
   abbrev pub Laid : Piece → Labels → Here → Type 0
   Laid piece labels x = Ready g.places g.image x.pc.val (piece.ops x.pc.val labels)
@@ -301,7 +299,7 @@ mod _ (g : Running) where
       steps = steps + l.steps;
       y = l.y;
       v = l.v;
-      goes = goes_both g.i g.places g.b goes l.goes;
+      goes = goes_both goes l.goes;
       value = l.value;
       stage = l.stage;
       reaches = l.reaches;
@@ -311,7 +309,7 @@ mod _ (g : Running) where
       steps = steps + l.steps;
       y = l.y;
       v = l.v;
-      goes = goes_both g.i g.places g.b goes l.goes;
+      goes = goes_both goes l.goes;
       kind = l.kind;
       stage = l.stage;
       reaches = l.reaches;
@@ -328,8 +326,7 @@ mod _ (g : Running) where
         → Next more t cs m x w
     later more steps goes less (ended e) = ended (ended_later steps goes e)
     later more steps goes less (further others nodes enough rest path head) =
-        further (steps + others) nodes (omega (less, enough)) (goes_both g.i g.places g.b goes rest)
-          path head
+        further (steps + others) nodes (omega (less, enough)) (goes_both goes rest) path head
 
     -- ## Nodes in front
 

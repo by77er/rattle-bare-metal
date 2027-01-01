@@ -7,17 +7,18 @@ from ArmM.State.Core use Core
 use ArmM.Step
 from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌
 use ThumbLowering.Assembly
-from ThumbLowering.Ground use Ground, Here, core_of
+from ThumbLowering.Ground use Ground, Here, Sites, core_of
 from ThumbLowering.Ops use
     Coded, Fits, Loaded, Needs, Op, byte, device, does, effect, encoding, framed, halves, is_wide,
     jump, leave, lift, near, op_steps, pair, product, shift, sized, skip, slot, sum
 from ThumbLowering.Reaching use covered
 from ThumbLowering.Steps use past
 from ThumbLowering.World use
-    Goes_on, Places, Ran, World, goes_nowhere, on_and_on, only_grows, serve, then
+    Goes_on, Places, Ran, World, covers, goes_nowhere, on_and_on, serve, then
+from native.List use length
 from std.Bool use Bool, cond, false, true
 from std.List use List, [], ◌++◌, ◌∷◌
-from std.Option use none, none-ne-some, some, some-injective
+from std.Option use some
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
 abbrev pub bytes_in : Op → ℕ
@@ -70,102 +71,94 @@ next_kept (leave d) x w never = absurd never
 next_kept (skip c) x w never = absurd never
 next_kept (jump to) x w never = absurd never
 
-mod _ (i : Implementation) (places : Places) (b : Core) where
+-- One step of a processor that runs at `x`. Whatever the rest of its state is, if it is fit to run
+-- compiled code, it makes this step and leaves that rest alone.
+pub record Once (i : Implementation) (places : Places) (x : Here) (w : World) (y : Here) (v : World)
+    : Type 0 where
+  pub makes : (b : Core)
+      → Ground i b.system b.regs places
+      → serve places (Step.step i (core_of b x)) w ≡ some ((tt, core_of b y), v)
+  pub touches : Goes_on w v
+  pub from_code : covers places.code x.pc.val 2 ≡ true
+
+-- So many steps. Between any two of them, the rest of the processor's state may change.
+pub data Goes (i : Implementation) (places : Places)
+    : ℕ → (x : Here) (w : World) (y : Here) (v : World) → Type 0 where
+  stays : {x : Here} {w : World} → Goes i places 0 x w x w
+  steps_on : {n : ℕ} {x y z : Here} {w v u : World}
+      → Once i places x w y v
+      → Goes i places n y v z u
+      → Goes i places (suc n) x w z u
+
+mod _ {i : Implementation} {places : Places} where
+  pub goes_both : {m n : ℕ} {x y z : Here} {w v u : World}
+      → Goes i places m x w y v
+      → Goes i places n y v z u
+      → Goes i places (m + n) x w z u
+  goes_both {n = n} {x} {z = z} {w} {u = u} stays second =
+      subst (λ k. Goes i places k x w z u) {x = n} omega second
+  goes_both {n = k} {x} {z = z} {w} {u = u} (steps_on {n = m} one more) second =
+      subst (λ k. Goes i places k x w z u) {x = suc (m + k)} omega
+        (steps_on one (goes_both more second))
+
+  -- Devices are only touched again and again.
+  pub goes_grow : {n : ℕ} {x y : Here} {w v : World} → Goes i places n x w y v → Goes_on w v
+  goes_grow {w = w} stays = goes_nowhere w
+  goes_grow (steps_on one more) = on_and_on one.touches (goes_grow more)
+
+-- What a processor does that nothing else disturbs.
+mod _ (i : Implementation) (places : Places) where
   unfoldable pub walk : (steps : ℕ) → Core → World → Ran Core
   walk zero s w = some (s, w)
   walk (suc n) s w = then (serve places (Step.step i s) w) λ after v. walk n after.1 v
 
-  unfoldable pub Goes : ℕ → (x : Here) (w : World) (y : Here) (v : World) → Type 0
-  Goes n x w y v = walk n (core_of b x) w ≡ some (core_of b y, v)
-
-  pub joined : (m n : ℕ) (s t : Core) (w v : World) (r : Ran Core)
-      → walk m s w ≡ some (t, v)
-      → walk n t v ≡ r
-      → walk (m + n) s w ≡ r
+  pub undisturbed : {n : ℕ} {x y : Here} {w v : World} (b : Core)
+      → Ground i b.system b.regs places
+      → Goes i places n x w y v
+      → walk n (core_of b x) w ≡ some (core_of b y, v)
   unfolding walk
-  joined zero n s t w v r first second =
-      ap (λ k. walk k s w) omega
-      ∙ ap (λ o. elim o [ some (u, x) ↦ walk n u x | none ↦ none ]) first
-      ∙ second
-  joined (suc m) n s t w v r first second =
-      ap (λ k. walk k s w) {y = suc (m + n)} omega
-      ∙ through (serve places (Step.step i s) w) (λ u x is. joined m n u t x v r is second) first
-    where
-      through : (o : Ran (Unit × Core))
-          → ((u : Core) (x : World) → walk m u x ≡ some (t, v) → walk (m + n) u x ≡ r)
-          → then o (λ after x. walk m after.1 x) ≡ some (t, v)
-          → then o (λ after x. walk (m + n) after.1 x) ≡ r
-      through none _ never = absurd (none-ne-some _ never)
-      through (some ((_, u), x)) later is = later u x is
-
-  -- Devices are only touched again and again.
-  pub walk_grows : (n : ℕ) (s t : Core) (w v : World) → walk n s w ≡ some (t, v) → Goes_on w v
-  unfolding walk
-  walk_grows zero s t w v is =
-      subst (Goes_on w) (ap (λ (p : Core × World). p.1) (some-injective _ _ is)) (goes_nowhere w)
-  walk_grows (suc n) s t w v is =
-      through (serve places (Step.step i s) w) refl (λ u x. walk_grows n u t x v) is
-    where
-      through : (o : Ran (Unit × Core))
-          → serve places (Step.step i s) w ≡ o
-          → ((u : Core) (x : World) → walk n u x ≡ some (t, v) → Goes_on x v)
-          → then o (λ after x. walk n after.1 x) ≡ some (t, v)
-          → Goes_on w v
-      through none _ _ never = absurd (none-ne-some _ never)
-      through (some ((_, u), x)) here rest later =
-          on_and_on (only_grows places (Step.step i s) w (tt, u) x here) (rest u x later)
-
-  pub goes_both : {m n : ℕ} {x y z : Here} {w v u : World}
-      → Goes m x w y v
-      → Goes n y v z u
-      → Goes (m + n) x w z u
-  unfolding Goes
-  goes_both {m} {n} {x} {y} {z} {w} {v} {u} first second =
-      joined m n (core_of b x) (core_of b y) w v (some (core_of b z, u)) first second
-
-  pub stays : {x : Here} {w : World} → Goes 0 x w x w
-  unfolding Goes walk
-  stays = refl
+  undisturbed b ground stays = refl
+  undisturbed b ground (steps_on {n = n} one more) =
+      ap (λ o. then o λ after v. walk n after.1 v) (one.makes b ground) ∙ undisturbed b ground more
 
 -- Code run from `x` and `w`, until it gets to `to` with `v`. There `P` holds of the registers.
-pub record Leads (i : Implementation) (places : Places) (b : Core) (x : Here) (w : World) (to : ℕ)
-    (v : World) (P : Here → Type 0) : Type 0 where
+pub record Leads (i : Implementation) (places : Places) (x : Here) (w : World) (to : ℕ) (v : World)
+    (P : Here → Type 0) : Type 0 where
   pub steps : ℕ
   pub y : Here
-  pub goes : Goes i places b steps x w y v
+  pub goes : Goes i places steps x w y v
   pub there : y.pc.val ≡ to
   pub holds : P y
 
 -- The same, for code that leaves memory as it is.
-abbrev pub Comes :
-    Implementation → Places → Core → Here → World → (to : ℕ) → (Here → Type 0) → Type 0
-Comes i places b x w to P = Leads i places b x w to w P
+abbrev pub Comes : Implementation → Places → Here → World → (to : ℕ) → (Here → Type 0) → Type 0
+Comes i places x w to P = Leads i places x w to w P
 
-mod _ {i : Implementation} {places : Places} {b : Core} where
+mod _ {i : Implementation} {places : Places} where
   pub first_then : {x : Here} {w v u : World} {middle to : ℕ} {P Q : Here → Type 0}
-      → Leads i places b x w middle v P
-      → ((y : Here) → y.pc.val ≡ middle → P y → Leads i places b y v to u Q)
-      → Leads i places b x w to u Q
+      → Leads i places x w middle v P
+      → ((y : Here) → y.pc.val ≡ middle → P y → Leads i places y v to u Q)
+      → Leads i places x w to u Q
   first_then first next =
       let second = next first.y first.there first.holds in
       record {
         steps = first.steps + second.steps;
         y = second.y;
-        goes = goes_both i places b first.goes second.goes;
+        goes = goes_both first.goes second.goes;
         there = second.there;
         holds = second.holds;
       }
 
   pub arriving : {x : Here} {w v : World} {to other : ℕ} {P : Here → Type 0}
       → to ≡ other
-      → Leads i places b x w to v P
-      → Leads i places b x w other v P
-  arriving {x} {w} {v} {P = P} same = subst (λ n. Leads i places b x w n v P) same
+      → Leads i places x w to v P
+      → Leads i places x w other v P
+  arriving {x} {w} {v} {P = P} same = subst (λ n. Leads i places x w n v P) same
 
   pub holding : {x : Here} {w v : World} {to : ℕ} {P Q : Here → Type 0}
       → ((y : Here) → P y → Q y)
-      → Leads i places b x w to v P
-      → Leads i places b x w to v Q
+      → Leads i places x w to v P
+      → Leads i places x w to v Q
   holding next it = record {
     steps = it.steps;
     y = it.y;
@@ -177,30 +170,63 @@ mod _ {i : Implementation} {places : Places} {b : Core} where
   -- One piece of code after another.
   pub in_turn : {image : ℕ → ℕ} {w v u : World} (a c : List Op) (x : Here) (P Q : Here → Type 0)
       → Ready places image x.pc.val (a ++ c)
-      → (Ready places image x.pc.val a → Leads i places b x w (x.pc.val + all_bytes a) v P)
+      → (Ready places image x.pc.val a → Leads i places x w (x.pc.val + all_bytes a) v P)
       → ((y : Here)
           → P y
           → Ready places image y.pc.val c
-          → Leads i places b y v (y.pc.val + all_bytes c) u Q)
-      → Leads i places b x w (x.pc.val + all_bytes (a ++ c)) u Q
+          → Leads i places y v (y.pc.val + all_bytes c) u Q)
+      → Leads i places x w (x.pc.val + all_bytes (a ++ c)) u Q
   in_turn {image} a c x P Q ready first second =
       let (ready_a, ready_c) = ready_apart places image x.pc.val a c ready in
       first_then (first ready_a) λ y at holds.
         arriving (ap (λ n. n + all_bytes c) at ∙ omega (bytes_joined a c))
           (second y holds (subst (λ n. Ready places image n c) (sym at) ready_c))
 
-mod _ {i : Implementation} {places : Places} {b : Core} {image : ℕ → ℕ}
-    (ground : Ground i b.system b.regs places) where
+only_more : (op : Op) (x : Here) (w : World) → Goes_on w (effect op x w).1
+only_more (device true size t n) x w = record { more = [ _ ]; is = refl; answers_are = refl }
+only_more (device false size t n) x w = record { more = [ _ ]; is = refl; answers_are = refl }
+only_more (slot false t k) x w = record { more = []; is = refl; answers_are = refl }
+only_more (near false size t n k) x w = record { more = []; is = refl; answers_are = refl }
+only_more (slot true t k) x w = goes_nowhere w
+only_more (near true size t n k) x w = goes_nowhere w
+only_more (pair p d m) x w = goes_nowhere w
+only_more (byte o d n) x w = goes_nowhere w
+only_more (sum s d n m) x w = goes_nowhere w
+only_more (shift way d m k) x w = goes_nowhere w
+only_more (framed d) x w = goes_nowhere w
+only_more (sized d) x w = goes_nowhere w
+only_more (product d) x w = goes_nowhere w
+only_more (lift d) x w = goes_nowhere w
+only_more (leave d) x w = goes_nowhere w
+only_more (skip c) x w = goes_nowhere w
+only_more (jump to) x w = goes_nowhere w
+
+mod _ {i : Implementation} {places : Places} {image : ℕ → ℕ} (sites : Sites i places) where
+  starts_inside : (at : ℕ) (halfwords : List ℕ)
+      → Coded places image at halfwords
+      → 0 < length halfwords
+      → covers places.code at 2 ≡ true
+  starts_inside at [] _ never = absurd (omega never)
+  starts_inside at (_ ∷ _) (_, inside, _, _) _ = inside
+
+  some_half : (wide : Bool) {e : ℕ} → 0 < length (cond wide [ e / 0x10000, e % 0x10000 ] [ e ])
+  some_half true = omega
+  some_half false = omega
+
   pub one_step : (op : Op) (x : Here) (w : World)
       → Loaded places image w
       → Coded places image x.pc.val (halves x.pc.val op)
       → Fits x.pc.val op
       → Needs places op x
-      → Goes i places b 1 x w (does op x w).0 (does op x w).1
-  unfolding Goes walk
+      → Goes i places 1 x w (does op x w).0 (does op x w).1
   one_step op x w loaded coded fits needs =
-      ap (λ o. then o λ after v. some (after.1, v))
-        (op_steps {b = b} ground op x w loaded coded fits needs)
+      steps_on
+        (record {
+          makes = λ b ground. op_steps {b = b} ground op x w loaded coded fits needs;
+          touches = only_more op (past (is_wide op) x) w;
+          from_code = starts_inside x.pc.val _ coded (some_half (is_wide op));
+        })
+        stays
 
   -- Code ends below 2 ^ 32, so the next instruction's address never wraps round.
   pub after_it :
@@ -210,9 +236,9 @@ mod _ {i : Implementation} {places : Places} {b : Core} {image : ℕ → ℕ}
       by_width : (wide : Bool) (e : ℕ)
           → Coded places image at (cond wide [ e / 0x10000, e % 0x10000 ] [ e ])
           → at + cond wide 4 2 < 2 ^ 32
-      by_width true e (_, _, (_, inside, _)) =
-          omega (covered places.code (at + 2) 2 inside, ground.code_fits)
-      by_width false e (_, inside, _) = omega (covered places.code at 2 inside, ground.code_fits)
+      by_width true e (_, _, _, (_, inside, _, _)) =
+          omega (covered places.code (at + 2) 2 inside, sites.code_fits)
+      by_width false e (_, inside, _, _) = omega (covered places.code at 2 inside, sites.code_fits)
 
   pub goes_past : (op : Op) (x : Here) (w : World)
       → Plain op

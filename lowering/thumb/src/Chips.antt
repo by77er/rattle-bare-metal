@@ -1,0 +1,500 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- A compiled program on a chip: whatever the devices and interrupt lines do in between, its processor
+-- does what MIR may do.
+from ArmM.Machine.Sem use Implementation
+from ArmM.State.Core use Core
+use ArmM.World.Board
+from ArmM.World.Board use Chip, Choice, Machine
+use Bare.Registers
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from RattleLanguage.Syntax use
+    AbortKind, heap_overflow, stack_overflow, table_overflow, type_overflow, user_abort
+from RattleLanguage.Types use Concrete
+from RattleLanguage.Value use Callee, Value
+from RattleMachine.Thread use Caller, Computation
+use ThumbLowering.Aboard
+from ThumbLowering.Aboard use At, Host, Place, Untroubled
+from ThumbLowering.Correct use Started, Under_way, calling, safe
+from ThumbLowering.Devices use seen, seen_join
+from ThumbLowering.Ground use Ground, Here, core_of
+from ThumbLowering.Instances use Instance
+from ThumbLowering.Logs use Agrees, Answers, Good, Possible, given_agrees, given_by, given_good
+from ThumbLowering.Paths use Stage
+from ThumbLowering.Reaches use End, aborted, faulted, returned
+from ThumbLowering.States use Ended, Frame, Returned, Running, done, stopped, wrong
+from ThumbLowering.Threads use Finishes, Moves
+from ThumbLowering.Walking use Goes, Once, goes_grow, stays, steps_on
+from ThumbLowering.World use Goes_on, Places, Touch, World, covers, only_grows
+from native.Bool use eqb, eqb-eq-true_iff
+from std.Bool use Bool, false, true, true≢false, ◌||◌
+from std.List use List, [], append_assoc, ◌++◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## The same run, told from its start
+
+mod _ {i : Implementation} {places : Places} {over : ℕ → Bool} where
+  abbrev state_of : Core → Here
+  state_of c = record {
+    general = c.regs.general;
+    flags = c.regs.flags;
+    lr = c.regs.lr;
+    pc = c.regs.pc;
+    next = c.regs.next;
+  }
+
+  -- A step leads to the same place, whatever says so.
+  same_step : {b : Core} {x y z : Here} {w v u : World}
+      → Ground i b.system b.regs places
+      → Once i places x w y v
+      → Once i places x w z u
+      → (z ≡ y) × (u ≡ v)
+  same_step {b} ground one other =
+      let same = some-injective _ _ (sym (other.makes b ground) ∙ one.makes b ground) in
+      (ap (λ (p : (Unit × Core) × World). state_of p.0.1) same,
+        ap (λ (p : (Unit × Core) × World). p.1) same)
+
+  -- A run from a place that is no end, to an end or for longer than `n` steps in all, has a next step.
+  one_more : {n k more : ℕ} {y z : Here} {v u : World}
+      → Goes i places more y v z u
+      → over y.pc.val ≡ false
+      → k ≡ n + more
+      → (over z.pc.val ≡ true) ⊎ (n < k)
+      → (less : ℕ) × (to : Here) × (after : World) × Once i places y v to after
+        × (k ≡ suc n + less)
+        × Goes i places less to after z u
+  one_more stays going _ (inl there) = absurd (true≢false (sym there ∙ going))
+  one_more stays _ k_is (inr less) = absurd (omega (k_is, less))
+  one_more (steps_on once rest) _ k_is _ = (_, _, _, once, omega k_is, rest)
+
+  -- What is left of a run, after the part that an untroubled one has made. It has to get to an end, or
+  -- to be as long.
+  remaining : {b : Core} {n k : ℕ} {x y z : Here} {w v u : World}
+      → Ground i b.system b.regs places
+      → Untroubled i places over n x w y v
+      → Goes i places k x w z u
+      → (over z.pc.val ≡ true) ⊎ (n ≤ k)
+      → (more : ℕ) × (k ≡ n + more) × Goes i places more y v z u
+  remaining {k = k} ground Untroubled.starts goes long = (k, omega, goes)
+  remaining {b} {k = k} {z = z} {u = u} ground (Untroubled.then_on {n = n} before going once) goes
+        long =
+      let (more, k_is, rest) = remaining {b = b} ground before goes (shorter long) in
+      let (less, to, after, other, less_is, others) = one_more rest going k_is long in
+      let (y_is, v_is) = same_step {b = b} ground once other in
+      (less, less_is,
+        subst (λ h. Goes i places less h _ z u) y_is
+          (subst (λ w. Goes i places less to w z u) v_is others))
+    where
+      shorter : (over z.pc.val ≡ true) ⊎ (suc n ≤ k) → (over z.pc.val ≡ true) ⊎ (n ≤ k)
+      shorter (inl there) = inl there
+      shorter (inr more) = inr (omega more)
+
+  -- So if it isn't there yet, it goes on by a step.
+  pub goes_further : {b : Core} {n k : ℕ} {x y z : Here} {w v u : World}
+      → Ground i b.system b.regs places
+      → Untroubled i places over n x w y v
+      → over y.pc.val ≡ false
+      → Goes i places k x w z u
+      → (over z.pc.val ≡ true) ⊎ (n < k)
+      → (to : Here) × (after : World) × Once i places y v to after
+  goes_further {b} {n} {k} {z = z} ground clear going goes long =
+      let (more, k_is, rest) = remaining {b = b} ground clear goes (shorter long) in
+      let (_, to, after, once, _, _) = one_more rest going k_is long in (to, after, once)
+    where
+      shorter : (over z.pc.val ≡ true) ⊎ (n < k) → (over z.pc.val ≡ true) ⊎ (n ≤ k)
+      shorter (inl there) = inl there
+      shorter (inr more) = inr (omega more)
+
+-- ## A program on a chip
+
+-- The same program with other answers of its devices.
+abbrev pub with_answers : (g : Running) (answers : Answers) → Good g.chip answers → Running
+with_answers g answers good = record g {
+  answers = answers;
+  fitted = record {
+    there = g.fitted.there;
+    answers_as = λ w address touched _. good touched w address;
+  };
+}
+
+mod _ (g : Running) (first : Instance) (top : Frame g first) (home : ℕ) where
+  abbrev pub same_frame :
+      (answers : Answers) (good : Good g.chip answers) → Frame (with_answers g answers good) first
+  same_frame answers good = record {
+    planned = top.planned;
+    base = top.base;
+    room = top.room;
+    lent = top.lent;
+    own = top.own;
+    free = top.free;
+    before = top.before;
+  }
+
+  -- Where a program leaves its code: to whoever called it first, or to the place for a kind of abort.
+  abbrev pub is_end : ℕ → Bool
+  is_end pc =
+      eqb pc home
+      || (eqb pc (g.stops user_abort)
+          || (eqb pc (g.stops stack_overflow)
+              || (eqb pc (g.stops heap_overflow)
+                  || (eqb pc (g.stops type_overflow) || eqb pc (g.stops table_overflow)))))
+
+  itself : (n : ℕ) → eqb n n ≡ true
+  itself n = (eqb-eq-true_iff n n).1 refl
+
+  home_ends : is_end home ≡ true
+  home_ends = rw (itself home) refl
+
+  skips : (a : Bool) {b : Bool} → b ≡ true → (a || b) ≡ true
+  skips true _ = refl
+  skips false is = is
+
+  abbrev among : Bool → (AbortKind → Bool) → Bool
+  among first of =
+      first
+      || (of user_abort
+          || (of stack_overflow || (of heap_overflow || (of type_overflow || of table_overflow))))
+
+  any_one : (first : Bool) (of : AbortKind → Bool) (kind : AbortKind)
+      → of kind ≡ true
+      → among first of ≡ true
+  any_one first of kind is = skips first (by_kind kind is)
+    where
+      first_holds : {a : Bool} (b : Bool) → a ≡ true → (a || b) ≡ true
+      first_holds b is = ap (λ a. a || b) is
+
+      by_kind : (kind : AbortKind)
+          → of kind ≡ true
+          → (of user_abort
+              || (of stack_overflow
+                  || (of heap_overflow || (of type_overflow || of table_overflow))))
+            ≡ true
+      by_kind user_abort is =
+          first_holds
+            (of stack_overflow || (of heap_overflow || (of type_overflow || of table_overflow))) is
+      by_kind stack_overflow is =
+          skips (of user_abort)
+            (first_holds (of heap_overflow || (of type_overflow || of table_overflow)) is)
+      by_kind heap_overflow is =
+          skips (of user_abort)
+            (skips (of stack_overflow) (first_holds (of type_overflow || of table_overflow) is))
+      by_kind type_overflow is = skips (of user_abort) (
+          skips (of stack_overflow) (skips (of heap_overflow) (first_holds (of table_overflow) is)))
+      by_kind table_overflow is =
+          skips (of user_abort)
+            (skips (of stack_overflow) (skips (of heap_overflow) (skips (of type_overflow) is)))
+
+  stop_ends : (kind : AbortKind) → is_end (g.stops kind) ≡ true
+  stop_ends kind =
+      any_one (eqb (g.stops kind) home) (λ other. eqb (g.stops kind) (g.stops other)) kind
+        (itself (g.stops kind))
+
+  mod _ (callee : Callee) (arguments : List Value) (result : Concrete) (m : Stage) (x0 : Here)
+      (bytes0 : ℕ → ℕ)
+      (started : Started g first top home callee arguments result m x0
+        (record { bytes = bytes0; touched = []; answers = g.answers })) where
+    abbrev start_of : Answers → World
+    start_of answers = record { bytes = bytes0; touched = []; answers = answers }
+
+    abbrev whole : Computation
+    whole = calling g first top home callee arguments result
+
+    started_with : (answers : Answers) (good : Good g.chip answers)
+        → Started
+            (with_answers g answers good)
+            first
+            (same_frame answers good)
+            home callee arguments result m x0
+            (start_of answers)
+    started_with answers good = record {
+      linked_is = started.linked_is;
+      at = started.at;
+      result_is = started.result_is;
+      entered = record {
+        upper_is = started.entered.upper_is;
+        loaded = record {
+          same = started.entered.loaded.same;
+          small = started.entered.loaded.small;
+        };
+        holds = started.entered.holds;
+        below = started.entered.below;
+        seen_is = started.entered.seen_is;
+        answers_are = refl;
+        back_is = started.entered.back_is;
+        even = started.entered.even;
+        small = started.entered.small;
+        given = started.entered.given;
+      };
+    }
+
+    -- MIR has a run that starts with these accesses of devices.
+    pub record So_far (log : List Touch) : Type 0 where
+      pub nodes : ℕ
+      pub rest : Computation
+      pub callers : List Caller
+      pub stage : Stage
+      pub path : Moves g.program g.chip nodes m whole [] stage rest callers
+      pub later : List Registers.Touch
+      pub seen_is : stage.touched ≡ seen log ++ later
+
+    -- And one that ends like the chip, where the processor is at `y`.
+    pub data Fate (y : Here) (bytes : ℕ → ℕ) (log : List Touch) : Type 0 where
+      returns : (answers : Answers) (good : Good g.chip answers) (value : Value) (stage : Stage)
+          → Finishes g.program g.chip m whole [] stage (returned value)
+          → Returned
+              (with_answers g answers good)
+              first
+              (same_frame answers good)
+              value home stage y
+              (record { bytes = bytes; touched = log; answers = answers })
+          → Fate y bytes log
+      aborts : (kind : AbortKind) (stage : Stage)
+          → Finishes g.program g.chip m whole [] stage (aborted kind)
+          → y.pc.val ≡ g.stops kind
+          → stage.touched ≡ seen log
+          → Fate y bytes log
+
+    mod _ (sound : (stage : Stage) → ¬ Finishes g.program g.chip m whole [] stage faulted)
+        (ends_apart : (pc : ℕ) → is_end pc ≡ true → covers g.places.code pc 2 ≡ false) {b : Core}
+        (ground : Ground g.i b.system b.regs g.places) where
+      abbrev Gets : Answers → (n : ℕ) (y : Here) (v : World) → Type 0
+      Gets answers n y v = Untroubled g.i g.places is_end n x0 (start_of answers) y v
+
+      -- What the theorem about compiled code says after so many steps.
+      far : (answers : Answers) (good : Good g.chip answers) (n : ℕ)
+          → Ended
+              (with_answers g answers good)
+              first
+              (same_frame answers good)
+              home whole [] m x0
+              (start_of answers)
+            ⊎ Under_way
+                (with_answers g answers good)
+                first
+                (same_frame answers good)
+                home n whole [] m x0
+                (start_of answers)
+      far answers good n =
+          safe (with_answers g answers good) first (same_frame answers good) home callee arguments
+            result m x0 (start_of answers) (started_with answers good) n
+
+      pub goes_well : (answers : Answers)
+          → Good g.chip answers
+          → (n : ℕ) (y : Here) (v : World) → Gets answers n y v
+          → is_end y.pc.val ≡ false
+          → (z : Here) × (u : World) × Once g.i g.places y v z u
+      goes_well answers good n y v gets going = elim (far answers good (suc n)) [
+        | inl (wrong never) ↦ absurd (sound _ never)
+        | inl (done it) ↦
+            goes_further {b = b} ground gets going it.goes
+              (inl (ap is_end it.arrived.there ∙ home_ends))
+        | inl (stopped it) ↦
+            goes_further {b = b} ground gets going it.goes
+              (inl (ap is_end it.there ∙ stop_ends it.kind))
+        | inr it ↦ goes_further {b = b} ground gets going it.goes (inr omega)
+      ]
+
+      -- After `n` steps, with something more on the way.
+      so_far_at :
+          (answers : Answers) (good : Good g.chip answers) (n : ℕ) (y : Here) (v : World)
+          (log more : List Touch)
+          → Gets answers n y v
+          → v.touched ≡ more ++ log
+          → So_far log
+      so_far_at answers good n y v log more gets v_is = elim (far answers good n) [
+        | inl (wrong never) ↦ absurd (sound _ never)
+        | inl (done it) ↦
+            let (_, _, rest) =
+              remaining {b = b} ground gets it.goes
+                (inl (ap is_end it.arrived.there ∙ home_ends)) in
+            starts_it it.reaches (goes_grow rest) it.arrived.gave.seen_is
+        | inl (stopped it) ↦
+            let (_, _, rest) =
+              remaining {b = b} ground gets it.goes
+                (inl (ap is_end it.there ∙ stop_ends it.kind)) in
+            starts_it it.reaches (goes_grow rest) it.seen_is
+        | inr it ↦
+            let (_, _, rest) = remaining {b = b} ground gets it.goes (inr omega) in
+            let grown = goes_grow rest in
+            record {
+              nodes = it.nodes;
+              rest = it.rest;
+              callers = it.callers;
+              stage = it.stage;
+              path = it.path;
+              later = (seen more ++ seen grown.more) ++ it.later;
+              seen_is =
+                  it.seen_is
+                  ∙ ap (λ l. l ++ it.later) (longer grown)
+                  ∙ append_assoc (seen log) (seen more ++ seen grown.more) it.later;
+            }
+      ]
+        where
+          longer : {u : World} (grown : Goes_on v u)
+              → seen u.touched ≡ seen log ++ (seen more ++ seen grown.more)
+          longer grown =
+              ap seen grown.is
+              ∙ seen_join grown.more v.touched
+              ∙ ap (λ l. l ++ seen grown.more) (ap seen v_is ∙ seen_join more log)
+              ∙ append_assoc (seen log) (seen more) (seen grown.more)
+
+          starts_it : {u : World} {stage : Stage} {end : End Value}
+              → Finishes g.program g.chip m whole [] stage end
+              → Goes_on v u
+              → stage.touched ≡ seen u.touched
+              → So_far log
+          starts_it reaches grown touched_is = record {
+            nodes = reaches.nodes;
+            rest = reaches.last;
+            callers = reaches.callers;
+            stage = _;
+            path = reaches.path;
+            later = seen more ++ seen grown.more;
+            seen_is = touched_is ∙ longer grown;
+          }
+
+      -- At an end, MIR has the same end.
+      fate_at :
+          (answers : Answers) (good : Good g.chip answers) (n : ℕ) (y : Here) (bytes : ℕ → ℕ)
+          (log : List Touch)
+          → Gets answers n y (record { bytes = bytes; touched = log; answers = answers })
+          → is_end y.pc.val ≡ true
+          → Fate y bytes log
+      fate_at answers good n y bytes log gets there = elim (far answers good (suc n)) [
+        | inl (wrong never) ↦ absurd (sound _ never)
+        | inl (done it) ↦
+            let (_, _, rest) =
+              remaining {b = b} ground gets it.goes
+                (inl (ap is_end it.arrived.there ∙ home_ends)) in
+            let (y_is, v_is) = ends_here rest in
+            returns answers good it.value it.stage it.reaches (
+              subst
+                (λ z.
+                  Returned (with_answers g answers good) first (same_frame answers good) it.value
+                    home it.stage z _)
+                y_is
+                (subst
+                  (λ w.
+                    Returned (with_answers g answers good) first (same_frame answers good) it.value
+                      home it.stage it.y w)
+                  v_is it.arrived))
+        | inl (stopped it) ↦
+            let (_, _, rest) =
+              remaining {b = b} ground gets it.goes
+                (inl (ap is_end it.there ∙ stop_ends it.kind)) in
+            let (y_is, v_is) = ends_here rest in
+            aborts it.kind it.stage it.reaches (ap (λ (h : Here). h.pc.val) (sym y_is) ∙ it.there)
+              (it.seen_is ∙ ap (λ (w : World). seen w.touched) v_is)
+        | inr it ↦
+            let (more, k_is, rest) = remaining {b = b} ground gets it.goes (inr omega) in
+            absurd (longer rest k_is)
+      ]
+        where
+          ends_here : {more : ℕ} {z : Here} {u : World}
+              → Goes g.i g.places more y
+                  (record { bytes = bytes; touched = log; answers = answers })
+                  z u
+              → (z ≡ y) × (u ≡ record { bytes = bytes; touched = log; answers = answers })
+          ends_here stays = (refl, refl)
+          ends_here (steps_on once _) =
+              absurd (true≢false (sym once.from_code ∙ ends_apart y.pc.val there))
+
+          longer : {more : ℕ} {z : Here} {u : World}
+              → Goes g.i g.places more y
+                  (record { bytes = bytes; touched = log; answers = answers })
+                  z u
+              → ¬ (suc n ≡ n + more)
+          longer stays same = omega same
+          longer (steps_on once _) _ =
+              absurd (true≢false (sym once.from_code ∙ ends_apart y.pc.val there))
+
+      -- ## The chip
+
+      mod _ {S : Type 0} {chip : Chip S} {fit : Core → Type 0}
+          {shows : S → (ℕ → ℕ) → List Touch → Type 0} {allowed : ℕ → Bool}
+          (host : Host chip g.places g.chip fit shows allowed) (same : chip.processor 0 ≡ g.i) where
+        -- The processor is in the code, or at an end of it, and the chip's world shows what it did.
+        abbrev pub On_course : Machine S → Type 0
+        On_course = At host is_end x0 bytes0
+
+        pub well : Aboard.Goes_well host is_end x0 bytes0
+        well answers good n y v gets going =
+            let (z, u, once) =
+              goes_well answers good n y v
+                (subst (λ i. Untroubled i g.places is_end n x0 (start_of answers) y v) same gets)
+                going in
+            (z, u, subst (λ i. Once i g.places y v z u) (sym same) once)
+
+        some_answers : (log : List Touch)
+            → Possible g.chip log
+            → (answers : Answers) × Good g.chip answers × Agrees answers log
+        some_answers log possible =
+            (given_by g.chip log, given_good g.chip log possible, given_agrees g.chip log)
+
+        so_far : {r : Board.Running} {bytes : ℕ → ℕ} {log : List Touch}
+            → Place host is_end x0 bytes0 r bytes log
+            → Possible g.chip log
+            → So_far log
+        so_far {bytes = bytes} {log = log} (Place.between n y fine gets) possible =
+            let (answers, good, agrees) = some_answers log possible in
+            so_far_at answers good n y (record { bytes = bytes; touched = log; answers = answers })
+              log []
+              (subst
+                (λ i.
+                  Untroubled i g.places is_end n x0 (start_of answers) y
+                    (record { bytes = bytes; touched = log; answers = answers }))
+                same (gets answers good agrees))
+              refl
+        so_far {bytes = bytes} {log = log} (Place.within {rest = rest} n fine mid) possible =
+            let (answers, good, agrees) = some_answers log possible in
+            let it = mid answers good agrees in
+            let grown = only_grows g.places rest _ _ it.u it.left in
+            so_far_at answers good (suc n) it.z it.u log grown.more
+              (subst (λ i. Untroubled i g.places is_end (suc n) x0 (start_of answers) it.z it.u)
+                same (Untroubled.then_on it.gets it.going it.once))
+              grown.is
+
+        fate :
+            {r : Board.Running} {bytes : ℕ → ℕ} {log : List Touch}
+            (place : Place host is_end x0 bytes0 r bytes log)
+            → Aboard.Ended host is_end x0 bytes0 well place
+            → Possible g.chip log
+            → (y : Here) × (c : Core) × (r ≡ Board.between (core_of c y)) × Fate y bytes log
+        unfolding Aboard.Ended
+        fate {bytes = bytes} {log = log} (Place.between {b = c} n y fine gets) there possible =
+            let (answers, good, agrees) = some_answers log possible in
+            (y, c, refl,
+              fate_at answers good n y bytes log
+                (subst
+                  (λ i.
+                    Untroubled i g.places is_end n x0 (start_of answers) y
+                      (record { bytes = bytes; touched = log; answers = answers }))
+                  same (gets answers good agrees))
+                there)
+        fate (Place.within n _ _) never _ = absurd never
+
+        -- Whatever happens on the chip: the processor is still in the code, and what it has done with
+        -- devices so far is how a run of MIR begins. Or it has been at an end, and MIR ends like that.
+        pub data Verdict (history : List Choice) (start : Machine S) : Type 0 where
+          on_its_way : (at : On_course (Board.moves chip history start))
+              → So_far at.log
+              → Verdict history start
+          at_its_end : (first rest : List Choice)
+              → history ≡ first ++ rest
+              → (at : On_course (Board.moves chip first start)) (y : Here) (c : Core)
+              → at.me.running ≡ Board.between (core_of c y)
+              → Fate y at.bytes at.log
+              → Verdict history start
+
+        pub on_chip : (history : List Choice) (start : Machine S)
+            → On_course start
+            → Aboard.Fair host is_end x0 bytes0 well history
+            → Verdict history start
+        on_chip history start at fair =
+            elim (Aboard.after host is_end x0 bytes0 well history start at fair) [
+              | Aboard.goes_on now ↦ on_its_way now (so_far now.place now.possible)
+              | Aboard.got_there first rest is now there ↦
+                  let (y, c, running, end) = fate now.place there now.possible in
+                  at_its_end first rest is now y c running end
+            ]

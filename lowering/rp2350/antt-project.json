@@ -1,0 +1,21 @@
+{
+  "name": "ThumbOnRp2350",
+  "mounts": {
+    "ArmM": "../../arm-model/core",
+    "Bare": "../../shared",
+    "BarePlatform": "../../platform",
+    "CortexM": "../../arm-model/cortex",
+    "RP2350": "../../arm-model/chips/rp2350",
+    "RattleDenotation": "../../.deps/rattle-semantics/denotation",
+    "RattleIeee": "../../.deps/rattle-semantics/ieee",
+    "RattleIntegers": "../../.deps/rattle-semantics/integers",
+    "RattleLanguage": "../../.deps/rattle-semantics/language",
+    "RattleMachine": "../../.deps/rattle-semantics/machine",
+    "RattleMemory": "../../.deps/rattle-semantics/memory",
+    "RattleTrees": "../../.deps/rattle-semantics/trees",
+    "ThumbLowering": "../thumb",
+    "native": "../../.deps/antt-lib/native",
+    "std": "../../.deps/antt-lib"
+  },
+  "native-extensions": ["nat", "char", "string"]
+}

@@ -5,80 +5,69 @@ use ArmM.Base.Bits
 from ArmM.Base.Bits use Word
 use ArmM.Exec.Common
 from ArmM.Machine.Sem use Implementation
-from ArmM.State.Core use Core
 from ArmM.State.Regs use Flags
-use ArmM.Step
 from ArmM.Syntax.Instr use Cond
 from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌
 use ThumbLowering.Assembly
 from ThumbLowering.Effects use val
-from ThumbLowering.Ground use Ground, Here, core_of
+from ThumbLowering.Ground use Here, Sites
 from ThumbLowering.Ops use Loaded, Op, byte, does, jump, skip
 from ThumbLowering.Registers use upper
 from ThumbLowering.Steps use past
-from ThumbLowering.Walking use Goes, Ready, goes_both, goes_past, joined, one_step, walk, walk_grows
-from ThumbLowering.World use Goes_on, Places, Ran, World, serve, then
+from ThumbLowering.Walking use
+    Goes, Ready, goes_both, goes_grow, goes_past, one_step, stays, steps_on
+from ThumbLowering.World use Goes_on, Places, World, goes_nowhere, on_and_on
 from native.Bool use eqb, eqb-eq-false_iff, eqb-eq-true_iff
 from std.Bool use Bool, cond, false, not, true
 from std.List use List, [], ◌∷◌
-from std.Option use none, none-ne-some, some
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
 -- ## Runs of a given length
 
 -- The first steps of a run, and what it touched later.
-pub record Part (i : Implementation) (places : Places) (b : Core) (n : ℕ) (x : Here) (w v : World)
+pub record Part (i : Implementation) (places : Places) (n : ℕ) (x : Here) (w v : World)
     : Type 0 where
-  pub state : Core
+  pub state : Here
   pub world : World
-  pub goes : walk i places b n (core_of b x) w ≡ some (state, world)
+  pub goes : Goes i places n x w state world
   pub later : Goes_on world v
 
-mod _ {i : Implementation} {places : Places} {b : Core} where
-  first_part : (m k : ℕ) (s : Core) (w : World) (t : Core) (v : World)
-      → walk i places b (m + k) s w ≡ some (t, v)
-      → (u : Core) × (z : World) × (walk i places b m s w ≡ some (u, z)) × Goes_on z v
-  unfolding walk
-  first_part zero k s w t v is = (s, w, refl,
-      walk_grows i places b k s t w v (ap (λ n. walk i places b n s w) {x = k} omega ∙ is))
-  first_part (suc m) k s w t v is =
-      through (serve places (Step.step i s) w) (λ u z. first_part m k u z t v)
-        (ap (λ n. walk i places b n s w) {x = suc (m + k)} {y = suc m + k} omega ∙ is)
-    where
-      through : (o : Ran (Unit × Core))
-          → ((u : Core) (z : World)
-              → walk i places b (m + k) u z ≡ some (t, v)
-              → (u' : Core) × (z' : World) × (walk i places b m u z ≡ some (u', z')) × Goes_on z' v)
-          → then o (λ after z. walk i places b (m + k) after.1 z) ≡ some (t, v)
-          → (u : Core) × (z : World) × (then o (λ after z. walk i places b m after.1 z)
-              ≡ some (u, z))
-            × Goes_on z v
-      through none _ never = absurd (none-ne-some _ never)
-      through (some ((_, u), z)) later is = later u z is
-
+mod _ {i : Implementation} {places : Places} where
   -- `n` steps of a run that first makes `m`, whichever is more.
-  pub steps_of : {x y : Here} {w v z : World} {s : Core} (m n : ℕ)
-      → Goes i places b m x w y v
-      → walk i places b (n - m) (core_of b y) v ≡ some (s, z)
-      → Part i places b n x w z
-  unfolding Goes
-  steps_of {x} {y} {w} {v} {z} {s} m n goes later =
-      let whole =
-        joined i places b m (n - m) (core_of b x) (core_of b y) w v (some (s, z)) goes later in
-      let (u, world, first, grows) = first_part n (m + (n - m) - n) (core_of b x) w s z (
-        ap (λ k. walk i places b k (core_of b x) w) {x = n + (m + (n - m) - n)} {y = m + (n - m)}
-          omega
-        ∙ whole) in
-      record { state = u; world = world; goes = first; later = grows }
+  pub steps_of : {m : ℕ} {x y s : Here} {w v z : World} (n : ℕ)
+      → Goes i places m x w y v
+      → Goes i places (n - m) y v s z
+      → Part i places n x w z
+  steps_of {y = y} {s} {v = v} {z} n stays later = record {
+    state = s;
+    world = z;
+    goes = subst (λ k. Goes i places k y v s z) {x = n - 0} omega later;
+    later = goes_nowhere z;
+  }
+  steps_of {x = x} {w = w} zero (steps_on one more) later = record {
+    state = x;
+    world = w;
+    goes = stays;
+    later = on_and_on one.touches (on_and_on (goes_grow more) (goes_grow later));
+  }
+  steps_of {y = y} {s} {v = v} {z} (suc n) (steps_on {n = m} one more) later =
+      let part =
+        steps_of n more (subst (λ k. Goes i places k y v s z) {x = suc n - suc m} omega later) in
+      record {
+        state = part.state;
+        world = part.world;
+        goes = steps_on one part.goes;
+        later = part.later;
+      }
 
 -- ## Jumps
 
 -- Where a jump leads to, with registers and memory as they were.
-pub record Jumped (i : Implementation) (places : Places) (b : Core) (x : Here) (w : World) (to : ℕ)
+pub record Jumped (i : Implementation) (places : Places) (x : Here) (w : World) (to : ℕ)
     : Type 0 where
   pub steps : ℕ
   pub y : Here
-  pub goes : Goes i places b (suc steps) x w y w
+  pub goes : Goes i places (suc steps) x w y w
   pub there : y.pc.val ≡ to
   pub above : upper y ≡ upper x
 
@@ -86,16 +75,15 @@ pub record Jumped (i : Implementation) (places : Places) (b : Core) (x : Here) (
 abbrev pub test_to : ℕ → List Op
 test_to other = [ byte Assembly.compare_byte Assembly.t0 0, skip Cond.ne, jump other ]
 
-mod _ {i : Implementation} {places : Places} {b : Core} {image : ℕ → ℕ}
-    (ground : Ground i b.system b.regs places) where
+mod _ {i : Implementation} {places : Places} {image : ℕ → ℕ} (sites : Sites i places) where
   pub jumps : (to : ℕ) (x : Here) (w : World)
       → Loaded places image w
       → Ready places image x.pc.val [ jump to ]
-      → Jumped i places b x w to
+      → Jumped i places x w to
   jumps to x w loaded (coded, fits, _) = record {
     steps = 0;
     y = (does (jump to) x w).0;
-    goes = one_step {b = b} ground (jump to) x w loaded coded fits tt;
+    goes = one_step sites (jump to) x w loaded coded fits tt;
     there = let (_, _, _, _, small, _) = fits in Bits.val-of-small 32 to small;
     above = refl;
   }
@@ -121,7 +109,7 @@ mod _ {i : Implementation} {places : Places} {b : Core} {image : ℕ → ℕ}
       → Loaded places image w
       → Ready places image x.pc.val [ skip c, jump other ]
       → Common.holds c x.flags ≡ t
-      → Jumped i places b x w (cond t (x.pc.val + 6) other)
+      → Jumped i places x w (cond t (x.pc.val + 6) other)
   skips c t other x w loaded (coded, fits, (coded', fits', _)) is = by_flag t is
     where
       then_at : Bool → Here
@@ -130,17 +118,17 @@ mod _ {i : Implementation} {places : Places} {b : Core} {image : ℕ → ℕ}
             cond t (record (past false x) { next = Bits.word (x.pc.val + 6) }) (past false x) in
           record z { pc = z.next }
 
-      step : (t : Bool) → Common.holds c x.flags ≡ t → Goes i places b 1 x w (then_at t) w
+      step : (t : Bool) → Common.holds c x.flags ≡ t → Goes i places 1 x w (then_at t) w
       step t is =
-          subst (λ z. Goes i places b 1 x w z w) (ap then_at is)
-            (one_step {b = b} ground (skip c) x w loaded coded fits tt)
+          subst (λ z. Goes i places 1 x w z w) (ap then_at is)
+            (one_step sites (skip c) x w loaded coded fits tt)
 
       room : x.pc.val + 6 < 2 ^ 32
       room = let (_, _, small) = fits in small
 
       by_flag : (t : Bool)
           → Common.holds c x.flags ≡ t
-          → Jumped i places b x w (cond t (x.pc.val + 6) other)
+          → Jumped i places x w (cond t (x.pc.val + 6) other)
       by_flag true is = record {
         steps = 0;
         y = then_at true;
@@ -158,8 +146,8 @@ mod _ {i : Implementation} {places : Places} {b : Core} {image : ℕ → ℕ}
             steps = suc it.steps;
             y = it.y;
             goes =
-                subst (λ n. Goes i places b n x w it.y w) {x = 1 + suc it.steps} omega
-                  (goes_both i places b (step false is) it.goes);
+                subst (λ n. Goes i places n x w it.y w) {x = 1 + suc it.steps} omega
+                  (goes_both (step false is) it.goes);
             there = it.there;
             above = it.above;
           }
@@ -168,12 +156,11 @@ mod _ {i : Implementation} {places : Places} {b : Core} {image : ℕ → ℕ}
       → Loaded places image w
       → Ready places image x.pc.val (test_to other)
       → (val x Assembly.t0).val ≡ cond c 1 0
-      → Jumped i places b x w (cond c (x.pc.val + 8) other)
+      → Jumped i places x w (cond c (x.pc.val + 8) other)
   tests c other x w loaded (coded, fits, rest) is =
       let compare : Op = byte Assembly.compare_byte Assembly.t0 0 in
       let y : Here = (does compare x w).0 in
-      let y_at : y.pc.val ≡ x.pc.val + 2 =
-        goes_past {b = b} {image = image} ground compare x w tt coded in
+      let y_at : y.pc.val ≡ x.pc.val + 2 = goes_past {image = image} sites compare x w tt coded in
       let it =
         skips Cond.ne c other y w loaded
           (subst (λ n. Ready places image n [ skip Cond.ne, jump other ]) (sym y_at) rest)
@@ -182,9 +169,8 @@ mod _ {i : Implementation} {places : Places} {b : Core} {image : ℕ → ℕ}
         steps = suc it.steps;
         y = it.y;
         goes =
-            subst (λ n. Goes i places b n x w it.y w) {x = 1 + suc it.steps} omega
-              (goes_both i places b (one_step {b = b} ground compare x w loaded coded fits tt)
-                it.goes);
+            subst (λ n. Goes i places n x w it.y w) {x = 1 + suc it.steps} omega
+              (goes_both (one_step sites compare x w loaded coded fits tt) it.goes);
         there = it.there ∙ by_case c y_at;
         above = it.above;
       }

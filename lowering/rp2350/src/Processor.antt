@@ -1,0 +1,269 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- The RP2350's processors can run compiled code. They start in Secure state, privileged, with the MPU
+-- and the SAU off, and no interrupt enabled. As long as that stays so, code runs from flash, memory for
+-- data is the SRAM, and all devices can be reached.
+from ArmM.Base.Bits use Word
+use ArmM.Base.List
+use ArmM.Exception.Faults
+use ArmM.Exception.Priority
+use ArmM.Machine.Memory
+use ArmM.Machine.Protection
+from ArmM.Machine.Protection use Attribution, Wish
+from ArmM.Machine.Request use Purpose
+from ArmM.Machine.Sem use Fixed
+use ArmM.Outside
+use ArmM.Reset
+from ArmM.State.Core use Core
+use ArmM.State.Regs
+from ArmM.State.Regs use Regs
+from ArmM.State.System use System
+from Prim.Native.Nat use bit_and, bit_or, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+use RP2350.Attribution as Map
+use RP2350.Chip
+from ThumbLowering.Ground use Ground, Open, Sites
+from ThumbLowering.Reaching use covered
+from ThumbLowering.World use Area, Places, covers
+from native.Bits use bit_and-zero, zero-bit_and
+from native.Bool use eqb, leb, leb-eq-false_iff, ltb-eq-false_iff, ltb-eq-true_iff
+from std.Bool use Bool, and-false, cond, false, not, true, ◌&&◌, ◌||◌
+from std.Logic use inl
+from std.Option use none
+from std.Path use refl, ◌≡◌
+
+-- Registers of devices are those that a program may use, out of all between the peripherals and the SIO.
+pub record Registers : Type 0 where
+  pub has : (address size : ℕ) → Bool
+  pub there : (address size : ℕ)
+      → has address size ≡ true
+      → (0x40000000 ≤ address) × (address + size ≤ 0xd0040000)
+
+-- The first window on the flash, without the 16 MB behind it that the chip's model leaves open.
+abbrev pub flash : Area
+flash = record { start = 0x10000000; end = 0x12000000 }
+
+-- Its ten banks together.
+abbrev pub sram : Area
+sram = record { start = 0x20000000; end = 0x20082000 }
+
+abbrev is_data : Purpose → Bool
+is_data why = elim why [ Purpose.data_access ↦ true | _ ↦ false ]
+
+abbrev pub places : Registers → Places
+places g = record {
+  code = flash;
+  ram = sram;
+  devices = g.has;
+  -- Those that no device refuses for what they are. Devices after a reset answer nothing else.
+  fits = λ x. x.to_secure && x.privileged && is_data x.purpose;
+}
+
+-- What ends before all devices start has none of their registers in it.
+below : (a : Area) (at size : ℕ)
+    → 0 < size
+    → a.end ≤ 0x40000000
+    → 0x40000000 ≤ at
+    → covers a at size ≡ false
+below a at size some before after =
+    let high : leb (at + size) a.end ≡ false =
+      (leb-eq-false_iff _ _).1 (omega (some, before, after)) in
+    rw high (and-false (leb a.start at))
+
+one_region :
+    (at : Word) (size : ℕ) → covers sram at.val size ≡ true → Memory.crosses at size ≡ false
+one_region at size inside =
+    let (low, high) = covered sram at.val size inside in
+    let here : at.val / 0x20000000 ≡ 1 = omega (low, high) in
+    let there : (at.val + (size - 1)) / 0x20000000 ≡ 1 = omega (low, high) in rw (here, there) refl
+
+pub sites : (g : Registers) → Sites Chip.processor (places g)
+unfolding Chip.processor
+sites g = record {
+  mainline = refl;
+  ram_in_one_region = one_region;
+  code_fits = omega;
+  ram_fits = omega;
+  devices_apart = λ at size some inside. (below flash at size some omega (g.there at size inside).0,
+      below sram at size some omega (g.there at size inside).0);
+  apart = inl omega;
+}
+
+-- How a processor is when it comes out of a reset, and compiled code leaves it. Interrupts may be
+-- asked for, but none is enabled.
+pub record Plain (s : System) (r : Regs) : Type 0 where
+  pub secure : r.secure ≡ true
+  pub privileged : Regs.privileged_in r true ≡ true
+  pub no_protection : List.has s.mpu.secure.control 0 ≡ false
+  pub no_attribution : (s.sau.enabled ≡ false) × (s.sau.all_nonsecure ≡ false)
+  pub unaligned : List.has s.configuration.secure 3 ≡ false
+  pub no_interrupts : s.interrupts.enabled ≡ 0
+  pub no_timers : (s.ticks.secure.enabled ≡ false) × (s.ticks.nonsecure.enabled ≡ false)
+  pub no_faults : (s.faults.secure.pending ≡ 0) × (s.faults.nonsecure.pending ≡ 0)
+
+either : (b : Bool) {x y : Attribution}
+    → x.to_secure ≡ true
+    → y.to_secure ≡ true
+    → (cond b x y).to_secure ≡ true
+either true one other = one
+either false one other = other
+
+whichever : (f : Fixed) {own sau : Attribution} {chip : Bool → Attribution}
+    → own.to_secure ≡ true
+    → ((callable : Bool) → (chip callable).to_secure ≡ true)
+    → sau.to_secure ≡ true
+    → (elim f as (λ _. Attribution) [
+      | Fixed.exempt ↦ own
+      | Fixed.nonsecure ↦ sau
+      | Fixed.secure callable ↦ chip callable
+    ]).to_secure
+      ≡ true
+whichever Fixed.exempt first _ _ = first
+whichever (Fixed.secure callable) _ second _ = second callable
+whichever Fixed.nonsecure _ _ third = third
+
+stands_aside : {A : Type 0} (a b : Bool) {x y : A} → cond (a || true || b) x y ≡ x
+stands_aside true b = refl
+stands_aside false b = refl
+
+module _ (g : Registers) (s : System) (r : Regs) (plain : Plain s r) where
+  none_due : (now : ℕ) → Priority.preempts Chip.processor.arch s now ≡ none
+  unfolding Chip.processor Priority.preempts Priority.due List.over
+  none_due now =
+      rw (plain.no_interrupts, plain.no_faults.0, plain.no_faults.1,
+          bit_and-zero s.interrupts.pending,
+          zero-bit_and (0xff0f + bit_and s.faults.nonsecure.enabled 0xf0),
+          zero-bit_and (0xff0f + bit_and s.faults.secure.enabled 0xf0),
+          zero-bit_and (cond (not s.faults_nonsecure) 0xfff7 0xffff))
+        refl
+
+  owned : (fetching : Bool) (at : Word)
+      → at.val < 0xe0000000
+      → (Protection.attribute Chip.processor s fetching r.secure at).to_secure ≡ r.secure
+  unfolding Chip.processor Protection.attribute
+  owned fetching at low =
+      rw (plain.secure, plain.no_attribution.0, plain.no_attribution.1)
+        (either (fetching && leb 0xf0000000 at.val) refl (
+          either
+            (Protection.always_exempt at.val
+              || fetching && Protection.within 0xe0000000 0xefffffff at.val)
+            refl (whichever (Map.fixed fetching at) refl (λ _. refl) refl)))
+
+  -- With the MPU off, the architecture's own map decides.
+  by_map : (wish : Wish) (at : Word)
+      → Protection.protect Chip.processor.arch s
+          (Priority.wants_negative Chip.processor.arch s r r.secure)
+          r.secure false wish at
+        ≡ Protection.by_default wish at.val
+  unfolding Chip.processor Protection.protect
+  by_map wish at =
+      rw (plain.secure, plain.no_protection)
+        (stands_aside (Protection.within 0xe0000000 0xe00fffff at.val) (
+          not (List.has s.mpu.secure.control 1)
+          && Priority.wants_negative Chip.processor.arch s (record r { secure = true }) true))
+
+  pub ground : Ground Chip.processor s r (places g)
+  unfolding Protection.by_default Protection.default_kind
+  ground = record {
+    quiet = none_due _;
+    code_own = λ at inside. owned true at (omega (covered flash at.val 2 inside));
+    code_open = λ at inside.
+        rw
+          (by_map
+              (record {
+                writes = false;
+                fetches = true;
+                privileged = Regs.privileged_in r r.secure;
+              })
+              at,
+            (ltb-eq-true_iff at.val 0x40000000).1 (omega (covered flash at.val 2 inside)))
+          refl;
+    ram = opens (covers sram) λ at size inside. omega (covered sram at.val size inside);
+    devices = opens g.has λ at size inside. omega (g.there at.val size inside);
+    fits = λ x secure privileged why.
+        rw (secure, privileged, why, plain.secure, plain.privileged) refl;
+    ram_normal = λ writes at size inside.
+        rw
+          (by_map
+              (record {
+                writes = writes;
+                fetches = false;
+                privileged = Regs.privileged_in r r.secure;
+              })
+              at,
+            (ltb-eq-true_iff at.val 0x40000000).1 (omega (covered sram at.val size inside)),
+            (ltb-eq-false_iff at.val 0x20000000).1 (omega (covered sram at.val size inside)))
+          refl;
+    unaligned = rw plain.secure plain.unaligned;
+    sites = sites g;
+  }
+    where
+      opens : (has : (address size : ℕ) → Bool)
+          → ((at : Word) (size : ℕ) → has at.val size ≡ true → at.val < 0xe0000000)
+          → Open Chip.processor s r has
+      opens has low = record {
+        own = λ at size inside. owned false at (low at size inside);
+        allowed = λ writes at size inside.
+            rw
+              (by_map
+                (record {
+                  writes = writes;
+                  fetches = false;
+                  privileged = Regs.privileged_in r r.secure;
+                })
+                at)
+              refl;
+        plain =
+            λ at size inside. rw ((leb-eq-false_iff 0xe0000000 at.val).1 (low at size inside)) refl;
+      }
+
+-- ## How it stays so
+
+-- A reset leaves it so, whatever was there before.
+pub after_reset : (vectors : Word) (old : Core)
+    → let c = Reset.warm Chip.arch vectors old in Plain c.system c.regs
+unfolding Reset.warm Reset.initial Reset.initial_system List.has
+after_reset vectors old = record {
+  secure = refl;
+  privileged = refl;
+  no_protection = refl;
+  no_attribution = (refl, refl);
+  unaligned = refl;
+  no_interrupts = refl;
+  no_timers = (refl, refl);
+  no_faults = (refl, refl);
+}
+
+-- Interrupts that are asked for leave it so, and so do events and the clock of the timers, which are off.
+pub after_lines : (mask : ℕ) (c : Core)
+    → Plain c.system c.regs
+    → let d = Outside.interrupt_lines Chip.arch mask c in Plain d.system d.regs
+unfolding Outside.interrupt_lines
+after_lines mask c plain =
+    by_change (eqb (bit_or c.system.interrupts.pending (mask % 2 ^ 52)) c.system.interrupts.pending)
+  where
+    asked : Core
+    asked =
+        let s : System = record c.system {
+          interrupts = record c.system.interrupts {
+            pending = bit_or c.system.interrupts.pending (mask % 2 ^ 52);
+          };
+        } in
+        record c { system = s; event = c.event || Faults.signals Chip.arch c.system s }
+
+    by_change : (b : Bool) → Plain (cond b c asked).system (cond b c asked).regs
+    by_change true = plain
+    by_change false = record {
+      secure = plain.secure;
+      privileged = plain.privileged;
+      no_protection = plain.no_protection;
+      no_attribution = plain.no_attribution;
+      unaligned = plain.unaligned;
+      no_interrupts = plain.no_interrupts;
+      no_timers = plain.no_timers;
+      no_faults = plain.no_faults;
+    }
+
+pub after_tick :
+    (secure : Bool) (c : Core) → Plain c.system c.regs → Outside.tick Chip.arch secure c ≡ c
+unfolding Outside.tick
+after_tick true c plain = rw plain.no_timers.0 refl
+after_tick false c plain = rw plain.no_timers.1 refl

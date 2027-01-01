@@ -132,7 +132,7 @@ mod _ (g : Running) (first : Instance) (top : Frame g first) (home : ℕ) (it : 
   sooner : {t : Computation} {cs : List Caller} {m : Stage} {x : Here} {w : World}
       → On 1 t cs m x w
       → On 0 t cs m x w
-  sooner = later g first top home 0 0 (stays g.i g.places g.b) omega
+  sooner = later g first top home 0 0 stays omega
 
   pub block_right : (inner : Piece) (tree : Locals → Flows)
       → Right inner tree
@@ -164,7 +164,7 @@ mod _ (g : Running) (first : Instance) (top : Frame g first) (home : ℕ) (it : 
   -- A jump changes nothing that MIR has.
   after_jump : {locals : Locals} {m : Stage} {x : Here} {w : World} {to : ℕ}
       → Has locals m x w
-      → (jumped : Jumped g.i g.places g.b x w to) → Has locals m jumped.y w
+      → (jumped : Jumped g.i g.places x w to) → Has locals m jumped.y w
   after_jump same jumped = record {
     upper_is = jumped.above ∙ same.upper_is;
     loaded = same.loaded;
@@ -176,7 +176,7 @@ mod _ (g : Running) (first : Instance) (top : Frame g first) (home : ℕ) (it : 
   pub exit_right :
       (depth : ℕ) → Right (going λ labels. labels.exits depth) λ locals. pure (exiting depth locals)
   exit_right depth labels k cs locals m x w stopping ready same followed =
-      let jumped = jumps {b = g.b} g.ground (labels.exits depth) x w same.loaded ready in
+      let jumped = jumps g.sites (labels.exits depth) x w same.loaded ready in
       before k (gets_at_once (at_result (root-node (ret (exiting depth locals))))) (
         later g first top home 1 (suc jumped.steps) jumped.goes omega
           (followed (exiting depth locals) m jumped.y w (jumped.there, after_jump same jumped)))
@@ -184,7 +184,7 @@ mod _ (g : Running) (first : Instance) (top : Frame g first) (home : ℕ) (it : 
   pub abort_right :
       (kind : AbortKind) → Right (going λ labels. labels.aborts kind) λ _. aborting kind
   abort_right kind labels k cs locals m x w (aborts_are, _) ready same followed =
-      let jumped = jumps {b = g.b} g.ground (labels.aborts kind) x w same.loaded ready in
+      let jumped = jumps g.sites (labels.aborts kind) x w same.loaded ready in
       ended (stopped (record {
         steps = suc jumped.steps;
         y = jumped.y;
@@ -248,7 +248,7 @@ mod _ (g : Running) (first : Instance) (top : Frame g first) (home : ℕ) (it : 
           → Has next m z v
           → On 0 (step (iterate turn next) >>= k) cs m z v
       back next m z v there same =
-          further 0 0 omega (stays g.i g.places g.b)
+          further 0 0 omega stays
             (only_inside (
               chosen {next = λ _. iterate turn next >>= k}
                 (begins {target = target g} k (root-node _)) (zero, omega) Paths.stays))
@@ -260,7 +260,7 @@ mod _ (g : Running) (first : Instance) (top : Frame g first) (home : ℕ) (it : 
       by_flow : Then (inside at labels) (at + inner.size) onward cs
       by_flow (normally next) m z v (there, same) =
           let jumped =
-            jumps {b = g.b} g.ground at z v same.loaded
+            jumps g.sites at z v same.loaded
               (subst (λ n. Ready g.places g.image n [ jump at ]) (sym there) ready_back) in
           later g first top home 1 (suc jumped.steps) jumped.goes omega
             (back next m jumped.y v jumped.there (after_jump same jumped))
@@ -281,15 +281,15 @@ mod _ (g : Running) (first : Instance) (top : Frame g first) (home : ℕ) (it : 
           | inl (_, is) ↦ ended (wrong (faults_within k (touches_nothing m.touched is)))
           | inr did ↦
               let it =
-                runs {b = g.b} {image = g.image} g.ground fr.base c x w did.roomy same.loaded ready
-                  did.can (framed g it fr x same.upper_is) in
+                runs {image = g.image} g.sites fr.base c x w did.roomy same.loaded ready did.can
+                  (framed g it fr x same.upper_is) in
               before k (touches_nothing m.touched did.reaches) (
                 later g first top home 1 it.steps it.goes omega (
                   followed (normally did.locals) (with_memory m did.new_blocks) it.y
                     (with_bytes w (after fr.base c w.bytes)) (it.there,
                       record {
                         upper_is = it.holds ∙ same.upper_is;
-                        loaded = after_loaded {b = g.b} g.ground fr.base c w same.loaded did.can;
+                        loaded = after_loaded g.sites fr.base c w same.loaded did.can;
                         matches = did.matches;
                         seen_is = same.seen_is;
                         answers_are = same.answers_are;
@@ -303,8 +303,8 @@ mod _ (g : Running) (first : Instance) (top : Frame g first) (home : ℕ) (it : 
             (Statement.assign x (Rvalue.intrinsic (Intrinsic.system_call name) operands)))
   register_right x name operands ops compiled labels k cs locals m x' w stopping ready same
         followed =
-      elim (touches_right s g.little {b = g.b} {image = g.image} g.ground g.chip g.answers g.fitted
-        x name operands ops {locals = locals} {m = m} {here = x'} {w = w} compiled same.seen_is
+      elim (touches_right s g.little {image = g.image} g.sites g.chip g.answers g.fitted x name
+        operands ops {locals = locals} {m = m} {here = x'} {w = w} compiled same.seen_is
         same.answers_are same.loaded (framed g it fr x' same.upper_is) same.matches ready) [
           | inl (_, is) ↦ ended (wrong (faults_within k is))
           | inr made ↦ before k made.gets (
@@ -356,11 +356,11 @@ mod _ (g : Running) (first : Instance) (top : Frame g first) (home : ℕ) (it : 
               elsewhere in
           let (ready_c, ready_jump) = ready_apart g.places g.image x.pc.val (code_of c) _ ready in
           let it =
-            runs {b = g.b} {image = g.image} g.ground fr.base c x w puts.roomy same.loaded ready_c
-              puts.can (framed g it fr x same.upper_is) in
+            runs {image = g.image} g.sites fr.base c x w puts.roomy same.loaded ready_c puts.can
+              (framed g it fr x same.upper_is) in
           let v : World = with_bytes w (after fr.base c w.bytes) in
-          let loaded = after_loaded {b = g.b} g.ground fr.base c w same.loaded puts.can in
-          let jumped = jumps {b = g.b} g.ground labels.finish it.y v loaded (
+          let loaded = after_loaded g.sites fr.base c w same.loaded puts.can in
+          let jumped = jumps g.sites labels.finish it.y v loaded (
             subst (λ n. Ready g.places g.image n [ jump labels.finish ]) (sym it.there)
               ready_jump) in
           let gave =
@@ -370,8 +370,8 @@ mod _ (g : Running) (first : Instance) (top : Frame g first) (home : ℕ) (it : 
             (gets_at_once (at_result (
                 ap (λ o. root (or_fault (bind o λ value. some (returning value)))) given
                 ∙ root-node (ret (returning value)))))
-            (later g first top home 1 (it.steps + suc jumped.steps)
-              (goes_both g.i g.places g.b it.goes jumped.goes) omega
+            (later g first top home 1 (it.steps + suc jumped.steps) (goes_both it.goes jumped.goes)
+              omega
               (followed (returning value) m jumped.y v (jumped.there,
                 record {
                   upper_is = jumped.above ∙ it.holds ∙ same.upper_is;
@@ -466,7 +466,7 @@ mod _ (g : Running) (first : Instance) (top : Frame g first) (home : ℕ) (it : 
         where
           after_one : Then labels (z.pc.val + one.size) k cs
           after_one (normally now) m' y v (arrived, now_same) =
-              let jumped = jumps {b = g.b} g.ground (middle + other.size) y v now_same.loaded (
+              let jumped = jumps g.sites (middle + other.size) y v now_same.loaded (
                 subst (λ n. Ready g.places g.image n [ jump (middle + other.size) ])
                   (omega (arrived, there)) parts.1) in
               later g first top home 1 (suc jumped.steps) jumped.goes omega (
@@ -496,15 +496,15 @@ mod _ (g : Running) (first : Instance) (top : Frame g first) (home : ℕ) (it : 
           let (ready_test, ready_branch) =
             ready_apart g.places g.image x.pc.val test (test_to middle) front in
           let it =
-            evaluates {b = g.b} g.ground w same.loaded fr.base wide.low Assembly.t0 x
+            evaluates g.sites w same.loaded fr.base wide.low Assembly.t0 x
               (omega at_hand.light.low.deep) ready_test at_hand.light.low.reads
               (framed g it fr x same.upper_is) in
           let jumped =
-            tests {b = g.b} g.ground c middle it.y w same.loaded
+            tests g.sites c middle it.y w same.loaded
               (subst (λ n. Ready g.places g.image n (test_to middle)) (sym it.there) ready_branch)
               (it.holds.is ∙ low_bit c _ _ at_hand.is) in
-          later g first top home 1 (it.steps + suc jumped.steps)
-            (goes_both g.i g.places g.b it.goes jumped.goes) omega
+          later g first top home 1 (it.steps + suc jumped.steps) (goes_both it.goes jumped.goes)
+            omega
             (branch c jumped.y (jumped.there ∙ after_test c it.y it.there) (record {
               upper_is = jumped.above ∙ it.holds.above ∙ same.upper_is;
               loaded = same.loaded;

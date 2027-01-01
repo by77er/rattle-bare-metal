@@ -1,7 +1,6 @@
 -- SPDX-License-Identifier: Apache-2.0
 -- The compiler is right. The processor never goes wrong, an end that it gets to is one that MIR can
 -- get to as well, and it runs for ever only if MIR can, unless MIR itself can be at fault.
-from ArmM.State.Core use Core
 use Bare.Registers
 from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
 from RattleDenotation.Context use Context, concrete, has_type, have_types
@@ -34,7 +33,7 @@ from ThumbLowering.Compile use
 from ThumbLowering.Devices use seen, seen_join
 from ThumbLowering.Evaluating use code
 from ThumbLowering.Frames use leaving, returns
-from ThumbLowering.Ground use Here, core_of
+from ThumbLowering.Ground use Here
 from ThumbLowering.Homes use at_home
 from ThumbLowering.Instances use Found, Instance, never_late_call, static_callee, whole
 from ThumbLowering.Matching use Setting, Taken, plan
@@ -55,7 +54,7 @@ from ThumbLowering.Straight use straight
 use ThumbLowering.Threads
 from ThumbLowering.Threads use Endless, faults_within, halts_at_once, moves_both
 from ThumbLowering.Touching use register_code
-from ThumbLowering.Walking use Comes, Ready, ready_apart, stays, walk
+from ThumbLowering.Walking use Comes, Goes, Ready, ready_apart, stays
 from ThumbLowering.Wides use Wide
 from ThumbLowering.World use World
 from native.List use get_elem?
@@ -427,10 +426,10 @@ mod _ (g : Running) (first : Instance) (top : Frame g first) (home : ℕ) (it : 
                   gave.below (fr.base + k) in_frame (omega low)
                   ∙ sym (entered.below (fr.base + k) in_frame (omega low))
 
-              back_there : Comes g.i g.places g.b y v back λ z. upper z ≡ upper y
+              back_there : Comes g.i g.places y v back λ z. upper z ≡ upper y
               back_there =
-                  returns {b = g.b} g.ground back fr.base y v (framed g it fr y gave.upper_is)
-                    gave.loaded (subst (λ n. Ready g.places g.image n leaving) (sym there) parts.1)
+                  returns g.sites back fr.base y v (framed g it fr y gave.upper_is) gave.loaded
+                    (subst (λ n. Ready g.places g.image n leaving) (sym there) parts.1)
                     (let (start, end) = covered g.stack fr.base (whole it) fr.room in
                       covering g.places.ram fr.base 4 (omega (start, g.in_ram))
                         (omega ((plan mine).goes_up, end, g.in_ram)))
@@ -495,9 +494,9 @@ mod _ (g : Running) (first : Instance) (top : Frame g first) (home : ℕ) where
   -- start of what MIR may touch.
   pub record Under_way (n : ℕ) (t : Computation) (cs : List Caller) (m : Stage) (x : Here)
       (w : World) : Type 0 where
-    pub state : Core
+    pub state : Here
     pub world : World
-    pub goes : walk g.i g.places g.b n (core_of g.b x) w ≡ some (state, world)
+    pub goes : Goes g.i g.places n x w state world
     pub nodes : ℕ
     pub rest : Computation
     pub callers : List Caller
@@ -511,11 +510,10 @@ mod _ (g : Running) (first : Instance) (top : Frame g first) (home : ℕ) where
       → m.touched ≡ seen w.touched
       → Going t cs m x w
       → Ends t cs m x w ⊎ Under_way n t cs m x w
-  unfolding walk
   keeps_going _ zero {t} {cs} {m} {x} {w} _ seen_is _ = inr (record {
-    state = core_of g.b x;
+    state = x;
     world = w;
-    goes = refl;
+    goes = stays;
     nodes = 0;
     rest = t;
     callers = cs;
@@ -537,7 +535,7 @@ mod _ (g : Running) (first : Instance) (top : Frame g first) (home : ℕ) where
     where
       still : Under_way (suc n - steps) u ds m' y v → Under_way (suc n) t cs m x w
       still it =
-          let part = steps_of steps (suc n) goes it.goes in
+          let part = steps_of (suc n) goes it.goes in
           record {
             state = part.state;
             world = part.world;
@@ -637,7 +635,7 @@ mod _ (g : Running) (first : Instance) (top : Frame g first) (home : ℕ) where
             steps = 0;
             y = z;
             v = v;
-            goes = stays g.i g.places g.b;
+            goes = stays;
             value = value;
             stage = m;
             reaches = halts_at_once (Threads.at_result (root-node (ret value)));

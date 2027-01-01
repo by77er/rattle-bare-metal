@@ -1,0 +1,161 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- What devices answered in a run, as a function of all that was touched before. The theorems about
+-- compiled code are for any such function, and here is the one that fits a given run.
+use BarePlatform.Calls
+from BarePlatform.Calls use Chip, Width, at, limit
+from Prim.Native.Nat use ℕ, ◌<◌
+from ThumbLowering.Devices use seen
+from ThumbLowering.World use Touch, gave, took
+from native.Bool use eqb, eqb-eq-true_iff
+from native.List use length
+from std.Bool use Bool, and-false, cond, false, true, true≢false, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Path use refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub Answers : Type 0
+Answers = List Touch → (address size : ℕ) → ℕ
+
+-- What the platform lets a register answer.
+abbrev pub Good_answer : Chip → List Touch → (w : Width) (address value : ℕ) → Type 0
+Good_answer chip before w address value =
+    (value < limit w) × (chip.answers (seen before) (at w address) value ≡ true)
+
+abbrev pub Good : Chip → Answers → Type 0
+Good chip answers =
+    (before : List Touch) (w : Width) (address : ℕ)
+    → Good_answer chip before w address (answers before address (Calls.bytes w))
+
+-- The answers gave what the log has.
+abbrev pub Agrees : Answers → List Touch → Type 0
+Agrees answers [] = Unit
+Agrees answers (took address size value ∷ before) =
+    (answers before address size ≡ value) × Agrees answers before
+Agrees answers (gave _ _ _ ∷ before) = Agrees answers before
+
+abbrev pub Possible : Chip → List Touch → Type 0
+Possible chip [] = Unit
+Possible chip (took address size value ∷ before) =
+    ((w : Width) → Calls.bytes w ≡ size → Good_answer chip before w address value)
+    × Possible chip before
+Possible chip (gave _ _ _ ∷ before) = Possible chip before
+
+-- ## Telling logs apart
+
+abbrev same_touch : Touch → Touch → Bool
+same_touch (took a b c) (took x y z) = eqb a x && (eqb b y && eqb c z)
+same_touch (gave a b c) (gave x y z) = eqb a x && (eqb b y && eqb c z)
+same_touch _ _ = false
+
+abbrev same_log : List Touch → List Touch → Bool
+same_log [] [] = true
+same_log (s ∷ a) (t ∷ b) = same_touch s t && same_log a b
+same_log _ _ = false
+
+both : (a b : Bool) → (a && b) ≡ true → (a ≡ true) × (b ≡ true)
+both true b is = (refl, is)
+both false b is = absurd (true≢false (sym is))
+
+equal : (a b : ℕ) → eqb a b ≡ true → a ≡ b
+equal a b = (eqb-eq-true_iff a b).0
+
+itself : (a : ℕ) → eqb a a ≡ true
+itself a = (eqb-eq-true_iff a a).1 refl
+
+touch_is : (s t : Touch) → same_touch s t ≡ true → s ≡ t
+touch_is (took a b c) (took x y z) same =
+    let (one, more) = both _ _ same in
+    let (two, three) = both _ _ more in
+    λ i. took (equal a x one i) (equal b y two i) (equal c z three i)
+touch_is (gave a b c) (gave x y z) same =
+    let (one, more) = both _ _ same in
+    let (two, three) = both _ _ more in
+    λ i. gave (equal a x one i) (equal b y two i) (equal c z three i)
+touch_is (took _ _ _) (gave _ _ _) never = absurd (true≢false (sym never))
+touch_is (gave _ _ _) (took _ _ _) never = absurd (true≢false (sym never))
+
+log_is : (a b : List Touch) → same_log a b ≡ true → a ≡ b
+log_is [] [] _ = refl
+log_is (s ∷ a) (t ∷ b) same =
+    let (one, more) = both _ _ same in λ i. touch_is s t one i ∷ log_is a b more i
+log_is [] (_ ∷ _) never = absurd (true≢false (sym never))
+log_is (_ ∷ _) [] never = absurd (true≢false (sym never))
+
+touch_itself : (s : Touch) → same_touch s s ≡ true
+touch_itself (took a b c) = rw (itself a, itself b, itself c) refl
+touch_itself (gave a b c) = rw (itself a, itself b, itself c) refl
+
+log_itself : (a : List Touch) → same_log a a ≡ true
+log_itself [] = refl
+log_itself (s ∷ a) = rw (touch_itself s, log_itself a) refl
+
+-- ## The function
+
+module _ (chip : Chip) where
+  -- Where nothing is known, whatever the platform allows.
+  abbrev width_of : (size : ℕ) → Width
+  width_of size = cond (eqb size 1) Calls.byte (cond (eqb size 2) Calls.half Calls.word)
+
+  abbrev anything : Answers
+  anything before address size = (chip.can_answer (seen before) (width_of size) address).0
+
+  abbrev pub given_by : List Touch → Answers
+  given_by [] asked x size = anything asked x size
+  given_by (took address width value ∷ before) asked x size =
+      cond (same_log before asked && (eqb address x && eqb width size)) value
+        (given_by before asked x size)
+  given_by (gave _ _ _ ∷ before) asked x size = given_by before asked x size
+
+  any_good : (before : List Touch) (w : Width) (address : ℕ)
+      → Good_answer chip before w address (anything before address (Calls.bytes w))
+  any_good before Calls.byte address =
+      let (_, low, fine) = chip.can_answer (seen before) Calls.byte address in (low, fine)
+  any_good before Calls.half address =
+      let (_, low, fine) = chip.can_answer (seen before) Calls.half address in (low, fine)
+  any_good before Calls.word address =
+      let (_, low, fine) = chip.can_answer (seen before) Calls.word address in (low, fine)
+
+  pub given_good : (log : List Touch) → Possible chip log → Good chip (given_by log)
+  given_good [] _ before w address = any_good before w address
+  given_good (gave _ _ _ ∷ rest) possible before w address =
+      given_good rest possible before w address
+  given_good (took address size value ∷ rest) (fine, possible) before w x =
+      by_case (given_good rest possible before w x)
+        (same_log rest before && (eqb address x && eqb size (Calls.bytes w))) refl
+    where
+      by_case :
+          Good_answer chip before w x (given_by rest before x (Calls.bytes w))
+          → (b : Bool) → (same_log rest before && (eqb address x && eqb size (Calls.bytes w))) ≡ b
+          → Good_answer chip before w x (cond b value (given_by rest before x (Calls.bytes w)))
+      by_case _ true is =
+          let (log, more) = both _ _ is in
+          let (here, wide) = both _ _ more in
+          subst (λ l. Good_answer chip l w x value) (log_is rest before log)
+            (subst (λ n. Good_answer chip rest w n value) (equal address x here)
+              (fine w (sym (equal size _ wide))))
+      by_case later false _ = later
+
+  shorter : (a b : List Touch) → length b < length a → same_log a b ≡ false
+  shorter [] b never = absurd (omega never)
+  shorter (_ ∷ _) [] _ = refl
+  shorter (s ∷ a) (t ∷ b) less = rw (shorter a b (omega less)) (and-false (same_touch s t))
+
+  -- What an answer depends on is older than it.
+  only_older : (f g : Answers) (log : List Touch)
+      → ((asked : List Touch) (x size : ℕ)
+          → length asked < length log
+          → f asked x size ≡ g asked x size)
+      → Agrees g log
+      → Agrees f log
+  only_older f g [] _ _ = tt
+  only_older f g (took x size value ∷ rest) same (now, before) = (same rest x size omega ∙ now,
+      only_older f g rest (λ asked y n less. same asked y n (omega less)) before)
+  only_older f g (gave _ _ _ ∷ rest) same before =
+      only_older f g rest (λ asked y n less. same asked y n (omega less)) before
+
+  pub given_agrees : (log : List Touch) → Agrees (given_by log) log
+  given_agrees [] = tt
+  given_agrees (gave _ _ _ ∷ rest) = given_agrees rest
+  given_agrees (took address size value ∷ rest) =
+      (rw (log_itself rest, itself address, itself size) refl,
+        only_older (given_by (took address size value ∷ rest)) (given_by rest) rest
+          (λ asked x n less. rw (shorter rest asked less) refl) (given_agrees rest))

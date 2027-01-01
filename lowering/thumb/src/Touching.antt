@@ -1,7 +1,6 @@
 -- SPDX-License-Identifier: Apache-2.0
 -- A call of the platform that uses a register of a device, from MIR to one load or store.
 from ArmM.Machine.Sem use Implementation
-from ArmM.State.Core use Core
 from ArmM.Syntax.Instr use Size
 use Bare.Registers
 from Bare.Registers use did_read, did_write
@@ -37,9 +36,9 @@ from ThumbLowering.Commands use
     CanRun, Command, Roomy, after, after_loaded, code_of, runs, still_loaded, with_bytes
 from ThumbLowering.Devices use
     Fitted, extend, give_code, gives, keep_code, keeps, same_size, seen, sign_of, size_of,
-    some_bytes, take_code, takes
+    take_code, takes
 from ThumbLowering.Effects use val
-from ThumbLowering.Ground use Ground, Here
+from ThumbLowering.Ground use Here, Sites
 from ThumbLowering.Homes use Home, at_home
 from ThumbLowering.Known use both_true
 from ThumbLowering.Matching use IsHome, Matches, Setting, home_steady, plan, within
@@ -337,9 +336,8 @@ mod _ (s : Setting) (little : s.context.declarations.target.endianness ≡ littl
             })
       by_type _ wide o_is never = absurd (none-ne-some _ never)
 
-  mod _ {i : Implementation} {b : Core} {image : ℕ → ℕ} (ground : Ground i b.system b.regs s.places)
-      (chip : Chip) (answers : List Touch → (address size : ℕ) → ℕ)
-      (fitted : Fitted chip s.places answers) where
+  mod _ {i : Implementation} {image : ℕ → ℕ} (sites : Sites i s.places) (chip : Chip)
+      (answers : List Touch → (address size : ℕ) → ℕ) (fitted : Fitted chip s.places answers) where
     abbrev Flows : Type 0
     Flows = Tree (Op ⊕ Call) Flow
 
@@ -349,7 +347,7 @@ mod _ (s : Setting) (little : s.context.declarations.target.endianness ≡ littl
       pub steps : ℕ
       pub y : Here
       pub v : World
-      pub goes : Goes i s.places b steps x w y v
+      pub goes : Goes i s.places steps x w y v
       pub there : y.pc.val ≡ x.pc.val + all_bytes ops
       pub upper_is : upper y ≡ upper x
       pub locals : Locals
@@ -401,7 +399,7 @@ mod _ (s : Setting) (little : s.context.declarations.target.endianness ≡ littl
               home.layout
               (int (word_type s little) result)
               w.bytes c
-          → Leads i s.places b here w (here.pc.val + all_bytes ops) u (λ y. upper y ≡ upper here)
+          → Leads i s.places here w (here.pc.val + all_bytes ops) u (λ y. upper y ≡ upper here)
           → after s.base c w.bytes ≡ u.bytes
           → Loaded s.places image u
           → m.touched ++ [ touch ] ≡ seen u.touched
@@ -458,8 +456,7 @@ mod _ (s : Setting) (little : s.context.declarations.target.endianness ≡ littl
 
       -- A register's address fits one of the processor's.
       below_all : (width : Width) (n : ℕ) → chip.has (at width n) ≡ true → n < 2 ^ 32
-      below_all width n has = omega ((covered s.places.devices n _ (fitted.there width n has).0).1,
-          fitted.low, some_bytes width)
+      below_all width n has = (fitted.there width n has).2
 
       room : s.base + home.offset + length_of span ≤ s.places.ram.end
       room = omega ((covered s.places.ram _ _ (within s (suc x) home home_is)).1,
@@ -544,37 +541,36 @@ mod _ (s : Setting) (little : s.context.declarations.target.endianness ≡ littl
 
           loaded' : Loaded s.places image (with_bytes w' bytes)
           loaded' =
-              still_loaded {b = b} ground {w = w'} a 4 v inside
+              still_loaded sites {w = w'} a 4 v inside
                 (same_loaded (took n (Calls.bytes width) v ∷ w.touched))
 
           loaded'' : Loaded s.places image u
           loaded'' =
-              after_loaded {b = b} ground s.base (extend span home) (with_bytes w' bytes) loaded'
-                fits_in.1
+              after_loaded sites s.base (extend span home) (with_bytes w' bytes) loaded' fits_in.1
 
           taken :
               Ready s.places image here.pc.val (take_code width address.low)
-              → Leads i s.places b here w
+              → Leads i s.places here w
                   (here.pc.val + all_bytes (take_code width address.low))
                   w'
                   λ y. (upper y ≡ upper here) × ((val y Assembly.t0).val ≡ v)
           taken ready =
-              let (inside, even) = fitted.there width n has in
+              let (inside, even, _) = fitted.there width n has in
               subst
                 (λ z.
-                  Leads i s.places b here w (here.pc.val + all_bytes (take_code width address.low))
+                  Leads i s.places here w (here.pc.val + all_bytes (take_code width address.low))
                     (record w { touched = took n z (w.answers w.touched n z) ∷ w.touched })
                     λ y.
                       (upper y ≡ upper here) × ((val y Assembly.t0).val ≡ w.answers w.touched n z))
                 (same_size width)
-                (takes {b = b} {image = image} ground s.base size address.low here w n
-                  (omega light.deep) loaded ready light.reads framed n_is
-                  (ap (λ z. covers s.places.devices n z) (same_size width) ∙ inside)
+                (takes {image = image} sites s.base size address.low here w n (omega light.deep)
+                  loaded ready light.reads framed n_is
+                  (ap (λ z. s.places.devices n z) (same_size width) ∙ inside)
                   (subst (λ z. n % z ≡ 0) (sym (same_size width)) even)
                   (subst (λ z. w.answers w.touched n z < 256 ^ z) (sym (same_size width)) few))
 
           led :
-              Leads i s.places b here w
+              Leads i s.places here w
                 (here.pc.val
                   + all_bytes (
                       take_code width address.low
@@ -588,12 +584,12 @@ mod _ (s : Setting) (little : s.context.declarations.target.endianness ≡ littl
                   in_turn {image = image} (keep_code home) (code_of (extend span home)) y
                     (λ z. upper z ≡ upper y) _ ready
                     (λ ready.
-                      keeps {b = b} {image = image} ground s.base home y w' a v
+                      keeps {image = image} sites s.base home y w' a v
                         (same_loaded (took n (Calls.bytes width) v ∷ w.touched)) ready
                         (ap (λ u. u.g11.val) above ∙ framed) refl v_is inside)
                     λ z above' ready.
                       holding (λ _ same. same ∙ above' ∙ above)
-                        (runs {b = b} {image = image} ground s.base (extend span home) z
+                        (runs {image = image} sites s.base (extend span home) z
                           (with_bytes w' bytes) fits_in.0 loaded' ready fits_in.1
                           (ap (λ u. u.g11.val) (above' ∙ above) ∙ framed))
 
@@ -683,34 +679,33 @@ mod _ (s : Setting) (little : s.context.declarations.target.endianness ≡ littl
           loaded' = same_loaded (gave n (Calls.bytes width) k ∷ w.touched)
 
           loaded'' : Loaded s.places image u
-          loaded'' = after_loaded {b = b} ground s.base c w' loaded' puts.can
+          loaded'' = after_loaded sites s.base c w' loaded' puts.can
 
           seen' : m.touched ++ [ did_write (at width n) k ] ≡ seen u.touched
           seen' = ap (λ l. l ++ [ did_write (at width n) k ]) seen_is
 
           given :
               Ready s.places image here.pc.val (give_code width address.low what.low)
-              → Leads i s.places b here w
+              → Leads i s.places here w
                   (here.pc.val + all_bytes (give_code width address.low what.low))
                   w'
                   λ y. upper y ≡ upper here
           given ready =
-              let (inside, even) = fitted.there width n has in
+              let (inside, even, _) = fitted.there width n has in
               subst
                 (λ z.
-                  Leads i s.places b here w
+                  Leads i s.places here w
                     (here.pc.val + all_bytes (give_code width address.low what.low))
                     (record w { touched = gave n z k ∷ w.touched }) λ y. upper y ≡ upper here)
                 (same_size width)
-                (gives {b = b} {image = image} ground s.base size address.low what.low here w n k
+                (gives {image = image} sites s.base size address.low what.low here w n k
                   (omega light.deep) (omega light'.deep) loaded ready light.reads light'.reads
-                  framed n_is k_is
-                  (ap (λ z. covers s.places.devices n z) (same_size width) ∙ inside)
+                  framed n_is k_is (ap (λ z. s.places.devices n z) (same_size width) ∙ inside)
                   (subst (λ z. n % z ≡ 0) (sym (same_size width)) even)
                   (subst (λ z. k < 256 ^ z) (sym (same_size width)) few))
 
           led :
-              Leads i s.places b here w
+              Leads i s.places here w
                 (here.pc.val + all_bytes (give_code width address.low what.low ++ code_of c))
                 u
                 λ y. upper y ≡ upper here
@@ -719,8 +714,8 @@ mod _ (s : Setting) (little : s.context.declarations.target.endianness ≡ littl
                 (λ y. upper y ≡ upper here) _ ready given
                 λ y above ready.
                   holding (λ _ same. same ∙ above)
-                    (runs {b = b} {image = image} ground s.base c y w' puts.roomy loaded' ready
-                      puts.can (ap (λ u. u.g11.val) above ∙ framed))
+                    (runs {image = image} sites s.base c y w' puts.roomy loaded' ready puts.can
+                      (ap (λ u. u.g11.val) above ∙ framed))
 
       writes_right : (width : Width) (a v : Value) (address what : Wide)
           → kind_of name ≡ some (writes width)

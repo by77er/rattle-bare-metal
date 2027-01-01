@@ -30,6 +30,8 @@ It takes Rattle's MIR straight to Thumb, for targets with 32- or 64-bit pointers
 | `Pieces`, `Calling` | Each kind of statement, and a call from its arguments to its result | proved |
 | `Correct` | That the compiler is right | proved |
 | `Linking` | Several functions in one piece of memory, and that each call finds its function there | proved |
+| `Logs`, `Aboard` | One processor of a whole machine that runs compiled code, while devices and interrupt lines act in between | proved |
+| `Chips` | That a compiled program on such a machine does what MIR may do | proved |
 | `Examples` | The code of two small functions, one of which calls itself | |
 
 ## What is proved
@@ -38,6 +40,8 @@ Two theorems in [`Correct`](thumb/src/Correct.antt) are about the first call of 
 
 - **`safe`:** for every `n`, the processor makes `n` steps without going wrong, or it gets to an end within its run. After `n` steps, the device accesses it has made are the first ones of a run that MIR has: the same registers, widths and values, in the same order. At an end, MIR can end the same way: with the same accesses, and the same result or kind of abort. Or else MIR can be at fault, so the program was wrong already.
 - **`ends_with_it`:** if the processor gets to no end, MIR has a run that never ends either. So code of a program that always ends gets to an end.
+
+A third, `on_chip` in [`Chips`](thumb/src/Chips.antt), is about a whole chip with devices that act by themselves. Take any chip that keeps a list of promises (`Host`), a program that is never at fault, and any order of the chip's moves: steps of the processor, of its devices, of its timers' clocks, and interrupt requests that aren't enabled. Then the processor is still in the code, and the accesses so far are how a run of MIR begins. Or it has been at an end, and MIR ends the same way.
 
 Calls may go as deep as the room for frames allows. Where it runs out, the code aborts with `stack_overflow`, as MIR may at any call. No frame is written beyond its room.
 
@@ -51,7 +55,7 @@ So far the compiler takes:
 
 It gives no code for anything else, such as division, shifts, casts, fields, switches and calls through pointers. Those come next.
 
-Proved means that AnTT checks it, with no axiom. It is about the Arm model, which was compared with simulators and not with a chip. What the theorems ask of the chip (`Running` in [`States`](thumb/src/States.antt), with `Ground` and `Fitted`) is a premise: nobody has shown yet that the RP2350 meets it, and no startup code sets it up.
+Proved means that AnTT checks it, with no axiom. It is about the Arm model, which was compared with simulators and not with a chip. What the theorems ask of the chip is a premise (`Running` in [`States`](thumb/src/States.antt), and `Host` in [`Aboard`](thumb/src/Aboard.antt)). [`rp2350`](rp2350) shows that the RP2350's processors meet their part of it as a reset leaves them. Its memory and registers are still to come, and no startup code sets anything up.
 
 ## What is tested
 

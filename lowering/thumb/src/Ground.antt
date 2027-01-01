@@ -10,7 +10,7 @@ use ArmM.Machine.Memory
 use ArmM.Machine.Prog
 use ArmM.Machine.Protection
 from ArmM.Machine.Protection use Attribution, Permission
-from ArmM.Machine.Request use MemoryType
+from ArmM.Machine.Request use Access, MemoryType, Purpose
 from ArmM.Machine.Sem use Implementation
 use ArmM.State.Banked
 from ArmM.State.Core use Activity, Core
@@ -20,7 +20,8 @@ from ArmM.State.System use System
 use ArmM.Step
 from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
 from ThumbLowering.Bytes use read_number
-from ThumbLowering.World use Area, Places, World, covers, goes_on, serve
+from ThumbLowering.World use Places, World, covers, goes_on, is_whole, serve
+from native.Bool use eqb-eq-true_iff
 from std.Bool use Bool, beq, false, not, true, ◌&&◌
 from std.Logic use ◌⊎◌
 from std.Option use none, some
@@ -52,6 +53,22 @@ core_of b x = record b {
 abbrev pub is_device : MemoryType → Bool
 is_device k = elim k [ MemoryType.device ↦ true | MemoryType.normal _ ↦ false ]
 
+-- What has to be so of the places, whatever state the processor is in.
+pub record Sites (i : Implementation) (places : Places) : Type 0 where
+  pub mainline : is_mainline i.arch ≡ true  -- the large instruction set, with unaligned accesses
+  -- The architecture promises nothing for an unaligned access across such a boundary.
+  pub ram_in_one_region :
+      (at : Word) (size : ℕ) → covers places.ram at.val size ≡ true → Memory.crosses at size ≡ false
+  pub code_fits : places.code.end < 2 ^ 32
+  pub ram_fits : places.ram.end ≤ 2 ^ 32
+  -- A register of a device is nothing else.
+  pub devices_apart : (at size : ℕ)
+      → 0 < size
+      → places.devices at size ≡ true
+      → (covers places.code at size ≡ false) × (covers places.ram at size ≡ false)
+  -- Nothing is both code and memory for data.
+  pub apart : (places.code.end ≤ places.ram.start) ⊎ (places.ram.end ≤ places.code.start)
+
 module _ (i : Implementation) (system : System) (regs : Regs) where
   abbrev pub attributed : (fetching : Bool) → Word → Attribution
   attributed fetching at = Protection.attribute i system fetching regs.secure at
@@ -68,18 +85,17 @@ module _ (i : Implementation) (system : System) (regs : Regs) where
         at
 
   -- Loads and stores reach these addresses, in the processor's own security state.
-  pub record Open (area : Area) : Type 0 where
+  pub record Open (has : (address size : ℕ) → Bool) : Type 0 where
     pub own : (at : Word) (size : ℕ)
-        → covers area at.val size ≡ true
+        → has at.val size ≡ true
         → (attributed false at).to_secure ≡ regs.secure
     pub allowed : (writes : Bool) (at : Word) (size : ℕ)
-        → covers area at.val size ≡ true
+        → has at.val size ≡ true
         → (permitted writes false at).allowed ≡ true
-    pub plain : (at : Word) (size : ℕ)
-        → covers area at.val size ≡ true
-        → Memory.in_system_space at.val ≡ false
+    pub plain :
+        (at : Word) (size : ℕ) → has at.val size ≡ true → Memory.in_system_space at.val ≡ false
 
-  -- No interrupt is due, code can be fetched from its place, and the rest read and written.
+  -- It lets loads and stores be unaligned, no interrupt is due, code can be fetched from its place, and the rest read and written.
   pub record Ground (places : Places) : Type 0 where
     pub quiet :
         Priority.preempts i.arch system (Priority.execution_priority i.arch system regs) ≡ none
@@ -88,27 +104,18 @@ module _ (i : Implementation) (system : System) (regs : Regs) where
         → (attributed true at).to_secure ≡ regs.secure
     pub code_open :
         (at : Word) → covers places.code at.val 2 ≡ true → (permitted false true at).allowed ≡ true
-    pub ram : Open places.ram
+    pub ram : Open (covers places.ram)
     pub devices : Open places.devices
+    pub fits : (x : Access)
+        → x.to_secure ≡ regs.secure
+        → x.privileged ≡ Regs.privileged_in regs regs.secure
+        → x.purpose ≡ Purpose.data_access
+        → places.fits x ≡ true
     pub ram_normal : (writes : Bool) (at : Word) (size : ℕ)
         → covers places.ram at.val size ≡ true
         → is_device (permitted writes false at).kind ≡ false
-    -- The processor has the large instruction set, and lets loads and stores be unaligned.
-    pub mainline : is_mainline i.arch ≡ true
     pub unaligned : List.has (Banked.at system.configuration regs.secure) 3 ≡ false
-    -- The architecture promises nothing for an unaligned access across such a boundary.
-    pub ram_in_one_region : (at : Word) (size : ℕ)
-        → covers places.ram at.val size ≡ true
-        → Memory.crosses at size ≡ false
-    pub code_fits : places.code.end < 2 ^ 32
-    pub ram_fits : places.ram.end ≤ 2 ^ 32
-    -- A register of a device is nothing else.
-    pub devices_apart : (at size : ℕ)
-        → 0 < size
-        → covers places.devices at size ≡ true
-        → (covers places.code at size ≡ false) × (covers places.ram at size ≡ false)
-    -- Nothing is both code and memory for data.
-    pub apart : (places.code.end ≤ places.ram.start) ⊎ (places.ram.end ≤ places.code.start)
+    pub sites : Sites i places
 
 never_both : (a s : Bool) → (a && s && not s) ≡ false
 never_both true true = refl
@@ -124,16 +131,21 @@ of_one_side : (s : Bool) → (not s && not (beq false s)) ≡ false
 of_one_side true = refl
 of_one_side false = refl
 
+half_whole : (at : ℕ) → at % 2 ≡ 0 → is_whole at 2 ≡ true
+unfolding is_whole
+half_whole at even = (eqb-eq-true_iff _ _).1 even
+
 module _ {i : Implementation} {b : Core} {places : Places}
     (ground : Ground i b.system b.regs places) where
   pub half_fetched : (x : Here) (at : Word) (w : World)
       → covers places.code at.val 2 ≡ true
+      → at.val % 2 ≡ 0
       → serve places (Step.fetch_half at i (core_of b x)) w
         ≡ some (((read_number w.bytes at.val 2 % 0x10000, false), core_of b x), w)
   unfolding Step.fetch_half serve Prog.bind Priority.wants_negative
-  half_fetched x at w inside =
+  half_fetched x at w inside even =
       rw (ground.code_own at inside, never_both i.arch.security b.regs.secure,
-          never_neither b.regs.secure, ground.code_open at inside, inside)
+          never_neither b.regs.secure, ground.code_open at inside, inside, half_whole at.val even)
         refl
 
   abbrev pub half_at : World → ℕ → ℕ
@@ -141,21 +153,26 @@ module _ {i : Implementation} {b : Core} {places : Places}
 
   pub narrow_fetched : (x : Here) (w : World)
       → covers places.code x.pc.val 2 ≡ true
+      → x.pc.val % 2 ≡ 0
       → Narrow.starts_wide (half_at w x.pc.val) ≡ false
       → serve places (Step.fetch i (core_of b x)) w
         ≡ some (((half_at w x.pc.val, false), core_of b x), w)
   unfolding Step.fetch serve Prog.bind
-  narrow_fetched x w inside narrow = goes_on places (half_fetched x x.pc w inside) (rw narrow refl)
+  narrow_fetched x w inside even narrow =
+      goes_on places (half_fetched x x.pc w inside even) (rw narrow refl)
 
   pub wide_fetched : (x : Here) (w : World)
       → covers places.code x.pc.val 2 ≡ true
+      → x.pc.val % 2 ≡ 0
       → covers places.code (Bits.word (x.pc.val + 2)).val 2 ≡ true
+      → (Bits.word (x.pc.val + 2)).val % 2 ≡ 0
       → Narrow.starts_wide (half_at w x.pc.val) ≡ true
       → serve places (Step.fetch i (core_of b x)) w
         ≡ some (((half_at w x.pc.val * 0x10000 + half_at w (Bits.word (x.pc.val + 2)).val, true),
               core_of b x),
             w)
   unfolding Step.fetch serve Prog.bind
-  wide_fetched x w inside inside' wide = goes_on places (half_fetched x x.pc w inside) (
-      rw (wide, ground.code_own (Bits.word (x.pc.val + 2)) inside', of_one_side b.regs.secure)
-        (goes_on places (half_fetched x (Bits.word (x.pc.val + 2)) w inside') refl))
+  wide_fetched x w inside even inside' even' wide =
+      goes_on places (half_fetched x x.pc w inside even) (
+        rw (wide, ground.code_own (Bits.word (x.pc.val + 2)) inside', of_one_side b.regs.secure)
+          (goes_on places (half_fetched x (Bits.word (x.pc.val + 2)) w inside' even') refl))

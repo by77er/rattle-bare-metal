@@ -7,10 +7,10 @@ from ArmM.Machine.Request use Access, Request
 use ArmM.Machine.Sem
 from ArmM.Machine.Sem use Implementation, Sem, went
 from ArmM.State.Core use Core
-from Prim.Native.Nat use ℕ, ◌+◌
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌
 from ThumbLowering.Bytes use read_number, write_number
-from native.Bool use leb
-from std.Bool use Bool, cond, false, true, ◌&&◌
+from native.Bool use eqb, leb
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
 from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
 from std.Option use Option, none, none-ne-some, some
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
@@ -30,7 +30,8 @@ pub data Touch : Type 0 where
 pub record Places : Type 0 where
   pub code : Area  -- only read
   pub ram : Area
-  pub devices : Area
+  pub devices : (address size : ℕ) → Bool  -- the registers that may be used
+  pub fits : Access → Bool  -- what an access of a device has to be like beside that
 
 pub record World : Type 0 where
   pub bytes : ℕ → ℕ
@@ -84,24 +85,35 @@ on_and_on {w} first second = record {
   answers_are = second.answers_are ∙ first.answers_are;
 }
 
+-- Processors ask for 1, 2 or 4 bytes, at a multiple of that.
+abbrev pub is_size : ℕ → Bool
+is_size size = eqb size 1 || (eqb size 2 || eqb size 4)
+
+unfoldable pub is_whole : (address size : ℕ) → Bool
+is_whole at size = is_size size && eqb (at % size) 0
+
 module _ (places : Places) where
   abbrev pub read : Access → World → Ran (Option ℕ)
   read x w =
       let at : ℕ = x.address.val in
-      cond (covers places.code at x.size) (some (some (read_number w.bytes at x.size), w)) (
-        cond (covers places.ram at x.size) (some (some (read_number w.bytes at x.size), w)) (
-          cond (covers places.devices at x.size)
-            (let v : ℕ = w.answers w.touched at x.size in
-              some (some v, record w { touched = took at x.size v ∷ w.touched }))
-            none))
+      cond (is_whole at x.size)
+        (cond (covers places.code at x.size) (some (some (read_number w.bytes at x.size), w)) (
+          cond (covers places.ram at x.size) (some (some (read_number w.bytes at x.size), w)) (
+            cond (places.devices at x.size && places.fits x)
+              (let v : ℕ = w.answers w.touched at x.size in
+                some (some v, record w { touched = took at x.size v ∷ w.touched }))
+              none)))
+        none
 
   abbrev pub write : Access → ℕ → World → Ran Bool
   write x v w =
       let at : ℕ = x.address.val in
-      cond (covers places.ram at x.size)
-        (some (true, record w { bytes = write_number w.bytes at x.size v }))
-        (cond (covers places.devices at x.size)
-          (some (true, record w { touched = gave at x.size v ∷ w.touched })) none)
+      cond (is_whole at x.size)
+        (cond (covers places.ram at x.size)
+          (some (true, record w { bytes = write_number w.bytes at x.size v }))
+          (cond (places.devices at x.size && places.fits x)
+            (some (true, record w { touched = gave at x.size v ∷ w.touched })) none))
+        none
 
   -- A program's run to its end. There is none if it faults, if the architecture promises nothing, or
   -- if it asks for anything but a read or a write at the places above.
@@ -173,36 +185,45 @@ module _ (places : Places) where
 
   of_read : (x : Access) (w : World) → Grown w (read x w)
   of_read x w =
-      by_place (covers places.code x.address.val x.size) (covers places.ram x.address.val x.size)
-        (covers places.devices x.address.val x.size)
+      by_place (is_whole x.address.val x.size) (covers places.code x.address.val x.size)
+        (covers places.ram x.address.val x.size)
+        (places.devices x.address.val x.size && places.fits x)
     where
-      by_place : (code ram device : Bool)
+      by_place : (whole code ram device : Bool)
           → Grown w (
-              cond code (some (some (read_number w.bytes x.address.val x.size), w)) (
-                cond ram (some (some (read_number w.bytes x.address.val x.size), w)) (
-                  cond device
-                    (let v : ℕ = w.answers w.touched x.address.val x.size in
-                      some (some v, record w { touched = took x.address.val x.size v ∷ w.touched }))
-                    none)))
-      by_place true _ _ = goes_nowhere w
-      by_place false true _ = goes_nowhere w
-      by_place false false true = one_more w _
-      by_place false false false = tt
+              cond whole
+                (cond code (some (some (read_number w.bytes x.address.val x.size), w)) (
+                  cond ram (some (some (read_number w.bytes x.address.val x.size), w)) (
+                    cond device
+                      (let v : ℕ = w.answers w.touched x.address.val x.size in
+                        some
+                          (some v, record w { touched = took x.address.val x.size v ∷ w.touched }))
+                      none)))
+                none)
+      by_place false _ _ _ = tt
+      by_place true true _ _ = goes_nowhere w
+      by_place true false true _ = goes_nowhere w
+      by_place true false false true = one_more w _
+      by_place true false false false = tt
 
   of_write : (x : Access) (n : ℕ) (w : World) → Grown w (write x n w)
   of_write x n w =
-      by_place (covers places.ram x.address.val x.size) (covers places.devices x.address.val x.size)
+      by_place (is_whole x.address.val x.size) (covers places.ram x.address.val x.size)
+        (places.devices x.address.val x.size && places.fits x)
     where
-      by_place : (ram device : Bool)
+      by_place : (whole ram device : Bool)
           → Grown w (
-              cond ram
-                (some (true, record w { bytes = write_number w.bytes x.address.val x.size n }))
-                (cond device
-                  (some (true, record w { touched = gave x.address.val x.size n ∷ w.touched }))
-                  none))
-      by_place true _ = record { more = []; is = refl; answers_are = refl }
-      by_place false true = one_more w _
-      by_place false false = tt
+              cond whole
+                (cond ram
+                  (some (true, record w { bytes = write_number w.bytes x.address.val x.size n }))
+                  (cond device
+                    (some (true, record w { touched = gave x.address.val x.size n ∷ w.touched }))
+                    none))
+                none)
+      by_place false _ _ = tt
+      by_place true true _ = record { more = []; is = refl; answers_are = refl }
+      by_place true false true = one_more w _
+      by_place true false false = tt
 
   grows : {A : Type 0} (p : Prog A) (w : World) → Grown w (serve p w)
   unfolding serve

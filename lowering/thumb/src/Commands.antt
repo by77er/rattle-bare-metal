@@ -3,7 +3,6 @@
 use ArmM.Base.Bits
 from ArmM.Base.Bits use Word, ◌⊞◌
 from ArmM.Machine.Sem use Implementation
-from ArmM.State.Core use Core
 use ArmM.Syntax.Instr
 from ArmM.Syntax.Instr use Size
 from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
@@ -13,7 +12,7 @@ from ThumbLowering.Bytes use Apart, read_apart, stays_small, write_number
 from ThumbLowering.Computing use Computed
 from ThumbLowering.Effects use val
 from ThumbLowering.Evaluating use code, evaluates
-from ThumbLowering.Ground use Ground, Here
+from ThumbLowering.Ground use Here, Sites
 from ThumbLowering.Ops use Loaded, Op, does, near
 from ThumbLowering.Reaching use covered, covering
 from ThumbLowering.Registers use upper
@@ -79,8 +78,7 @@ mod _ (base : ℕ) where
 abbrev pub with_bytes : World → (ℕ → ℕ) → World
 with_bytes w bytes = record w { bytes = bytes }
 
-mod _ {i : Implementation} {places : Places} {b : Core} {image : ℕ → ℕ}
-    (ground : Ground i b.system b.regs places) where
+mod _ {i : Implementation} {places : Places} {image : ℕ → ℕ} (sites : Sites i places) where
   -- A store in memory for data leaves the code as it is.
   pub still_loaded : {w : World} (n size v : ℕ)
       → covers places.ram n size ≡ true
@@ -90,7 +88,7 @@ mod _ {i : Implementation} {places : Places} {b : Core} {image : ℕ → ℕ}
     same = λ at code.
         ap (λ r. r % 0x10000)
           (read_apart w.bytes n size v at 2 (
-            by_side at ground.apart (covered places.code at 2 code)
+            by_side at sites.apart (covered places.code at 2 code)
               (covered places.ram n size inside)))
         ∙ loaded.same at code;
     small = stays_small w.bytes n size v loaded.small;
@@ -111,7 +109,7 @@ mod _ {i : Implementation} {places : Places} {b : Core} {image : ℕ → ℕ}
       → (val x n).val + k * bytes_of size ≡ a
       → (val x t).val ≡ v
       → covers places.ram a (bytes_of size) ≡ true
-      → Leads i places b x w
+      → Leads i places x w
           (x.pc.val + all_bytes [ near false size t n k ])
           (with_bytes w (write_number w.bytes a (bytes_of size) v))
           λ y. y ≡ (does (near false size t n k) x w).0
@@ -121,17 +119,16 @@ mod _ {i : Implementation} {places : Places} {b : Core} {image : ℕ → ℕ}
         (covered places.ram a (bytes_of size) inside).1 in
       let same : (val x n ⊞ Bits.word (k * bytes_of size)).val ≡ a =
         sums (val x n).val (k * bytes_of size) a (Bits.word (k * bytes_of size)).val
-          (Bits.val-of 32 _) is_at (omega (high, ground.ram_fits, some_bytes size)) in
+          (Bits.val-of 32 _) is_at (omega (high, sites.ram_fits, some_bytes size)) in
       record {
         steps = 1;
         y = (does (near false size t n k) x w).0;
         goes =
-            subst (Goes i places b 1 x w (does (near false size t n k) x w).0)
+            subst (Goes i places 1 x w (does (near false size t n k) x w).0)
               (λ j. with_bytes w (write_number w.bytes (same j) (bytes_of size) (is_what j)))
-              (one_step {b = b} ground (near false size t n k) x w loaded coded fits
+              (one_step sites (near false size t n k) x w loaded coded fits
                 (ap (λ m. covers places.ram m (bytes_of size)) same ∙ inside));
-        there =
-            goes_past {b = b} {image = image} ground (near false size t n k) x w tt coded ∙ omega;
+        there = goes_past {image = image} sites (near false size t n k) x w tt coded ∙ omega;
         holds = refl;
       }
     where
@@ -171,14 +168,14 @@ mod _ {i : Implementation} {places : Places} {b : Core} {image : ℕ → ℕ}
         → Ready places image x.pc.val (code_of c)
         → CanRun base places c w.bytes
         → x.general.g11.val ≡ base
-        → Leads i places b x w
+        → Leads i places x w
             (x.pc.val + all_bytes (code_of c))
             (with_bytes w (after base c w.bytes))
             λ y. upper y ≡ upper x
     runs nothing x w roomy loaded ready can is = record {
       steps = 0;
       y = x;
-      goes = stays i places b;
+      goes = stays;
       there = omega;
       holds = refl;
     }
@@ -195,14 +192,13 @@ mod _ {i : Implementation} {places : Places} {b : Core} {image : ℕ → ℕ}
         let n : ℕ = value base w.bytes what in
         in_turn {image = image} (code Assembly.t0 to) _ x (λ y. Computed x y Assembly.t0 a) _ ready
           (λ ready.
-            evaluates {b = b} ground w loaded base to Assembly.t0 x (omega roomy_to) ready reads_to
-              is)
+            evaluates sites w loaded base to Assembly.t0 x (omega roomy_to) ready reads_to is)
           λ y to_made ready.
             in_turn {image = image} (code Assembly.t1 what) _ y (λ z. Computed y z Assembly.t1 n) _
               ready
               (λ ready.
-                evaluates {b = b} ground w loaded base what Assembly.t1 y (omega roomy_what) ready
-                  reads_what (ap (λ u. u.g11.val) to_made.above ∙ is))
+                evaluates sites w loaded base what Assembly.t1 y (omega roomy_what) ready reads_what
+                  (ap (λ u. u.g11.val) to_made.above ∙ is))
               λ z made ready.
                 holding (λ _ same. ap upper same ∙ made.above ∙ to_made.above)
                   (stores size Assembly.t1 Assembly.t0 0 z w a n loaded ready
@@ -216,20 +212,19 @@ mod _ {i : Implementation} {places : Places} {b : Core} {image : ℕ → ℕ}
         let (one, two) = both_halves a inside in
         in_turn {image = image} (code Assembly.t0 to) _ x (λ y. Computed x y Assembly.t0 a) _ ready
           (λ ready.
-            evaluates {b = b} ground w loaded base to Assembly.t0 x (omega roomy_to) ready reads_to
-              is)
+            evaluates sites w loaded base to Assembly.t0 x (omega roomy_to) ready reads_to is)
           λ y to_made ready.
             in_turn {image = image} (code Assembly.t1 low) _ y (λ z. Computed y z Assembly.t1 m) _
               ready
               (λ ready.
-                evaluates {b = b} ground w loaded base low Assembly.t1 y (omega roomy_low) ready
-                  reads_low (ap (λ u. u.g11.val) to_made.above ∙ is))
+                evaluates sites w loaded base low Assembly.t1 y (omega roomy_low) ready reads_low
+                  (ap (λ u. u.g11.val) to_made.above ∙ is))
               λ z low_made ready.
                 in_turn {image = image} (code Assembly.t2 high) _ z
                   (λ q. Computed z q Assembly.t2 n) _ ready
                   (λ ready.
-                    evaluates {b = b} ground w loaded base high Assembly.t2 z (omega roomy_high)
-                      ready reads_high
+                    evaluates sites w loaded base high Assembly.t2 z (omega roomy_high) ready
+                      reads_high
                       (ap (λ u. u.g11.val) low_made.above ∙ ap (λ u. u.g11.val) to_made.above ∙ is))
                   λ q made ready.
                     let first : Op = near false Size.word Assembly.t1 Assembly.t0 0 in

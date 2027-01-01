@@ -3,7 +3,6 @@
 use ArmM.Base.Bits
 from ArmM.Base.Bits use Word, ◌⊞◌
 from ArmM.Machine.Sem use Implementation
-from ArmM.State.Core use Core
 use ArmM.Syntax.Instr
 from ArmM.Syntax.Instr use Size
 use Bare.Registers
@@ -18,7 +17,7 @@ from ThumbLowering.Commands use Command, nothing, store, stores, with_bytes
 from ThumbLowering.Computing use Computed
 from ThumbLowering.Effects use val
 from ThumbLowering.Evaluating use code, evaluates
-from ThumbLowering.Ground use Ground, Here
+from ThumbLowering.Ground use Here, Sites
 from ThumbLowering.Homes use Home, at_home
 from ThumbLowering.Numbers use Span, eight
 from ThumbLowering.Ops use Loaded, Op, device, does, near
@@ -60,13 +59,14 @@ pub record Fitted (chip : Chip) (places : Places) (answers : List Touch → (add
     : Type 0 where
   pub there : (w : Width) (address : ℕ)
       → chip.has (at w address) ≡ true
-      → (covers places.devices address (Calls.bytes w) ≡ true) × (address % Calls.bytes w ≡ 0)
+      → (places.devices address (Calls.bytes w) ≡ true)
+        × (address % Calls.bytes w ≡ 0)
+        × (address < 2 ^ 32)
   pub answers_as : (w : Width) (address : ℕ) (touched : List Touch)
       → chip.has (at w address) ≡ true
       → (answers touched address (Calls.bytes w) < limit w)
         × (chip.answers (seen touched) (at w address) (answers touched address (Calls.bytes w))
             ≡ true)
-  pub low : places.devices.end ≤ 2 ^ 32
 
 -- ## Its code
 
@@ -103,8 +103,8 @@ abbrev pub extend : Span → Home → Command
 extend eight home = store Instr.word (at_home home 4) (sign_of home)
 extend _ home = nothing
 
-mod _ {i : Implementation} {places : Places} {b : Core} {image : ℕ → ℕ}
-    (ground : Ground i b.system b.regs places) (base : ℕ) where
+mod _ {i : Implementation} {places : Places} {image : ℕ → ℕ} (sites : Sites i places)
+    (base : ℕ) where
   zero_more : (v : Word) (size : Size) → (v ⊞ Bits.word (0 * bytes_of size)).val ≡ v.val
   unfolding Bits.◌⊞◌ Bits.of
   zero_more v size = omega (Bits.val-lt {n = 32} v)
@@ -125,10 +125,10 @@ mod _ {i : Implementation} {places : Places} {b : Core} {image : ℕ → ℕ}
       → Readable base w.bytes places.ram address
       → x.general.g11.val ≡ base
       → value base w.bytes address ≡ a
-      → covers places.devices a (bytes_of size) ≡ true
+      → places.devices a (bytes_of size) ≡ true
       → a % bytes_of size ≡ 0
       → w.answers w.touched a (bytes_of size) < 256 ^ bytes_of size
-      → Leads i places b x w
+      → Leads i places x w
           (x.pc.val
             + all_bytes (code Assembly.t0 address ++ [ device true size Assembly.t0 Assembly.t0 ]))
           (record w {
@@ -139,8 +139,7 @@ mod _ {i : Implementation} {places : Places} {b : Core} {image : ℕ → ℕ}
   takes size address x w a few loaded ready reads is a_is inside even small =
       in_turn {image = image} (code Assembly.t0 address) _ x
         (λ y. Computed x y Assembly.t0 (value base w.bytes address)) _ ready
-        (λ ready.
-          evaluates {b = b} ground w loaded base address Assembly.t0 x (omega few) ready reads is)
+        (λ ready. evaluates sites w loaded base address Assembly.t0 x (omega few) ready reads is)
         λ y made ready. once y made ready
     where
       op : Op
@@ -154,7 +153,7 @@ mod _ {i : Implementation} {places : Places} {b : Core} {image : ℕ → ℕ}
       once : (y : Here)
           → Computed x y Assembly.t0 (value base w.bytes address)
           → Ready places image y.pc.val [ op ]
-          → Leads i places b y w (y.pc.val + all_bytes [ op ]) (touch a) λ z.
+          → Leads i places y w (y.pc.val + all_bytes [ op ]) (touch a) λ z.
             (upper z ≡ upper x) × ((val z Assembly.t0).val ≡ w.answers w.touched a (bytes_of size))
       once y made (coded, fits, _) =
           let here : (val y Assembly.t0 ⊞ Bits.word (0 * bytes_of size)).val ≡ a =
@@ -162,11 +161,11 @@ mod _ {i : Implementation} {places : Places} {b : Core} {image : ℕ → ℕ}
           record {
             steps = 1;
             y = (does op y w).0;
-            goes = subst (Goes i places b 1 y w (does op y w).0) (ap touch here) (
-                one_step {b = b} ground op y w loaded coded fits
-                  (ap (λ n. covers places.devices n (bytes_of size)) here ∙ inside,
+            goes = subst (Goes i places 1 y w (does op y w).0) (ap touch here) (
+                one_step sites op y w loaded coded fits
+                  (ap (λ n. places.devices n (bytes_of size)) here ∙ inside,
                     ap (λ n. n % bytes_of size) here ∙ even));
-            there = goes_past {b = b} {image = image} ground op y w tt coded ∙ omega;
+            there = goes_past {image = image} sites op y w tt coded ∙ omega;
             holds = (put_upper (past false y) Assembly.t0 _ ∙ made.above,
                 ap (λ (v : Word). v.val) (put_same (past false y) Assembly.t0 _)
                   ∙ ap
@@ -189,10 +188,10 @@ mod _ {i : Implementation} {places : Places} {b : Core} {image : ℕ → ℕ}
       → x.general.g11.val ≡ base
       → value base w.bytes address ≡ a
       → value base w.bytes what ≡ n
-      → covers places.devices a (bytes_of size) ≡ true
+      → places.devices a (bytes_of size) ≡ true
       → a % bytes_of size ≡ 0
       → n < 256 ^ bytes_of size
-      → Leads i places b x w
+      → Leads i places x w
           (x.pc.val
             + all_bytes (
                 code Assembly.t0 address
@@ -203,13 +202,12 @@ mod _ {i : Implementation} {places : Places} {b : Core} {image : ℕ → ℕ}
         small =
       in_turn {image = image} (code Assembly.t0 address) _ x
         (λ y. Computed x y Assembly.t0 (value base w.bytes address)) _ ready
-        (λ ready.
-          evaluates {b = b} ground w loaded base address Assembly.t0 x (omega few) ready reads is)
+        (λ ready. evaluates sites w loaded base address Assembly.t0 x (omega few) ready reads is)
         λ y made ready.
           in_turn {image = image} (code Assembly.t1 what) [ op ] y
             (λ z. Computed y z Assembly.t1 (value base w.bytes what)) _ ready
             (λ ready.
-              evaluates {b = b} ground w loaded base what Assembly.t1 y (omega few') ready reads'
+              evaluates sites w loaded base what Assembly.t1 y (omega few') ready reads'
                 (ap (λ u. u.g11.val) made.above ∙ is))
             λ z other ready.
               once z (other.above ∙ made.above)
@@ -229,7 +227,7 @@ mod _ {i : Implementation} {places : Places} {b : Core} {image : ℕ → ℕ}
           → (val z Assembly.t0).val ≡ a
           → (val z Assembly.t1).val ≡ n
           → Ready places image z.pc.val [ op ]
-          → Leads i places b z w
+          → Leads i places z w
               (z.pc.val + all_bytes [ op ])
               (record w { touched = gave a (bytes_of size) n ∷ w.touched })
               λ y. upper y ≡ upper x
@@ -240,14 +238,14 @@ mod _ {i : Implementation} {places : Places} {b : Core} {image : ℕ → ℕ}
             steps = 1;
             y = (does op z w).0;
             goes =
-                subst (Goes i places b 1 z w (does op z w).0)
+                subst (Goes i places 1 z w (does op z w).0)
                   ((λ j. touch (here j) (at_n j))
                     ∙ ap (λ m. record w { touched = gave a (bytes_of size) m ∷ w.touched })
                         (mod-eq_of_lt small))
-                  (one_step {b = b} ground op z w loaded coded fits
-                    (ap (λ n. covers places.devices n (bytes_of size)) here ∙ inside,
+                  (one_step sites op z w loaded coded fits
+                    (ap (λ n. places.devices n (bytes_of size)) here ∙ inside,
                       ap (λ n. n % bytes_of size) here ∙ even));
-            there = goes_past {b = b} {image = image} ground op z w tt coded ∙ omega;
+            there = goes_past {image = image} sites op z w tt coded ∙ omega;
             holds = above;
           }
 
@@ -259,18 +257,17 @@ mod _ {i : Implementation} {places : Places} {b : Core} {image : ℕ → ℕ}
       → base + home.offset ≡ a
       → (val x Assembly.t0).val ≡ v
       → covers places.ram a 4 ≡ true
-      → Leads i places b x w
+      → Leads i places x w
           (x.pc.val + all_bytes (keep_code home))
           (with_bytes w (write_number w.bytes a 4 v))
           λ y. upper y ≡ upper x
   keeps home x w a v loaded ready is a_is v_is inside =
-      let small : a < 2 ^ 32 = omega ((covered places.ram a 4 inside).1, ground.ram_fits) in
+      let small : a < 2 ^ 32 = omega ((covered places.ram a 4 inside).1, sites.ram_fits) in
       in_turn {image = image} (code Assembly.t1 (at_home home 0)) _ x
         (λ y. Computed x y Assembly.t1 (value base w.bytes (at_home home 0))) _ ready
-        (λ ready.
-          evaluates {b = b} ground w loaded base (at_home home 0) Assembly.t1 x omega ready tt is)
+        (λ ready. evaluates sites w loaded base (at_home home 0) Assembly.t1 x omega ready tt is)
         λ y made ready.
           holding (λ z same. ap upper same ∙ made.above)
-            (stores {b = b} ground Instr.word Assembly.t0 Assembly.t1 0 y w a v loaded ready
+            (stores sites Instr.word Assembly.t0 Assembly.t1 0 y w a v loaded ready
               (omega (made.is, a_is, small))
               (ap (λ (v : Word). v.val) (made.below Assembly.t0 omega) ∙ v_is) inside)
