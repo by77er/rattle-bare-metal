@@ -31,7 +31,7 @@ pub Busy : (i : Implementation) (places : Places) (b : Core) → ℕ → Here �
 Busy i places b n x w = (s : Core) × (v : World) × (walk i places b n (core_of b x) w ≡ some (s, v))
 
 mod _ {i : Implementation} {places : Places} {b : Core} where
-  none_left : {x : Here} {w : World} → Busy i places b 0 x w
+  pub none_left : {x : Here} {w : World} → Busy i places b 0 x w
   unfolding Busy walk
   none_left {x} {w} = (core_of b x, w, refl)
 
@@ -72,6 +72,10 @@ pub record Jumped (i : Implementation) (places : Places) (b : Core) (x : Here) (
   pub there : y.pc.val ≡ to
   pub above : upper y ≡ upper x
 
+-- With 0 or 1 in R0: on for 1, and to `other` for 0.
+abbrev pub test_to : ℕ → List Op
+test_to other = [ byte Assembly.compare_byte Assembly.t0 0, skip Cond.ne, jump other ]
+
 mod _ {i : Implementation} {places : Places} {b : Core} {image : ℕ → ℕ} (ground : Ground i b.system b.regs places) where
   pub jumps : (to : ℕ) (x : Here) (w : World)
       → Loaded places image w
@@ -93,10 +97,6 @@ mod _ {i : Implementation} {places : Places} {b : Core} {image : ℕ → ℕ} (g
   differs_zero v f c is =
       ap (λ n. not (eqb n 0)) {x = (v.val + (2 ^ 32 - 1 - 0 % 2 ^ 32) % 2 ^ 32 + 1) % 2 ^ 32} {y = v.val}
         (omega (Bits.val-lt {n = 32} v)) ∙ is
-
-  -- With 0 or 1 in R0: on for 1, and to `other` for 0.
-  abbrev pub test_to : ℕ → List Op
-  test_to other = [ byte Assembly.compare_byte Assembly.t0 0, skip Cond.ne, jump other ]
 
   pub tests : (c : Bool) (other : ℕ) (x : Here) (w : World)
       → Loaded places image w
