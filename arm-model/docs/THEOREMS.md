@@ -17,9 +17,11 @@ AnTT checks each of these, with no axiom. They are statements about the model, n
 | `get-fold` | What the board's one memory holds at an address is what the writes to that address alone say; the writes elsewhere leave it as it was. |
 | `below-order`, `by_stamp-all` | Keeping one address's writes keeps them all taken in by the same moment, and by a moment every write is in by, memory has taken in all of them. |
 | `held-now` | A processor that looks at the present moment reads exactly what the board's one memory holds. It is the first step towards showing that the weak memory allows every run of the present board, which is not proved yet (`SCOPE.md`). |
-| `held-written`, `reads-written` | A write is the newest one at its address from its own moment on, so the processor that made it reads that value back whatever luck does. |
+| `newest_by-written`, `held-written`, `reads-written` | A write is the newest one at its address from its own moment on, so the processor that made it reads that value back whatever luck does. |
 | `reads-not_back` | A read never takes a view back: what a processor has seen at an address it has seen for good, which is the coherence the manual asks for at one address. |
 | `barrier-position`, `barrier-looks_at` | After a barrier, a read at any address looks at a moment no earlier than everything that processor had observed anywhere before it. |
+| `carried-written`, `acquire-position` | A store-release carries everything its processor had observed, and a load-acquire that reads a write takes what it carries into its own frontier, which holds at every address. |
+| `message_passing` | The MP litmus test, as far as memory alone settles it: a processor that takes a store-release with a load-acquire cannot then miss, at any address, a write the releasing processor made before the release. |
 | **Programs that make requests**, `ArmM.Laws.Logic` | |
 | `after`, `weaken`, `unless_fault`, `unless_stuck`, `either` | Rules for showing that every request of a program fits a condition, and that its result does. |
 | **Security**, `ArmM.Laws.Security` | |

@@ -10,22 +10,27 @@
 -- needs a copy of its own.
 --
 -- Memory stamps each write with the moment it took it in, so that writes to different addresses can be
--- compared. A processor's view is then: every stamp below its `frontier` is observed, at every address;
+-- compared. A processor's view is then: every moment below its `frontier` is observed, at every address;
 -- `ahead` holds, for each address, a later moment that it has looked at there; and `most` is the newest
 -- moment it has observed anywhere. A read looks at any moment from its position on, so it may miss what
--- it has not yet observed. A barrier puts `most` into `frontier`, which is what makes it a barrier: after
--- one, no access of that processor can see anything older than what it had already observed, at any
--- address at all.
+-- it has not yet observed.
+--
+-- Two things put moments back in order. A barrier puts `most` into `frontier`, so that afterwards no
+-- access of that processor can see anything older than what it had already observed, at any address at
+-- all. And a store-release carries what its processor had observed, which a load-acquire that reads it
+-- takes into its own `frontier`: that is how one processor hands another everything it had seen, and it
+-- is what makes message passing work.
 --
 -- `ArmM.Laws.Weak` proves what this comes to. What is still missing is in `docs/SCOPE.md`: address
--- dependencies and ordered accesses, a board that serves requests against this in place of one tree, and
--- the proof over lists of choices that every run of `ArmM.World.Board` is a run of this too.
+-- dependencies, a board that serves requests against this in place of one tree, and the proof over lists
+-- of choices that every run of `ArmM.World.Board` is a run of this too.
 from Prim.Native.Nat use suc, zero, max, ℕ, ◌-◌, ◌%◌, ◌+◌
 use ArmM.World.Store
 from ArmM.World.Store use Tree
 from native.Bool use eqb, leb
-from std.Bool use cond
+from std.Bool use Bool, cond
 from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
 
 -- One write that memory has taken in: the whole word that the address holds after it.
 pub record Write : Type 0 where
@@ -33,6 +38,9 @@ pub record Write : Type 0 where
   pub value : ℕ
   pub by : ℕ  -- the processor that made it
   pub at : ℕ  -- the moment memory took it in, which no other write shares
+  -- For a store-release, every moment its processor had observed by then. Zero for a plain write, which
+  -- carries nothing and hands on nothing.
+  pub carries : ℕ
 
 -- What the addresses held at the start, every write since, newest first, and the moment the next write
 -- will have. The writes to one address, oldest first, are its coherence order.
@@ -51,15 +59,28 @@ unfoldable pub by_stamp : (s : ℕ) → List Write → List Write
 by_stamp s [] = []
 by_stamp s (w ∷ rest) = cond (leb w.at s) (w ∷ by_stamp s rest) (by_stamp s rest)
 
+unfoldable pub first : List Write → Option Write
+first [] = none
+first (w ∷ rest) = some w
+
+-- The newest write to `a` that memory had taken in by the moment `s`.
+abbrev pub newest_by : Memory → (a s : ℕ) → Option Write
+newest_by m a s = first (by_stamp s (order a m.writes))
+
+abbrev pub value_of : Tree → (a : ℕ) → Option Write → ℕ
+value_of t a o = elim o [ none ↦ Store.get Store.depth t a | some w ↦ w.value ]
+
 -- What `a` held as of the moment `s`: its newest write by then, or what it held at the start.
-unfoldable pub held : Memory → (a s : ℕ) → ℕ
-held m a s = elim (by_stamp s (order a m.writes)) [
-  | [] ↦ Store.get Store.depth m.start a
-  | w ∷ _ ↦ w.value
-]
+abbrev pub held : Memory → (a s : ℕ) → ℕ
+held m a s = value_of m.start a (newest_by m a s)
+
+-- What that write hands on to a load-acquire that reads it.
+abbrev pub carried : Memory → (a s : ℕ) → ℕ
+carried m a s = elim (newest_by m a s) [ none ↦ zero | some w ↦ w.carries ]
 
 pub record View : Type 0 where
-  -- Every moment below this is observed, at every address. A barrier puts `most` here.
+  -- Every moment below this is observed, at every address. A barrier puts `most` here, and so does a
+  -- load-acquire with what the write it reads carries.
   pub frontier : ℕ
   -- For each address, a moment later than `frontier` that this processor has looked at there.
   pub ahead : Tree
@@ -70,8 +91,8 @@ pub record View : Type 0 where
 abbrev pub fresh : View
 fresh = record { frontier = zero; ahead = Tree.blank; most = zero }
 
--- The oldest moment a read of `a` may look at: it never sees a write older than one it has already
--- seen there, nor, after a barrier, older than anything it had observed anywhere.
+-- The oldest moment a read of `a` may look at: it never sees a write older than one it has already seen
+-- there, nor, after a barrier or an acquire, older than anything it is committed to anywhere.
 abbrev pub position : View → (a : ℕ) → ℕ
 position v a = max v.frontier (Store.get Store.depth v.ahead a)
 
@@ -85,16 +106,24 @@ looks_at m v a luck =
 abbrev pub looked : View → (a s : ℕ) → View
 looked v a s = record v { ahead = Store.set Store.depth v.ahead a s; most = max v.most s }
 
-abbrev pub reads : Memory → View → (a luck : ℕ) → ℕ × View
-reads m v a luck =
+-- `ordered` is `Access.ordered`: a load-acquire also takes in everything the write it reads carries.
+abbrev pub reads : Memory → View → (a luck : ℕ) → (ordered : Bool) → ℕ × View
+reads m v a luck ordered =
     let s : ℕ = looks_at m v a luck in
-    (held m a s, looked v a s)
+    (held m a s,
+     record (looked v a s) {
+       frontier = cond ordered (max v.frontier (carried m a s)) v.frontier;
+     })
 
--- A write takes the next moment, and its own processor has then observed it.
-abbrev pub written : Memory → View → (p a value : ℕ) → Memory × View
-written m v p a value =
+-- A write takes the next moment, and its own processor has then observed it. A store-release carries
+-- everything that processor had observed, itself included.
+abbrev pub written : Memory → View → (p a value : ℕ) → (ordered : Bool) → Memory × View
+written m v p a value ordered =
     (record m {
-       writes = record { address = a; value = value; by = p; at = m.now } ∷ m.writes;
+       writes = record {
+         address = a; value = value; by = p; at = m.now;
+         carries = cond ordered (max v.most m.now) zero;
+       } ∷ m.writes;
        now = suc m.now;
      },
      looked v a m.now)
