@@ -2,7 +2,7 @@
 
 Compiling Rattle to Thumb, with a proof against [`arm-model`](../arm-model). **Work in progress: it compiles whole functions and their calls, for a part of the language, and makes an image that the RP2350 can start.**
 
-It takes Rattle's MIR straight to Thumb, for targets with 32- or 64-bit pointers. [The design](docs/DESIGN.md) says what the theorem is, how the code looks, and what comes next.
+It takes Rattle's MIR straight to Thumb, for targets with 32- or 64-bit pointers. [The design](docs/DESIGN.md) says what the theorem is, how the code looks, and what comes next. [The handoff](HANDOFF.md) is for whoever continues the work.
 
 | Module of [`thumb`](thumb) | Holds | State |
 |---|---|---|
