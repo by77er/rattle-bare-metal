@@ -1,0 +1,63 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- One step of the processor, for an instruction whose own effect is known.
+from Prim.Native.Nat use ℕ, ◌+◌
+use ArmM.Base.Bits
+use ArmM.Decode.Narrow
+from ArmM.Decode.Rows use Context
+use ArmM.Decode.Wide
+use ArmM.Exception.Priority
+from ArmM.Exec.Common use After
+use ArmM.Exec.Provided
+use ArmM.Exec.Run
+use ArmM.Machine.Prog
+from ArmM.Machine.Sem use Implementation
+from ArmM.State.Core use Core
+use ArmM.Step
+from ArmM.Syntax.Instr use Decoded, Instr
+from ThumbLowering.Ground use Ground, Here, core_of
+from ThumbLowering.World use Places, World, goes_on, serve, tries
+from std.Bool use Bool, cond, false, true
+from std.Option use some
+from std.Path use refl, ◌≡◌
+
+-- No emitted instruction stands in an IT block.
+abbrev pub open_ground : Context
+open_ground = record { in_block = false; ends_block = false }
+
+abbrev pub meaning : (is_wide : Bool) → ℕ → Decoded
+meaning is_wide e = cond is_wide (Wide.decode open_ground e) (Narrow.decode open_ground e)
+
+-- `b` while it tries an instruction.
+abbrev pub trying : Core → Here → Core
+trying b x = record b { before = (core_of b x).regs }
+
+abbrev pub past : (is_wide : Bool) → Here → Here
+past is_wide x = record x { next = Bits.word (x.pc.val + cond is_wide 4 2) }
+
+module _ {i : Implementation} {places : Places} where
+  instructed : (b : Core) {x y : Here} {w v : World} {is_wide : Bool} {e : ℕ} {instr : Instr}
+      → serve places (Step.fetch i (core_of b x)) w ≡ some (((e, is_wide), core_of b x), w)
+      → meaning is_wide e ≡ Decoded.instruction instr
+      → Provided.provides i.arch is_wide e instr ≡ true
+      → serve places (Run.run instr i (core_of b (past is_wide x))) w ≡ some ((After.goes_on, core_of b y), v)
+      → serve places (Step.instruction i (core_of b x)) w ≡ some ((After.goes_on, core_of b y), v)
+  unfolding Step.instruction Step.run_decoded serve Prog.bind
+  instructed b {is_wide = is_wide} fetched decoded provided runs =
+      goes_on places fetched (rw (decoded, provided) runs)
+
+  pub steps : {b : Core} {x y : Here} {w v : World} {is_wide : Bool} {e : ℕ} {instr : Instr}
+      → Ground i b.system b.regs places
+      → serve places (Step.fetch i (core_of (trying b x) x)) w
+        ≡ some (((e, is_wide), core_of (trying b x) x), w)
+      → meaning is_wide e ≡ Decoded.instruction instr
+      → Provided.provides i.arch is_wide e instr ≡ true
+      → serve places (Run.run instr i (core_of (trying b x) (past is_wide x))) w
+        ≡ some ((After.goes_on, core_of (trying b x) y), v)
+      → serve places (Step.step i (core_of b x)) w ≡ some ((tt, core_of b (record y { pc = y.next })), v)
+  unfolding Step.step Step.run_one serve Prog.bind Priority.execution_priority Priority.masked_priority
+  steps {b} {x} {y} {w} {v} ground fetched decoded provided runs =
+      rw ground.quiet
+        (goes_on places
+          (tries places Step.instruction i (core_of b x)
+            (instructed (trying b x) {x = x} {y = y} fetched decoded provided runs))
+          refl)

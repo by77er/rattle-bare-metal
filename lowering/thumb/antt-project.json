@@ -1,0 +1,10 @@
+{
+  "name": "ThumbLowering",
+  "mounts": {
+    "ArmM": "../../arm-model/core",
+    "Wasm": "../../.deps/rattle-wasm/model",
+    "native": "../../.deps/antt-lib/native",
+    "std": "../../.deps/antt-lib"
+  },
+  "native-extensions": ["nat"]
+}
