@@ -40,6 +40,8 @@ ANTT_HOME=/path/to/rattle/antt ./check.sh
 
 Releases follow [semantic versioning](https://semver.org). AnTT's project files hold no version, so each library's is in this table and in the [changelog](CHANGELOG.md), and each release has a tag `LIBRARY-vX.Y.Z`. The libraries have separate versions, so that one can move without the others.
 
+[`tags.sh`](tags.sh) lists every release with its commit, and pushes the tags that the remote doesn't have yet. It never moves one. Whoever releases a version adds a line there.
+
 | Library | Version | Tag | Needs |
 |---|---|---|---|
 | `shared` | 0.1.0 | `shared-v0.1.0` | |
