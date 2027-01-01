@@ -4,3 +4,4 @@ pub mod Pio
 pub mod Divider
 pub mod Dma
 pub mod Pwm
+pub mod Adc

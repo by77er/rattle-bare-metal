@@ -146,6 +146,10 @@ module _ (crystal_hertz : ℕ) where
   unfolding system_runs
   peripheral_runs c = c.peripheral.on && gated_runs c (source_of_peripheral c.peripheral)
 
+  unfoldable pub adc_runs : Clocks → Bool
+  unfolding system_runs
+  adc_runs c = c.adc.on && gated_runs c (source_of_usb c.adc)
+
   -- No clock that is in use has lost its source. A write that would break this stops the model.
   unfoldable pub sound : Clocks → Bool
   unfolding system_runs

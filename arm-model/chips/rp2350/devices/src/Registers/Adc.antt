@@ -1,0 +1,152 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- The registers of the converter (12.4.7).
+use Peripherals.Words
+from Peripherals.Words use bit, field, flag
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌
+from RP2350.Registers use Way
+use RP2350Devices.Block
+from RP2350Devices.Block use Gate
+from RP2350Devices.Face use Face
+use RP2350Devices.Machines.Adc
+from RP2350Devices.Machines.Adc use Adc, Input, Order, What
+from native.Bool use eqb, leb
+from std.Bool use Bool, cond, false, not, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+
+pub record Beside : Type 0 where
+  pub senses : Bool  -- the temperature sensor is on
+  pub requests : Bool
+  pub threshold : ℕ
+  pub gate : Gate
+
+abbrev pub initial : Beside
+initial = record { senses = false; requests = false; threshold = 0; gate = Block.shut }
+
+-- ## Words
+
+-- CS, without the bit that starts one conversion, which always reads as 0.
+abbrev control : Beside → Adc → ℕ
+control b s =
+    flag (Adc.is_on s) 1
+    + flag b.senses 2
+    + flag s.many 8
+    + flag (Adc.is_ready s) 0x100
+    + flag s.last.bad 0x200
+    + flag s.was_bad 0x400
+    + s.input * 0x1000
+    + s.among * 0x10000
+
+-- FCS.
+abbrev queue : Beside → Adc → ℕ
+queue b s =
+    let level : ℕ = Words.count s.queue in
+    flag s.keeping.on 1
+    + flag s.keeping.short 2
+    + flag s.keeping.marked 4
+    + flag b.requests 8
+    + flag (eqb level 0) 0x100
+    + flag (leb Adc.depth level) 0x200
+    + flag s.under 0x400
+    + flag s.over 0x800
+    + level * 0x10000
+    + b.threshold * 0x1000000
+
+abbrev raised : Beside → Adc → ℕ
+raised b s = flag (leb b.threshold (Words.count s.queue)) 1
+
+abbrev pub asks : Beside → Adc → Bool
+asks b s = not (eqb (Block.passed b.gate (raised b s)) 0)
+
+-- How many samples the DMA is asked to take. With a threshold of 0 it is asked even for one that
+-- isn't there.
+abbrev pub holds : Beside → Adc → ℕ
+holds b s = cond b.requests (Words.count s.queue + 1 - b.threshold) 0
+
+-- ## Reading
+
+unfoldable pub read : (noise offset : ℕ) → Beside → Adc → Option (ℕ × List Order)
+read noise o b s = Block.at o [
+  (0x00, gives (control b s)),
+  (0x04, gives s.last.value),
+  (0x08, gives (queue b s)),
+  -- What an empty queue gives isn't said.
+  (0x0c,
+      some
+        (elim s.queue [
+          | [] ↦ noise % 0x1000 + noise / 0x1000 % 2 * 0x8000
+          | x ∷ _ ↦ x.value + flag x.bad 0x8000
+        ],
+          [ Order.take ])),
+  (0x10, gives ((s.pace.whole - 1) * 0x100 + s.pace.fraction)),
+  (0x14, gives (raised b s)),
+  (0x18, gives b.gate.enabled),
+  (0x1c, gives b.gate.forced),
+  (0x20, gives (Block.passed b.gate (raised b s))),
+]
+  where
+    gives : ℕ → Option (ℕ × List Order)
+    gives v = some (v, [])
+
+-- ## Writing
+
+-- Whether a note goes that a 1 clears. What becomes of it in the other ways to write, where its bit
+-- isn't set, isn't said.
+abbrev goes : Way → (choice asked : Bool) → Bool
+goes w x asked = elim w [ Way.put ↦ asked | Way.raise ↦ asked || x | _ ↦ x ]
+
+unfoldable pub write :
+    (noise : ℕ) → Way → (offset value : ℕ) → Beside → Adc → Option (Beside × List Order)
+write noise w o v b s = Block.at o [
+  (0x00,
+      let new : ℕ = Block.stored w 0x1fff00b (control b s) v in
+        elim starts [
+          | none ↦ none
+          | some l ↦ some (record b { senses = bit new 1 },
+              Order.control (record {
+                on = bit new 0;
+                many = bit new 3;
+                input = field new 12 4;
+                among = field new 16 9;
+              })
+                ∷ Order.forget (goes w (bit noise 0) (bit v 10)) false false
+                ∷ l)
+        ]),
+  (0x04, some (b, [])),
+  (0x08,
+      let new : ℕ = Block.stored w 0xf00000f (queue b s) v in
+        some (record b { requests = bit new 3; threshold = field new 24 4 },
+          [ Order.keep (record { on = bit new 0; short = bit new 1; marked = bit new 2 }),
+            Order.forget false (goes w (bit noise 0) (bit v 11))
+              (goes w (bit noise 1) (bit v 10)) ])),
+  (0x10,
+      let new : ℕ = Block.stored w 0xffffff ((s.pace.whole - 1) * 0x100 + s.pace.fraction) v in
+        some (b, [ Order.pace (new / 0x100 + 1) (new % 0x100) ])),
+  (0x14, some (b, [])),
+  (0x18, gated (record b.gate { enabled = Block.stored w 1 b.gate.enabled v })),
+  (0x1c, gated (record b.gate { forced = Block.stored w 1 b.gate.forced v })),
+  (0x20, some (b, [])),
+]
+  where
+    -- A 1 starts one conversion. What it does in a write that clears or flips bits isn't said.
+    starts : Option (List Order)
+    starts =
+        cond (not (bit v 2)) (some [])
+          (elim w [ Way.put ↦ some [ Order.once ] | Way.raise ↦ some [ Order.once ] | _ ↦ none ])
+
+    gated : Gate → Option (Beside × List Order)
+    gated g = some (record b { gate = g }, [])
+
+module _ (noise : ℕ) where
+  unfoldable inputs : List Order → List Input
+  inputs [] = []
+  inputs (o ∷ rest) = record { noise = noise; what = What.order o } ∷ inputs rest
+
+  pub face : Face Adc.machine Beside
+  unfolding read write
+  face = record {
+    before = [];
+    read = λ o b s. elim (read noise o b s) [ none ↦ none | some r ↦ some (r.0, inputs r.1) ];
+    write =
+        λ w o v b s. elim (write noise w o v b s) [ none ↦ none | some r ↦ some (r.0, inputs r.1) ];
+  }

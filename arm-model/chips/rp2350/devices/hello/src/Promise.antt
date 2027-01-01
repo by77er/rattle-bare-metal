@@ -172,14 +172,16 @@ module _ (m : Memory) (stored : Stored m.flash) where
   unfolding Model Stays.Off
   quiet_at s d off zero = rw (off.0, off.1.1.1.0, off.1.1.1.1.0, off.1.1.1.1.1.0) refl
   quiet_at s d off (suc p) =
-      rw (off.0, off.1.1.1.0, off.1.1.1.1.0, off.1.1.1.1.1.0, (eqb-eq-false_iff (suc p) 0).1 omega) refl
+      rw (off.0, off.1.1.1.0, off.1.1.1.1.0, off.1.1.1.1.1.0, (eqb-eq-false_iff (suc p) 0).1 omega)
+        refl
 
   easy_at :
       (s : Settings) (d : Moving) → Stays.Spare d → (p : ℕ) → chip.urgent p (build m s d) ≡ false
   unfolding Model Stays.Off
   easy_at s d off zero = rw (off.0, off.1.1.1.0, off.1.1.1.1.0, off.1.1.1.1.1.0) refl
   easy_at s d off (suc p) =
-      rw (off.0, off.1.1.1.0, off.1.1.1.1.0, off.1.1.1.1.1.0, (eqb-eq-false_iff (suc p) 0).1 omega) refl
+      rw (off.0, off.1.1.1.0, off.1.1.1.1.0, off.1.1.1.1.1.0, (eqb-eq-false_iff (suc p) 0).1 omega)
+        refl
 
   rests_at : (f : Seen) (s : Settings) (d : Moving) (o : Log)
       → Sane f s

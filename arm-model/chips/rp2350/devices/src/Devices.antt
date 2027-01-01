@@ -9,7 +9,7 @@ use Peripherals.DwI2c.Port as I2cPort
 from Peripherals.Pl022.Frame use Line
 use Peripherals.Pl022.Port
 from Peripherals.Pl022.Port use Wires
-from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
 use RP2350.Bus
 from RP2350.Bus use World
 use RP2350.Ports
@@ -23,6 +23,8 @@ use RP2350Devices.Clocks
 from RP2350Devices.Clocks use Clocks
 use RP2350Devices.Crystal
 use RP2350Devices.Face
+use RP2350Devices.Machines.Adc
+from RP2350Devices.Machines.Adc use Adc, Sample
 from RP2350Devices.Machines.Dma.Channel use Channel, Pace
 use RP2350Devices.Machines.Dma.Controller
 from RP2350Devices.Machines.Dma.Controller use Dma, Pulses
@@ -38,6 +40,7 @@ use RP2350Devices.Machines.Pwm.Slice
 use RP2350Devices.Pins
 from RP2350Devices.Pins use Pins, Signal
 use RP2350Devices.Pll
+use RP2350Devices.Registers.Adc as AdcRegisters
 use RP2350Devices.Registers.Dma as DmaRegisters
 use RP2350Devices.Registers.I2c as I2cRegisters
 from RP2350Devices.Registers.I2c use I2c
@@ -83,6 +86,8 @@ pub record Devices : Type 0 where
   pub spi1 : Spi
   pub i2c0 : I2c
   pub i2c1 : I2c
+  pub adc : Adc
+  pub adc_beside : AdcRegisters.Beside
 
 abbrev pub initial : Devices
 initial = record {
@@ -104,6 +109,8 @@ initial = record {
   spi1 = SpiRegisters.fresh;
   i2c0 = I2cRegisters.fresh;
   i2c1 = I2cRegisters.fresh;
+  adc = Adc.initial;
+  adc_beside = AdcRegisters.initial;
 }
 
 -- ## Resets
@@ -143,6 +150,8 @@ restart d = record d {
   spi1 = held Name.spi1 d.spi1 SpiRegisters.fresh;
   i2c0 = held Name.i2c0 d.i2c0 I2cRegisters.fresh;
   i2c1 = held Name.i2c1 d.i2c1 I2cRegisters.fresh;
+  adc = held Name.adc d.adc Adc.initial;
+  adc_beside = held Name.adc d.adc_beside AdcRegisters.initial;
 }
   where
     held : {A : Type 0} → Name → (now fresh : A) → A
@@ -270,7 +279,7 @@ pub data Place : Type 0 where
   pio0 pio1 pio2 : Place
   dma : Place
   pwm : Place
-  i2c0 i2c1 spi0 spi1 : Place
+  adc i2c0 i2c1 spi0 spi1 : Place
   missing : Place  -- not modelled
 
 unfoldable pub place : (address : ℕ) → Place
@@ -296,8 +305,9 @@ place a =
                                       cond (eqb b 0x10024) Place.i2c0 (
                                         cond (eqb b 0x10026) Place.i2c1 (
                                           cond (eqb b 0x10020) Place.spi0 (
-                                            cond (eqb b 0x10022) Place.spi1
-                                              Place.missing))))))))))))))))))))
+                                            cond (eqb b 0x10022) Place.spi1 (
+                                              cond (eqb b 0x10028) Place.adc
+                                                Place.missing)))))))))))))))))))))
 
 -- The reset that a place has to have left before it can be used.
 abbrev needs : Place → Option Name
@@ -315,6 +325,7 @@ needs = elim [
   | Place.pio2 ↦ some Name.pio2
   | Place.dma ↦ some Name.dma
   | Place.pwm ↦ some Name.pwm
+  | Place.adc ↦ some Name.adc
   | Place.i2c0 ↦ some Name.i2c0
   | Place.i2c1 ↦ some Name.i2c1
   | Place.spi0 ↦ some Name.spi0
@@ -485,6 +496,22 @@ i2c_asks u d = elim (i2c d u).port [
   | some p ↦ I2cRegisters.asks (i2c d u).beside p
 ]
 
+-- ## The converter
+
+-- Of each input there are 12 bits and its error, and of the rest 32.
+abbrev adc_noise : Devices → ℕ
+adc_noise d = d.pins.noise / 2 ^ (2304 + 128) % 2 ^ 32
+
+abbrev adc_shows : Devices → ℕ → Sample
+adc_shows d k =
+    let n : ℕ = d.pins.noise / 2 ^ (2304 + 13 * k) in
+    record { value = n % 2 ^ 12; bad = eqb (n / 2 ^ 12 % 2) 1 }
+
+unfoldable pub adc_cycles : (count : ℕ) → Devices → Adc → Adc
+unfolding Adc.cycle
+adc_cycles zero d s = s
+adc_cycles (suc n) d s = adc_cycles n d (Adc.cycle (adc_noise d / 2 ^ 8) (adc_shows d) s)
+
 -- ## The DMA
 
 -- What a channel has to do with the device that paces it: the level it needs to hear it, how much the
@@ -559,7 +586,15 @@ offer n d =
                       0;
                 reads = reads;
               })
-            (record { level = 0; amount = cond (leb 32 n && ltb n 44) 0 64; reads = false }))))
+            (cond (eqb n 48)
+              (record {
+                level = 2;
+                amount =
+                    cond (Resets.is_ready Name.adc d.resets) (AdcRegisters.holds d.adc_beside d.adc)
+                      0;
+                reads = true;
+              })
+              (record { level = 0; amount = cond (leb 32 n && ltb n 44) 0 64; reads = false })))))
 
 abbrev dma_noise : Devices → ℕ
 dma_noise d = d.pins.noise / 2 ^ 448 % 2 ^ 576
@@ -720,6 +755,9 @@ module _ (crystal_hertz : ℕ) where
           reading (λ r. record d { dma_beside = r.0; dma = some r.1 })
             (Face.reads (DmaRegisters.face (dma_noise d) level) o (d.dma_beside, x))
     ]
+    | Place.adc ↦
+        reading (λ r. record d { adc_beside = r.0; adc = r.1 })
+          (Face.reads (AdcRegisters.face (adc_noise d)) o (d.adc_beside, d.adc))
     | Place.pwm ↦
         reading (λ r. record d { pwm_gates = r.0; pwm = r.1 })
           (Face.reads (PwmRegisters.face (pwm_noise d)) o (d.pwm_gates, d.pwm))
@@ -794,6 +832,9 @@ module _ (crystal_hertz : ℕ) where
           writing (λ r. record d { dma_beside = r.0; dma = some r.1 })
             (Face.writes (DmaRegisters.face (dma_noise d) level) w o v (d.dma_beside, x))
     ]
+    | Place.adc ↦
+        writing (λ r. record d { adc_beside = r.0; adc = r.1 })
+          (Face.writes (AdcRegisters.face (adc_noise d)) w o v (d.adc_beside, d.adc))
     | Place.pwm ↦
         writing (λ r. record d { pwm_gates = r.0; pwm = r.1 })
           (Face.writes (PwmRegisters.face (pwm_noise d)) w o v (d.pwm_gates, d.pwm))
@@ -923,6 +964,10 @@ module _ (crystal_hertz : ℕ) where
           spi1 = cond (ready Name.spi1 d && serial_passes d) (spi_cycle 1 s.sio d) d.spi1;
           i2c0 = cond (ready Name.i2c0 d) (i2c_cycle 0 s.sio d) d.i2c0;
           i2c1 = cond (ready Name.i2c1 d) (i2c_cycle 1 s.sio d) d.i2c1;
+          -- How many cycles clk_adc has in one of clk_sys is left open, and is less than a conversion.
+          adc =
+              cond (ready Name.adc d && Clocks.adc_runs crystal_hertz d.clocks)
+                (adc_cycles (adc_noise d % Adc.duration) d d.adc) d.adc;
         };
         -- The pins of USB and of the flash, which come after these, may show anything.
         sio = record (Sio.tick true s.sio) {
@@ -939,11 +984,12 @@ module _ (crystal_hertz : ℕ) where
           (Uart.step starts (input u sio d) (Uart.new_modem (modem_lines u s.modem sio d) s)))
         d
 
-  -- UARTs and SPI can't leave their resets while their clock is off.
+  -- UARTs, SPI and the converter can't leave their resets while their clock is off.
   abbrev may_leave : ℕ → Devices → Bool
   may_leave n d =
-      not (eqb n 26 || eqb n 27 || eqb n 18 || eqb n 19)
-      || Clocks.peripheral_runs crystal_hertz d.clocks
+      (not (eqb n 26 || eqb n 27 || eqb n 18 || eqb n 19)
+        || Clocks.peripheral_runs crystal_hertz d.clocks)
+      && (not (eqb n 0) || Clocks.adc_runs crystal_hertz d.clocks)
 
   unfoldable pub happens : Happening → World Devices → World Devices
   unfolding after_reference after_system after_baud Sio.tick
@@ -1008,6 +1054,7 @@ module _ (crystal_hertz : ℕ) where
       + flag (spi_asks 1 d) (2 ^ 32)
       + flag (Uart.asks d.uart0) (2 ^ 33)
       + flag (Uart.asks d.uart1) (2 ^ 34)
+      + flag (AdcRegisters.asks d.adc_beside d.adc) (2 ^ 35)
       + flag (i2c_asks 0 d) (2 ^ 36)
       + flag (i2c_asks 1 d) (2 ^ 37)
       + flag (Pll.asks d.clocks.pll_sys) (2 ^ 42)

@@ -1,6 +1,6 @@
 # Devices of the RP2350
 
-What a program needs to start the chip, tell the time, switch pins and talk over a wire: clocks, resets, GPIO, timers, UARTs, SPI, I2C, the PIO, the DMA and PWM, as models that the chip in [`..`](..) can run with. Each device is a module of its own, and the chip's model is left as it is.
+What a program needs to start the chip, tell the time, switch pins and talk over a wire: clocks, resets, GPIO, timers, UARTs, SPI, I2C, the ADC, the PIO, the DMA and PWM, as models that the chip in [`..`](..) can run with. Each device is a module of its own, and the chip's model is left as it is.
 
 With them come proofs: about a small program in machine code that boots, prints a line and blinks an LED, about a program of the PIO that sends over a serial line, about copies and paced transfers by the DMA, about the waveforms of PWM, and about what is heard over SPI and I2C.
 
@@ -87,6 +87,14 @@ Both I2C blocks are Synopsys' [DesignWare controller](../../../peripherals/src/D
 
 **Tested:** [`tests/i2c.js`](tests/i2c.js) runs 19 cases through the registers, against a partner that was written from the rules of the bus, two masters at once, and two blocks as master and slave. Where the datasheet gives a formula for the clock's low and high times, each cycle is counted. In [`i2c.s`](examples/i2c.s) processor 0 reads a line out of a memory on GPIO 4 and 5, which holds the clock line now and then, and says it with the UART.
 
+## The ADC, and what is proved of it
+
+[`Adc`](src/Machines/Adc.antt) is the converter from analogue to digital: single samples and many in a row, the pace, inputs that take turns, the queue of eight, errors, the interrupt and requests to the DMA. What the inputs show comes from outside, so noise and the temperature may be anything.
+
+**Proved** there, without a divider: `on_time` and `not_before`. A conversion takes 96 cycles of its clock, neither more nor fewer, and gives what its input shows at the end. With many in a row, the next one is under way then. With a divider, the pace is [exact to a 256th of a cycle](src/Machines/Divider.antt), as it is for PWM.
+
+**Tested:** [`tests/adc.js`](tests/adc.js) runs 11 cases through the registers, among them the examples of the datasheet. In [`adc.s`](examples/adc.s) processor 0 lights GPIO 25 whenever an input is over the middle.
+
 ## The first program, and what is proved of it
 
 [`hello.s`](examples/hello.s) is 90 instructions long. It switches the crystal on, brings the processor to 150 MHz through the PLL, sets up the timer, UART 0 on GPIO 0 and the LED on GPIO 25, sends `Hello, RP2350`, and then changes the LED every 500000 ticks of the timer.
@@ -124,15 +132,17 @@ node tests/dma.js 30                               # how many orders of each
 node tests/pwm.js 20
 node tests/spi.js 20
 node tests/i2c.js 5
+node tests/adc.js 20
 BY_CYCLE=1 node tests/run.js out/pio.bin 1 12 0    # after examples/build.sh
 DMA=1 BY_CYCLE=1 node tests/run.js out/dma.bin 1 12 0
 MOVES=60000 DMA=1 BY_CYCLE=1 node tests/run.js out/pwm.bin 1 1 99
 MOVES=40000 SPI=1 BY_CYCLE=1 node tests/run.js out/spi.bin 1 1 99
 MOVES=50000 I2C=1 node tests/run.js out/i2c.bin 1 12 0
+MOVES=40000 ADC=1 node tests/run.js out/adc.bin 1 1 9999
 ```
 
 `examples/build.sh` assembles the programs again, with LLVM, and writes the words of the first into its proof.
 
 ## Version
 
-0.2.0, for this folder as a whole, by [the rules of this repository](../../../../README.md#versioning). It needs `arm-model` 0.2 and `arm-model/peripherals` 0.1. The DMA, PWM, SPI and I2C came after it and have no version yet, as they stand beside changes of `arm-model` that have none either. Licence: Apache-2.0. Nothing of the datasheet is copied.
+0.2.0, for this folder as a whole, by [the rules of this repository](../../../../README.md#versioning). It needs `arm-model` 0.2 and `arm-model/peripherals` 0.1. The DMA, PWM, SPI, I2C and the ADC came after it and have no version yet, as they stand beside changes of `arm-model` that have none either. Licence: Apache-2.0. Nothing of the datasheet is copied.

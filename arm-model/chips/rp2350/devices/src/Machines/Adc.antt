@@ -1,0 +1,306 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- The converter from analogue to digital (12.4), without its registers: one input after another, each in
+-- 96 cycles of clk_adc, and a queue of eight samples.
+--
+-- What the inputs show is part of what comes in with each cycle, and so are errors and noise: they may
+-- be anything. `noise` picks what else the datasheet leaves open.
+from Peripherals.Machine use Machine
+use Peripherals.Words
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌, ◌≤◌
+use RP2350Devices.Machines.Divider
+from RP2350Devices.Machines.Divider use Divider
+from native.Bool use eqb, leb, leb-eq-false_iff, ltb
+from native.Nat use zero-add
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub record Sample : Type 0 where
+  pub value : ℕ  -- 12 bits
+  pub bad : Bool  -- the converter couldn't settle a bit
+
+pub data Work : Type 0 where
+  off : Work
+  wakes : Work
+  rests : Work
+  -- An input, which is lost if the program picks another one meanwhile.
+  converts : (left : ℕ) (input : Option ℕ) → Work
+
+-- What becomes of a sample beside the last result.
+pub record Keeping : Type 0 where
+  pub on : Bool
+  pub short : Bool  -- its upper eight bits
+  pub marked : Bool  -- with its error
+
+pub record Adc : Type 0 where
+  pub work : Work
+  pub many : Bool  -- one conversion after another
+  pub input : ℕ
+  pub among : ℕ  -- the inputs that take turns, as a mask
+  pub last : Sample
+  pub was_bad : Bool
+  pub keeping : Keeping
+  pub queue : List Sample
+  pub over : Bool
+  pub under : Bool
+  pub pace : Divider  -- a conversion may begin in each cycle that it gives
+
+abbrev blank : Sample
+blank = record { value = 0; bad = false }
+
+abbrev pub initial : Adc
+initial = record {
+  work = Work.off;
+  many = false;
+  input = 0;
+  among = 0;
+  last = blank;
+  was_bad = false;
+  keeping = record { on = false; short = false; marked = false };
+  queue = [];
+  over = false;
+  under = false;
+  pace = record { whole = 1; fraction = 0; countdown = 1; part = 0 };
+}
+
+-- ## A conversion
+
+abbrev pub duration : ℕ
+duration = 96
+
+abbrev pub depth : ℕ
+depth = 8
+
+-- The next of the inputs that take turns, after this one and round again.
+unfoldable pub turn : (fuel among input : ℕ) → ℕ
+turn zero m i = i
+turn (suc n) m i = let next : ℕ = (i + 1) % 16 in cond (Words.bit m next) next (turn n m next)
+
+abbrev pub after : (among input : ℕ) → ℕ
+after m i = cond (eqb m 0) i (turn 16 m i)
+
+abbrev pub kept : Keeping → Sample → Sample
+kept k x = record { value = cond k.short (x.value / 16) x.value; bad = k.marked && x.bad }
+
+-- A sample that finds the queue full is lost, and that is told.
+unfoldable pub store : Sample → Adc → Adc
+store x s =
+    let now : Adc = record s {
+      last = x;
+      was_bad = s.was_bad || x.bad;
+      input = after s.among s.input;
+    } in
+    cond (not s.keeping.on) now (
+      cond (ltb (Words.count s.queue) depth)
+        (record now { queue = s.queue ++ [ kept s.keeping x ] }) (record now { over = true }))
+
+-- ## A cycle
+
+abbrev begin : Adc → Adc
+begin s = record s { work = Work.converts duration (some s.input) }
+
+-- `shows`: what each input gives, if a conversion ends now.
+unfoldable pub cycle : (noise : ℕ) (shows : ℕ → Sample) → Adc → Adc
+unfolding store Divider.next
+cycle noise shows s =
+    let next : Adc → Adc = λ t. cond (t.many && Divider.is_due s.pace) (begin t) t in
+    let paced : Adc = record s { pace = Divider.next s.pace } in
+    elim s.work [
+      | Work.off ↦ s
+      -- How long this takes isn't said.
+      | Work.wakes ↦ cond (eqb (noise % 2) 1) (record paced { work = Work.rests }) paced
+      | Work.rests ↦ next paced
+      | Work.converts n i ↦
+          cond (leb n 1)
+            (next (
+              store (shows (elim i [ none ↦ noise / 2 % 9 | some i ↦ i ]))
+                (record paced { work = Work.rests })))
+            (record paced { work = Work.converts (n - 1) i })
+    ]
+
+-- ## Orders
+
+pub record Control : Type 0 where
+  pub on : Bool
+  pub many : Bool
+  pub input : ℕ
+  pub among : ℕ
+
+pub data Order : Type 0 where
+  control : Control → Order
+  once : Order
+  keep : Keeping → Order
+  pace : (whole fraction : ℕ) → Order
+  take : Order
+  forget : (bad over under : Bool) → Order
+
+abbrev pub is_ready : Adc → Bool
+is_ready s = elim s.work [ Work.rests ↦ true | _ ↦ false ]
+
+abbrev pub is_on : Adc → Bool
+is_on s = elim s.work [ Work.off ↦ false | _ ↦ true ]
+
+-- Where the pace stands in its period when conversions begin, or after it was written, isn't said.
+abbrev anywhere : (noise : ℕ) → Divider → Divider
+anywhere noise p = record p { countdown = noise % p.whole + 1; part = 0 }
+
+-- What is under way when the converter goes off never ends, and the last result may be anything then.
+abbrev obey_control : (noise : ℕ) → Control → Adc → Adc
+obey_control noise c s =
+    let begins : Bool = c.many && not s.many in
+    let now : Adc = record s {
+      many = c.many;
+      input = c.input;
+      among = c.among;
+      pace = cond begins (anywhere (noise / 2 ^ 13) s.pace) s.pace;
+    } in
+    let lost : Sample = record { value = noise % 2 ^ 12; bad = eqb (noise / 2 ^ 12 % 2) 1 } in
+    elim s.work [
+      | Work.off ↦ cond c.on (record now { work = Work.wakes }) now
+      | Work.converts n i ↦
+          cond c.on (record now { work = Work.converts n (cond (eqb c.input s.input) i none) })
+            (record now { work = Work.off; last = lost })
+      | _ ↦ cond c.on now (record now { work = Work.off })
+    ]
+
+-- Asking for one conversion means nothing while there are many. While the converter isn't ready, what
+-- it does isn't said.
+unfoldable pub obey : (noise : ℕ) → Order → Adc → Option Adc
+obey noise o s = elim o [
+  | Order.control c ↦ some (obey_control noise c s)
+  | Order.once ↦ cond s.many (some s) (Words.only_if (is_ready s) (some (begin s)))
+  | Order.keep k ↦ some (record s { keeping = k })
+  | Order.pace whole fraction ↦ some (record s {
+    pace = anywhere noise (record { whole = whole; fraction = fraction; countdown = 1; part = 0 });
+  })
+  | Order.take ↦
+      some (elim s.queue [ [] ↦ record s { under = true } | _ ∷ rest ↦ record s { queue = rest } ])
+  | Order.forget bad over under ↦ some (record s {
+    was_bad = s.was_bad && not bad;
+    over = s.over && not over;
+    under = s.under && not under;
+  })
+]
+
+-- ## The machine
+
+pub data What : Type 0 where
+  passes : (shows : ℕ → Sample) → What  -- a cycle
+  order : Order → What
+
+pub record Input : Type 0 where
+  pub noise : ℕ
+  pub what : What
+
+unfoldable pub step : Input → Adc → Option Adc
+unfolding cycle obey
+step i s = elim i.what [
+  | What.passes f ↦ some (cycle i.noise f s)
+  | What.order o ↦ obey i.noise o s
+]
+
+abbrev pub machine : Machine
+machine = record {
+  State = Adc;
+  Input = Input;
+  Output = List Sample;
+  initial = initial;
+  step = step;
+  output = λ s. s.queue;
+}
+
+-- ## Its time
+
+-- What is left open in a cycle.
+pub record Moment : Type 0 where
+  pub noise : ℕ
+  pub shows : ℕ → Sample
+
+unfoldable pub run : List Moment → Adc → Adc
+run [] s = s
+run (m ∷ rest) s = run rest (cycle m.noise m.shows s)
+
+-- Without a divider.
+abbrev pub full : Divider
+full = record { whole = 1; fraction = 0; countdown = 1; part = 0 }
+
+keeps_pace : (p : Divider) → p ≡ full → Divider.next p ≡ p
+unfolding Divider.next
+keeps_pace p e = subst (λ p. Divider.next p ≡ p) (sym e) refl
+
+-- One cycle of a conversion that isn't its last one.
+goes_on : (m : Moment) (n k : ℕ) (i : Option ℕ) (s : Adc)
+    → s.pace ≡ full
+    → 2 ≤ n
+    → n - 1 ≡ k
+    → cycle m.noise m.shows (record s { work = Work.converts n i })
+      ≡ record s { work = Work.converts k i }
+unfolding cycle
+goes_on m n k i s e le same =
+    picked (leb n 1) ((leb-eq-false_iff n 1).1 omega)
+    ∙ ap (λ k. record s { pace = Divider.next s.pace; work = Work.converts k i }) same
+    ∙ ap (λ p. record s { pace = p; work = Work.converts k i }) (keeps_pace s.pace e)
+  where
+    picked : {x y : Adc} (b : Bool) → b ≡ false → cond b x y ≡ y
+    picked false _ = refl
+    picked true e = absurd (cc only e)
+
+busy : (l : List Moment) (n k : ℕ) (i : Option ℕ) (s : Adc)
+    → s.pace ≡ full
+    → 1 ≤ k
+    → n ≡ Words.count l + k
+    → run l (record s { work = Work.converts n i }) ≡ record s { work = Work.converts k i }
+unfolding run Words.count
+busy [] n k i s e le same = ap (λ n. record s { work = Work.converts n i }) (same ∙ zero-add k)
+busy (m ∷ l) n k i s e le same =
+    ap (run l) (goes_on m n (n - 1) i s e omega refl) ∙ busy l (n - 1) k i s e le omega
+
+-- The last cycle stores what its input shows then, and the next conversion begins if there are many.
+ends : (m : Moment) (i : ℕ) (s : Adc)
+    → s.pace ≡ full
+    → cycle m.noise m.shows (record s { work = Work.converts 1 (some i) })
+      ≡ let t : Adc = store (m.shows i) (record s { work = Work.rests }) in cond t.many (begin t) t
+unfolding cycle
+ends m i s e =
+    ap (f (Divider.is_due s.pace)) (keeps_pace s.pace e)
+    ∙ ap (λ p. f (Divider.is_due p) s.pace) e
+    ∙ plain (store (m.shows i) (record s { work = Work.rests })).many
+  where
+    plain : {x y : Adc} (b : Bool) → cond (b && true) x y ≡ cond b x y
+    plain true = refl
+    plain false = refl
+
+    f : Bool → Divider → Adc
+    f b p =
+        let t : Adc = store (m.shows i) (record s { pace = p; work = Work.rests }) in
+        cond (t.many && b) (begin t) t
+
+joined :
+    (l : List Moment) (m : Moment) (s : Adc) → run (l ++ [ m ]) s ≡ cycle m.noise m.shows (run l s)
+unfolding run
+joined [] m s = refl
+joined (x ∷ l) m s = joined l m (cycle x.noise x.shows s)
+
+-- So at full speed a conversion takes 96 cycles, neither more nor fewer, and gives what its input shows
+-- at the end. With `many`, another one is under way then, so that there is a sample every 96 cycles.
+pub on_time : (l : List Moment) (m : Moment) (i : ℕ) (s : Adc)
+    → s.pace ≡ full
+    → s.work ≡ Work.converts duration (some i)
+    → Words.count l ≡ 95
+    → run (l ++ [ m ]) s
+      ≡ let t : Adc = store (m.shows i) (record s { work = Work.rests }) in cond t.many (begin t) t
+on_time l m i s e at long =
+    joined l m s
+    ∙ ap (λ w. cycle m.noise m.shows (run l (record s { work = w }))) at
+    ∙ ap (cycle m.noise m.shows) (busy l 96 1 (some i) s e omega omega)
+    ∙ ends m i s e
+
+pub not_before : (l : List Moment) (i : Option ℕ) (s : Adc)
+    → s.pace ≡ full
+    → s.work ≡ Work.converts duration i
+    → Words.count l ≤ 95
+    → is_ready (run l s) ≡ false
+not_before l i s e at short =
+    ap (λ w. is_ready (run l (record s { work = w }))) at
+    ∙ ap is_ready (busy l 96 (96 - Words.count l) i s e omega omega)

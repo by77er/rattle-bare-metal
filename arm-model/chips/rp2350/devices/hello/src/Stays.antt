@@ -519,8 +519,10 @@ module _ (m : Memory) (text : List ℕ) (f : Seen) (s : Settings) (sane : Sane f
   released : (n : ℕ) → Next false false (Devices.happens hertz (Happening.released n) (build m s d))
   unfolding Model
   released n =
-      split (λ w. w) false false (not (eqb n 26 || eqb n 27 || eqb n 18 || eqb n 19) || fed_runs) _
-        _
+      split (λ w. w) false false
+        ((not (eqb n 26 || eqb n 27 || eqb n 18 || eqb n 19) || fed_runs)
+          && (not (eqb n 0) || false))
+        _ _
         (λ may.
           split
             (λ r. record (build m s d) { devices = record (build m s d).devices { resets = r } })
@@ -561,7 +563,9 @@ module _ (m : Memory) (text : List ℕ) (f : Seen) (s : Settings) (sane : Sane f
                 ∙ Engine.off _ (Engine.parts (ltb n 29) (not (List.has s.held n)) free).1))
 
       now :
-          (not (eqb n 26 || eqb n 27 || eqb n 18 || eqb n 19) || fed_runs) ≡ true
+          ((not (eqb n 26 || eqb n 27 || eqb n 18 || eqb n 19) || fed_runs)
+              && (not (eqb n 0) || false))
+            ≡ true
           → s.feeds ≡ true
           → List.has (bit_or d.ready (2 ^ n)) 26 ≡ true
           → (b : Bool) → List.has d.ready 26 ≡ b
@@ -571,9 +575,14 @@ module _ (m : Memory) (text : List ℕ) (f : Seen) (s : Settings) (sane : Sane f
           let it : eqb 26 n ≡ true =
             rw (← has_power n 26) (rw (has_or d.ready (2 ^ n) 26, e) at on) in
           let same : n ≡ 26 = sym ((eqb-eq-true_iff 26 n).0 it) in
-          (Engine.parts d.fed _ (
-            subst (λ i. (not (eqb i 26 || eqb i 27 || eqb i 18 || eqb i 19) || fed_runs) ≡ true)
-              same may)).0
+          (Engine.parts d.fed _
+            (Engine.parts fed_runs true (
+              subst
+                (λ i.
+                  ((not (eqb i 26 || eqb i 27 || eqb i 18 || eqb i 19) || fed_runs)
+                    && (not (eqb i 0) || false))
+                  ≡ true)
+                same may)).0).0
 
   clock_follows :
       (n : ℕ) → Next false false (Devices.happens hertz (Happening.clock_follows n) (build m s d))
@@ -608,7 +617,7 @@ module _ (m : Memory) (text : List ℕ) (f : Seen) (s : Settings) (sane : Sane f
         λ _.
           rw (and-false (List.has d.ready 23), and-false (List.has d.ready 24), off.0, off.1.0,
               off.1.1.0, off.1.1.1.0, off.1.1.1.1.0, off.1.1.1.1.1.0, off.1.1.1.1.1.1.0,
-              off.1.1.1.1.1.1.1.0, off.1.1.1.1.1.1.1.1.0)
+              off.1.1.1.1.1.1.1.0, off.1.1.1.1.1.1.1.1.0, off.1.1.1.1.1.1.1.1.1.0)
             (plain false _ (record d { stage = _; seen = _; edges = _; inputs = _ }) refl k.base
               timed k.line)
     where
