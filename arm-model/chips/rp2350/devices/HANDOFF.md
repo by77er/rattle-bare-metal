@@ -90,8 +90,10 @@ come with those blocks: the power manager's, at offset 0x30, belongs to the alwa
 block (6.4), and `PSM.WDSEL` to the power-on state machine (7.4). Until then a program that touches
 either stops the model, which is what the "Stops at" column says.
 
-**What `Kept` needs to say**, for the session that owns `lowering/rp2350/src/Happenings.antt`. The
-premise belongs beside `Ready`, in that file, and `Devices.watchdog_armed` is public for it:
+**What `Kept` will need to say** when the firing is written, for the session that owns
+`lowering/rp2350/src/Happenings.antt`. Not before then: while the two guards above stand, `Kept` is
+true as it is. The premise belongs beside `Ready`, in that file, and `Devices.watchdog_armed` is
+public for it:
 
     -- A watchdog that can reset nothing: no block is selected for it, or it cannot fire.
     abbrev pub Harmless : Devices → Type 0
@@ -119,13 +121,42 @@ the Bool and `cond true e f` is `e`; `as_it_was` and `with_uart` each gain a `λ
 record they build; `only_devices` and `Left_alone` are unchanged, and `Left_alone.kept` now holds the
 implication; every reader of a `Kept` gains the `Harmless` it applies it to.
 
-Where those readers should draw it from: `Harmless` joins whatever that proof carries as its state
-invariant, beside "the DMA is held" (`No_copies`). It is kept by every write the model takes today,
-because of the two refusals above — **that is not proved yet**, and proving it over `write_place` is
-the devices session's, not yours. `hello/src/Stays.antt` wants the same premise in the same shape,
-and that is the devices session's too; it is better done once `Held` and `Kept` are settled than
-guessed at beforehand, since the two have to name one predicate.
+Where those readers should draw it from, and why no lemma here can hand it to them. `Manner` in
+`lowering/rp2350/src/Board.antt` already carries `no_copies : settled d log → No_copies d`, and
+`harmless : settled d log → Harmless d` beside it is the same shape: whoever instantiates `settled`
+then owes the clause and its preservation, and the one reader of `Kept`, in `host.advances`, gets
+what it needs from the field. The tempting alternative — a lemma from this folder saying outright
+that no state the model reaches has a watchdog which could fire and a block to reset — looks like it
+would make all of that unnecessary, and it will not:
 
+- The fact is true today, by the two refusals above, and **false the day the firing is written**,
+  because a program that arms a watchdog which resets blocks is exactly what that work allows. A
+  lemma deleted by the commit that needs it is not a foundation.
+- Nothing in this folder says what a reachable state is; there is no such predicate to state it
+  over. Inventing one only renames the problem, since `Reachable d` at that same line is as hard to
+  come by as `Harmless d`.
+- The obligation is not an artefact of how `Kept` is written. A compiled program that arms a
+  watchdog which resets `timer0` really does break what the compiler proof says every move keeps.
+  Something has to say that the program does not, and only the program's own invariant can.
+
+So while the refusals stand, `Kept` wants no change at all: it is true as it is, and nothing is
+blocked. What this folder should hand over when the firing is written is a preservation lemma for
+each way a step changes the devices — `write_place`, `read_place`, `after_reference`, `after_system`,
+`after_baud`, `happens`, and the DMA's own accesses — saying that `Harmless` survives it, with the
+one side condition that the write is not a selection for a watchdog that could fire. Today the
+refusal discharges that condition; afterwards it becomes the program's to discharge, and the lemmas
+keep their shape. That is what turns preserving the clause into one call a step. It is the devices
+session's work, and so is the same premise in `hello/src/Stays.antt`; both are better written once
+`Held` and `Kept` are settled than guessed at beforehand, since all three have to name one predicate.
+
+**The obvious order here was the unsound one, so read this before rearranging the work.** The plan
+above once read "let the three `WDSEL` registers take blocks, then strengthen `Kept` and `Stays`", as
+if the refusal in `Resets.write` were only holding up a proof. It was not: with blocks selected and
+the watchdog firing, `after_reference` turns the watchdog unknown while the rest of the chip steps
+on, so blocks that the real chip resets would stay `ready` in the model and something false would
+become provable. The refusal was what kept that safe, which is why it was replaced by the two guards
+rather than lifted. Anything that widens what a watchdog may be left able to do needs the same
+question asked of it: what in the model would then reset a block, and what says so.
 
 ## The shape of a device
 
