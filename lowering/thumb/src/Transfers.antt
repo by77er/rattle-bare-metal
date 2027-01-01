@@ -25,6 +25,7 @@ from RattleMemory.Result use undefined
 from RattleTrees.Node use choose, fault, op, ret, ω, ◌⊕◌
 from RattleTrees.Proofs.Tree use root-node
 from RattleTrees.Tree use Tree, node, pure, root, ◌>>=◌
+from ThumbLowering.Addressing use Points, is_from, place_right, place_terms, steady_points
 from ThumbLowering.Blocks use Loads, Reachable, Shown, Stores, loads, never_byte, stores
 from ThumbLowering.Bytes use Apart, byte_of_read, compare, read_number, read_small
 from ThumbLowering.Commands use CanRun, Command, Roomy, after
@@ -32,9 +33,7 @@ from ThumbLowering.Copies use Keeps, Steady, copy, copying
 from ThumbLowering.Homes use Home, at_home, has_still
 from ThumbLowering.Matching use IsHome, Matches, Setting, Taken, home_apart, home_steady, plan
 from ThumbLowering.Numbers use Span, length_of, number_of, numeric
-from ThumbLowering.Putting use
-    Points, PutsValue, away, is_from, numeric_size, place_right, place_terms, put, put_right,
-    steady_points
+from ThumbLowering.Putting use PutsValue, away, numeric_size, put, put_right
 from ThumbLowering.Reaches use
     Reaches, chooses, ends, faulted, faults, faults-bind, misuses, reaches-bind, remembers, returned
 from ThumbLowering.Reading use is_read

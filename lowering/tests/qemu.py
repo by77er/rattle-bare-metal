@@ -19,7 +19,7 @@ HERE = pathlib.Path(__file__).resolve().parent
 COUNT = int(sys.argv[1]) if len(sys.argv) > 1 else 40
 assert COUNT <= 60  # that fit below the frames
 SEED = int(sys.argv[2]) if len(sys.argv) > 2 else 1
-LABELS, CODE, SLOT, FRAME_AT, FRAME, ROOM, BUFFER_AT, BUFFER = 0x1000f000, 0x10010000, 0x8000, 0x10200100, 256, 0x4000, 0x10210000, 64
+LABELS, CODE, SLOT, FRAME_AT, FRAME, ROOM, BUFFER_AT, BUFFER = 0x1000f000, 0x10010000, 0x8000, 0x10200100, 256, 0x4000, 0x10210000, 96
 INTS = ['u8', 'i8', 'u16', 'i16', 'u32', 'i32', 'u64', 'i64']
 ABORTS = ['user_abort', 'stack_overflow', 'heap_overflow', 'type_overflow', 'table_overflow']
 MATH = ['add', 'sub', 'mul', 'bit_and', 'bit_or', 'bit_xor', 'bit_nand', 'min', 'max']
@@ -102,7 +102,11 @@ class Run:
         return self.fitted(ty, mode, -signed(ty, x) if op == 'neg' else abs(signed(ty, x)))
 
     def place(self, p):
-        at = self.read(('copy', p[1])) - BUFFER_AT
+        at, more = self.read(('copy', p[1])) - BUFFER_AT, p[4]
+        if more:
+            n = signed(self.type_of(more[2]), self.read(more[2]))
+            if more[0] == 'element' and n >= more[1]: raise Fault
+            at += n * size(p[2], self.word)
         if not p[3] and (at % size(p[2], self.word)): raise Fault
         if at < 0 or at + size(p[2], self.word) > BUFFER: raise Fault
         return at
@@ -175,10 +179,11 @@ def signature():
 def fill(f, functions, word):
     """A body: each local that is no parameter gets a value at once. Each loop has a counter and a test."""
     given = f['parameters']
+    word_type = 'u32' if word == 4 else 'u64'
     variables = [r.choice(INTS) for _ in range(4)] + ['bool', 'bool']
     counters = len(given) + len(variables)
-    types = given + variables + ['u32', 'bool'] * 2 + ['bool', 'u32']
-    test, deeper = len(types) - 2, len(types) - 1
+    types = given + variables + ['u32', 'bool'] * 2 + ['bool', 'u32', word_type]
+    test, deeper, index = len(types) - 3, len(types) - 2, len(types) - 1
     own = list(range(1 + POINTERS, counters))
     result, loops = f['result'], [0]
 
@@ -188,8 +193,14 @@ def fill(f, functions, word):
         return ('copy', r.choice(have)) if have and r.random() < .75 else ('constant', ty, value(ty))
 
     def place():
-        unaligned = r.random() < .4
-        return ('deref', POINTERS if unaligned else r.randrange(1, POINTERS), r.choice(INTS), unaligned)
+        """Maybe in an array, or some steps on. With what has to run before."""
+        unaligned, t, before, more = r.random() < .4, r.choice(INTS), [], None
+        if r.random() < .5:
+            n = r.randrange(1, 16 // size(t, word) + 1); k = r.choice([k for k in (1, 2, 4, 8) if k <= n])
+            by = ('constant', word_type, r.randrange(n))
+            if r.random() < .6: by = ('copy', index); before = [('op', index, 'bit_and', '', operand(word_type), ('constant', word_type, k - 1))]
+            more = ('element', n, by) if r.random() < .6 else ('further', 0, by if r.random() < .6 else ('constant', 'i' + word_type[1:], r.randrange(-1, 2) % (1 << 8 * word)))
+        return before, ('deref', POINTERS if unaligned else r.randrange(1, POINTERS), t, unaligned, more)
 
     def leave(around):
         k = r.random()
@@ -235,8 +246,8 @@ def fill(f, functions, word):
             if r.random() < .2: return [('op', x, r.choice(BOOLS + TESTS), '', operand('bool'), operand('bool'))] if r.random() < .8 else [('unary', x, 'not', '', operand('bool'))]
             ty = r.choice(INTS); return [('op', x, r.choice(TESTS), '', operand(ty), operand(ty))]
         if k < .67:
-            p = place(); have = [x for x in own if types[x] == p[2]]
-            return [('load', r.choice(have), p)] if have else []
+            before, p = place(); have = [x for x in own if types[x] == p[2]]
+            return before + [('load', r.choice(have), p)] if have else []
         if k < .70:
             have = [x for x in own if types[x] == ('i32' if word == 4 else 'i64')]
             if not have: return []
@@ -245,7 +256,7 @@ def fill(f, functions, word):
             small = [x for x in own if types[x] in ('u8', 'u16', 'u32') and size(types[x], word) <= width]
             what = ('copy', r.choice(small)) if small and r.random() < .7 else ('constant', r.choice(['u32', 'u64']), r.getrandbits(8 * width))
             return [('poke', r.choice(have), width, at, what)]
-        if k < .75: p = place(); return [('store', p, operand(p[2]))]
+        if k < .75: before, p = place(); return before + [('store', p, operand(p[2]))]
         if depth == 0: return []
         if k < .86:
             yes, no = some(depth - 1, around), some(depth - 1, around)
@@ -273,7 +284,7 @@ def make(word):
     functions = [signature() for _ in range(r.randrange(1, 4))]
     for f in functions: fill(f, functions, word)
     given = functions[0]['parameters']
-    arguments = [r.randrange(5)] + [BUFFER_AT + 8 * r.randrange(8) for _ in range(POINTERS - 1)] + [BUFFER_AT + r.randrange(BUFFER - 8)]
+    arguments = [r.randrange(5)] + [BUFFER_AT + 8 * r.randrange(1, 10) for _ in range(POINTERS - 1)] + [BUFFER_AT + r.randrange(8, BUFFER - 16)]
     arguments += [value(t) for t in given[1 + POINTERS:]]
     names = [(k, None) for k in range(len(functions))] + [(len(functions), t) for t in INTS + ['bool']]
     return dict(functions=functions + [PICK], arguments=arguments, word=word, buffer=bytes(r.getrandbits(8) for _ in range(BUFFER)), names=names)
@@ -301,7 +312,9 @@ while len(cases) < COUNT:
 
 def ty(t): return 'Ty.bool' if t == 'bool' else 'raw_pointer' if t == 'ptr' else '(Ty.generic 0)' if t == 'T' else f'(Ty.int RattleLanguage.Syntax.{t})'
 def operand(o): return f'(Operand.copy {o[1]})' if o[0] == 'copy' else f'(Operand.constant {ty(o[1])} {o[2]})'
-def place(p): return ('(unaligned %s)' if p[3] else '%s') % f'(Place.deref (Operand.copy {p[1]}) {ty(p[2])})'
+def place(p):
+    at = ('(unaligned %s)' if p[3] else '%s') % f'(Place.deref (Operand.copy {p[1]}) {f"(Ty.array {ty(p[2])} {p[4][1]})" if p[4] and p[4][0] == "element" else ty(p[2])})'
+    return f'(Place.{"element_of" if p[4][0] == "element" else "further"} {at} {operand(p[4][2])})' if p[4] else at
 def body(b, types): return '(' + ' ⨾ '.join([statement(s, types) for s in b] + ['Body.skip']) + ')'
 def listed(l): return '[ ' + ', '.join(l) + ' ]' if l else '[]'
 TERMS = INTS + ['bool']

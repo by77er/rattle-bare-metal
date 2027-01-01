@@ -1,38 +1,33 @@
 -- SPDX-License-Identifier: Apache-2.0
--- Writing an operand's value somewhere, and the places of memory that MIR names.
+-- Writing an operand's value somewhere.
 from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
-from RattleDenotation.Context use Action, Context, as_pointer, concrete
-from RattleDenotation.Expressions use Locals, read, with_place
+from RattleDenotation.Context use Context
+from RattleDenotation.Expressions use Locals, read
 from RattleLanguage.Bytes use Bytes
 from RattleLanguage.Layout use layout_of
 from RattleLanguage.Layout.Scalars use Layout
 from RattleLanguage.Options use bind, only_if
 from RattleLanguage.Proofs.Bytes use same_type_iff
 from RattleLanguage.Proofs.Options use bind_found, only_if_found
-from RattleLanguage.Syntax use
-    Local, Operand, Place, Ty, constant, deref, non_null, raw_pointer, unaligned
+from RattleLanguage.Syntax use Local, Operand, Ty, constant
 from RattleLanguage.Target use Target, little_endian
 from RattleLanguage.Types use Concrete, same_type, scalar
-from RattleLanguage.Value use Pointer, Value, ptr
+from RattleLanguage.Value use Value
 from ThumbLowering.Arithmetic use Light
 from ThumbLowering.Blocks use Reachable
 from ThumbLowering.Bytes use Apart, compare
 from ThumbLowering.Commands use CanRun, Command, Roomy, after, nothing
 from ThumbLowering.Copies use Keeps, Steady, copy, copying
-from ThumbLowering.Homes use HasValue, Home, at_home, has_still
+from ThumbLowering.Homes use HasValue, Home, at_home
 from ThumbLowering.Matching use IsHome, Setting, Taken, home_steady, plan, taken
 from ThumbLowering.Numbers use
     Span, length_of, numeric, of_scalar, shown_read, value_number, value_size
-from ThumbLowering.Operands use Shape
-from ThumbLowering.Reaching use covering
 from ThumbLowering.Reading use Shows, is_read, operand_number, operand_right
-use ThumbLowering.Terms
-from ThumbLowering.Terms use Readable, Term, binary, depth, value
+from ThumbLowering.Terms use Term
 from ThumbLowering.Wides use Usable, Wide, number_at, put_number, puts
 from native.Bool use eqb, eqb-eq-true_iff
 from native.List use get_elem?
-from native.Nat use mod-eq_of_lt
-from std.Bool use Bool, false, false≢true, true
+from std.Bool use true
 from std.List use List
 from std.Logic use inl, inr, ◌⊎◌
 from std.Option use Option, none, none-ne-some, some, some-injective
@@ -54,25 +49,6 @@ put context homes c size to o = elim (numeric context.declarations.target c) [
   | some span ↦ bind (operand_number context homes o) λ (_, w). some (put_number span to w)
   | none ↦ put_bytes context homes c size to o
 ]
-
--- ## Places
-
-abbrev is_pointer : Ty → Bool
-is_pointer = elim [ raw_pointer ↦ true | non_null ↦ true | _ ↦ false ]
-
--- What lies at a place, and terms for its addresses. The other places come later.
-abbrev pub place_terms : Context → List Home → Place → Option (Concrete × (ℕ → Term))
-place_terms context homes (deref source ty) = bind (concrete context ty) λ own.
-    bind (operand_number context homes source)
-      λ (kind, w). only_if (is_pointer kind) (own, λ i. binary Terms.add w.low (Terms.number i))
-place_terms context homes (unaligned place) = place_terms context homes place
-place_terms _ _ _ = none
-
--- Whether a place's address comes from this local.
-abbrev pub is_from : Place → Local → Bool
-is_from (deref source _) x = is_read source x
-is_from (unaligned place) x = is_from place x
-is_from _ x = false
 
 mod _ (s : Setting) (little : s.context.declarations.target.endianness ≡ little_endian) where
   abbrev target : Target
@@ -296,124 +272,3 @@ mod _ (s : Setting) (little : s.context.declarations.target.endianness ≡ littl
             put_wide {bytes = bytes} c layout span to a w v is laid shows.small
               (usable_light bytes w it.light) (λ _ _. ap (λ n. n % 256 ^ length_of span) it.is)
               steady)
-
-  -- Terms for the addresses from `n` on, as long as the locals in `used` stay as they are.
-  pub record Points (used : Local → Bool) (terms : ℕ → Term) (n : ℕ) (bytes : ℕ → ℕ)
-      (locals : Locals) : Type 0 where
-    pub few : (i : ℕ) → depth (terms i) ≤ 6
-    pub is : (changed : ℕ → ℕ) (i : ℕ)
-        → Shows s little used changed locals
-        → (value s.base changed (terms i) ≡ (n + i) % 2 ^ 32)
-          × Readable s.base changed s.places.ram (terms i)
-
-  a_pointer :
-      (ty : Ty) (v : Value) → is_pointer ty ≡ true → Shape target ty v → (p : Pointer) × (v ≡ ptr p)
-  a_pointer raw_pointer v _ (p, is, _) = (p, is)
-  a_pointer non_null v _ (p, is, _) = (p, is)
-  a_pointer _ v never _ = absurd (false≢true never)
-
-  pub place_right :
-      {bytes : ℕ → ℕ} {locals : Locals} (place : Place) (c : Concrete) (terms : ℕ → Term)
-      → place_terms s.context s.homes place ≡ some (c, terms)
-      → Shows s little (is_from place) bytes locals
-      → ((next : Pointer → Concrete → Option Action)
-          → with_place s.context locals place next ≡ none)
-        ⊎ ((p : Pointer) × ((next : Pointer → Concrete → Option Action)
-              → with_place s.context locals place next ≡ next p c)
-            × Points (is_from place) terms p.address bytes locals)
-  place_right {bytes} {locals} (unaligned place) c terms compiled shows =
-      place_right {bytes = bytes} {locals = locals} place c terms compiled shows
-  place_right {bytes} {locals} (deref source ty) c terms compiled shows =
-      let (own, own_is, more) = bind_found (concrete s.context ty) _ compiled in
-      let ((kind, w), number, more) = bind_found (operand_number s.context s.homes source) _ more in
-      let (pointer, same) = only_if_found (is_pointer kind) _ more in
-      by_value own w kind own_is number pointer same (read s.context locals source) refl
-    where
-      by_value : (own : Concrete) (w : Wide) (kind : Ty)
-          → concrete s.context ty ≡ some own
-          → operand_number s.context s.homes source ≡ some (kind, w)
-          → is_pointer kind ≡ true
-          → ◌≡◌ {A = Concrete × (ℕ → Term)}
-              (own, λ i. binary Terms.add w.low (Terms.number i))
-              (c, terms)
-          → (found : Option Value) → read s.context locals source ≡ found
-          → ((next : Pointer → Concrete → Option Action)
-              → with_place s.context locals (deref source ty) next ≡ none)
-            ⊎ ((p : Pointer) × ((next : Pointer → Concrete → Option Action)
-                  → with_place s.context locals (deref source ty) next ≡ next p c)
-                × Points (is_from (deref source ty)) terms p.address bytes locals)
-      by_value own w kind own_is number pointer same none given = inl λ next.
-          ap (λ o. bind (bind o as_pointer) λ pointer. bind (concrete s.context ty) (next pointer))
-            given
-      by_value own w kind own_is number pointer same (some v) given =
-          let it =
-            operand_right s little {bytes = bytes} {locals = locals} source kind w v shows number
-              given in
-          let (p, v_is) = a_pointer kind v pointer it.shape in
-          inr (p,
-            λ next.
-              (λ j. bind (bind (given j) as_pointer) λ pointer. bind (own_is j) (next pointer))
-              ∙ ap (λ u. bind (as_pointer u) λ pointer. next pointer own) v_is
-              ∙ ap (λ (t : Concrete × (ℕ → Term)). next p t.0) same,
-            subst
-              (λ (t : Concrete × (ℕ → Term)).
-                Points (is_from (deref source ty)) t.1 p.address bytes locals)
-              same
-              (record {
-                few = λ i. omega it.light.low.deep;
-                is = λ changed i shows.
-                    let now =
-                      operand_right s little {bytes = changed} {locals = locals} source kind w v
-                        shows number given in
-                    (omega (now.light.low.few, now.is ∙ ap (value_number target) v_is),
-                      (now.light.low.reads, tt));
-              }))
-  place_right _ c terms never _ = absurd (none-ne-some _ never)
-
-  -- Terms for a place stay right while something is written at `b`, if that is in no home of the locals used.
-  pub steady_points :
-      {bytes : ℕ → ℕ} {locals : Locals} (used : Local → Bool) (terms : ℕ → Term)
-      (n size b length : ℕ)
-      → Points used terms n bytes locals
-      → Shows s little used bytes locals
-      → Reachable s.places.ram (Taken s) n size
-      → ((x : Local) (home : Home)
-          → used x ≡ true
-          → IsHome s (suc x) home
-          → 0 < length
-          → 0 < home.layout.size
-          → Apart b length (s.base + home.offset) home.layout.size)
-      → Steady s.base s.places terms n size b length bytes
-  steady_points {bytes} {locals} used terms n size b length points shows reach apart = record {
-    inside = λ some.
-        let (low, _, _) = reach 0 some in
-        let (_, high, _) = reach (size - 1) omega in
-        covering s.places.ram n size (omega low) (omega high);
-    few = points.few;
-    is = λ changed i small kept less.
-        let (at_is, reads) = points.is changed i (record {
-          small = small;
-          shown = λ x home v is_used home_is given.
-              has_still {bytes = bytes} {changed = changed}
-                (λ j inside. kept (s.base + home.offset + j) (
-                  elsewhere (s.base + home.offset + j) (s.base + home.offset) home.layout.size
-                    (λ filled. apart x home is_used home_is filled omega) omega omega))
-                (shows.shown x home v is_used home_is given);
-        }) in
-        let (_, high, _) = reach i less in (at_is ∙ mod-eq_of_lt (omega (high, s.low)), reads);
-  }
-    where
-      elsewhere : (o a n : ℕ)
-          → (0 < length → Apart b length a n)
-          → a ≤ o
-          → o < a + n
-          → (o < b) ⊎ (b + length ≤ o)
-      elsewhere o a n apart low high = by_order (compare o b) (compare 0 length)
-        where
-          by_order : (o < b) ⊎ (b ≤ o) → (0 < length) ⊎ (length ≤ 0) → (o < b) ⊎ (b + length ≤ o)
-          by_order (inl before) _ = inl before
-          by_order (inr past) (inr none_left) = inr omega
-          by_order (inr past) (inl filled) = elim (apart filled) [
-            | inl left ↦ inr omega
-            | inr right ↦ inl omega
-          ]

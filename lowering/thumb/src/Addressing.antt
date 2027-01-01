@@ -1,0 +1,750 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- The places of memory that MIR names, as terms for their addresses.
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleDenotation.Context use
+    Action, Context, as_pointer, as_usize, concrete, performs, with_layout
+from RattleDenotation.Expressions use Locals, offset_by, read, with_field, with_place
+from RattleDenotation.Intrinsics use as_word, moved_by
+from RattleDenotation.Operations use abort
+from RattleIntegers.Integer use modulo, negsuc, pos, ℤ, ◌*ℤ◌, ◌+ℤ◌
+from RattleIntegers.Proofs.Modulo use modulo-add, modulo-mul
+from RattleLanguage.Layout use is_vector, layout_of, layout_within, shape_of
+from RattleLanguage.Layout.Scalars use Layout
+from RattleLanguage.Layout.Shapes use Field, Shape, array_shape, elements
+from RattleLanguage.Options use bind, only_if, repeat
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
+from RattleLanguage.Proofs.Value use eq_of_eqb_IntTy
+from RattleLanguage.Syntax use
+    IntTy, Local, Operand, Place, Ty, deref, element_of, field_of, further, i128, i16, i32, i64, i8,
+    non_null, raw_pointer, type_overflow, u128, u16, u32, u64, u8, unaligned
+from RattleLanguage.Target use PointerSize, Target, bits32, bits64, little_endian, unsigned_word
+from RattleLanguage.Types use
+    Concrete, a_const, array_of, instance_of, maybe_uninit_of, scalar, simd_of, variants_of,
+    witness_of
+from RattleLanguage.Value use Pointer, Value, eqb_IntTy, int, ptr, to_bits, unsigned_of
+from ThumbLowering.Blocks use Reachable
+from ThumbLowering.Bytes use Apart, compare
+from ThumbLowering.Copies use Steady
+from ThumbLowering.Homes use Home, has_still
+from ThumbLowering.Matching use IsHome, Setting, Taken
+from ThumbLowering.Numbers use value_number
+use ThumbLowering.Operands
+from ThumbLowering.Operands use AtHand
+from ThumbLowering.Reaching use covering
+from ThumbLowering.Reading use Shows, is_read, operand_number, operand_right
+use ThumbLowering.Terms
+from ThumbLowering.Terms use Readable, Term, binary, depth, value
+from ThumbLowering.Wides use Wide
+from native.List use get_elem?
+from native.Nat use mod-eq_of_lt
+from std.Bool use Bool, false, false≢true, true, ◌||◌
+from std.List use List
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev within : Context → Concrete → Option Layout
+within context = layout_within context.declarations context.declarations.limits.max_type_depth
+
+abbrev is_pointer : Ty → Bool
+is_pointer = elim [ raw_pointer ↦ true | non_null ↦ true | _ ↦ false ]
+
+-- Where a field is in a value of its type, and the field's type.
+abbrev pub field_found : Context → Concrete → (variant index : ℕ) → Option (ℕ × Concrete)
+field_found context ty variant index = bind (layout_of context.declarations ty) λ _.
+    bind (shape_of context.declarations ty) λ shape.
+      bind (bind (get_elem? shape.variants variant) λ fields. get_elem? fields index) λ field.
+        bind (variants_of context.declarations ty) λ variants.
+          bind (bind (get_elem? variants variant) λ types. get_elem? types index)
+            λ own. some (field.offset, own)
+
+-- How far apart the elements of an array or a vector are, and their type.
+abbrev pub elements_found : Context → Concrete → Option (ℕ × Concrete)
+elements_found context ty = bind (layout_of context.declarations ty) λ _. elim ty [
+  | array_of element _ ↦ bind (within context element) λ layout. some (layout.size, element)
+  | simd_of lane count ↦
+      bind (bind (only_if (is_vector lane count) lane) (within context))
+        λ layout. some (layout.size, lane)
+  | _ ↦ none
+]
+
+-- The address, and so many steps on.
+abbrev stepped : (ℕ → Term) → Wide → (size : ℕ) → ℕ → Term
+stepped terms count size i =
+    binary Terms.add (terms i) (binary Terms.multiply count.low (Terms.number size))
+
+-- What lies at a place, and terms for its addresses.
+abbrev pub place_terms : Context → List Home → Place → Option (Concrete × (ℕ → Term))
+place_terms context homes (deref source ty) = bind (concrete context ty) λ own.
+    bind (operand_number context homes source)
+      λ (kind, w). only_if (is_pointer kind) (own, λ i. binary Terms.add w.low (Terms.number i))
+place_terms context homes (unaligned place) = place_terms context homes place
+place_terms context homes (field_of place variant index) =
+    bind (place_terms context homes place) λ (own, terms).
+      bind (field_found context own variant index)
+        λ (offset, ty). some (ty, λ i. terms (offset + i))
+place_terms context homes (element_of place index) =
+    bind (place_terms context homes place) λ (own, terms).
+      bind (elements_found context own) λ (size, ty).
+        bind (operand_number context homes index) λ (_, w). some (ty, stepped terms w size)
+place_terms context homes (further place count) =
+    bind (place_terms context homes place) λ (own, terms).
+      bind (layout_of context.declarations own) λ layout.
+        bind (operand_number context homes count) λ (_, w). some (own, stepped terms w layout.size)
+
+-- Whether this local has a part in a place's address.
+abbrev pub is_from : Place → Local → Bool
+is_from (deref source _) x = is_read source x
+is_from (unaligned place) x = is_from place x
+is_from (field_of place _ _) x = is_from place x
+is_from (element_of place index) x = is_read index x || is_from place x
+is_from (further place count) x = is_read count x || is_from place x
+
+nothing_found : {A B : Type 0} (o : Option A) {b : B} → bind o (λ _. none) ≡ some b → ⊥
+nothing_found none never = none-ne-some _ never
+nothing_found (some _) never = none-ne-some _ never
+
+-- ## Arrays
+
+abbrev a_field : Layout → ℕ → Field
+a_field layout offset = record { offset = offset; layout = layout }
+
+nth_field : (layout : Layout) (start count i : ℕ)
+    → i < count
+    → get_elem? (elements layout start count) i
+      ≡ some (record { offset = start + i * layout.size; layout = layout })
+nth_field layout start zero i less = absurd (omega less)
+nth_field layout start (suc count) zero less = ap (λ n. some (a_field layout n)) omega
+nth_field layout start (suc count) (suc i) less =
+    nth_field layout (start + layout.size) count i (omega less)
+    ∙ ap (λ n. some (a_field layout n)) omega
+
+past_fields : (layout : Layout) (start count i : ℕ)
+    → count ≤ i
+    → get_elem? (elements layout start count) i ≡ none
+past_fields layout start zero i past = refl
+past_fields layout start (suc count) zero past = absurd (omega past)
+past_fields layout start (suc count) (suc i) past =
+    past_fields layout (start + layout.size) count i (omega past)
+
+nth_type : (ty : Concrete) (count i : ℕ) → i < count → get_elem? (repeat count ty) i ≡ some ty
+nth_type ty zero i less = absurd (omega less)
+nth_type ty (suc count) zero less = refl
+nth_type ty (suc count) (suc i) less = nth_type ty count i (omega less)
+
+abbrev in_array : Layout → Concrete → (count i : ℕ) → Option (ℕ × Concrete)
+in_array layout element count i =
+    bind (get_elem? (elements layout 0 count) i)
+      λ field. bind (get_elem? (repeat count element) i) λ own. some (field.offset, own)
+
+by_index : (layout : Layout) (element : Concrete) (count i : ℕ)
+    → (in_array layout element count i ≡ some (i * layout.size, element))
+      ⊎ (in_array layout element count i ≡ none)
+by_index layout element count i = elim (compare i count) [
+  | inl less ↦ inl (
+      (λ j.
+        bind (nth_field layout 0 count i less j)
+          λ field. bind (nth_type element count i less j) λ own. some (field.offset, own))
+      ∙ ap (λ n. some (n, element)) omega)
+  | inr past ↦ inr λ j.
+      bind (past_fields layout 0 count i past j)
+        λ field. bind (get_elem? (repeat count element) i) λ own. some (field.offset, own)
+]
+
+-- Looking an element up by its index.
+element_found : (context : Context) (own ty : Concrete) (size i : ℕ)
+    → elements_found context own ≡ some (size, ty)
+    → (field_found context own 0 i ≡ some (i * size, ty)) ⊎ (field_found context own 0 i ≡ none)
+element_found context (array_of element count) ty size i found =
+    let (layout, laid, found) =
+      bind_found (layout_of context.declarations (array_of element count)) _ found in
+    let (inner, inner_is, same) = bind_found (within context element) _ found in
+    let start : field_found context (array_of element count) 0 i ≡ in_array inner element count i =
+      λ j. bind (laid j) λ _.
+        bind (bind (inner_is j) λ layout. some (array_shape layout count)) λ shape.
+          bind (bind (get_elem? shape.variants 0) λ fields. get_elem? fields i)
+            λ field. bind (get_elem? (repeat count element) i) λ own. some (field.offset, own) in
+    elim (by_index inner element count i) [
+      | inl it ↦
+          inl
+            (start ∙ it ∙ ap (λ (t : ℕ × Concrete). some (i * t.0, t.1)) (some-injective _ _ same))
+      | inr it ↦ inr (start ∙ it)
+    ]
+element_found context (simd_of element count) ty size i found =
+    let (layout, laid, found) =
+      bind_found (layout_of context.declarations (simd_of element count)) _ found in
+    let (inner, inner_is, same) =
+      bind_found (bind (only_if (is_vector element count) element) (within context)) _ found in
+    let start : field_found context (simd_of element count) 0 i ≡ in_array inner element count i =
+      λ j. bind (laid j) λ _.
+        bind
+          (bind (inner_is j)
+            λ layout. some (record (array_shape layout count) { align = count * layout.size }))
+          λ shape.
+            bind (bind (get_elem? shape.variants 0) λ fields. get_elem? fields i)
+              λ field. bind (get_elem? (repeat count element) i) λ own. some (field.offset, own) in
+    elim (by_index inner element count i) [
+      | inl it ↦
+          inl
+            (start ∙ it ∙ ap (λ (t : ℕ × Concrete). some (i * t.0, t.1)) (some-injective _ _ same))
+      | inr it ↦ inr (start ∙ it)
+    ]
+element_found context (scalar a) ty size i found =
+    absurd (nothing_found (layout_of context.declarations (scalar a)) found)
+element_found context (maybe_uninit_of a) ty size i found =
+    absurd (nothing_found (layout_of context.declarations (maybe_uninit_of a)) found)
+element_found context (instance_of a b) ty size i found =
+    absurd (nothing_found (layout_of context.declarations (instance_of a b)) found)
+element_found context (a_const a) ty size i found =
+    absurd (nothing_found (layout_of context.declarations (a_const a)) found)
+element_found context (witness_of a b) ty size i found =
+    absurd (nothing_found (layout_of context.declarations (witness_of a b)) found)
+
+-- ## The low word of an `isize` or a `usize`
+
+low_word : (target : Target) (own : IntTy) (c : ℤ)
+    → eqb_IntTy (unsigned_of own) (unsigned_word target) ≡ true
+    → to_bits own c % 2 ^ 32 ≡ modulo c (2 ^ 32)
+low_word target own c = by_size target.pointer_size own c
+  where
+    by_size : (pointers : PointerSize) (own : IntTy) (c : ℤ)
+        → eqb_IntTy (unsigned_of own) (elim pointers [ bits32 ↦ u32 | bits64 ↦ u64 ]) ≡ true
+        → to_bits own c % 2 ^ 32 ≡ modulo c (2 ^ 32)
+    by_size bits32 u32 (pos n) _ = omega
+    by_size bits32 u32 (negsuc n) _ = omega
+    by_size bits32 i32 (pos n) _ = omega
+    by_size bits32 i32 (negsuc n) _ = omega
+    by_size bits64 u64 (pos n) _ = omega
+    by_size bits64 u64 (negsuc n) _ = omega
+    by_size bits64 i64 (pos n) _ = omega
+    by_size bits64 i64 (negsuc n) _ = omega
+    by_size bits32 u8 c never = absurd (false≢true never)
+    by_size bits32 u16 c never = absurd (false≢true never)
+    by_size bits32 u64 c never = absurd (false≢true never)
+    by_size bits32 u128 c never = absurd (false≢true never)
+    by_size bits32 i8 c never = absurd (false≢true never)
+    by_size bits32 i16 c never = absurd (false≢true never)
+    by_size bits32 i64 c never = absurd (false≢true never)
+    by_size bits32 i128 c never = absurd (false≢true never)
+    by_size bits64 u8 c never = absurd (false≢true never)
+    by_size bits64 u16 c never = absurd (false≢true never)
+    by_size bits64 u32 c never = absurd (false≢true never)
+    by_size bits64 u128 c never = absurd (false≢true never)
+    by_size bits64 i8 c never = absurd (false≢true never)
+    by_size bits64 i16 c never = absurd (false≢true never)
+    by_size bits64 i32 c never = absurd (false≢true never)
+    by_size bits64 i128 c never = absurd (false≢true never)
+
+-- A `usize` is an `isize` or a `usize`.
+usize_word : (context : Context) (v : Value) (n : ℕ)
+    → as_usize context v ≡ some n
+    → as_word context v ≡ some (pos n)
+usize_word context (int own (pos m)) n is =
+    let (same, m_is) =
+      only_if_found (eqb_IntTy own (unsigned_word context.declarations.target)) m is in
+    ap (λ t. only_if t (pos m))
+      (ap (λ ty. eqb_IntTy (unsigned_of ty) (unsigned_word context.declarations.target))
+          (eq_of_eqb_IntTy own _ same)
+        ∙ itself context.declarations.target.pointer_size)
+    ∙ ap (λ n. some (pos n)) m_is
+  where
+    itself : (pointers : PointerSize)
+        → eqb_IntTy
+            (unsigned_of (elim pointers [ bits32 ↦ u32 | bits64 ↦ u64 ]))
+            (elim pointers [ bits32 ↦ u32 | bits64 ↦ u64 ])
+          ≡ true
+    itself bits32 = refl
+    itself bits64 = refl
+usize_word context (int own (negsuc m)) n never = absurd (none-ne-some _ never)
+usize_word context _ n never = absurd (none-ne-some _ never)
+
+or_left : (a b : Bool) → a ≡ true → (a || b) ≡ true
+or_left true b _ = refl
+or_left false b never = absurd (false≢true never)
+
+or_right : (a b : Bool) → b ≡ true → (a || b) ≡ true
+or_right true b _ = refl
+or_right false b is = is
+
+-- ## Addresses modulo 2 ^ 32
+
+abbrev step_to : (at count size : ℕ) → ℕ
+step_to at count size = (at + count * (size % 2 ^ 32) % 2 ^ 32) % 2 ^ 32
+
+-- Any number of steps, in an address space that wraps.
+steps_on : (p i size : ℕ) (c : ℤ)
+    → step_to ((p + i) % 2 ^ 32) (modulo c (2 ^ 32)) size
+      ≡ (modulo (pos p +ℤ c *ℤ pos size) (2 ^ 32) + i) % 2 ^ 32
+steps_on p i size c =
+    let some_word : 0 < 2 ^ 32 = omega in
+    omega
+    ∙ sym (
+        ap (λ n. (n + i) % 2 ^ 32)
+          (modulo-add (2 ^ 32) some_word (pos p) (c *ℤ pos size)
+            ∙ ap (λ n. (p % 2 ^ 32 + n) % 2 ^ 32) (modulo-mul (2 ^ 32) some_word c (pos size))))
+
+in_either : (pointers : PointerSize) (k : ℤ) (i : ℕ)
+    → (modulo k (256 ^ elim pointers [ bits32 ↦ 4 | bits64 ↦ 8 ]) + i) % 2 ^ 32
+      ≡ (modulo k (2 ^ 32) + i) % 2 ^ 32
+in_either bits32 k i = refl
+in_either bits64 (pos k) i = omega
+in_either bits64 (negsuc k) i = omega
+
+mod _ (s : Setting) (little : s.context.declarations.target.endianness ≡ little_endian) where
+  abbrev target : Target
+  target = s.context.declarations.target
+
+  -- Terms for the addresses from `n` on, as long as the locals in `used` stay as they are.
+  pub record Points (used : Local → Bool) (terms : ℕ → Term) (n : ℕ) (bytes : ℕ → ℕ)
+      (locals : Locals) : Type 0 where
+    pub few : (i : ℕ) → depth (terms i) ≤ 6
+    pub is : (changed : ℕ → ℕ) (i : ℕ)
+        → Shows s little used changed locals
+        → (value s.base changed (terms i) ≡ (n + i) % 2 ^ 32)
+          × Readable s.base changed s.places.ram (terms i)
+
+  a_pointer : (ty : Ty) (v : Value)
+      → is_pointer ty ≡ true
+      → ThumbLowering.Operands.Shape target ty v
+      → (p : Pointer) × (v ≡ ptr p)
+  a_pointer raw_pointer v _ (p, is, _) = (p, is)
+  a_pointer non_null v _ (p, is, _) = (p, is)
+  a_pointer _ v never _ = absurd (false≢true never)
+
+  -- What MIR does at a place: nothing, since it is at fault, or what comes next with a pointer.
+  abbrev pub Located : Place → Concrete → (ℕ → Term) → (bytes : ℕ → ℕ) (locals : Locals) → Type 0
+  Located place c terms bytes locals =
+      ((next : Pointer → Concrete → Option Action) → with_place s.context locals place next ≡ none)
+      ⊎ ((p : Pointer) × ((next : Pointer → Concrete → Option Action)
+            → with_place s.context locals place next ≡ next p c)
+          × Points (is_from place) terms p.address bytes locals)
+
+  -- Looking a field up, and what comes next, as one.
+  field_goes :
+      (locals : Locals) (own : Concrete) (variant index : ℕ) (p : Pointer)
+      (next : Pointer → Concrete → Option Action) (layout : Layout)
+      → layout_of s.context.declarations own ≡ some layout
+      → with_field s.context locals variant index next p own
+        ≡ bind
+            (field_found s.context own variant index)
+            λ (offset, ty). next (offset_by p offset) ty
+  field_goes locals own variant index p next layout laid =
+      (λ j. elim (laid j) [
+        | some _ ↦ bind (shape_of s.context.declarations own) λ shape.
+            bind (field_in shape) λ field.
+              bind (variants_of s.context.declarations own)
+                λ variants. bind (type_in variants) λ ty. next (offset_by p field.offset) ty
+        | none ↦ performs (abort type_overflow) absurd
+      ])
+      ∙ by_shape (shape_of s.context.declarations own) (variants_of s.context.declarations own)
+      ∙ λ j.
+          bind
+            (bind (sym laid j) λ _.
+              looked_up (shape_of s.context.declarations own)
+                (variants_of s.context.declarations own))
+            λ (offset, ty). next (offset_by p offset) ty
+    where
+      field_in : Shape → Option Field
+      field_in shape = bind (get_elem? shape.variants variant) λ fields. get_elem? fields index
+
+      type_in : List (List Concrete) → Option Concrete
+      type_in variants = bind (get_elem? variants variant) λ types. get_elem? types index
+
+      looked_up : Option Shape → Option (List (List Concrete)) → Option (ℕ × Concrete)
+      looked_up shape variants = bind shape λ shape.
+          bind (field_in shape) λ field.
+            bind variants λ variants. bind (type_in variants) λ own. some (field.offset, own)
+
+      by_type : (offset : ℕ) (ty : Option Concrete)
+          → bind ty (λ ty. next (offset_by p offset) ty)
+            ≡ bind (bind ty λ own. some (offset, own)) λ (offset, ty). next (offset_by p offset) ty
+      by_type offset none = refl
+      by_type offset (some ty) = refl
+
+      by_field : (field : Option Field) (variants : Option (List (List Concrete)))
+          → bind field (λ field.
+            bind variants
+              λ variants. bind (type_in variants) λ ty. next (offset_by p field.offset) ty)
+            ≡ bind
+                (bind field λ field.
+                  bind variants λ variants. bind (type_in variants) λ own. some (field.offset, own))
+                λ (offset, ty). next (offset_by p offset) ty
+      by_field none variants = refl
+      by_field (some field) none = refl
+      by_field (some field) (some variants) = by_type field.offset (type_in variants)
+
+      by_shape : (shape : Option Shape) (variants : Option (List (List Concrete)))
+          → bind shape (λ shape. bind (field_in shape) λ field.
+            bind variants
+              λ variants. bind (type_in variants) λ ty. next (offset_by p field.offset) ty)
+            ≡ bind (looked_up shape variants) λ (offset, ty). next (offset_by p offset) ty
+      by_shape none variants = refl
+      by_shape (some shape) variants = by_field (field_in shape) variants
+
+  fewer : {used more : Local → Bool} {bytes : ℕ → ℕ} {locals : Locals}
+      → ((x : Local) → used x ≡ true → more x ≡ true)
+      → Shows s little more bytes locals
+      → Shows s little used bytes locals
+  fewer more shows = record {
+    small = shows.small;
+    shown = λ x home v used. shows.shown x home v (more x used);
+  }
+
+  in_field :
+      {bytes : ℕ → ℕ} {locals : Locals} (place : Place) (own ty : Concrete) (terms : ℕ → Term)
+      (variant index offset : ℕ)
+      → Located place own terms bytes locals
+      → field_found s.context own variant index ≡ some (offset, ty)
+      → Located (field_of place variant index) ty (λ i. terms (offset + i)) bytes locals
+  in_field place own ty terms variant index offset (inl wrong) found = inl λ next. wrong _
+  in_field {locals = locals} place own ty terms variant index offset (inr (p, goes, points)) found =
+      inr (offset_by p offset,
+        λ next.
+          let (layout, laid, _) = bind_found (layout_of s.context.declarations own) _ found in
+          goes _
+          ∙ field_goes locals own variant index p next layout laid
+          ∙ ap (λ o. bind o λ (offset, ty). next (offset_by p offset) ty) found,
+        record {
+          few = λ i. points.few (offset + i);
+          is = λ changed i shows.
+              let (is, reads) = points.is changed (offset + i) shows in
+              (is ∙ ap (λ n. n % 2 ^ 32) omega, reads);
+        })
+
+  -- The low word of a number of steps.
+  count_word : {bytes : ℕ → ℕ} {w : Wide} {kind : Ty} {v : Value} {c : ℤ}
+      → AtHand target s.base s.places bytes kind w v
+      → as_word s.context v ≡ some c
+      → value s.base bytes w.low ≡ modulo c (2 ^ 32)
+  count_word {kind = Ty.int own} it is =
+      let (m, v_is, _) = it.shape in
+      let (same, m_is) =
+        only_if_found (eqb_IntTy (unsigned_of own) (unsigned_word target)) m
+          (ap (as_word s.context) (sym v_is) ∙ is) in
+      omega (it.light.low.few, it.is ∙ ap (value_number target) v_is)
+      ∙ low_word target own m same
+      ∙ ap (λ c. modulo c (2 ^ 32)) m_is
+  count_word {kind = Ty.bool} it is =
+      absurd (none-ne-some _ (ap (as_word s.context) (sym it.shape.1) ∙ is))
+  count_word {kind = raw_pointer} it is =
+      absurd (none-ne-some _ (ap (as_word s.context) (sym it.shape.1) ∙ is))
+  count_word {kind = non_null} it is =
+      absurd (none-ne-some _ (ap (as_word s.context) (sym it.shape.1) ∙ is))
+  count_word {kind = _} it is = absurd it.shape
+
+  in_steps :
+      {bytes : ℕ → ℕ} {locals : Locals} (used more : Local → Bool) (terms : ℕ → Term) (n m : ℕ)
+      (source : Operand) (kind : Ty) (w : Wide) (v : Value) (c : ℤ) (size : ℕ)
+      → Points used terms n bytes locals
+      → ((x : Local) → used x ≡ true → more x ≡ true)
+      → ((x : Local) → is_read source x ≡ true → more x ≡ true)
+      → operand_number s.context s.homes source ≡ some (kind, w)
+      → read s.context locals source ≡ some v
+      → as_word s.context v ≡ some c
+      → ((i : ℕ) → (modulo (pos n +ℤ c *ℤ pos size) (2 ^ 32) + i) % 2 ^ 32 ≡ (m + i) % 2 ^ 32)
+      → depth w.low ≤ 1
+      → Points more (stepped terms w size) m bytes locals
+  in_steps {locals = locals} used more terms n m source kind w v c size points more_used more_read
+        number given word lands shallow =
+      record {
+        few = λ i. omega (points.few i, shallow);
+        is = λ changed i shows.
+            let (is, reads) =
+              points.is changed i (fewer {bytes = changed} {locals = locals} more_used shows) in
+            let it =
+              operand_right s little {bytes = changed} {locals = locals} source kind w v
+                (fewer {bytes = changed} {locals = locals} more_read shows) number given in
+            ((λ j. step_to (is j) (count_word it word j) size) ∙ steps_on n i size c ∙ lands i,
+              (reads, (it.light.low.reads, tt)));
+      }
+
+  -- What MIR does with an element's index, as its definition has it.
+  abbrev at_index :
+      Locals
+      → (index : ℕ) (next : Pointer → Concrete → Option Action) → Pointer
+      → Concrete
+      → Option Action
+  at_index locals index next pointer = elim [
+    | array_of element count ↦
+        with_field s.context locals 0 index next pointer (array_of element count)
+    | simd_of lane count ↦ with_field s.context locals 0 index next pointer (simd_of lane count)
+    | _ ↦ none
+  ]
+
+  indexed : (own ty : Concrete) (size : ℕ)
+      → elements_found s.context own ≡ some (size, ty)
+      → (locals : Locals) (index : ℕ) (next : Pointer → Concrete → Option Action) (p : Pointer)
+      → at_index locals index next p own ≡ with_field s.context locals 0 index next p own
+  indexed (array_of _ _) ty size _ = λ _ _ _ _. refl
+  indexed (simd_of _ _) ty size _ = λ _ _ _ _. refl
+  indexed (scalar a) ty size found =
+      absurd (nothing_found (layout_of s.context.declarations (scalar a)) found)
+  indexed (maybe_uninit_of a) ty size found =
+      absurd (nothing_found (layout_of s.context.declarations (maybe_uninit_of a)) found)
+  indexed (instance_of a b) ty size found =
+      absurd (nothing_found (layout_of s.context.declarations (instance_of a b)) found)
+  indexed (a_const a) ty size found =
+      absurd (nothing_found (layout_of s.context.declarations (a_const a)) found)
+  indexed (witness_of a b) ty size found =
+      absurd (nothing_found (layout_of s.context.declarations (witness_of a b)) found)
+
+  -- From what MIR has for the place, and for the number of steps.
+  in_elements :
+      {bytes : ℕ → ℕ} {locals : Locals} (place : Place) (own ty : Concrete) (terms : ℕ → Term)
+      (size : ℕ) (index : Operand) (kind : Ty) (w : Wide)
+      → Located place own terms bytes locals
+      → elements_found s.context own ≡ some (size, ty)
+      → operand_number s.context s.homes index ≡ some (kind, w)
+      → Shows s little (is_read index) bytes locals
+      → (found : Option Value) → read s.context locals index ≡ found
+      → Located (element_of place index) ty (stepped terms w size) bytes locals
+  in_elements {locals = locals} place own ty terms size index kind w located found number shows none
+        given =
+      inl λ next.
+        ap
+          (λ o.
+            bind (bind o (as_usize s.context))
+              λ index. with_place s.context locals place (at_index locals index next))
+          given
+  in_elements {bytes} {locals} place own ty terms size index kind w located found number shows
+        (some v) given =
+      by_number (as_usize s.context v) refl located
+    where
+      start : (next : Pointer → Concrete → Option Action) (n : Option ℕ)
+          → as_usize s.context v ≡ n
+          → with_place s.context locals (element_of place index) next
+            ≡ bind n λ index. with_place s.context locals place (at_index locals index next)
+      start next n is =
+          (λ j.
+            bind (bind (given j) (as_usize s.context))
+              λ index. with_place s.context locals place (at_index locals index next))
+          ∙ λ j. bind (is j) λ index. with_place s.context locals place (at_index locals index next)
+
+      by_number : (n : Option ℕ)
+          → as_usize s.context v ≡ n
+          → Located place own terms bytes locals
+          → Located (element_of place index) ty (stepped terms w size) bytes locals
+      by_number none is _ = inl λ next. start next none is
+      by_number (some n) is (inl wrong) = inl λ next. start next (some n) is ∙ wrong _
+      by_number (some n) is (inr (p, goes, points)) =
+          let (layout, laid, _) = bind_found (layout_of s.context.declarations own) _ found in
+          let here : (next : Pointer → Concrete → Option Action)
+              → with_place s.context locals (element_of place index) next
+                ≡ bind (field_found s.context own 0 n)
+                    λ (offset, ty). next (offset_by p offset) ty =
+            λ next.
+              start next (some n) is
+              ∙ goes _
+              ∙ indexed own ty size found locals n next p
+              ∙ field_goes locals own 0 n p next layout laid in
+          elim (element_found s.context own ty size n found) [
+            | inr past ↦ inl λ next.
+                here next ∙ ap (λ o. bind o λ (offset, ty). next (offset_by p offset) ty) past
+            | inl it ↦ inr (offset_by p (n * size),
+                λ next.
+                  here next ∙ ap (λ o. bind o λ (offset, ty). next (offset_by p offset) ty) it,
+                let at_hand =
+                    operand_right s little {bytes = bytes} {locals = locals} index kind w v shows
+                      number given in
+                  in_steps {bytes = bytes} {locals = locals} (is_from place)
+                    (is_from (element_of place index)) terms p.address (p.address + n * size) index
+                    kind w v (pos n) size points (λ x. or_right (is_read index x) (is_from place x))
+                    (λ x. or_left (is_read index x) (is_from place x)) number given
+                    (usize_word s.context v n is) (λ i. omega) at_hand.light.low.deep)
+          ]
+
+  in_further :
+      {bytes : ℕ → ℕ} {locals : Locals} (place : Place) (own : Concrete) (terms : ℕ → Term)
+      (layout : Layout) (count : Operand) (kind : Ty) (w : Wide)
+      → Located place own terms bytes locals
+      → layout_of s.context.declarations own ≡ some layout
+      → operand_number s.context s.homes count ≡ some (kind, w)
+      → Shows s little (is_read count) bytes locals
+      → (found : Option Value) → read s.context locals count ≡ found
+      → Located (further place count) own (stepped terms w layout.size) bytes locals
+  in_further {bytes} {locals} place own terms layout count kind w located laid number shows found
+        given =
+      by_number (bind found (as_word s.context)) refl located
+    where
+      onward : (next : Pointer → Concrete → Option Action) (count : ℤ)
+          → Pointer
+          → Concrete
+          → Option Action
+      onward next count pointer ty =
+          with_layout s.context ty
+            λ layout. next (moved_by s.context pointer (count *ℤ pos layout.size)) ty
+
+      start : (next : Pointer → Concrete → Option Action) (c : Option ℤ)
+          → bind found (as_word s.context) ≡ c
+          → with_place s.context locals (further place count) next
+            ≡ bind c λ count. with_place s.context locals place (onward next count)
+      start next c is =
+          (λ j.
+            bind (bind (given j) (as_word s.context))
+              λ count. with_place s.context locals place (onward next count))
+          ∙ λ j. bind (is j) λ count. with_place s.context locals place (onward next count)
+
+      by_number : (c : Option ℤ)
+          → bind found (as_word s.context) ≡ c
+          → Located place own terms bytes locals
+          → Located (further place count) own (stepped terms w layout.size) bytes locals
+      by_number none is _ = inl λ next. start next none is
+      by_number (some c) is (inl wrong) = inl λ next. start next (some c) is ∙ wrong _
+      by_number (some c) is (inr (p, goes, points)) =
+          let (v, v_is, word) = bind_found found (as_word s.context) is in
+          let at_hand =
+            operand_right s little {bytes = bytes} {locals = locals} count kind w v shows number
+              (given ∙ v_is) in
+          inr (moved_by s.context p (c *ℤ pos layout.size),
+            λ next. start next (some c) is ∙ goes _ ∙ λ j. elim (laid j) [
+              | some layout ↦ next (moved_by s.context p (c *ℤ pos layout.size)) own
+              | none ↦ performs (abort type_overflow) absurd
+            ],
+            in_steps {bytes = bytes} {locals = locals} (is_from place)
+              (is_from (further place count)) terms p.address
+              (moved_by s.context p (c *ℤ pos layout.size)).address count kind w v c layout.size
+              points (λ x. or_right (is_read count x) (is_from place x))
+              (λ x. or_left (is_read count x) (is_from place x)) number (given ∙ v_is) word
+              (λ i. sym (in_either target.pointer_size (pos p.address +ℤ c *ℤ pos layout.size) i))
+              at_hand.light.low.deep)
+
+  pub place_right :
+      {bytes : ℕ → ℕ} {locals : Locals} (place : Place) (c : Concrete) (terms : ℕ → Term)
+      → place_terms s.context s.homes place ≡ some (c, terms)
+      → Shows s little (is_from place) bytes locals
+      → Located place c terms bytes locals
+  place_right {bytes} {locals} (unaligned place) c terms compiled shows =
+      place_right {bytes = bytes} {locals = locals} place c terms compiled shows
+  place_right {bytes} {locals} (deref source ty) c terms compiled shows =
+      let (own, own_is, more) = bind_found (concrete s.context ty) _ compiled in
+      let ((kind, w), number, more) = bind_found (operand_number s.context s.homes source) _ more in
+      let (pointer, same) = only_if_found (is_pointer kind) _ more in
+      by_value own w kind own_is number pointer same (read s.context locals source) refl
+    where
+      by_value : (own : Concrete) (w : Wide) (kind : Ty)
+          → concrete s.context ty ≡ some own
+          → operand_number s.context s.homes source ≡ some (kind, w)
+          → is_pointer kind ≡ true
+          → ◌≡◌ {A = Concrete × (ℕ → Term)}
+              (own, λ i. binary Terms.add w.low (Terms.number i))
+              (c, terms)
+          → (found : Option Value) → read s.context locals source ≡ found
+          → ((next : Pointer → Concrete → Option Action)
+              → with_place s.context locals (deref source ty) next ≡ none)
+            ⊎ ((p : Pointer) × ((next : Pointer → Concrete → Option Action)
+                  → with_place s.context locals (deref source ty) next ≡ next p c)
+                × Points (is_from (deref source ty)) terms p.address bytes locals)
+      by_value own w kind own_is number pointer same none given = inl λ next.
+          ap (λ o. bind (bind o as_pointer) λ pointer. bind (concrete s.context ty) (next pointer))
+            given
+      by_value own w kind own_is number pointer same (some v) given =
+          let it =
+            operand_right s little {bytes = bytes} {locals = locals} source kind w v shows number
+              given in
+          let (p, v_is) = a_pointer kind v pointer it.shape in
+          inr (p,
+            λ next.
+              (λ j. bind (bind (given j) as_pointer) λ pointer. bind (own_is j) (next pointer))
+              ∙ ap (λ u. bind (as_pointer u) λ pointer. next pointer own) v_is
+              ∙ ap (λ (t : Concrete × (ℕ → Term)). next p t.0) same,
+            subst
+              (λ (t : Concrete × (ℕ → Term)).
+                Points (is_from (deref source ty)) t.1 p.address bytes locals)
+              same
+              (record {
+                few = λ i. omega it.light.low.deep;
+                is = λ changed i shows.
+                    let now =
+                      operand_right s little {bytes = changed} {locals = locals} source kind w v
+                        shows number given in
+                    (omega (now.light.low.few, now.is ∙ ap (value_number target) v_is),
+                      (now.light.low.reads, tt));
+              }))
+  place_right {bytes} {locals} (field_of place variant index) c terms compiled shows =
+      let ((own, first), place_is, more) =
+        bind_found (place_terms s.context s.homes place) _ compiled in
+      let ((offset, ty), found, same) =
+        bind_found (field_found s.context own variant index) _ more in
+      subst
+        (λ (t : Concrete × (ℕ → Term)). Located (field_of place variant index) t.0 t.1 bytes locals)
+        (some-injective _ _ same)
+        (in_field {bytes = bytes} {locals = locals} place own ty first variant index offset
+          (place_right {bytes = bytes} {locals = locals} place own first place_is shows) found)
+  place_right {bytes} {locals} (element_of place index) c terms compiled shows =
+      let ((own, first), place_is, more) =
+        bind_found (place_terms s.context s.homes place) _ compiled in
+      let ((size, ty), found, more) = bind_found (elements_found s.context own) _ more in
+      let ((kind, w), number, same) = bind_found (operand_number s.context s.homes index) _ more in
+      subst (λ (t : Concrete × (ℕ → Term)). Located (element_of place index) t.0 t.1 bytes locals)
+        (some-injective _ _ same)
+        (in_elements {bytes = bytes} {locals = locals} place own ty first size index kind w
+          (place_right {bytes = bytes} {locals = locals} place own first place_is (
+            fewer {bytes = bytes} {locals = locals}
+              (λ x. or_right (is_read index x) (is_from place x)) shows))
+          found number
+          (fewer {bytes = bytes} {locals = locals}
+            (λ x. or_left (is_read index x) (is_from place x)) shows)
+          (read s.context locals index) refl)
+  place_right {bytes} {locals} (further place count) c terms compiled shows =
+      let ((own, first), place_is, more) =
+        bind_found (place_terms s.context s.homes place) _ compiled in
+      let (layout, laid, more) = bind_found (layout_of s.context.declarations own) _ more in
+      let ((kind, w), number, same) = bind_found (operand_number s.context s.homes count) _ more in
+      subst (λ (t : Concrete × (ℕ → Term)). Located (further place count) t.0 t.1 bytes locals)
+        (some-injective _ _ same)
+        (in_further {bytes = bytes} {locals = locals} place own first layout count kind w
+          (place_right {bytes = bytes} {locals = locals} place own first place_is (
+            fewer {bytes = bytes} {locals = locals}
+              (λ x. or_right (is_read count x) (is_from place x)) shows))
+          laid number
+          (fewer {bytes = bytes} {locals = locals}
+            (λ x. or_left (is_read count x) (is_from place x)) shows)
+          (read s.context locals count) refl)
+
+  -- Terms for a place stay right while something is written at `b`, if that is in no home of the locals used.
+  pub steady_points :
+      {bytes : ℕ → ℕ} {locals : Locals} (used : Local → Bool) (terms : ℕ → Term)
+      (n size b length : ℕ)
+      → Points used terms n bytes locals
+      → Shows s little used bytes locals
+      → Reachable s.places.ram (Taken s) n size
+      → ((x : Local) (home : Home)
+          → used x ≡ true
+          → IsHome s (suc x) home
+          → 0 < length
+          → 0 < home.layout.size
+          → Apart b length (s.base + home.offset) home.layout.size)
+      → Steady s.base s.places terms n size b length bytes
+  steady_points {bytes} {locals} used terms n size b length points shows reach apart = record {
+    inside = λ some.
+        let (low, _, _) = reach 0 some in
+        let (_, high, _) = reach (size - 1) omega in
+        covering s.places.ram n size (omega low) (omega high);
+    few = points.few;
+    is = λ changed i small kept less.
+        let (at_is, reads) = points.is changed i (record {
+          small = small;
+          shown = λ x home v is_used home_is given.
+              has_still {bytes = bytes} {changed = changed}
+                (λ j inside. kept (s.base + home.offset + j) (
+                  elsewhere (s.base + home.offset + j) (s.base + home.offset) home.layout.size
+                    (λ filled. apart x home is_used home_is filled omega) omega omega))
+                (shows.shown x home v is_used home_is given);
+        }) in
+        let (_, high, _) = reach i less in (at_is ∙ mod-eq_of_lt (omega (high, s.low)), reads);
+  }
+    where
+      elsewhere : (o a n : ℕ)
+          → (0 < length → Apart b length a n)
+          → a ≤ o
+          → o < a + n
+          → (o < b) ⊎ (b + length ≤ o)
+      elsewhere o a n apart low high = by_order (compare o b) (compare 0 length)
+        where
+          by_order : (o < b) ⊎ (b ≤ o) → (0 < length) ⊎ (length ≤ 0) → (o < b) ⊎ (b + length ≤ o)
+          by_order (inl before) _ = inl before
+          by_order (inr past) (inr none_left) = inr omega
+          by_order (inr past) (inl filled) = elim (apart filled) [
+            | inl left ↦ inr omega
+            | inr right ↦ inl omega
+          ]

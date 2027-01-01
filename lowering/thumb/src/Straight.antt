@@ -22,6 +22,7 @@ from RattleMemory.Memory use Memory
 from RattleTrees.Node use fault, ret, ◌⊕◌
 from RattleTrees.Proofs.Tree use pure-bind, root-node
 from RattleTrees.Tree use Tree, root, ◌>>=◌
+from ThumbLowering.Addressing use is_from, place_terms
 from ThumbLowering.Commands use CanRun, Command, Roomy, after, nothing
 from ThumbLowering.Converting use
     cast_operate, cast_right, truncated_right, unary_operate, unary_right
@@ -32,7 +33,7 @@ from ThumbLowering.Matching use
 from ThumbLowering.Numbers use Span, numeric
 from ThumbLowering.Operands use AtHand, operate, right
 from ThumbLowering.Operators use Delivers
-from ThumbLowering.Putting use Elsewhere, PutsValue, is_from, place_terms, put, put_right, put_wide
+from ThumbLowering.Putting use Elsewhere, PutsValue, put, put_right, put_wide
 from ThumbLowering.Reaches use Reaches, ends, faulted, faults, faults-bind, returned
 from ThumbLowering.Reading use
     Shows, is_read, operand_number, operand_right, scalar_found, scalar_of, typed_found
