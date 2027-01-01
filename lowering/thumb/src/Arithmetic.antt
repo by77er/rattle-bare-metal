@@ -1,0 +1,394 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Arithmetic and comparisons on numbers of up to 64 bits, in words.
+from Prim.Native.Nat use bit_and, bit_or, bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from ThumbLowering.Numbers use Span, eight, four, length_of, one, two
+use ThumbLowering.Terms
+from ThumbLowering.Terms use Binary, Readable, Term, apply, binary, depth, value
+from ThumbLowering.Wides use Wide, number_at, zero_term
+from ThumbLowering.World use Places
+from native.Bits use
+    bit_and-div-two-pow, bit_and-mod-two-pow, bit_or-div-two-pow, bit_or-mod-two-pow, bit_xor-div-two-pow,
+    bit_xor-mod-two-pow
+from native.Bool use
+    eqb, eqb-eq-false_iff, eqb-eq-true_iff, leb, leb-eq-false_iff, leb-eq-true_iff, ltb, ltb-eq-false_iff, ltb-eq-true_iff
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## In words
+
+-- Only the widest numbers have a second word.
+abbrev pub two_parts : Span → (low high : Term) → Wide
+two_parts eight low high = record { low = low; high = high }
+two_parts _ low high = record { low = low; high = zero_term }
+
+abbrev pub sum_of : Span → (a b : Wide) → Wide
+sum_of span a b = two_parts span (binary Terms.add a.low b.low)
+  (binary Terms.add (binary Terms.add a.high b.high) (binary Terms.carries a.low b.low))
+
+abbrev pub difference_of : Span → (a b : Wide) → Wide
+difference_of span a b = two_parts span (binary Terms.subtract a.low b.low)
+  (binary Terms.subtract (binary Terms.subtract a.high b.high) (binary Terms.is_below a.low b.low))
+
+abbrev pub product_of : Span → (a b : Wide) → Wide
+product_of span a b = two_parts span (binary Terms.multiply a.low b.low)
+  (binary Terms.add (binary Terms.high a.low b.low)
+    (binary Terms.add (binary Terms.multiply a.low b.high) (binary Terms.multiply a.high b.low)))
+
+abbrev pub bitwise_of : Binary → Span → (a b : Wide) → Wide
+bitwise_of op span a b = two_parts span (binary op a.low b.low) (binary op a.high b.high)
+
+-- ## Their values
+
+pub apply_few : (op : Binary) (a b : ℕ) → apply op a b < 2 ^ 32
+apply_few = elim [
+  | Terms.add ↦ λ _ _. omega
+  | Terms.subtract ↦ λ _ _. omega
+  | Terms.multiply ↦ λ _ _. omega
+  | Terms.high ↦ λ _ _. omega
+  | Terms.and ↦ λ _ _. omega
+  | Terms.or ↦ λ _ _. omega
+  | Terms.xor ↦ λ _ _. omega
+  | Terms.shift_left ↦ λ _ _. omega
+  | Terms.shift_right ↦ λ _ _. omega
+  | Terms.is_equal ↦ λ a b. bit_few (eqb a b)
+  | Terms.is_below ↦ λ a b. bit_few (ltb a b)
+  | Terms.carries ↦ λ a b. bit_few (leb (2 ^ 32) (a + b))
+]
+  where
+    bit_few : (b : Bool) → cond b 1 0 < 2 ^ 32
+    bit_few true = omega
+    bit_few false = omega
+
+carry_is : (x y : ℕ) → x < 2 ^ 32 → y < 2 ^ 32 → cond (leb (2 ^ 32) (x + y)) 1 0 ≡ (x + y) / 2 ^ 32
+carry_is x y x_few y_few = by_test (leb (2 ^ 32) (x + y)) refl
+  where
+    by_test : (b : Bool) → leb (2 ^ 32) (x + y) ≡ b → cond b 1 0 ≡ (x + y) / 2 ^ 32
+    by_test true is = omega ((leb-eq-true_iff _ _).0 is)
+    by_test false is = omega ((leb-eq-false_iff _ _).0 is)
+
+borrow_is : (x y : ℕ) → x < 2 ^ 32 → y < 2 ^ 32 → cond (ltb x y) 1 0 ≡ 1 - (x + (2 ^ 32 - y)) / 2 ^ 32
+borrow_is x y x_few y_few = by_test (ltb x y) refl
+  where
+    by_test : (b : Bool) → ltb x y ≡ b → cond b 1 0 ≡ 1 - (x + (2 ^ 32 - y)) / 2 ^ 32
+    by_test true is = omega ((ltb-eq-true_iff _ _).0 is)
+    by_test false is = omega ((ltb-eq-false_iff _ _).0 is)
+
+-- The lowest bytes of an operation's result, on `xl + 2 ^ 32 * xh` and `yl + 2 ^ 32 * yh`.
+mod _ (xl xh yl yh : ℕ) (xl_few : xl < 2 ^ 32) (xh_few : xh < 2 ^ 32) (yl_few : yl < 2 ^ 32) (yh_few : yh < 2 ^ 32) where
+  abbrev x : ℕ
+  x = xl + 2 ^ 32 * xh
+  abbrev y : ℕ
+  y = yl + 2 ^ 32 * yh
+
+  low_part : (n m : ℕ) (span : Span) → ¬ (span ≡ eight) → n % 2 ^ 32 ≡ m % 2 ^ 32
+      → n % 256 ^ length_of span ≡ m % 256 ^ length_of span
+  low_part n m one _ same = omega same
+  low_part n m two _ same = omega same
+  low_part n m four _ same = omega same
+  low_part n m eight never _ = absurd (never refl)
+
+  wide_sum : (apply Terms.add xl yl
+        + 2 ^ 32 * apply Terms.add (apply Terms.add xh yh) (apply Terms.carries xl yl)) % 256 ^ 8
+      ≡ (x + y) % 256 ^ 8
+  wide_sum = ap (λ c. ((xl + yl) % 2 ^ 32 + 2 ^ 32 * (((xh + yh) % 2 ^ 32 + c) % 2 ^ 32)) % 256 ^ 8)
+      (carry_is xl yl xl_few yl_few) ∙ omega
+
+  wide_difference : (apply Terms.subtract xl yl
+        + 2 ^ 32 * apply Terms.subtract (apply Terms.subtract xh yh) (apply Terms.is_below xl yl)) % 256 ^ 8
+      ≡ (x + (256 ^ 8 - y)) % 256 ^ 8
+  wide_difference =
+      ap (λ c. ((xl + (2 ^ 32 - yl)) % 2 ^ 32 + 2 ^ 32 * (((xh + (2 ^ 32 - yh)) % 2 ^ 32 + (2 ^ 32 - c)) % 2 ^ 32)) % 256 ^ 8)
+        (borrow_is xl yl xl_few yl_few) ∙ omega
+
+  wide_product : (apply Terms.multiply xl yl
+        + 2 ^ 32 * apply Terms.add (apply Terms.high xl yl)
+          (apply Terms.add (apply Terms.multiply xl yh) (apply Terms.multiply xh yl))) % 256 ^ 8
+      ≡ x * y % 256 ^ 8
+  wide_product =
+      let p : ℕ = xl * yl in
+      let q : ℕ = xl * yh in
+      let r : ℕ = xh * yl in
+      let s : ℕ = xh * yh in
+      let total : x * y ≡ p + 2 ^ 32 * q + 2 ^ 32 * r + 2 ^ 64 * s = grind in
+      omega only (total)
+
+-- ## Comparisons, as 1 or 0
+
+abbrev pub flag : Bool → ℕ
+flag b = cond b 1 0
+
+abbrev pub equal_of : Span → (a b : Wide) → Term
+equal_of eight a b = binary Terms.and (binary Terms.is_equal a.low b.low) (binary Terms.is_equal a.high b.high)
+equal_of _ a b = binary Terms.is_equal a.low b.low
+
+abbrev pub below_of : Span → (a b : Wide) → Term
+below_of eight a b = binary Terms.or (binary Terms.is_below a.high b.high)
+  (binary Terms.and (binary Terms.is_equal a.high b.high) (binary Terms.is_below a.low b.low))
+below_of _ a b = binary Terms.is_below a.low b.low
+
+-- Signed numbers in the order of unsigned ones: the sign is at the top, and it is turned round.
+abbrev top : ℕ
+top = 2 ^ 31
+
+abbrev pub turned : Span → Wide → Wide
+turned eight a = record { low = a.low; high = binary Terms.add a.high (Terms.number top) }
+turned four a = record { low = binary Terms.add a.low (Terms.number top); high = zero_term }
+turned two a = record {
+  low = binary Terms.add (binary Terms.shift_left a.low (Terms.number 16)) (Terms.number top); high = zero_term }
+turned one a = record {
+  low = binary Terms.add (binary Terms.shift_left a.low (Terms.number 24)) (Terms.number top); high = zero_term }
+
+abbrev pub negated : Term → Term
+negated t = binary Terms.subtract (Terms.number 1) t
+
+pub negated_is : (b : Bool) → apply Terms.subtract (1 % 2 ^ 32) (flag b) ≡ flag (not b)
+negated_is true = refl
+negated_is false = refl
+
+mod _ (xl xh yl yh : ℕ) (xl_few : xl < 2 ^ 32) (xh_few : xh < 2 ^ 32) (yl_few : yl < 2 ^ 32) (yh_few : yh < 2 ^ 32) where
+  both_equal : apply Terms.and (flag (eqb xl yl)) (flag (eqb xh yh)) ≡ flag (eqb (xl + 2 ^ 32 * xh) (yl + 2 ^ 32 * yh))
+  both_equal = by_test (eqb xl yl) (eqb xh yh) refl refl
+    where
+      by_test : (p q : Bool) → eqb xl yl ≡ p → eqb xh yh ≡ q
+          → apply Terms.and (flag p) (flag q) ≡ flag (eqb (xl + 2 ^ 32 * xh) (yl + 2 ^ 32 * yh))
+      by_test true true p q =
+          ap flag (sym ((eqb-eq-true_iff _ _).1 (omega ((eqb-eq-true_iff _ _).0 p, (eqb-eq-true_iff _ _).0 q))))
+      by_test true false p q =
+          ap flag (sym ((eqb-eq-false_iff _ _).1 λ same. (eqb-eq-false_iff _ _).0 q (omega same)))
+      by_test false q p _ = zero_and q
+          ∙ ap flag (sym ((eqb-eq-false_iff _ _).1 λ same. (eqb-eq-false_iff _ _).0 p (omega same)))
+        where
+          zero_and : (q : Bool) → apply Terms.and 0 (flag q) ≡ 0
+          zero_and true = refl
+          zero_and false = refl
+
+  either_below : apply Terms.or (flag (ltb xh yh)) (apply Terms.and (flag (eqb xh yh)) (flag (ltb xl yl)))
+      ≡ flag (ltb (xl + 2 ^ 32 * xh) (yl + 2 ^ 32 * yh))
+  either_below = by_test (ltb xh yh) (eqb xh yh) (ltb xl yl) refl refl refl
+    where
+      by_test : (p q r : Bool) → ltb xh yh ≡ p → eqb xh yh ≡ q → ltb xl yl ≡ r
+          → apply Terms.or (flag p) (apply Terms.and (flag q) (flag r)) ≡ flag (ltb (xl + 2 ^ 32 * xh) (yl + 2 ^ 32 * yh))
+      by_test true q r p_is q_is r_is = computed q r
+          ∙ ap flag (sym ((ltb-eq-true_iff _ _).1 (omega ((ltb-eq-true_iff _ _).0 p_is))))
+        where
+          computed : (q r : Bool) → apply Terms.or 1 (apply Terms.and (flag q) (flag r)) ≡ 1
+          computed true true = refl
+          computed true false = refl
+          computed false true = refl
+          computed false false = refl
+      by_test false true true p_is q_is r_is =
+          ap flag (sym ((ltb-eq-true_iff _ _).1 (omega ((eqb-eq-true_iff _ _).0 q_is, (ltb-eq-true_iff _ _).0 r_is))))
+      by_test false true false p_is q_is r_is =
+          ap flag (sym ((ltb-eq-false_iff _ _).1 (omega ((eqb-eq-true_iff _ _).0 q_is, (ltb-eq-false_iff _ _).0 r_is))))
+      by_test false false r p_is q_is r_is = computed r
+          ∙ ap flag (sym ((ltb-eq-false_iff _ _).1
+            (omega ((ltb-eq-false_iff _ _).0 p_is, (eqb-eq-false_iff _ _).0 q_is))))
+        where
+          computed : (r : Bool) → apply Terms.or 0 (apply Terms.and 0 (flag r)) ≡ 0
+          computed true = refl
+          computed false = refl
+
+-- ## Together
+
+mod _ (base : ℕ) (places : Places) (bytes : ℕ → ℕ) where
+  -- A word that code can compute.
+  pub record Good (d : ℕ) (t : Term) : Type 0 where
+    pub reads : Readable base bytes places.ram t
+    pub few : value base bytes t < 2 ^ 32
+    pub deep : depth t ≤ d
+
+  pub a_number : (n : ℕ) → Good 1 (Terms.number n)
+  a_number n = record { reads = tt; few = omega; deep = omega }
+
+  pub with_both : (op : Binary) {t u : Term} {d e : ℕ} (n : ℕ) → Good d t → Good e u → d ≤ n → suc e ≤ n → 2 ≤ n
+      → Good n (binary op t u)
+  with_both op {t} {u} n first second small small' two' = record {
+    reads = (first.reads, second.reads);
+    few = apply_few op (value base bytes t) (value base bytes u);
+    deep = omega (first.deep, second.deep);
+  }
+
+  -- An operand: each word is at hand.
+  pub record Light (w : Wide) : Type 0 where
+    pub low : Good 1 w.low
+    pub high : Good 1 w.high
+
+  pub record Result (span : Span) (w : Wide) (n : ℕ) : Type 0 where
+    pub low : Good 6 w.low
+    pub high : Good 6 w.high
+    pub is : number_at base places bytes w % 256 ^ length_of span ≡ n % 256 ^ length_of span
+
+  narrow : (span : Span) → ¬ (span ≡ eight) → (t : Term) → (n : ℕ) → Good 6 t
+      → value base bytes t % 2 ^ 32 ≡ n % 2 ^ 32
+      → Result span (record { low = t; high = zero_term }) n
+  narrow span other t n good is = record {
+    low = good;
+    high = record { reads = tt; few = omega; deep = omega };
+    is = low_part 0 0 0 0 omega omega omega omega (value base bytes t + 2 ^ 32 * 0) n span other (omega is);
+  }
+
+  not_eight : (span : Span) → (elim span as (λ _. Type 0) [ eight ↦ ⊥ | _ ↦ Unit ]) → ¬ (span ≡ eight)
+  not_eight span here same = subst (λ s. elim s as (λ _. Type 0) [ eight ↦ ⊥ | _ ↦ Unit ]) same here
+
+  low_is : (l h : ℕ) → l < 2 ^ 32 → (l + 2 ^ 32 * h) % 2 ^ 32 ≡ l
+  low_is l h few = omega
+  high_is : (l h : ℕ) → l < 2 ^ 32 → (l + 2 ^ 32 * h) / 2 ^ 32 ≡ h
+  high_is l h few = omega
+
+  by_span : (span : Span) (n p q : ℕ) {t u : Term} → Good 6 t → Good 6 u
+      → value base bytes t ≡ p % 2 ^ 32
+      → value base bytes u ≡ q % 2 ^ 32
+      → (p ≡ n % 2 ^ 32) × (q ≡ n / 2 ^ 32)
+      → Result span (two_parts span t u) n
+  by_span eight n p q t_good u_good t_is u_is (p_is, q_is) =
+      record { low = t_good; high = u_good; is = omega (t_is, u_is, p_is, q_is) }
+  by_span one n p q t_good u_good t_is u_is (p_is, q_is) = narrow one (not_eight one tt) _ n t_good (omega (t_is, p_is))
+  by_span two n p q t_good u_good t_is u_is (p_is, q_is) = narrow two (not_eight two tt) _ n t_good (omega (t_is, p_is))
+  by_span four n p q t_good u_good t_is u_is (p_is, q_is) = narrow four (not_eight four tt) _ n t_good (omega (t_is, p_is))
+
+  mod _ (a b : Wide) (a_is : Light a) (b_is : Light b) where
+    abbrev al : ℕ
+    al = value base bytes a.low
+    abbrev ah : ℕ
+    ah = value base bytes a.high
+    abbrev bl : ℕ
+    bl = value base bytes b.low
+    abbrev bh : ℕ
+    bh = value base bytes b.high
+
+    pub sum_good : (span : Span) → Result span (sum_of span a b) (number_at base places bytes a + number_at base places bytes b)
+    sum_good eight = record {
+      low = with_both Terms.add 6 a_is.low b_is.low omega omega omega;
+      high = with_both Terms.add 6 (with_both Terms.add 2 a_is.high b_is.high omega omega omega)
+        (with_both Terms.carries 2 a_is.low b_is.low omega omega omega) omega omega omega;
+      is = wide_sum al ah bl bh a_is.low.few a_is.high.few b_is.low.few b_is.high.few;
+    }
+    sum_good one = narrow one (not_eight one tt) _ _ (with_both Terms.add 6 a_is.low b_is.low omega omega omega) omega
+    sum_good two = narrow two (not_eight two tt) _ _ (with_both Terms.add 6 a_is.low b_is.low omega omega omega) omega
+    sum_good four = narrow four (not_eight four tt) _ _ (with_both Terms.add 6 a_is.low b_is.low omega omega omega) omega
+
+    pub difference_good : (span : Span)
+        → Result span (difference_of span a b) (number_at base places bytes a + (256 ^ 8 - number_at base places bytes b))
+    difference_good eight = record {
+      low = with_both Terms.subtract 6 a_is.low b_is.low omega omega omega;
+      high = with_both Terms.subtract 6 (with_both Terms.subtract 2 a_is.high b_is.high omega omega omega)
+        (with_both Terms.is_below 2 a_is.low b_is.low omega omega omega) omega omega omega;
+      is = wide_difference al ah bl bh a_is.low.few a_is.high.few b_is.low.few b_is.high.few;
+    }
+    difference_good one = narrow one (not_eight one tt) _ _ (with_both Terms.subtract 6 a_is.low b_is.low omega omega omega)
+      (omega (b_is.low.few, b_is.high.few))
+    difference_good two = narrow two (not_eight two tt) _ _ (with_both Terms.subtract 6 a_is.low b_is.low omega omega omega)
+      (omega (b_is.low.few, b_is.high.few))
+    difference_good four = narrow four (not_eight four tt) _ _ (with_both Terms.subtract 6 a_is.low b_is.low omega omega omega)
+      (omega (b_is.low.few, b_is.high.few))
+
+    low_product : al * bl % 2 ^ 32 % 2 ^ 32 ≡ (al + 2 ^ 32 * ah) * (bl + 2 ^ 32 * bh) % 2 ^ 32
+    low_product =
+        let total : (al + 2 ^ 32 * ah) * (bl + 2 ^ 32 * bh) ≡ al * bl + 2 ^ 32 * (al * bh + ah * bl + 2 ^ 32 * (ah * bh)) = grind in
+        omega total
+
+    pub product_good : (span : Span) → Result span (product_of span a b) (number_at base places bytes a * number_at base places bytes b)
+    product_good eight = record {
+      low = with_both Terms.multiply 6 a_is.low b_is.low omega omega omega;
+      high = with_both Terms.add 6 (with_both Terms.high 2 a_is.low b_is.low omega omega omega)
+        (with_both Terms.add 3 (with_both Terms.multiply 2 a_is.low b_is.high omega omega omega)
+          (with_both Terms.multiply 2 a_is.high b_is.low omega omega omega) omega omega omega) omega omega omega;
+      is = wide_product al ah bl bh a_is.low.few a_is.high.few b_is.low.few b_is.high.few;
+    }
+    product_good one = narrow one (not_eight one tt) _ _ (with_both Terms.multiply 6 a_is.low b_is.low omega omega omega) low_product
+    product_good two = narrow two (not_eight two tt) _ _ (with_both Terms.multiply 6 a_is.low b_is.low omega omega omega) low_product
+    product_good four = narrow four (not_eight four tt) _ _ (with_both Terms.multiply 6 a_is.low b_is.low omega omega omega) low_product
+
+    bitwise_parts : (f : ℕ → ℕ → ℕ)
+        → ((x y : ℕ) → f x y % 2 ^ 32 ≡ f (x % 2 ^ 32) (y % 2 ^ 32))
+        → ((x y : ℕ) → f x y / 2 ^ 32 ≡ f (x / 2 ^ 32) (y / 2 ^ 32))
+        → (f al bl ≡ f (number_at base places bytes a) (number_at base places bytes b) % 2 ^ 32)
+          × (f ah bh ≡ f (number_at base places bytes a) (number_at base places bytes b) / 2 ^ 32)
+    bitwise_parts f keeps_low keeps_high =
+        (sym (keeps_low (number_at base places bytes a) (number_at base places bytes b)
+            ∙ (λ j. f (low_is al ah (a_is.low.few) j) (low_is bl bh (b_is.low.few) j))),
+         sym (keeps_high (number_at base places bytes a) (number_at base places bytes b)
+            ∙ (λ j. f (high_is al ah (a_is.low.few) j) (high_is bl bh (b_is.low.few) j))))
+
+    pub and_good : (span : Span)
+        → Result span (bitwise_of Terms.and span a b) (bit_and (number_at base places bytes a) (number_at base places bytes b))
+    and_good span = by_span span _ (bit_and al bl) (bit_and ah bh) (with_both Terms.and 6 a_is.low b_is.low omega omega omega)
+      (with_both Terms.and 6 a_is.high b_is.high omega omega omega) refl refl
+      (bitwise_parts bit_and (bit_and-mod-two-pow 32) (bit_and-div-two-pow 32))
+
+    pub or_good : (span : Span)
+        → Result span (bitwise_of Terms.or span a b) (bit_or (number_at base places bytes a) (number_at base places bytes b))
+    or_good span = by_span span _ (bit_or al bl) (bit_or ah bh) (with_both Terms.or 6 a_is.low b_is.low omega omega omega)
+      (with_both Terms.or 6 a_is.high b_is.high omega omega omega) refl refl
+      (bitwise_parts bit_or (bit_or-mod-two-pow 32) (bit_or-div-two-pow 32))
+
+    pub xor_good : (span : Span)
+        → Result span (bitwise_of Terms.xor span a b) (bit_xor (number_at base places bytes a) (number_at base places bytes b))
+    xor_good span = by_span span _ (bit_xor al bl) (bit_xor ah bh) (with_both Terms.xor 6 a_is.low b_is.low omega omega omega)
+      (with_both Terms.xor 6 a_is.high b_is.high omega omega omega) refl refl
+      (bitwise_parts bit_xor (bit_xor-mod-two-pow 32) (bit_xor-div-two-pow 32))
+
+  -- A word that is 1 or 0.
+  pub record IsFlag (t : Term) (b : Bool) : Type 0 where
+    pub good : Good 5 t
+    pub is : value base bytes t ≡ flag b
+
+  pub flag_result : {t : Term} {b : Bool} (span : Span) → IsFlag t b
+      → Result span (record { low = t; high = zero_term }) (flag b)
+  flag_result {t} {b} span it = record {
+    low = record { reads = it.good.reads; few = it.good.few; deep = omega (it.good.deep) };
+    high = record { reads = tt; few = omega; deep = omega };
+    is = ap (λ n. n % 256 ^ length_of span) (omega (it.is));
+  }
+
+  pub not_flag : {t : Term} {b : Bool} → Good 4 t → value base bytes t ≡ flag b → IsFlag (negated t) (not b)
+  not_flag {t} {b} good is = record {
+    good = with_both Terms.subtract 5 (a_number 1) good omega omega omega;
+    is = ap (apply Terms.subtract (1 % 2 ^ 32)) is ∙ negated_is b;
+  }
+
+  -- Two numbers that are compared. All but the widest have nothing in their second words.
+  pub record Comparable (span : Span) (a b : Wide) : Type 0 where
+    pub a_low : Good (elim span [ eight ↦ 1 | _ ↦ 3 ]) a.low
+    pub a_high : Good 2 a.high
+    pub b_low : Good (elim span [ eight ↦ 1 | _ ↦ 3 ]) b.low
+    pub b_high : Good 2 b.high
+    pub a_narrow : ¬ (span ≡ eight) → value base bytes a.high ≡ 0
+    pub b_narrow : ¬ (span ≡ eight) → value base bytes b.high ≡ 0
+
+  mod _ (a b : Wide) where
+    abbrev xn : ℕ
+    xn = number_at base places bytes a
+    abbrev yn : ℕ
+    yn = number_at base places bytes b
+
+    alone : (test : ℕ → ℕ → Bool) (span : Span) → Comparable span a b → ¬ (span ≡ eight)
+        → flag (test (value base bytes a.low) (value base bytes b.low)) ≡ flag (test xn yn)
+    alone test span it other =
+        (λ j. flag (test (small (value base bytes a.low) _ (it.a_narrow other) j) (small (value base bytes b.low) _ (it.b_narrow other) j)))
+      where
+        small : (l h : ℕ) → h ≡ 0 → l ≡ l + 2 ^ 32 * h
+        small l h none = omega none
+
+    pub equal_good : (span : Span) → Comparable span a b
+        → Good 4 (equal_of span a b) × (value base bytes (equal_of span a b) ≡ flag (eqb xn yn))
+    equal_good eight it =
+        (with_both Terms.and 4 (with_both Terms.is_equal 2 it.a_low it.b_low omega omega omega)
+            (with_both Terms.is_equal 3 it.a_high it.b_high omega omega omega) omega omega omega,
+          both_equal (value base bytes a.low) (value base bytes a.high) (value base bytes b.low) (value base bytes b.high)
+            it.a_low.few it.a_high.few it.b_low.few it.b_high.few)
+    equal_good one it = (with_both Terms.is_equal 4 it.a_low it.b_low omega omega omega, alone eqb one it (not_eight one tt))
+    equal_good two it = (with_both Terms.is_equal 4 it.a_low it.b_low omega omega omega, alone eqb two it (not_eight two tt))
+    equal_good four it = (with_both Terms.is_equal 4 it.a_low it.b_low omega omega omega, alone eqb four it (not_eight four tt))
+
+    pub below_good : (span : Span) → Comparable span a b
+        → Good 4 (below_of span a b) × (value base bytes (below_of span a b) ≡ flag (ltb xn yn))
+    below_good eight it =
+        (with_both Terms.or 4 (with_both Terms.is_below 3 it.a_high it.b_high omega omega omega)
+            (with_both Terms.and 3 (with_both Terms.is_equal 3 it.a_high it.b_high omega omega omega)
+              (with_both Terms.is_below 2 it.a_low it.b_low omega omega omega) omega omega omega) omega omega omega,
+          either_below (value base bytes a.low) (value base bytes a.high) (value base bytes b.low) (value base bytes b.high)
+            it.a_low.few it.a_high.few it.b_low.few it.b_high.few)
+    below_good one it = (with_both Terms.is_below 4 it.a_low it.b_low omega omega omega, alone ltb one it (not_eight one tt))
+    below_good two it = (with_both Terms.is_below 4 it.a_low it.b_low omega omega omega, alone ltb two it (not_eight two tt))
+    below_good four it = (with_both Terms.is_below 4 it.a_low it.b_low omega omega omega, alone ltb four it (not_eight four tt))

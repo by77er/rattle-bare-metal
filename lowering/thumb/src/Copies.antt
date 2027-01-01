@@ -32,7 +32,7 @@ mod _ (base : ℕ) (places : Places) where
   -- Terms for the addresses of `size` bytes at `a`, which still are after something is written at `b`.
   pub record Steady (terms : ℕ → Term) (a size b length : ℕ) (bytes : ℕ → ℕ) : Type 0 where
     pub inside : 0 < size → covers places.ram a size ≡ true
-    pub few : (i : ℕ) → depth (terms i) ≤ 7
+    pub few : (i : ℕ) → depth (terms i) ≤ 6
     pub is : (changed : ℕ → ℕ) (i : ℕ) → Keeps b length bytes changed → i < size
         → (value base changed (terms i) ≡ a + i) × Readable base changed places.ram (terms i)
 
@@ -102,7 +102,7 @@ mod _ (base : ℕ) (places : Places) where
 
     roomy : (unit : Size) (count at : ℕ) → Roomy (copies unit count at to from)
     roomy unit zero at = tt
-    roomy unit (suc n) at = ((omega (steady_to.few at), steady_from.few at), roomy unit n (at + bytes_of unit))
+    roomy unit (suc n) at = ((omega (steady_to.few at), omega (steady_from.few at)), roomy unit n (at + bytes_of unit))
 
     pub copying : ((k : ℕ) → bytes k < 256)
         → Roomy (copy size to from) × CanRun base places (copy size to from) bytes

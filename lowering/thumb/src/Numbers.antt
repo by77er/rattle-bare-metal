@@ -1,19 +1,15 @@
 -- SPDX-License-Identifier: Apache-2.0
 -- Integers, `bool`s and pointers as numbers: what their bytes in memory say.
-from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
-from RattleIntegers.Integer use ℤ
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌
 from RattleLanguage.Bytes use Bytes, digits, number_bytes
-from RattleLanguage.Layout use layout_of
 from RattleLanguage.Layout.Scalars use Layout, pointer_layout, scalar_layout
-from RattleLanguage.Options use only_if
 from RattleLanguage.Proofs.Options use only_if_found
 from RattleLanguage.Proofs.Value use eq_of_eqb_IntTy, to_bits-lt
 from RattleLanguage.Syntax use IntTy, Ty, int, non_null, raw_pointer
 use RattleLanguage.Syntax
-from RattleLanguage.Target use PointerSize, Target, bits32, bits64, little_endian, word_bytes
+from RattleLanguage.Target use Target, bits32, bits64, little_endian, word_bytes
 from RattleLanguage.Types use Concrete, scalar
 from RattleLanguage.Value use Byte, Provenance, Value, byte, eqb_IntTy, fits, no_provenance, ptr, to_bits, width
-use RattleLanguage.Value
 from ThumbLowering.Blocks use Shown
 from ThumbLowering.Bytes use byte_of_read, read_number
 from ThumbLowering.Known use both_true
@@ -93,13 +89,48 @@ shown_read g a size m p small is i n q less same =
 
 -- ## Values that are numbers
 
+-- The sizes of numbers. The last takes two words.
+pub data Span : Type 0 where
+  one two four eight : Span
+
+abbrev pub length_of : Span → ℕ
+length_of = elim [ one ↦ 1 | two ↦ 2 | four ↦ 4 | eight ↦ 8 ]
+
+abbrev pub int_span : IntTy → Option Span
+int_span = elim [
+  | RattleLanguage.Syntax.u8 ↦ some one | RattleLanguage.Syntax.i8 ↦ some one
+  | RattleLanguage.Syntax.u16 ↦ some two | RattleLanguage.Syntax.i16 ↦ some two
+  | RattleLanguage.Syntax.u32 ↦ some four | RattleLanguage.Syntax.i32 ↦ some four
+  | RattleLanguage.Syntax.u64 ↦ some eight | RattleLanguage.Syntax.i64 ↦ some eight
+  | _ ↦ none
+]
+
+abbrev pub pointer_span : Target → Span
+pointer_span target = elim target.pointer_size [ bits32 ↦ four | bits64 ↦ eight ]
+
 -- The size of a type whose values compiled code computes with.
-abbrev pub numeric : Target → Concrete → Option ℕ
-numeric target (scalar Ty.bool) = some 1
-numeric target (scalar (int ty)) = only_if (leb (width ty) 64) (width ty / 8)
-numeric target (scalar raw_pointer) = some (word_bytes target)
-numeric target (scalar non_null) = some (word_bytes target)
+abbrev pub numeric : Target → Concrete → Option Span
+numeric target (scalar Ty.bool) = some one
+numeric target (scalar (int ty)) = int_span ty
+numeric target (scalar raw_pointer) = some (pointer_span target)
+numeric target (scalar non_null) = some (pointer_span target)
 numeric target _ = none
+
+pub int_length : (ty : IntTy) (span : Span) → int_span ty ≡ some span → width ty / 8 ≡ length_of span
+int_length RattleLanguage.Syntax.u8 span is = ap length_of (some-injective one span is)
+int_length RattleLanguage.Syntax.i8 span is = ap length_of (some-injective one span is)
+int_length RattleLanguage.Syntax.u16 span is = ap length_of (some-injective two span is)
+int_length RattleLanguage.Syntax.i16 span is = ap length_of (some-injective two span is)
+int_length RattleLanguage.Syntax.u32 span is = ap length_of (some-injective four span is)
+int_length RattleLanguage.Syntax.i32 span is = ap length_of (some-injective four span is)
+int_length RattleLanguage.Syntax.u64 span is = ap length_of (some-injective eight span is)
+int_length RattleLanguage.Syntax.i64 span is = ap length_of (some-injective eight span is)
+int_length _ span never = absurd (none-ne-some _ never)
+
+pub pointer_length : (target : Target) → word_bytes target ≡ length_of (pointer_span target)
+pointer_length target = elim target.pointer_size
+    as (λ p. (elim p [ bits32 ↦ 4 | bits64 ↦ 8 ]) ≡ length_of (elim p [ bits32 ↦ four | bits64 ↦ eight ]))
+    [ bits32 ↦ refl | bits64 ↦ refl ]
 
 mod _ (target : Target) where
   abbrev pub value_size : Value → ℕ
@@ -140,13 +171,13 @@ mod _ (target : Target) where
         (layout.size ≡ size)
         × ((nans : ℕ) (v : Value) (encoded : Bytes) → layout.encode nans v ≡ some encoded → IsNumber size v encoded)
 
-    of_pointer : (lowest : ℕ) (layout : Layout) (size : ℕ)
-        → some (word_bytes target) ≡ some size
+    of_pointer : (lowest : ℕ) (layout : Layout) (span : Span)
+        → some (pointer_span target) ≡ some span
         → some (pointer_layout target lowest) ≡ some layout
-        → Encodes size layout
-    of_pointer lowest layout size sized laid =
-        let size_is = some-injective _ size sized in
-        subst (Encodes size) (some-injective _ _ laid) (size_is, λ nans. elim [
+        → Encodes (length_of span) layout
+    of_pointer lowest layout span sized laid =
+        let size_is = pointer_length target ∙ ap length_of (some-injective _ span sized) in
+        subst (Encodes (length_of span)) (some-injective _ _ laid) (size_is, λ nans. elim [
           | ptr p ↦ λ encoded is.
               let (fits_it, same) = only_if_found (leb lowest p.address && ltb p.address (256 ^ word_bytes target)) _ is in
               record {
@@ -159,36 +190,36 @@ mod _ (target : Target) where
           | _ ↦ λ encoded never. absurd (none-ne-some _ never)
         ])
 
-    of_scalar : (ty : Ty) (layout : Layout) (size : ℕ)
-        → numeric target (scalar ty) ≡ some size
+    of_scalar : (ty : Ty) (layout : Layout) (span : Span)
+        → numeric target (scalar ty) ≡ some span
         → scalar_layout target ty ≡ some layout
-        → Encodes size layout
-    of_scalar Ty.bool layout size sized laid = subst (Encodes size) (some-injective _ _ laid)
-      (some-injective 1 size sized, λ nans. elim [
+        → Encodes (length_of span) layout
+    of_scalar Ty.bool layout span sized laid = subst (Encodes (length_of span)) (some-injective _ _ laid)
+      (ap length_of (some-injective one span sized), λ nans. elim [
         | Value.bool b ↦ λ encoded is. record {
           from = no_provenance;
-          sized = some-injective 1 size sized;
-          few = subst (λ n. cond b 1 0 < 256 ^ n) (some-injective 1 size sized) (bit_small b);
+          sized = ap length_of (some-injective one span sized);
+          few = subst (λ n. cond b 1 0 < 256 ^ length_of n) (some-injective one span sized) (bit_small b);
           is = sym (some-injective _ _ is) ∙ in_digits 1 (cond b 1 0) no_provenance;
         }
         | _ ↦ λ encoded never. absurd (none-ne-some _ never)
       ])
-    of_scalar (int ty) layout size sized laid =
-        let (_, size_is) = only_if_found (leb (width ty) 64) (width ty / 8) sized in
-        subst (Encodes size) (some-injective _ _ laid) (size_is, λ nans. elim [
+    of_scalar (int ty) layout span sized laid =
+        let size_is = int_length ty span sized in
+        subst (Encodes (length_of span)) (some-injective _ _ laid) (size_is, λ nans. elim [
           | Value.int own n ↦ λ encoded is.
               let (fits_it, same) = only_if_found (eqb_IntTy own ty && fits ty n) _ is in
               let own_is = eq_of_eqb_IntTy own ty (both_true (eqb_IntTy own ty) (fits ty n) fits_it).0 in
               record {
                 from = no_provenance;
                 sized = ap (λ t. width t / 8) own_is ∙ size_is;
-                few = subst (λ t. to_bits t n < 256 ^ size) (sym own_is)
+                few = subst (λ t. to_bits t n < 256 ^ length_of span) (sym own_is)
                   (subst (λ p. to_bits ty n < p) (whole_bytes ty ∙ ap (λ k. 256 ^ k) size_is) (to_bits-lt ty n));
                 is = sym same ∙ in_digits (width ty / 8) (to_bits ty n) no_provenance
                   ∙ ap (λ t. digits (to_bits t n) no_provenance) (sym own_is);
               }
           | _ ↦ λ encoded never. absurd (none-ne-some _ never)
         ])
-    of_scalar raw_pointer layout size sized laid = of_pointer 0 layout size sized laid
-    of_scalar non_null layout size sized laid = of_pointer 1 layout size sized laid
-    of_scalar _ layout size sized laid = absurd (none-ne-some _ sized)
+    of_scalar raw_pointer layout span sized laid = of_pointer 0 layout span sized laid
+    of_scalar non_null layout span sized laid = of_pointer 1 layout span sized laid
+    of_scalar _ layout span sized laid = absurd (none-ne-some _ sized)
