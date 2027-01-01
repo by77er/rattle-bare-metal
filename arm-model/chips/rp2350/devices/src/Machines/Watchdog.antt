@@ -1,0 +1,162 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- The watchdog (12.9), without its registers: it counts down and fires, unless the program loads it in
+-- time. What a chip does then is its own matter, so a watchdog that has fired does nothing more.
+from Peripherals.Machine use Machine
+use Peripherals.Words
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌
+from native.Bool use eqb, eqb-eq-false_iff, leb, leb-eq-false_iff
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub data Cause : Type 0 where
+  time_is_up : Cause
+  asked : Cause  -- by the program itself
+
+pub record Watchdog : Type 0 where
+  pub on : Bool
+  pub left : ℕ  -- ticks, in 24 bits
+  pub fired : Option Cause
+
+abbrev pub initial : Watchdog
+initial = record { on = false; left = 0; fired = none }
+
+-- ## A tick
+
+abbrev counts : Watchdog → Bool
+counts s = elim s.fired [ none ↦ s.on | some _ ↦ false ]
+
+-- `paused`: for a debugger.
+unfoldable pub tick : (paused : Bool) → Watchdog → Watchdog
+tick paused s =
+    cond (not paused && counts s)
+      (cond (leb s.left 1) (record s { left = 0; fired = some Cause.time_is_up })
+        (record s { left = s.left - 1 }))
+      s
+
+-- ## Orders
+
+pub data Order : Type 0 where
+  switch : (on : Bool) → Order
+  load : (left : ℕ) → Order
+  trigger : Order
+
+-- To switch it on with nothing left, or to load nothing while it is on, isn't covered: whether it fires
+-- then or begins at the other end isn't said.
+unfoldable pub obey : Order → Watchdog → Option Watchdog
+obey o s = elim s.fired [
+  | some _ ↦ none
+  | none ↦ elim o [
+    | Order.switch b ↦ Words.only_if (not (b && eqb s.left 0)) (some (record s { on = b }))
+    | Order.load n ↦ Words.only_if (not (s.on && eqb n 0)) (some (record s { left = n }))
+    | Order.trigger ↦ some (record s { fired = some Cause.asked })
+  ]
+]
+
+-- ## The machine
+
+pub data Input : Type 0 where
+  passes : (paused : Bool) → Input
+  order : Order → Input
+
+unfoldable pub step : Input → Watchdog → Option Watchdog
+unfolding tick obey
+step i s = elim i [ Input.passes p ↦ some (tick p s) | Input.order o ↦ obey o s ]
+
+abbrev pub machine : Machine
+machine = record {
+  State = Watchdog;
+  Input = Input;
+  Output = Option Cause;
+  initial = initial;
+  step = step;
+  output = λ s. s.fired;
+}
+
+-- ## Its time
+
+unfoldable pub run : List Bool → Watchdog → Watchdog
+run [] s = s
+run (p ∷ rest) s = run rest (tick p s)
+
+-- Ticks for which it isn't paused.
+unfoldable pub awake : List Bool → ℕ
+awake [] = 0
+awake (p ∷ rest) = cond p (awake rest) (awake rest + 1)
+
+-- At work, with `n` ticks left.
+abbrev pub at : ℕ → Watchdog
+at n = record { on = true; left = n; fired = none }
+
+goes_on : (n : ℕ) → 1 < n → tick false (at n) ≡ at (n - 1)
+unfolding tick
+goes_on n more = picked (leb n 1) ((leb-eq-false_iff n 1).1 omega)
+  where
+    picked : {x y : Watchdog} (b : Bool) → b ≡ false → cond b x y ≡ y
+    picked false _ = refl
+    picked true e = absurd (cc only e)
+
+waits : (n : ℕ) → tick true (at n) ≡ at n
+unfolding tick
+waits n = refl
+
+-- Until then it only counts.
+pub not_before : (l : List Bool) (n : ℕ) → awake l < n → run l (at n) ≡ at (n - awake l)
+unfolding run awake
+not_before [] n less = ap at omega
+not_before (true ∷ l) n less = ap (run l) (waits n) ∙ not_before l n less
+not_before (false ∷ l) n less =
+    ap (run l) (goes_on n omega) ∙ not_before l (n - 1) omega ∙ ap at omega
+
+joined : (l : List Bool) (p : Bool) (s : Watchdog) → run (l ++ [ p ]) s ≡ tick p (run l s)
+unfolding run
+joined [] p s = refl
+joined (q ∷ l) p s = joined l p (tick q s)
+
+-- It fires with exactly the tick that was loaded.
+pub on_time : (l : List Bool) (n : ℕ)
+    → awake l + 1 ≡ n
+    → (run (l ++ [ false ]) (at n)).fired ≡ some Cause.time_is_up
+unfolding tick
+on_time l n is =
+    ap (λ s. s.fired) (joined l false (at n))
+    ∙ ap (λ s. (tick false s).fired) (not_before l n omega)
+    ∙ ap (λ n. (tick false (at n)).fired) (the_last (awake l) n is)
+  where
+    the_last : (k n : ℕ) → k + 1 ≡ n → n - k ≡ 1
+    the_last k n is = omega
+
+-- A program that loads it again and again, each time before that tick, is never stopped by it.
+pub record Round : Type 0 where
+  pub loads : ℕ
+  pub ticks : List Bool
+  pub in_time : awake ticks < loads
+
+loaded : (n : ℕ) → 0 < n → (s : Watchdog) → s ≡ at s.left → obey (Order.load n) s ≡ some (at n)
+unfolding obey
+loaded n more s is =
+    subst (λ s. obey (Order.load n) s ≡ some (at n)) (sym is)
+      (allowed (eqb n 0) ((eqb-eq-false_iff n 0).1 λ none. absurd (omega (more, none))))
+  where
+    allowed : (b : Bool) → b ≡ false → Words.only_if (not (true && b)) (some (at n)) ≡ some (at n)
+    allowed false _ = refl
+    allowed true e = absurd (cc only e)
+
+unfoldable pub rounds : List Round → Watchdog → Option Watchdog
+rounds [] s = some s
+rounds (r ∷ rest) s = elim (obey (Order.load r.loads) s) [
+  | none ↦ none
+  | some t ↦ rounds rest (run r.ticks t)
+]
+
+pub never : (l : List Round) (n : ℕ) → (m : ℕ) × (rounds l (at n) ≡ some (at m))
+unfolding rounds
+never [] n = (n, refl)
+never (r ∷ rest) n =
+    let (m, e) = never rest (r.loads - awake r.ticks) in
+    (m,
+      ap (λ x. elim x [ none ↦ none | some t ↦ rounds rest (run r.ticks t) ])
+          (loaded r.loads (omega r.in_time) (at n) refl)
+        ∙ ap (rounds rest) (not_before r.ticks r.loads r.in_time)
+        ∙ e)
