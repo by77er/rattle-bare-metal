@@ -1,11 +1,12 @@
 -- SPDX-License-Identifier: Apache-2.0
 -- What the blocks of registers have in common. A block gives and takes whole words, by the offset of
 -- a register. Where the model doesn't say what happens, the answer is `none`, which stops it.
-from Prim.Native.Nat use bit_and, bit_or, bit_xor, suc, zero, ℕ, ◌+◌, ◌^◌
+pub from Peripherals.Words use clear, flag, mask_of, only_if
+from Prim.Native.Nat use bit_and, bit_or, ℕ
 use RP2350.Registers
 from RP2350.Registers use Way
 from native.Bool use eqb
-from std.Bool use Bool, cond
+from std.Bool use cond
 from std.List use List, [], ◌∷◌
 from std.Option use Option, none
 
@@ -25,16 +26,10 @@ at n (row ∷ rest) = cond (eqb n row.0) row.1 (at n rest)
 abbrev pub stored : Way → (mask old value : ℕ) → ℕ
 stored w mask old v = bit_and mask (Registers.apply w old v)
 
-abbrev pub only_if : {A : Type 0} → Bool → Option A → Option A
-only_if b x = cond b x none
-
 -- Registers that do something for each bit written as 1 take plain writes only: what the other ways
 -- to write do to them isn't documented.
 abbrev pub plainly : {A : Type 0} → Way → Option A → Option A
 plainly w x = elim w [ Way.put ↦ x | _ ↦ none ]
-
-abbrev pub clear : (mask bits : ℕ) → ℕ
-clear mask bits = bit_xor mask (bit_and mask bits)
 
 -- Which interrupts a block passes on, and which it raises for a test.
 pub record Gate : Type 0 where
@@ -46,11 +41,3 @@ shut = record { enabled = 0; forced = 0 }
 
 abbrev pub passed : Gate → (raised : ℕ) → ℕ
 passed g raised = bit_or (cond (eqb g.enabled 0) 0 (bit_and raised g.enabled)) g.forced
-
-abbrev pub flag : Bool → (weight : ℕ) → ℕ
-flag b w = cond b w 0
-
--- The mask of those of `count` numbers, from `first` on, that `f` holds of.
-unfoldable pub mask_of : (count first : ℕ) → (ℕ → Bool) → ℕ
-mask_of zero first f = 0
-mask_of (suc k) first f = flag (f first) (2 ^ first) + mask_of k (suc first) f

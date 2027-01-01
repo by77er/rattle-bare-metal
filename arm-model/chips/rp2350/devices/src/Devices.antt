@@ -4,7 +4,7 @@ use ArmM.Base.List
 from ArmM.Machine.Request use Access, Purpose
 use ArmM.World.Device
 from ArmM.World.Device use Device, Reply, Requester
-from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌^◌
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
 use RP2350.Bus
 from RP2350.Bus use World
 use RP2350.Registers
@@ -16,9 +16,16 @@ from RP2350Devices.Block use Read, Write, flag
 use RP2350Devices.Clocks
 from RP2350Devices.Clocks use Clocks
 use RP2350Devices.Crystal
+use RP2350Devices.Face
+use RP2350Devices.Machines.Pio.Blocks
+from RP2350Devices.Machines.Pio.Blocks use Pios, Scene, What
+use RP2350Devices.Machines.Pio.Unit
+from RP2350Devices.Machines.Pio.Unit use Pio
 use RP2350Devices.Pins
 from RP2350Devices.Pins use Pins, Signal
 use RP2350Devices.Pll
+use RP2350Devices.Registers.Pio as PioRegisters
+from RP2350Devices.Registers.Pio use Gates
 use RP2350Devices.Resets
 from RP2350Devices.Resets use Name, Resets
 use RP2350Devices.Ticks
@@ -31,6 +38,11 @@ from native.Bool use eqb, leb, ltb
 from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
 from std.Option use Option, none, some
 
+pub record PioGates : Type 0 where
+  pub g0 : Gates
+  pub g1 : Gates
+  pub g2 : Gates
+
 pub record Devices : Type 0 where
   pub resets : Resets
   pub clocks : Clocks
@@ -40,6 +52,9 @@ pub record Devices : Type 0 where
   pub timer1 : Timer
   pub uart0 : Uart
   pub uart1 : Uart
+  -- Nothing once one of them has done what isn't defined, until all three have been reset.
+  pub pios : Option Pios
+  pub pio_gates : PioGates
 
 abbrev pub initial : Devices
 initial = record {
@@ -51,6 +66,8 @@ initial = record {
   timer1 = Timer.initial;
   uart0 = Uart.initial;
   uart1 = Uart.initial;
+  pios = some Blocks.initial;
+  pio_gates = record { g0 = PioRegisters.shut; g1 = PioRegisters.shut; g2 = PioRegisters.shut };
 }
 
 -- ## Resets
@@ -69,6 +86,19 @@ restart d = record d {
   timer1 = held Name.timer1 d.timer1 Timer.initial;
   uart0 = held Name.uart0 d.uart0 Uart.initial;
   uart1 = held Name.uart1 d.uart1 Uart.initial;
+  pios = elim d.pios [
+    | none ↦ held Name.pio0 none (held Name.pio1 none (held Name.pio2 none (some Blocks.initial)))
+    | some p ↦ some (record {
+      pio0 = held Name.pio0 p.pio0 Unit.initial;
+      pio1 = held Name.pio1 p.pio1 Unit.initial;
+      pio2 = held Name.pio2 p.pio2 Unit.initial;
+    })
+  ];
+  pio_gates = record {
+    g0 = held Name.pio0 d.pio_gates.g0 PioRegisters.shut;
+    g1 = held Name.pio1 d.pio_gates.g1 PioRegisters.shut;
+    g2 = held Name.pio2 d.pio_gates.g2 PioRegisters.shut;
+  };
 }
   where
     held : {A : Type 0} → Name → (now fresh : A) → A
@@ -100,8 +130,20 @@ with_uart d u x = cond (eqb u 0) (record d { uart0 = x }) (record d { uart1 = x 
 abbrev listens : Signal
 listens = Signal.drives false false
 
+-- A PIO block drives the 32 pins that it sees, and the datasheet doesn't say what it does to others.
+unfoldable pub pio_signal : Option Pios → (unit pin : ℕ) → Signal
+pio_signal ps u k = elim ps [
+  | none ↦ Signal.unknown
+  | some ps ↦
+      let p : Pio = Blocks.pio ps u in
+      let i : ℕ = cond p.upper (k - 16) k in
+      cond (leb 32 i || p.upper && ltb k 16) Signal.unknown
+        (Signal.drives (List.has p.levels i) (List.has p.directions i))
+]
+
 -- What each device asks of a pin.
 unfoldable pub signals : Devices → Sio → (function pin : ℕ) → Signal
+unfolding pio_signal
 signals d sio f k =
     cond (eqb f 5) (Signal.drives (List.has sio.outputs k) (List.has sio.enables k)) (
       cond (eqb f 31) listens (
@@ -110,7 +152,7 @@ signals d sio f k =
             cond (serves_uart u send f k) (Signal.drives (Uart.line (uart d u)) true) (
               cond (serves_uart u ask_to_send f k) (Signal.drives (Uart.rts (uart d u)) true)
                 (cond (eqb f 2 || eqb (k % 4) 3) listens Signal.unknown)))
-          Signal.unknown))
+          (cond (leb 6 f && leb f 8) (pio_signal d.pios (f - 6) k) Signal.unknown)))
 
 -- What a pin of the chip shows.
 unfoldable pub shows : World Devices → (pin : ℕ) → Pins.Level
@@ -124,6 +166,7 @@ pub data Place : Type 0 where
   pll_sys pll_usb : Place
   timer timer1 : Place
   uart0 uart1 : Place
+  pio0 pio1 pio2 : Place
   missing : Place  -- not modelled
 
 unfoldable pub place : (address : ℕ) → Place
@@ -139,8 +182,11 @@ place a =
                   cond (eqb b 0x1001c) Place.uart0 (
                     cond (eqb b 0x1001e) Place.uart1 (
                       cond (eqb b 0x1002c) Place.timer (
-                        cond (eqb b 0x1002e) Place.timer1
-                          (cond (eqb b 0x10042) Place.ticks Place.missing)))))))))))
+                        cond (eqb b 0x1002e) Place.timer1 (
+                          cond (eqb b 0x10042) Place.ticks (
+                            cond (eqb b 0x14080) Place.pio0 (
+                              cond (eqb b 0x140c0) Place.pio1
+                                (cond (eqb b 0x14100) Place.pio2 Place.missing))))))))))))))
 
 -- The reset that a place has to have left before it can be used.
 abbrev needs : Place → Option Name
@@ -153,6 +199,9 @@ needs = elim [
   | Place.timer1 ↦ some Name.timer1
   | Place.uart0 ↦ some Name.uart0
   | Place.uart1 ↦ some Name.uart1
+  | Place.pio0 ↦ some Name.pio0
+  | Place.pio1 ↦ some Name.pio1
+  | Place.pio2 ↦ some Name.pio2
   | _ ↦ none
 ]
 
@@ -180,6 +229,48 @@ reading put r = elim r [ none ↦ none | some x ↦ some (x.0, put x.1) ]
 
 abbrev writing : {A : Type 0} → (A → Devices) → Write A → Write Devices
 writing put r = elim r [ none ↦ none | some x ↦ some (put x) ]
+
+-- ## The PIO blocks
+
+-- Those that are out of their reset, as a mask.
+abbrev pub usable_pios : Devices → ℕ
+usable_pios d = Block.mask_of 3 0 λ u. List.has d.resets.ready (11 + u)
+
+-- Each has synchronisers of its own, which show what those of bank 0 do.
+abbrev pub scene : Devices → Sio → Scene
+scene d sio = record {
+  usable = usable_pios d;
+  now = Pins.levels (signals d sio) d.pins;
+  synchronised = d.pins.seen;
+  noise = d.pins.noise / 2 ^ 64;
+}
+
+abbrev pio_cycle : Sio → Devices → Option Pios
+pio_cycle sio d = cond (eqb (usable_pios d) 0) d.pios (elim d.pios [
+  | none ↦ none
+  | some p ↦ Blocks.step (record { scene = scene d sio; what = What.cycle }) p
+])
+
+-- The six interrupts.
+abbrev pio_lines : Sio → Devices → ℕ
+pio_lines sio d = cond (eqb (usable_pios d) 0) 0 (elim d.pios [
+  | none ↦ d.pins.noise / 2 ^ 50 % 2 ^ 6
+  | some p ↦
+      let of : ℕ → Gates → ℕ =
+        λ u g. PioRegisters.lines (Blocks.noise_of (scene d sio) u) g (Blocks.pio p u) in
+      of 0 d.pio_gates.g0 + of 1 d.pio_gates.g1 * 2 ^ 2 + of 2 d.pio_gates.g2 * 2 ^ 4
+])
+
+abbrev gates_of : Devices → (unit : ℕ) → Gates
+gates_of d u = cond (eqb u 0) d.pio_gates.g0 (cond (eqb u 1) d.pio_gates.g1 d.pio_gates.g2)
+
+abbrev with_pio : Devices → (unit : ℕ) → Gates × Pios → Devices
+with_pio d u (g, p) = record d {
+  pios = some p;
+  pio_gates =
+      cond (eqb u 0) (record d.pio_gates { g0 = g })
+        (cond (eqb u 1) (record d.pio_gates { g1 = g }) (record d.pio_gates { g2 = g }));
+}
 
 -- ## What happens by itself
 
@@ -247,8 +338,19 @@ module _ (crystal_hertz : ℕ) where
     | Place.timer1 ↦ reading (λ x. record d { timer1 = x }) (Timer.read o d.timer1)
     | Place.uart0 ↦ reading (λ x. record d { uart0 = x }) (Uart.read o d.uart0)
     | Place.uart1 ↦ reading (λ x. record d { uart1 = x }) (Uart.read o d.uart1)
+    | Place.pio0 ↦ of_pio 0
+    | Place.pio1 ↦ of_pio 1
+    | Place.pio2 ↦ of_pio 2
     | Place.missing ↦ none
   ]
+    where
+      of_pio : ℕ → Read Devices
+      of_pio u = elim d.pios [
+        | none ↦ none
+        | some p ↦
+            reading (with_pio d u)
+              (Face.reads (PioRegisters.face (scene d sio) u) o (gates_of d u, p))
+      ]
 
   -- No write may take the source from a clock that is in use.
   abbrev steady : Write Devices → Write Devices
@@ -257,9 +359,9 @@ module _ (crystal_hertz : ℕ) where
     | some d ↦ Block.only_if (Clocks.sound crystal_hertz d.clocks) (some d)
   ]
 
-  unfoldable pub write_place : Place → Way → (offset value : ℕ) → Devices → Write Devices
+  unfoldable pub write_place : Place → Way → (offset value : ℕ) → Sio → Devices → Write Devices
   unfolding restart
-  write_place p w o v d = elim p [
+  write_place p w o v sio d = elim p [
     | Place.resets ↦
         steady (writing (λ x. restart (record d { resets = x })) (Resets.write w o v d.resets))
     | Place.clocks ↦
@@ -280,8 +382,19 @@ module _ (crystal_hertz : ℕ) where
     | Place.timer1 ↦ writing (λ x. record d { timer1 = x }) (Timer.write w o v d.timer1)
     | Place.uart0 ↦ writing (λ x. record d { uart0 = x }) (Uart.write w o v d.uart0)
     | Place.uart1 ↦ writing (λ x. record d { uart1 = x }) (Uart.write w o v d.uart1)
+    | Place.pio0 ↦ of_pio 0
+    | Place.pio1 ↦ of_pio 1
+    | Place.pio2 ↦ of_pio 2
     | Place.missing ↦ none
   ]
+    where
+      of_pio : ℕ → Write Devices
+      of_pio u = elim d.pios [
+        | none ↦ none
+        | some p ↦
+            writing (with_pio d u)
+              (Face.writes (PioRegisters.face (scene d sio) u) w o v (gates_of d u, p))
+      ]
 
   unfoldable pub read : Requester → Access → World Devices → Reply ℕ × World Devices
   unfolding read_place admits
@@ -301,7 +414,7 @@ module _ (crystal_hertz : ℕ) where
       cond (not (admits who x p)) (Reply.refuses, s)
         (cond (not (is_open s.devices p)) (Reply.unmodelled, s)
           (elim (write_place p (Registers.way_of x.address.val) (Registers.offset x)
-            (Registers.widen x.size v) s.devices) [
+            (Registers.widen x.size v) s.sio s.devices) [
               | none ↦ (Reply.unmodelled, s)
               | some d ↦ (Device.accepts, record s { devices = d })
             ]))
@@ -348,6 +461,7 @@ module _ (crystal_hertz : ℕ) where
           pins = pins;
           timer0 = tick_if (ready Name.timer0 d && d.timer0.counts_system) d.timer0;
           timer1 = tick_if (ready Name.timer1 d && d.timer1.counts_system) d.timer1;
+          pios = pio_cycle s.sio d;
         };
         -- The pins of USB and of the flash, which come after these, may show anything.
         sio = record s.sio { inputs = pins.seen % 2 ^ 48 + d.pins.noise / 2 ^ 56 % 2 ^ 8 * 2 ^ 56 };
@@ -410,6 +524,7 @@ module _ (crystal_hertz : ℕ) where
       Sio.lines p s.sio
       + Timer.lines d.timer0
       + Timer.lines d.timer1 * 2 ^ 4
+      + pio_lines s.sio d * 2 ^ 15
       + flag (Pins.asks (signals d s.sio) p d.pins) (2 ^ 21)
       + flag (Clocks.asks d.clocks) (2 ^ 30)
       + flag (Uart.asks d.uart0) (2 ^ 33)

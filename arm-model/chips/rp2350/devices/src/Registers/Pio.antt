@@ -1,0 +1,344 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- The registers of a PIO block (11.7).
+use ArmM.Base.List
+use Peripherals.Words
+from Peripherals.Words use bit, field, flag
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+use RP2350.Registers as Chip
+from RP2350.Registers use Way
+use RP2350Devices.Block
+from RP2350Devices.Block use Gate
+from RP2350Devices.Face use Face
+use RP2350Devices.Machines.Pio.Blocks
+from RP2350Devices.Machines.Pio.Blocks use Input, Scene, What
+use RP2350Devices.Machines.Pio.StateMachine
+from RP2350Devices.Machines.Pio.StateMachine use Latch, Settings, StateMachine
+use RP2350Devices.Machines.Pio.Unit
+from RP2350Devices.Machines.Pio.Unit use Order, Pio
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, cond, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+
+-- ## Settings as words
+
+-- A field of 0 that stands for the largest value.
+abbrev or_all : (all field : ℕ) → ℕ
+or_all all n = cond (eqb n 0) all n
+
+abbrev execctrl : StateMachine → ℕ
+execctrl s =
+    let c : Settings = s.settings in
+    c.status_below
+    + c.status_of * 2 ^ 5
+    + c.bottom * 2 ^ 7
+    + c.top * 2 ^ 12
+    + flag c.sticky (2 ^ 17)
+    + flag c.guarded (2 ^ 18)
+    + c.guard * 2 ^ 19
+    + c.jump_pin * 2 ^ 24
+    + flag c.side_directions (2 ^ 29)
+    + flag c.side_optional (2 ^ 30)
+
+abbrev with_execctrl : ℕ → Settings → Settings
+with_execctrl w c = record c {
+  status_below = field w 0 5;
+  status_of = field w 5 2;
+  bottom = field w 7 5;
+  top = field w 12 5;
+  sticky = bit w 17;
+  guarded = bit w 18;
+  guard = field w 19 5;
+  jump_pin = field w 24 5;
+  side_directions = bit w 29;
+  side_optional = bit w 30;
+}
+
+abbrev shiftctrl : Settings → ℕ
+shiftctrl c =
+    c.in_count % 32
+    + flag c.gets (2 ^ 14)
+    + flag c.puts (2 ^ 15)
+    + flag c.autopush (2 ^ 16)
+    + flag c.autopull (2 ^ 17)
+    + flag c.in_right (2 ^ 18)
+    + flag c.out_right (2 ^ 19)
+    + c.push_threshold % 32 * 2 ^ 20
+    + c.pull_threshold % 32 * 2 ^ 25
+    + flag c.joins_sending (2 ^ 30)
+    + flag c.joins_receiving (2 ^ 31)
+
+-- A queue that serves as registers can't be joined.
+abbrev with_shiftctrl : ℕ → Settings → Settings
+with_shiftctrl w c =
+    let free : Bool = eqb (field w 14 2) 0 in
+    record c {
+      in_count = or_all 32 (field w 0 5);
+      gets = bit w 14;
+      puts = bit w 15;
+      autopush = bit w 16;
+      autopull = bit w 17;
+      in_right = bit w 18;
+      out_right = bit w 19;
+      push_threshold = or_all 32 (field w 20 5);
+      pull_threshold = or_all 32 (field w 25 5);
+      joins_sending = bit w 30 && free;
+      joins_receiving = bit w 31 && free;
+    }
+
+abbrev pinctrl : Settings → ℕ
+pinctrl c =
+    c.out_base
+    + c.set_base * 2 ^ 5
+    + c.side_base * 2 ^ 10
+    + c.in_base * 2 ^ 15
+    + c.out_count * 2 ^ 20
+    + c.set_count * 2 ^ 26
+    + c.side_count * 2 ^ 29
+
+abbrev with_pinctrl : ℕ → Settings → Settings
+with_pinctrl w c = record c {
+  out_base = field w 0 5;
+  set_base = field w 5 5;
+  side_base = field w 10 5;
+  in_base = field w 15 5;
+  out_count = field w 20 6;
+  set_count = field w 26 3;
+  side_count = field w 29 3;
+}
+
+abbrev clkdiv : StateMachine → ℕ
+clkdiv s = s.divider.whole % 0x10000 * 2 ^ 16 + s.divider.fraction * 2 ^ 8
+
+-- ## The block
+
+-- The two interrupts.
+pub record Gates : Type 0 where
+  pub first : Gate
+  pub second : Gate
+
+abbrev pub shut : Gates
+shut = record { first = Block.shut; second = Block.shut }
+
+-- The interrupts as a mask.
+abbrev pub lines : (noise : ℕ) → Gates → Pio → ℕ
+lines noise g p =
+    flag (not (eqb (Block.passed g.first (Unit.raised noise p)) 0)) 1
+    + flag (not (eqb (Block.passed g.second (Unit.raised noise p)) 0)) 2
+
+abbrev is_latched : StateMachine → Bool
+is_latched s = elim s.latch [ Latch.empty ↦ Bool.false | _ ↦ true ]
+
+abbrev is_stalled : StateMachine → Bool
+is_stalled s = elim s.latch [ Latch.stalled _ ↦ true | _ ↦ Bool.false ]
+
+unfoldable pub read_machine : (offset : ℕ) → Pio → StateMachine → Option ℕ
+read_machine o p s = Block.at o [
+  (0x00, some (clkdiv s)),
+  (0x04, some (execctrl s + flag (is_stalled s) (2 ^ 31))),
+  (0x08, some (shiftctrl s.settings)),
+  (0x0c, some s.pc),
+  (0x10, Words.only_if (not (is_latched s)) (some (List.nth p.memory s.pc 0))),
+  (0x14, some (pinctrl s.settings)),
+]
+
+unfoldable pub read_block : (noise offset : ℕ) → Gates → Pio → Option ℕ
+unfolding Unit.raised
+read_block noise o g p = Block.at o [
+  (0x000, some (Unit.of_all p λ s. s.enabled)),
+  (0x004,
+      some (
+        Unit.is_choking noise p
+        + (15 - Unit.has_received noise p) * 2 ^ 8
+        + (15 - Unit.can_send p) * 2 ^ 16
+        + Unit.of_all p (λ s. eqb (List.length s.to_send) 0) * 2 ^ 24)),
+  -- Nobody has read from an empty queue, as that stops the model.
+  (0x008,
+      some (
+        Unit.of_all p (λ s. s.choked)
+        + Unit.of_all p (λ s. s.overfilled) * 2 ^ 16
+        + Unit.of_all p (λ s. s.starved) * 2 ^ 24)),
+  (0x00c,
+      Words.only_if (eqb (Unit.of_all p StateMachine.as_registers) 0)
+        (some (level p.m0 + level p.m1 * 2 ^ 8 + level p.m2 * 2 ^ 16 + level p.m3 * 2 ^ 24))),
+  (0x030, some p.flags),
+  (0x038, some p.bypass),
+  (0x03c, some p.levels),
+  (0x040, some p.directions),
+  -- The version, 32 instructions, 4 state machines and queues of 4 words.
+  (0x044, some 0x10200404),
+  (0x168, some (flag p.upper 16)),
+  (0x16c, some (Unit.raised noise p)),
+  (0x170, some g.first.enabled),
+  (0x174, some g.first.forced),
+  (0x178, some (Block.passed g.first (Unit.raised noise p))),
+  (0x17c, some g.second.enabled),
+  (0x180, some g.second.forced),
+  (0x184, some (Block.passed g.second (Unit.raised noise p))),
+]
+  where
+    level : StateMachine → ℕ
+    level s = List.length s.to_send + List.length s.received * 16
+
+-- Which state machine has registers at an offset, in rows of `size` from `first` on.
+abbrev which : (first size offset : ℕ) → ℕ
+which first size o = (o - first) / size
+
+-- A read gives a word, and some take it from a queue.
+unfoldable pub read : (noise offset : ℕ) → Gates → Pio → Option (ℕ × List Order)
+unfolding read_machine read_block
+read noise o g p =
+    cond (leb 0x20 o && ltb o 0x30)
+      -- What an empty queue gives isn't defined.
+      (elim (Unit.machine p (which 0x20 4 o)).received [
+        | [] ↦ none
+        | w ∷ _ ↦ some (w, [ Order.to (which 0x20 4 o) StateMachine.Order.take ])
+      ])
+      (cond (leb 0xc8 o && ltb o 0x128)
+        (looks (read_machine ((o - 0xc8) % 0x18) p (Unit.machine p (which 0xc8 0x18 o))))
+        (cond (leb 0x128 o && ltb o 0x168)
+          (let s : StateMachine = Unit.machine p (which 0x128 16 o) in
+            Words.only_if (s.settings.puts && not s.settings.gets)
+              (looks (List.nth s.storage ((o - 0x128) / 4 % 4) none)))
+          (looks (read_block noise o g p))))
+  where
+    looks : Option ℕ → Option (ℕ × List Order)
+    looks r = elim r [ none ↦ none | some v ↦ some (v, []) ]
+
+-- An instruction that is written becomes one of its orders, and so does each other write.
+unfoldable pub write_machine :
+    Way → (offset value : ℕ) → StateMachine → Option (List StateMachine.Order)
+write_machine w o v s = Block.at o [
+  (0x00,
+      let new : ℕ = Block.stored w 0xffffff00 (clkdiv s) v in
+        Words.only_if (not (eqb (field new 16 16) 0) || eqb new 0)
+          (one (StateMachine.Order.divide (or_all 0x10000 (field new 16 16)) (field new 8 8)))),
+  (0x04, configure (with_execctrl (Block.stored w 0x7fffffff (execctrl s) v) s.settings)),
+  (0x08,
+      configure (with_shiftctrl (Block.stored w 0xffffc01f (shiftctrl s.settings) v) s.settings)),
+  (0x0c, some []),
+  (0x10, Block.plainly w (one (StateMachine.Order.force (v % 0x10000)))),
+  (0x14,
+      let new : Settings =
+          with_pinctrl (Block.stored w 0xffffffff (pinctrl s.settings) v) s.settings in
+        Words.only_if (leb new.side_count 5 && leb new.set_count 5 && leb new.out_count 32)
+          (configure new)),
+]
+  where
+    one : StateMachine.Order → Option (List StateMachine.Order)
+    one o = some [ o ]
+
+    configure : Settings → Option (List StateMachine.Order)
+    configure c = one (StateMachine.Order.configure c)
+
+-- What a write changes: the gates, and orders for this block.
+unfoldable pub write_block : Way → (offset value : ℕ) → Gates → Pio → Option (Gates × List Order)
+write_block w o v g p = Block.at o [
+  (0x004, nothing),
+  (0x008,
+      Block.plainly w (
+        some (g, [ Order.to 0 (forget 0), Order.to 1 (forget 1), Order.to 2 (forget 2),
+            Order.to 3 (forget 3) ]))),
+  (0x00c, nothing),
+  (0x030, Block.plainly w (one (Order.clears (v % 0x100)))),
+  (0x034, Block.plainly w (one (Order.raises (v % 0x100)))),
+  (0x038, one (Order.sees_at_once (Block.stored w 0xffffffff p.bypass v))),
+  (0x03c, nothing),
+  (0x040, nothing),
+  (0x044, nothing),
+  (0x168, one (Order.moves_up (eqb (Block.stored w 16 (flag p.upper 16) v) 16))),
+  (0x16c, nothing),
+  (0x170, first (record g.first { enabled = Block.stored w 0xffff g.first.enabled v })),
+  (0x174, first (record g.first { forced = Block.stored w 0xffff g.first.forced v })),
+  (0x178, nothing),
+  (0x17c, second (record g.second { enabled = Block.stored w 0xffff g.second.enabled v })),
+  (0x180, second (record g.second { forced = Block.stored w 0xffff g.second.forced v })),
+  (0x184, nothing),
+]
+  where
+    nothing : Option (Gates × List Order)
+    nothing = some (g, [])
+
+    one : Order → Option (Gates × List Order)
+    one o = some (g, [ o ])
+
+    first : Gate → Option (Gates × List Order)
+    first new = some (record g { first = new }, [])
+
+    second : Gate → Option (Gates × List Order)
+    second new = some (record g { second = new }, [])
+
+    forget : ℕ → StateMachine.Order
+    forget k = StateMachine.Order.forget (List.has v (24 + k)) (List.has v (16 + k)) (List.has v k)
+
+unfoldable pub write : Way → (offset value : ℕ) → Gates → Pio → Option (Gates × List Order)
+unfolding write_machine write_block
+write w o v g p =
+    cond (leb 0x10 o && ltb o 0x20)
+      (Block.plainly w (to_one (which 0x10 4 o) (StateMachine.Order.give v)))
+      (cond (leb 0x48 o && ltb o 0xc8)
+        (Block.plainly w (some (g, [ Order.load (which 0x48 4 o) (v % 0x10000) ])))
+        (cond (leb 0xc8 o && ltb o 0x128)
+          (let k : ℕ = which 0xc8 0x18 o in
+            elim (write_machine w ((o - 0xc8) % 0x18) v (Unit.machine p k)) [
+              | none ↦ none
+              | some l ↦ some (g, all_to k l)
+            ])
+          (cond (leb 0x128 o && ltb o 0x168)
+            (Block.plainly w
+              (to_one (which 0x128 16 o) (StateMachine.Order.keep ((o - 0x128) / 4 % 4) v)))
+            (write_block w o v g p))))
+  where
+    to_one : ℕ → StateMachine.Order → Option (Gates × List Order)
+    to_one k o = some (g, [ Order.to k o ])
+
+    all_to : ℕ → List StateMachine.Order → List Order
+    all_to k [] = []
+    all_to k (o ∷ rest) = Order.to k o ∷ all_to k rest
+
+-- ## Before the three blocks
+
+module _ (scene : Scene) (u : ℕ) where
+  abbrev input : What → Input
+  input w = record { scene = scene; what = w }
+
+  unfoldable orders : List Order → List Input
+  orders [] = []
+  orders (o ∷ rest) = input (What.order u o) ∷ orders rest
+
+  abbrev can_use : ℕ → Bool
+  can_use u = List.has scene.usable (u % 3)
+
+  -- CTRL also reaches the two neighbours. Its bits for that read as 0.
+  unfoldable control : Way → (value : ℕ) → Pio → Option (List Input)
+  control w v p =
+      let new : ℕ = Chip.apply w (Unit.of_all p λ s. s.enabled) v in
+      let acts : Bool = not (eqb (field new 24 3) 0) in
+      let reach : (neighbour mask : ℕ) → Option (List Input) = λ n m.
+        cond (acts && not (eqb m 0))
+          (Words.only_if (can_use n) (
+            some [ input
+                (What.order (n % 3) (Order.nudge m (bit new 24) (bit new 25) (bit new 26))) ]))
+          (some []) in
+      elim (reach (u + 2) (field new 16 4)) [
+        | none ↦ none
+        | some before ↦ elim (reach (u + 1) (field new 20 4)) [
+          | none ↦ none
+          | some after ↦ some (
+              input (What.order u (Order.switch (field new 0 4) (field new 4 4) (field new 8 4)))
+                ∷ before
+              ++ after)
+        ]
+      ]
+
+  pub face : Face Blocks.machine Gates
+  face = record {
+    before = [ input (What.settle u) ];
+    read = λ o g s. elim (read (Blocks.noise_of scene u) o g (Blocks.pio s u)) [
+      | none ↦ none
+      | some r ↦ some (r.0, orders r.1)
+    ];
+    write = λ w o v g s.
+        cond (eqb o 0) (elim (control w v (Blocks.pio s u)) [ none ↦ none | some l ↦ some (g, l) ])
+          (elim (write w o v g (Blocks.pio s u)) [ none ↦ none | some r ↦ some (r.0, orders r.1) ]);
+  }

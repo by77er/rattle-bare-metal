@@ -6,7 +6,8 @@ import pathlib, re
 
 here = pathlib.Path(__file__).resolve().parent
 devices = here.parent
-libraries = [('ArmM', devices.parents[2] / 'core'), ('RP2350', devices.parent), ('RP2350Devices', devices)]
+libraries = [('ArmM', devices.parents[2] / 'core'), ('Peripherals', devices.parents[2] / 'peripherals'),
+    ('RP2350', devices.parent), ('RP2350Devices', devices)]
 uses, names = [], []
 for library, root in libraries:
     for file in sorted((root / 'src').rglob('*.antt')):

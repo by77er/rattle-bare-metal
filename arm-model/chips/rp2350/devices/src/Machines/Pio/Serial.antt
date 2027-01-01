@@ -1,0 +1,688 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- A PIO program of one instruction that sends words over a serial line, and a proof of its timing.
+--
+-- The instruction sends the lowest bit that is left and holds it for 8 cycles of the state machine.
+-- Autopull brings the next word after 10 bits, so that a word with a 0, the eight bits of a character and
+-- a 1 is a character of a UART.
+use ArmM.Base.List
+use Peripherals.Machine
+from Peripherals.Machine use Both, and_then, same_trace, trace
+use Peripherals.Words
+from Prim.Native.Nat use bit_and, bit_or, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌
+use RP2350Devices.Machines.Pio.Blocks
+from RP2350Devices.Machines.Pio.Blocks use Pios
+use RP2350Devices.Machines.Pio.Divider
+from RP2350Devices.Machines.Pio.Divider use Divider
+from RP2350Devices.Machines.Pio.Instruction use decode
+use RP2350Devices.Machines.Pio.Parts
+from RP2350Devices.Machines.Pio.Parts use none_is, some_is
+use RP2350Devices.Machines.Pio.StateMachine
+from RP2350Devices.Machines.Pio.StateMachine use Settings
+use RP2350Devices.Machines.Pio.Unit
+from RP2350Devices.Machines.Pio.Unit use Around, Mark, Order, Pio
+from native.Bits use test_bit, test_bit-bit_and, test_bit-bit_or, test_bit-bit_xor, test_bit_def
+from native.Bool use eqb, eqb-eq-false_iff, eqb-eq-true_iff, leb, leb-eq-false_iff, leb-eq-true_iff
+from native.Nat use pow-suc
+from std.Bool use Bool, and-false, beq, cond, false, not, or-true, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+-- `out pins, 1 [7]`
+abbrev pub instruction : ℕ
+instruction = 0x6701
+
+abbrev pub settings : Settings
+settings = record StateMachine.defaults {
+  top = 0;
+  out_count = 1;
+  autopull = true;
+  pull_threshold = 10;
+}
+
+-- ## What the line should show
+
+abbrev odd : ℕ → Bool
+odd n = eqb (n % 2) 1
+
+-- The lowest bits of a word, where the lowest one comes first.
+unfoldable pub lowest : (count word : ℕ) → List Bool
+lowest zero w = []
+lowest (suc k) w = odd w ∷ lowest k (w / 2)
+
+pub record Line : Type 0 where
+  pub divider : Divider
+  pub level : Bool
+  pub left : ℕ  -- cycles for which the level stays after this one
+  pub bits : List Bool  -- what comes after it
+  pub queue : List ℕ
+
+-- Once all bits are on their way, the next word's are fetched.
+unfoldable pub fetch : Line → Line
+fetch l = elim l.bits [
+  | [] ↦ elim l.queue [ [] ↦ l | w ∷ rest ↦ record l { bits = lowest 10 w; queue = rest } ]
+  | _ ∷ _ ↦ l
+]
+
+-- A cycle of the state machine.
+unfoldable pub beat : Line → Line
+unfolding fetch
+beat l = elim l.left [
+  | suc k ↦ fetch (record l { left = k })
+  | zero ↦ elim l.bits [
+    | [] ↦ fetch l
+    | b ∷ rest ↦ fetch (record l { level = b; left = 7; bits = rest })
+  ]
+]
+
+-- What may happen. Nobody else gives the block an order, apart from words to send.
+pub data Event : Type 0 where
+  cycle : Around → (previous next : List Mark) → Event  -- of the block's clock
+  settle : Around → (previous next : List Mark) → Event  -- before an access by a processor
+  touched : (previous next : List Mark) → Event  -- what the other blocks do to its flags
+  give : (noise word : ℕ) → Event
+
+unfoldable pub line_step : Event → Line → Option Line
+unfolding beat Divider.next StateMachine.appended
+line_step e l = some (elim e [
+  | Event.cycle _ _ _ ↦
+      let next : Line = record l { divider = Divider.next l.divider } in
+      cond (Divider.is_due l.divider) (beat next) next
+  | Event.settle _ _ _ ↦ l
+  | Event.touched _ _ ↦ l
+  -- A word too many is lost.
+  | Event.give _ w ↦
+      cond (leb 4 (List.length l.queue)) l (record l { queue = StateMachine.appended l.queue w })
+])
+
+-- ## What the block does
+
+abbrev pub to_block : Event → Unit.Input
+to_block e = elim e [
+  | Event.cycle a previous next ↦ Unit.Input.runs a previous next
+  | Event.settle a previous next ↦ Unit.Input.settles a previous next
+  | Event.touched previous next ↦ Unit.Input.touched previous next
+  | Event.give n w ↦ Unit.Input.orders n (Order.to 0 (StateMachine.Order.give w))
+]
+
+abbrev pub block_step : Event → Pio → Option Pio
+block_step e p = Unit.step (to_block e) p
+
+-- Whether pin 0 is high, and whether the block drives it.
+abbrev pub shows : Pio → Bool × Bool
+shows p = (List.has p.levels 0, List.has p.directions 0)
+
+-- What doesn't matter for the line.
+pub record Rest : Type 0 where
+  pub x : ℕ
+  pub y : ℕ
+  pub input : ℕ
+  pub shifted_in : ℕ
+  pub stalled : Bool
+  pub received : List ℕ
+  pub storage : List (Option ℕ)
+  pub asserted : List StateMachine.Write
+  pub starved : Bool
+  pub overfilled : Bool
+  pub choked : Bool
+  pub memory : List ℕ  -- after the instruction
+  pub flags : ℕ
+  pub levels : ℕ
+  pub directions : ℕ
+  pub bypass : ℕ
+  pub upper : Bool
+
+-- State machine 0 runs the instruction, and the others are off.
+abbrev pub block : Divider → (output count delay : ℕ) → List ℕ → Rest → Pio
+block d o c k q r = record {
+  m0 = record StateMachine.initial {
+    enabled = true;
+    settings = settings;
+    divider = d;
+    x = r.x;
+    y = r.y;
+    output = o;
+    shifted_out = c;
+    input = r.input;
+    shifted_in = r.shifted_in;
+    delay = k;
+    stalled = r.stalled;
+    to_send = q;
+    received = r.received;
+    storage = r.storage;
+    asserted = r.asserted;
+    starved = r.starved;
+    overfilled = r.overfilled;
+    choked = r.choked;
+  };
+  m1 = StateMachine.initial;
+  m2 = StateMachine.initial;
+  m3 = StateMachine.initial;
+  memory = instruction ∷ r.memory;
+  flags = r.flags;
+  levels = r.levels;
+  directions = r.directions;
+  bypass = r.bypass;
+  upper = r.upper;
+}
+
+unfolding Runs = (Unit.step, Unit.hurries, StateMachine.hurries, Unit.cycle, Unit.together,
+    Unit.written, Unit.all_sure, Unit.sure_ones, Unit.obeys, StateMachine.cycle, StateMachine.rests,
+    StateMachine.perform, StateMachine.execute, StateMachine.shifts_out, StateMachine.beside,
+    StateMachine.joined, StateMachine.obeys, StateMachine.given, decode, List.nth)
+
+nonzero : (k : ℕ) → eqb (suc k) 0 ≡ false
+nonzero k = (eqb-eq-false_iff (suc k) 0).1 omega
+
+less : (k : ℕ) → suc k - 1 ≡ k
+less k = omega
+
+-- What the neighbours do to the flags.
+abbrev heard : (previous next : List Mark) → Rest → Rest
+heard previous next r = record r { flags = Unit.flags_after [] previous next r.flags }
+
+module _ (a : Around) (A B : List Mark) (d : Divider) (q : List ℕ) (r : Rest) where
+  waits : (o c k : ℕ)
+      → Divider.is_due d ≡ false
+      → block_step (Event.cycle a A B) (block d o c k q r)
+        ≡ some (block (Divider.next d) o c k q (heard A B r))
+  unfolding Runs
+  waits o c k e = rw e refl
+
+  -- A cycle of the state machine while it holds a bit. `empty`: whether all ten have gone out.
+  holds : (o c k : ℕ)
+      → Divider.is_due d ≡ true
+      → leb 10 c ≡ false
+      → block_step (Event.cycle a A B) (block d o c (suc k) q r)
+        ≡ some (block (Divider.next d) o c k q (heard A B r))
+  unfolding Runs
+  holds o c k e more = rw (e, nonzero k, less k, more) refl
+
+  holds_empty : (o c k : ℕ)
+      → Divider.is_due d ≡ true
+      → leb 10 c ≡ true
+      → block_step (Event.cycle a A B) (block d o c (suc k) [] r)
+        ≡ some (block (Divider.next d) o c k [] (heard A B r))
+  unfolding Runs
+  holds_empty o c k e more = rw (e, nonzero k, less k, more) refl
+
+  holds_fetch : (o c k w : ℕ)
+      → Divider.is_due d ≡ true
+      → leb 10 c ≡ true
+      → block_step (Event.cycle a A B) (block d o c (suc k) (w ∷ q) r)
+        ≡ some (block (Divider.next d) w 0 k q (heard A B r))
+  unfolding Runs
+  holds_fetch o c k w e more = rw (e, nonzero k, less k, more) refl
+
+  starves : (o c : ℕ)
+      → Divider.is_due d ≡ true
+      → leb 10 c ≡ true
+      → block_step (Event.cycle a A B) (block d o c 0 [] r)
+        ≡ some (
+            block
+              (Divider.next d)
+              o c 0 []
+              (heard A B (record r { starved = true; stalled = true })))
+  unfolding Runs
+  starves o c e more = rw (e, more) refl
+
+  wakes : (o c w : ℕ)
+      → Divider.is_due d ≡ true
+      → leb 10 c ≡ true
+      → block_step (Event.cycle a A B) (block d o c 0 (w ∷ q) r)
+        ≡ some (block (Divider.next d) w 0 0 q (heard A B (record r { stalled = true })))
+  unfolding Runs
+  wakes o c w e more = rw (e, more) refl
+
+  -- Where the bit goes: pin 0 takes it, and the other pins stay.
+  abbrev sent : (o : ℕ) → Rest
+  sent o = record r {
+    levels = bit_or (Words.clear r.levels 1) (Words.turned (o % 2 % 2) 0);
+    stalled = false;
+    asserted =
+        record { directions = false; mask = 1; bits = Words.turned (o % 2 % 2) 0; sure = false }
+        ∷ StateMachine.others false r.asserted;
+  }
+
+  sends : (o c : ℕ)
+      → Divider.is_due d ≡ true
+      → leb 10 c ≡ false
+      → leb 32 (c + 1) ≡ false
+      → leb 10 (c + 1) ≡ false
+      → block_step (Event.cycle a A B) (block d o c 0 q r)
+        ≡ some (block (Divider.next d) (o / 2) (c + 1) 7 q (heard A B (sent o)))
+  unfolding Runs
+  sends o c e more few then_ = rw (e, more, few, then_) refl
+
+  sends_last : (o c : ℕ)
+      → Divider.is_due d ≡ true
+      → leb 10 c ≡ false
+      → leb 32 (c + 1) ≡ false
+      → leb 10 (c + 1) ≡ true
+      → block_step (Event.cycle a A B) (block d o c 0 [] r)
+        ≡ some (block (Divider.next d) (o / 2) (c + 1) 7 [] (heard A B (sent o)))
+  unfolding Runs
+  sends_last o c e more few then_ = rw (e, more, few, then_) refl
+
+  sends_fetch : (o c w : ℕ)
+      → Divider.is_due d ≡ true
+      → leb 10 c ≡ false
+      → leb 32 (c + 1) ≡ false
+      → leb 10 (c + 1) ≡ true
+      → block_step (Event.cycle a A B) (block d o c 0 (w ∷ q) r)
+        ≡ some (block (Divider.next d) w 0 7 q (heard A B (sent o)))
+  unfolding Runs
+  sends_fetch o c w e more few then_ = rw (e, more, few, then_) refl
+
+-- A word from outside.
+module _ (d : Divider) (q : List ℕ) (r : Rest) where
+  takes : (n o c k w : ℕ)
+      → leb 4 (List.length q) ≡ false
+      → block_step (Event.give n w) (block d o c k q r)
+        ≡ some (block d o c k (StateMachine.appended q w) r)
+  unfolding Runs
+  takes n o c k w room = rw room refl
+
+  drops : (n o c k w : ℕ)
+      → leb 4 (List.length q) ≡ true
+      → block_step (Event.give n w) (block d o c k q r)
+        ≡ some (block d o c k q (record r { overfilled = true }))
+  unfolding Runs
+  drops n o c k w full = rw full refl
+
+-- ## The two side by side
+
+pub record Fits (p : Pio) (l : Line) : Type 0 where
+  pub output : ℕ
+  pub count : ℕ
+  pub rest : Rest
+  pub same : p ≡ block l.divider output count l.left l.queue rest
+  pub bits : l.bits ≡ lowest (10 - count) output
+  pub level : List.has rest.levels 0 ≡ l.level
+  pub drives : List.has rest.directions 0 ≡ true
+
+has_or : (a b i : ℕ) → List.has (bit_or a b) i ≡ (List.has a i || List.has b i)
+unfolding List.has
+has_or a b i =
+    rw
+      (← test_bit_def (bit_or a b) i, ← test_bit_def a i, ← test_bit_def b i, test_bit-bit_or a b i)
+      refl
+
+has_clear : (a b i : ℕ) → List.has (Words.clear a b) i ≡ (List.has a i && not (List.has b i))
+unfolding List.has
+has_clear a b i =
+    rw (← test_bit_def (Words.clear a b) i, ← test_bit_def a i, ← test_bit_def b i,
+        test_bit-bit_xor a (bit_and a b) i, test_bit-bit_and a b i)
+      (go (test_bit a i) (test_bit b i))
+  where
+    go : (x y : Bool) → not (beq x (x && y)) ≡ (x && not y)
+    go true true = refl
+    go true false = refl
+    go false y = refl
+
+one_bit : (o : ℕ) → o % 2 % 2 ≡ cond (odd o) 1 0
+one_bit o = go (odd o) refl
+  where
+    go : (b : Bool) → eqb (o % 2) 1 ≡ b → o % 2 % 2 ≡ cond b 1 0
+    go true e = omega ((eqb-eq-true_iff (o % 2) 1).0 e)
+    go false e = omega ((eqb-eq-false_iff (o % 2) 1).0 e)
+
+-- After the word's bit is on the pin, it shows that bit.
+on_pin :
+    (levels o : ℕ) → List.has (bit_or (Words.clear levels 1) (Words.turned (o % 2 % 2) 0)) 0 ≡ odd o
+unfolding List.has
+on_pin levels o = rw (one_bit o) (go (odd o))
+  where
+    go : (b : Bool) → List.has (bit_or (Words.clear levels 1) (Words.turned (cond b 1 0) 0)) 0 ≡ b
+    go true = has_or (Words.clear levels 1) 1 0 ∙ or-true (List.has (Words.clear levels 1) 0)
+    go false =
+        has_or (Words.clear levels 1) 0 0
+        ∙ ap (λ b. b || false) (has_clear levels 1 0)
+        ∙ ap (λ b. b || false) (and-false (List.has levels 0))
+
+abbrev line : Divider → Bool → ℕ → List Bool → List ℕ → Line
+line d v k bs q = record { divider = d; level = v; left = k; bits = bs; queue = q }
+
+both : {x : Option Pio} {y : Option Line} {p : Pio} {l : Line}
+    → x ≡ some p
+    → y ≡ some l
+    → Fits p l
+    → Both Fits x y
+both {p = p} {l = l} e f k = rw (e, f) (Both.on p l k)
+
+module _ (a : Around) (A B : List Mark) (d : Divider) (r : Rest) (v : Bool)
+    (level : List.has r.levels 0 ≡ v) (drives : List.has r.directions 0 ≡ true) where
+  abbrev Goal : (o c k : ℕ) → List ℕ → Type 0
+  Goal o c k q =
+      Both Fits (block_step (Event.cycle a A B) (block d o c k q r))
+        (line_step (Event.cycle a A B) (line d v k (lowest (10 - c) o) q))
+
+  fits : (r' : Rest) (o c k : ℕ) (q : List ℕ) (bs : List Bool) (v' : Bool)
+      → List.has r'.levels 0 ≡ v'
+      → List.has r'.directions 0 ≡ true
+      → bs ≡ lowest (10 - c) o
+      → Fits (block (Divider.next d) o c k q (heard A B r')) (line (Divider.next d) v' k bs q)
+  fits r' o c k q bs v' l dr b = record {
+    output = o;
+    count = c;
+    rest = heard A B r';
+    same = refl;
+    bits = b;
+    level = l;
+    drives = dr;
+  }
+
+  idle : (o c k : ℕ) (q : List ℕ) → Divider.is_due d ≡ false → Goal o c k q
+  unfolding line_step
+  idle o c k q e =
+      both (waits a A B d q r o c k e) (rw e refl) (fits r o c k q _ v level drives refl)
+
+  -- While bits are left.
+  busy : (o c k m : ℕ) (q : List ℕ)
+      → Divider.is_due d ≡ true
+      → leb 10 c ≡ false
+      → 10 - c ≡ suc m
+      → Goal o c (suc k) q
+  unfolding line_step beat fetch lowest
+  busy o c k m q e more left =
+      both (holds a A B d q r o c k e more) (rw (e, left) refl)
+        (fits r o c k q (lowest (suc m) o) v level drives (rw left refl))
+
+  -- And when none are.
+  over : (o c k : ℕ) (q : List ℕ)
+      → Divider.is_due d ≡ true
+      → leb 10 c ≡ true
+      → 10 - c ≡ 0
+      → Goal o c k q
+  unfolding line_step beat fetch lowest
+  over o c zero [] e all none_left =
+      both (starves a A B d [] r o c e all) (rw (e, none_left) refl) (
+        fits (record r { starved = true; stalled = true }) o c 0 [] [] v level drives
+          (rw none_left refl))
+  over o c zero (w ∷ q) e all none_left =
+      both (wakes a A B d q r o c w e all) (rw (e, none_left) refl)
+        (fits (record r { stalled = true }) w 0 0 q _ v level drives refl)
+  over o c (suc k) [] e all none_left =
+      both (holds_empty a A B d [] r o c k e all) (rw (e, none_left) refl)
+        (fits r o c k [] [] v level drives (rw none_left refl))
+  over o c (suc k) (w ∷ q) e all none_left =
+      both (holds_fetch a A B d q r o c k w e all) (rw (e, none_left) refl)
+        (fits r w 0 k q _ v level drives refl)
+
+  next_bit : (o c m : ℕ) (q : List ℕ)
+      → Divider.is_due d ≡ true
+      → leb 10 c ≡ false
+      → 10 - c ≡ suc m
+      → 10 - (c + 1) ≡ m
+      → leb 32 (c + 1) ≡ false
+      → (last : Bool) → leb 10 (c + 1) ≡ last
+      → Goal o c 0 q
+  unfolding line_step beat fetch lowest
+  next_bit o c (suc m) q e more left then_ few false h =
+      both (sends a A B d q r o c e more few h) (rw (e, left) refl) (
+        fits (sent a A B d q r o) (o / 2) (c + 1) 7 q (lowest (suc m) (o / 2)) (odd o)
+          (on_pin r.levels o) drives (rw then_ refl))
+  next_bit o c zero [] e more left then_ few true h =
+      both (sends_last a A B d [] r o c e more few h) (rw (e, left) refl) (
+        fits (sent a A B d [] r o) (o / 2) (c + 1) 7 [] [] (odd o) (on_pin r.levels o) drives
+          (rw then_ refl))
+  next_bit o c zero (w ∷ q) e more left then_ few true h =
+      both (sends_fetch a A B d q r o c w e more few h) (rw (e, left) refl)
+        (fits (sent a A B d q r o) w 0 7 q _ (odd o) (on_pin r.levels o) drives refl)
+  next_bit o c zero q e more left then_ few false h =
+      absurd (omega (then_, (leb-eq-false_iff 10 (c + 1)).0 h))
+  next_bit o c (suc m) q e more left then_ few true h =
+      absurd (omega (then_, (leb-eq-true_iff 10 (c + 1)).0 h))
+
+  cycles : (o c k : ℕ) (q : List ℕ) (due : Bool)
+      → Divider.is_due d ≡ due
+      → (all : Bool) → leb 10 c ≡ all
+      → Goal o c k q
+  cycles o c k q false e _ _ = idle o c k q e
+  cycles o c k q true e true all = over o c k q e all (omega ((leb-eq-true_iff 10 c).0 all))
+  cycles o c (suc k) q true e false more =
+      busy o c k (9 - c) q e more (omega ((leb-eq-false_iff 10 c).0 more))
+  cycles o c zero q true e false more =
+      let some_left : c < 10 = (leb-eq-false_iff 10 c).0 more in
+      next_bit o c (9 - c) q e more (omega some_left) (omega some_left)
+        ((leb-eq-false_iff 32 (c + 1)).1 (omega some_left)) (leb 10 (c + 1)) refl
+
+-- ## The theorem
+
+gives : (n w : ℕ) (p : Pio) (l : Line)
+    → Fits p l
+    → Both Fits (block_step (Event.give n w) p) (line_step (Event.give n w) l)
+unfolding line_step
+gives n w p l f = rw f.same (go (leb 4 (List.length l.queue)) refl)
+  where
+    d : Divider
+    d = l.divider
+
+    go : (full : Bool)
+        → leb 4 (List.length l.queue) ≡ full
+        → Both Fits
+            (block_step (Event.give n w) (block l.divider f.output f.count l.left l.queue f.rest))
+            (line_step (Event.give n w) l)
+    go true e = both (drops d l.queue f.rest n f.output f.count l.left w e) (rw e refl) (record {
+      output = f.output;
+      count = f.count;
+      rest = record f.rest { overfilled = true };
+      same = refl;
+      bits = f.bits;
+      level = f.level;
+      drives = f.drives;
+    })
+    go false e = both (takes d l.queue f.rest n f.output f.count l.left w e) (rw e refl) (record {
+      output = f.output;
+      count = f.count;
+      rest = f.rest;
+      same = refl;
+      bits = f.bits;
+      level = f.level;
+      drives = f.drives;
+    })
+
+flags_moved : (A B : List Mark) (l : Line) {p : Pio} (f : Fits p l)
+    → Fits (block l.divider f.output f.count l.left l.queue (heard A B f.rest)) l
+flags_moved A B l f = record {
+  output = f.output;
+  count = f.count;
+  rest = heard A B f.rest;
+  same = refl;
+  bits = f.bits;
+  level = f.level;
+  drives = f.drives;
+}
+
+steps : (e : Event) (p : Pio) (l : Line) → Fits p l → Both Fits (block_step e p) (line_step e l)
+unfolding Runs line_step
+steps (Event.cycle a A B) p l f = rw f.same (
+    rw (← f.bits) at (
+      cycles a A B l.divider f.rest l.level f.level f.drives f.output f.count l.left l.queue
+        (Divider.is_due l.divider) refl (leb 10 f.count) refl))
+steps (Event.settle a A B) p l f = rw f.same (Both.on _ _ (flags_moved A B l f))
+steps (Event.touched A B) p l f = rw f.same (Both.on _ _ (flags_moved A B l f))
+steps (Event.give n w) p l f = gives n w p l f
+
+-- However its clock is divided, whatever happens on its other pins and in the other blocks, and whenever
+-- words come, pin 0 shows what the line should show, in every cycle of the block's clock.
+pub on_time : (events : List Event) (p : Pio) (l : Line)
+    → Fits p l
+    → trace block_step shows events p ≡ trace line_step (λ l. (l.level, true)) events l
+on_time events p l f =
+    same_trace block_step shows line_step (λ l. (l.level, true))
+      (record { steps = steps; shows = λ p l f. rw (f.same, f.level, f.drives) refl }) events p l f
+
+-- ## What that line shows
+
+-- Cycles of the state machine, and the level after each.
+unfoldable pub beats : ℕ → Line → Line
+beats zero l = l
+beats (suc n) l = beats n (beat l)
+
+unfoldable pub levels : ℕ → Line → List Bool
+levels zero l = []
+levels (suc n) l = (beat l).level ∷ levels n (beat l)
+
+unfoldable pub eight_each : List Bool → List Bool
+eight_each [] = []
+eight_each (b ∷ rest) = b ∷ b ∷ b ∷ b ∷ b ∷ b ∷ b ∷ b ∷ eight_each rest
+
+-- A word takes exactly 80 cycles, 8 for each bit. If another waits by then, it follows at once.
+pub one_word : (d : Divider) (v : Bool) (w : ℕ) (q : List ℕ)
+    → levels 80 (line d v 0 (lowest 10 w) q) ≡ eight_each (lowest 10 w)
+unfolding levels beat fetch lowest eight_each
+one_word d v w [] = refl
+one_word d v w (w' ∷ q) = refl
+
+pub then_the_next : (d : Divider) (v : Bool) (w w' : ℕ) (q : List ℕ)
+    → beats 80 (line d v 0 (lowest 10 w) (w' ∷ q))
+      ≡ line d (odd (w / 2 / 2 / 2 / 2 / 2 / 2 / 2 / 2 / 2)) 0 (lowest 10 w') q
+unfolding beats beat fetch lowest
+then_the_next d v w w' q = refl
+
+-- While nothing is there to send, the level stays, and a word that comes starts after one cycle.
+pub stays : (d : Divider) (v : Bool) → beat (line d v 0 [] []) ≡ line d v 0 [] []
+unfolding beat fetch
+stays d v = refl
+
+pub begins : (d : Divider) (v : Bool) (w : ℕ) (q : List ℕ)
+    → beat (line d v 0 [] (w ∷ q)) ≡ line d v 0 (lowest 10 w) q
+unfolding beat fetch
+begins d v w q = refl
+
+-- The word for a character: a 0 to start with, its bits from the lowest on, and a 1 to end with.
+abbrev pub word_of : (character : ℕ) → ℕ
+word_of c = 2 * c + 512
+
+pub is_framed : (c : ℕ) → c < 256 → lowest 10 (word_of c) ≡ false ∷ (lowest 8 c ++ [ true ])
+unfolding lowest
+is_framed c small = rw (starts, rest) (ap (λ l. false ∷ l) (ends 8 c small))
+  where
+    starts : odd (2 * c + 512) ≡ false
+    starts = (eqb-eq-false_iff ((2 * c + 512) % 2) 1).1 omega
+
+    rest : (2 * c + 512) / 2 ≡ c + 2 ^ 8
+    rest = omega
+
+    ends : (k c : ℕ) → c < 2 ^ k → lowest (suc k) (c + 2 ^ k) ≡ lowest k c ++ [ true ]
+    ends zero c h = let none : c + 1 ≡ 1 = omega h in rw none refl
+    ends (suc k) c h =
+        let twice : 2 ^ suc k ≡ 2 ^ k * 2 = pow-suc 2 k in
+        let small : c / 2 < 2 ^ k = omega (h, twice) in
+        let first : (c + 2 ^ suc k) % 2 ≡ c % 2 = omega twice in
+        let half : (c + 2 ^ suc k) / 2 ≡ c / 2 + 2 ^ k = omega twice in
+        rw (first, half) (ap (λ l. odd c ∷ l) (ends k (c / 2) small))
+
+-- ## From a reset
+
+-- What a processor does first: the program and the settings, then pin 0 high and driven by `set`, the
+-- speed, and at last the switch. A forced instruction takes effect before the next order.
+unfoldable pub set_up : Around → (noise whole fraction : ℕ) → Pio → Option Pio
+unfolding Unit.obeys Unit.hurries
+set_up a n whole fraction p = and_then (obey (Order.load 0 instruction) p) λ p.
+    and_then (obey (Order.to 0 (StateMachine.Order.configure settings)) p) λ p.
+      and_then (force 0xe001 p) λ p. and_then (force 0xe081 p) λ p.
+        and_then (obey (Order.to 0 (StateMachine.Order.divide whole fraction)) p)
+          (obey (Order.switch 1 0 0))
+  where
+    obey : Order → Pio → Option Pio
+    obey = Unit.obeys n
+
+    force : ℕ → Pio → Option Pio
+    force w p =
+        and_then (obey (Order.to 0 (StateMachine.Order.force w)) p)
+          λ p. and_then (Unit.hurries a p) λ r. some r.after
+
+abbrev low_five : (directions : Bool) → StateMachine.Write
+low_five d = record { directions = d; mask = 31; bits = 1; sure = false }
+
+abbrev fresh : Rest
+fresh = record {
+  x = 0;
+  y = 0;
+  input = 0;
+  shifted_in = 0;
+  stalled = false;
+  received = [];
+  storage = List.repeat 4 (some 0);
+  asserted = [ low_five true, low_five false ];
+  starved = false;
+  overfilled = false;
+  choked = false;
+  memory = List.repeat 31 0;
+  flags = 0;
+  levels = 1;
+  directions = 1;
+  bypass = 0;
+  upper = false;
+}
+
+abbrev divider_of : (noise whole fraction : ℕ) → Divider
+divider_of n whole fraction = record {
+  whole = whole;
+  fraction = fraction;
+  countdown = 1 + n / 2 ^ 32 / 256 % whole;
+  part = n / 2 ^ 32 % 256;
+}
+
+-- Afterwards the line is high, and all of the above holds.
+pub is_ready : (a : Around) (n whole fraction : ℕ)
+    → (p : Pio) × ((set_up a n whole fraction Unit.initial ≡ some p)
+        × Fits p (line (divider_of n whole fraction) true 0 [] []))
+unfolding Runs set_up Unit.hurries StateMachine.hurries StateMachine.configured StateMachine.sets
+    Unit.each lowest List.replace List.has List.repeat
+is_ready a n whole fraction = (block (divider_of n whole fraction) 0 32 0 [] fresh, (refl,
+    record {
+      output = 0;
+      count = 32;
+      rest = fresh;
+      same = refl;
+      bits = refl;
+      level = refl;
+      drives = refl;
+    }))
+
+-- ## Beside the other two blocks
+
+abbrev step_line : Event → Line → Line
+step_line e l = elim (line_step e l) [ none ↦ l | some l ↦ l ]
+
+unfoldable pub line_after : List Event → Line → Line
+line_after [] l = l
+line_after (e ∷ rest) l = line_after rest (step_line e l)
+
+unfoldable pub blocks_inputs : List Event → List Unit.Input
+blocks_inputs [] = []
+blocks_inputs (e ∷ rest) = to_block e ∷ blocks_inputs rest
+
+follows_line : (es : List Event) (p p' : Pio) (l : Line)
+    → Fits p l
+    → Machine.run Unit.machine_of_four (blocks_inputs es) p ≡ some p'
+    → Fits p' (line_after es l)
+unfolding Machine.run line_after blocks_inputs
+follows_line [] p p' l f e = rw (← some_is e) f
+follows_line (x ∷ es) p p' l f e =
+    go (block_step x p) (line_step x l) (steps x p l f) e λ p l f e. follows_line es p p' l f e
+  where
+    go : (a : Option Pio) (b : Option Line)
+        → Both Fits a b
+        → and_then a (Machine.run Unit.machine_of_four (blocks_inputs es)) ≡ some p'
+        → ((p : Pio) (l : Line)
+            → Fits p l
+            → Machine.run Unit.machine_of_four (blocks_inputs es) p ≡ some p'
+            → Fits p' (line_after es l))
+        → Fits p' (line_after es (elim b [ none ↦ l | some l ↦ l ]))
+    go _ _ Both.stop e _ = absurd (none_is e)
+    go _ _ (Both.on p l f) e then_ = then_ p l f e
+
+-- On block 0 of the three: as long as they go on, and however the other two are used, pin 0 of block 0
+-- shows what the line should show. `es` has what the input is for block 0. An order to that block, apart
+-- from words to send, has no such `es`, and so the theorem doesn't cover it.
+pub beside_others : (i : Blocks.Input) (s s' : Pios) (l : Line) (es : List Event)
+    → Fits s.pio0 l
+    → Parts.means 0 2 1 i s ≡ blocks_inputs es
+    → Blocks.step i s ≡ some s'
+    → Fits s'.pio0 (line_after es l)
+beside_others i s s' l es f same e =
+    follows_line es s.pio0 s'.pio0 l f (rw same at (Parts.first.follows i s s' e))

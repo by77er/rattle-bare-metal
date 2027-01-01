@@ -1,0 +1,29 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- How registers stand before a state machine: a read and a write come to inputs of the machine, so
+-- that what holds of the machine holds of the device on the chip.
+use Peripherals.Machine
+from Peripherals.Machine use Machine, and_then
+from Prim.Native.Nat use ℕ
+from RP2350.Registers use Way
+from RP2350Devices.Block use Read, Write
+from std.List use List
+from std.Option use Option, some
+
+-- `E` is what the registers hold beside the machine, such as which interrupts they let through.
+pub record Face (m : Machine) (E : Type 0) : Type 0 where
+  pub before : List m.Input  -- of every access
+  pub read : (offset : ℕ) → E → m.State → Option (ℕ × List m.Input)
+  pub write : Way → (offset value : ℕ) → E → m.State → Option (E × List m.Input)
+
+module _ {m : Machine} {E : Type 0} (f : Face m E) where
+  unfoldable pub reads : (offset : ℕ) → E × m.State → Read (E × m.State)
+  unfolding Machine.run
+  reads o (e, s) =
+      and_then (Machine.run m f.before s)
+        λ s. and_then (f.read o e s) λ r. and_then (Machine.run m r.1 s) λ s. some (r.0, (e, s))
+
+  unfoldable pub writes : Way → (offset value : ℕ) → E × m.State → Write (E × m.State)
+  unfolding Machine.run
+  writes w o v (e, s) =
+      and_then (Machine.run m f.before s)
+        λ s. and_then (f.write w o v e s) λ r. and_then (Machine.run m r.1 s) λ s. some (r.0, s)

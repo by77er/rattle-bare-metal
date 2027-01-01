@@ -1,0 +1,735 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- One state machine of a PIO block: its settings, its registers and queues, what it does in a cycle of
+-- its clock, and the orders that it takes from outside.
+--
+-- It has no next state where the datasheet calls what comes undefined or reserved. What the datasheet
+-- only leaves open is picked by `noise`.
+use ArmM.Base.List
+use Peripherals.Words
+from Peripherals.Words use field
+from Prim.Native.Nat use bit_xor, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+use RP2350Devices.Machines.Pio.Divider
+from RP2350Devices.Machines.Pio.Divider use Divider
+from RP2350Devices.Machines.Pio.Instruction use
+    Change, Condition, Event, Flag, Instruction, Source, Target, Whose, decode
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+
+-- What a state machine asks of the 32 pins that its block sees, in a cycle. If it isn't `sure`, the
+-- datasheet doesn't say whether it does.
+pub record Write : Type 0 where
+  pub directions : Bool  -- in place of levels
+  pub mask : ℕ
+  pub bits : ℕ
+  pub sure : Bool
+
+-- An instruction that doesn't come from the program: one that an `exec` left for the next cycle, or
+-- one from the processor that is stalled.
+pub data Latch : Type 0 where
+  empty : Latch
+  queued stalled : (word : ℕ) → Latch
+
+-- What the instructions depend on. Pins are numbers from 0 to 31.
+pub record Settings : Type 0 where
+  pub side_optional : Bool  -- the highest bit for a side-set says whether there is one
+  pub side_directions : Bool  -- it goes to directions, in place of levels
+  pub jump_pin : ℕ
+  pub guarded : Bool  -- a bit of what an `out` sends says if it reaches the pins
+  pub guard : ℕ  -- which bit
+  pub sticky : Bool  -- the last write to pins stays asserted
+  pub top : ℕ  -- after this address comes `bottom`
+  pub bottom : ℕ
+  pub status_of : ℕ  -- what `status` looks at: the queue to send, the one received, or a flag
+  pub status_below : ℕ
+  pub joins_receiving : Bool  -- the receiving queue has the room of both
+  pub joins_sending : Bool
+  pub pull_threshold : ℕ  -- 1 to 32
+  pub push_threshold : ℕ
+  pub out_right : Bool
+  pub in_right : Bool
+  pub autopull : Bool
+  pub autopush : Bool
+  pub puts : Bool  -- the receiving queue is four registers, which the program writes, or reads
+  pub gets : Bool
+  pub in_count : ℕ  -- 1 to 32
+  pub side_count : ℕ
+  pub set_count : ℕ
+  pub out_count : ℕ
+  pub in_base : ℕ
+  pub side_base : ℕ
+  pub set_base : ℕ
+  pub out_base : ℕ
+
+pub record StateMachine : Type 0 where
+  pub enabled : Bool
+  pub settings : Settings
+  pub divider : Divider
+  pub x : ℕ
+  pub y : ℕ
+  pub output : ℕ  -- the shift registers, and how many bits have gone through them
+  pub shifted_out : ℕ
+  pub input : ℕ
+  pub shifted_in : ℕ
+  pub pc : ℕ
+  pub delay : ℕ  -- cycles to idle
+  pub stalled : Bool  -- it has already begun with its instruction
+  pub waiting : Bool  -- for a flag that it has raised
+  pub latch : Latch
+  pub forced : Option ℕ  -- the processor wants this instruction now
+  pub to_send : List ℕ
+  pub received : List ℕ
+  pub storage : List (Option ℕ)  -- of the receiving queue, when it serves as registers
+  pub asserted : List Write  -- the last writes to pins by `out`, `mov` and `set`
+  -- What has gone wrong with the queues since somebody last asked.
+  pub starved : Bool  -- nothing to send
+  pub overfilled : Bool  -- a word too many to send
+  pub choked : Bool  -- no room for what came in
+
+abbrev pub defaults : Settings
+defaults = record {
+  side_optional = false;
+  side_directions = false;
+  jump_pin = 0;
+  guarded = false;
+  guard = 0;
+  sticky = false;
+  top = 31;
+  bottom = 0;
+  status_of = 0;
+  status_below = 0;
+  joins_receiving = false;
+  joins_sending = false;
+  pull_threshold = 32;
+  push_threshold = 32;
+  out_right = true;
+  in_right = true;
+  autopull = false;
+  autopush = false;
+  puts = false;
+  gets = false;
+  in_count = 32;
+  side_count = 0;
+  set_count = 5;
+  out_count = 0;
+  in_base = 0;
+  side_base = 0;
+  set_base = 0;
+  out_base = 0;
+}
+
+abbrev pub initial : StateMachine
+initial = record {
+  enabled = false;
+  settings = defaults;
+  divider = record { whole = 1; fraction = 0; countdown = 1; part = 0 };
+  x = 0;
+  y = 0;
+  output = 0;
+  shifted_out = 32;
+  input = 0;
+  shifted_in = 0;
+  pc = 0;
+  delay = 0;
+  stalled = false;
+  waiting = false;
+  latch = Latch.empty;
+  forced = none;
+  to_send = [];
+  received = [];
+  storage = List.repeat 4 (some 0);
+  asserted = [];
+  starved = false;
+  overfilled = false;
+  choked = false;
+}
+
+-- ## The queues
+
+abbrev pub as_registers : StateMachine → Bool
+as_registers s = s.settings.puts || s.settings.gets
+
+abbrev pub sending_room : StateMachine → ℕ
+sending_room s = cond s.settings.joins_receiving 0 (cond s.settings.joins_sending 8 4)
+
+abbrev pub receiving_room : StateMachine → ℕ
+receiving_room s =
+    cond (s.settings.joins_sending || as_registers s) 0 (cond s.settings.joins_receiving 8 4)
+
+abbrev pub sending_full : StateMachine → Bool
+sending_full s = leb (sending_room s) (List.length s.to_send)
+
+abbrev pub receiving_full : StateMachine → Bool
+receiving_full s = leb (receiving_room s) (List.length s.received)
+
+-- ## Words
+
+unfoldable pub appended : List ℕ → ℕ → List ℕ
+appended [] w = [ w ]
+appended (a ∷ rest) w = a ∷ appended rest w
+
+-- ## What an instruction sees
+
+pub record View : Type 0 where
+  pub pins : ℕ  -- the 32 that the block sees
+  pub from_zero : Bool  -- they begin with pin 0
+  pub own : ℕ  -- the flags, each as a mask
+  pub previous : Option ℕ  -- a block that can't be used yet has none
+  pub next : Option ℕ
+  pub noise : ℕ
+
+abbrev pub flags : View → Whose → Option ℕ
+flags v w = elim w [ Whose.own ↦ some v.own | Whose.previous ↦ v.previous | Whose.next ↦ v.next ]
+
+-- Which of its flags a block is asked for by state machine `number`.
+abbrev pub index_of : (number : ℕ) → Flag → ℕ
+index_of n f = cond f.relative (f.index / 4 * 4 + (f.index + n) % 4) f.index
+
+abbrev is_raised : (number : ℕ) → View → Flag → Option Bool
+is_raised n v f = elim (flags v f.whose) [ none ↦ none | some m ↦ some (List.has m (index_of n f)) ]
+
+-- The pins from the first input pin on.
+abbrev pub input_pins : View → StateMachine → ℕ
+input_pins v s = Words.turned v.pins ((32 - s.settings.in_base) % 32) % 2 ^ s.settings.in_count
+
+-- All ones or all zeros.
+unfoldable pub status : View → StateMachine → Option ℕ
+status v s =
+    let n : ℕ = s.settings.status_below in
+    let kind : ℕ = s.settings.status_of in
+    let all : Bool → ℕ = λ b. cond b 0xffffffff 0 in
+    let of : Option ℕ → Option ℕ =
+      λ m. elim m [ none ↦ none | some m ↦ some (all (List.has m (n % 8))) ] in
+    cond (eqb kind 0)
+      (Words.only_if (leb n (sending_room s)) (some (all (ltb (List.length s.to_send) n))))
+      (cond (eqb kind 1)
+        (Words.only_if (leb n (receiving_room s) && not (as_registers s))
+          (some (all (ltb (List.length s.received) n))))
+        (cond (eqb kind 2)
+          (cond (eqb (n / 8) 0) (some (all (List.has v.own n)))
+            (cond (eqb (n / 8) 1) (of v.previous) (cond (eqb (n / 8) 2) (of v.next) none)))
+          none))
+
+-- While autopull may refill the output shift register, its content isn't defined.
+unfoldable pub value : View → Source → StateMachine → Option ℕ
+unfolding status
+value v from s = elim from [
+  | Source.pins ↦ some (input_pins v s)
+  | Source.x ↦ some s.x
+  | Source.y ↦ some s.y
+  | Source.null ↦ some 0
+  | Source.status ↦ status v s
+  | Source.input ↦ some s.input
+  | Source.output ↦ Words.only_if (not s.settings.autopull) (some s.output)
+]
+
+-- ## What an instruction does
+
+pub data Drive : Type 0 where
+  nothing : Drive
+  writes : Write → Drive
+  releases : Drive  -- it takes back what it still asserts
+
+pub record Effects : Type 0 where
+  pub drive : Drive
+  pub flag : Option (Whose × (ℕ × Bool))  -- a flag and whether it goes up
+  pub jump : Option ℕ
+  pub runs : Option ℕ  -- an instruction for the next cycle
+
+abbrev quiet : Effects
+quiet = record { drive = Drive.nothing; flag = none; jump = none; runs = none }
+
+pub data Result : Type 0 where
+  lost : Result
+  stays : StateMachine → Effects → Result
+  done : StateMachine → Effects → Result
+
+abbrev ends : StateMachine → Result
+ends s = Result.done s quiet
+
+-- A write to `count` pins from `base` on.
+abbrev onto : (directions : Bool) (base count word : ℕ) → Write
+onto d base count w = record {
+  directions = d;
+  mask = Words.turned (2 ^ count - 1) base;
+  bits = Words.turned (w % 2 ^ count) base;
+  sure = true;
+}
+
+abbrev drives : Write → Effects
+drives w = record quiet { drive = Drive.writes w }
+
+abbrev out_pins : (directions : Bool) (word : ℕ) → StateMachine → Write
+out_pins d w s = onto d s.settings.out_base s.settings.out_count w
+
+-- Words that go through the receiving queue spoil what it holds as registers.
+unfoldable pub queued_in : ℕ → StateMachine → StateMachine
+unfolding appended
+queued_in w s = record s { received = appended s.received w; storage = List.repeat 4 none }
+
+-- The next word to send goes to the output shift register. Without one, `otherwise`.
+abbrev pulled : {A : Type 0} (otherwise : A) → (StateMachine → A) → StateMachine → A
+pulled otherwise k s = elim s.to_send [
+  | [] ↦ otherwise
+  | w ∷ rest ↦ k (record s { output = w; shifted_out = 0; to_send = rest })
+]
+
+abbrev drained : StateMachine → Bool
+drained s = s.settings.autopull && leb s.settings.pull_threshold s.shifted_out
+
+unfoldable pub refill : StateMachine → StateMachine
+refill s = cond (drained s) (pulled s (λ s. s) s) s
+
+unfoldable pub jumps : View → Condition → (to : ℕ) → StateMachine → Result
+jumps v c to s = elim c [
+  | Condition.always ↦ on true
+  | Condition.x_zero ↦ on (eqb s.x 0)
+  | Condition.x_counts ↦ Result.done (record s { x = less s.x }) (effects (not (eqb s.x 0)))
+  | Condition.y_zero ↦ on (eqb s.y 0)
+  | Condition.y_counts ↦ Result.done (record s { y = less s.y }) (effects (not (eqb s.y 0)))
+  | Condition.x_differs ↦ on (not (eqb s.x s.y))
+  | Condition.high_pin ↦ on (List.has v.pins s.settings.jump_pin)
+  | Condition.more_to_send ↦ on (ltb s.shifted_out s.settings.pull_threshold)
+]
+  where
+    effects : Bool → Effects
+    effects b = record quiet { jump = cond b (some to) none }
+
+    on : Bool → Result
+    on b = Result.done s (effects b)
+
+    less : ℕ → ℕ
+    less n = cond (eqb n 0) 0xffffffff (n - 1)
+
+unfoldable pub waits : (number : ℕ) → View → (polarity : Bool) → Event → StateMachine → Result
+waits n v p e s = elim e [
+  -- The datasheet calls it the number of a pin of the chip, which the view may not begin with.
+  | Event.gpio i ↦ cond v.from_zero (on (List.has v.pins i) quiet) Result.lost
+  | Event.pin i ↦ on (List.has (input_pins v s) i) quiet
+  | Event.jump_pin i ↦ on (List.has v.pins ((s.settings.jump_pin + i) % 32)) quiet
+  | Event.flag f ↦ elim (is_raised n v f) [
+    | none ↦ Result.lost
+    | some b ↦ on b (cond p (record quiet { flag = some (f.whose, (index_of n f, false)) }) quiet)
+  ]
+]
+  where
+    on : Bool → Effects → Result
+    on b e = cond (cond p b (not b)) (Result.done s e) (Result.stays s quiet)
+
+unfoldable pub shifts_in : View → Source → (count : ℕ) → StateMachine → Result
+unfolding value queued_in
+shifts_in v from n s = elim (value v from s) [
+  | none ↦ Result.lost
+  | some w ↦
+      let new : ℕ = w % 2 ^ n in
+      let word : ℕ =
+        cond s.settings.in_right (s.input / 2 ^ n + new * 2 ^ (32 - n))
+          (s.input * 2 ^ n % 0x100000000 + new) in
+      let count : ℕ = cond (leb 32 (s.shifted_in + n)) 32 (s.shifted_in + n) in
+      cond (not s.settings.autopush) (ends (record s { input = word; shifted_in = count })) (
+        cond (as_registers s) Result.lost (
+          cond (ltb count s.settings.push_threshold)
+            (ends (record s { input = word; shifted_in = count }))
+            (cond (receiving_full s) (Result.stays (record s { choked = true }) quiet)
+              (ends (queued_in word (record s { input = 0; shifted_in = 0 }))))))
+]
+
+-- Where the bits that an `out` has taken go.
+unfoldable pub sends : Target → (word count : ℕ) → StateMachine → Result
+sends to w n s = elim to [
+  | Target.levels ↦ guard false
+  | Target.to_x ↦ ends (record s { x = w })
+  | Target.to_y ↦ ends (record s { y = w })
+  | Target.nowhere ↦ ends s
+  | Target.directions ↦ guard true
+  | Target.pc ↦ Result.done s (record quiet { jump = some (w % 32) })
+  | Target.to_input ↦ ends (record s { input = w; shifted_in = n })
+  | Target.to_output ↦ Result.lost
+  | Target.exec ↦ Result.done s (record quiet { runs = some (w % 0x10000) })
+]
+  where
+    guard : Bool → Result
+    guard d =
+        cond (s.settings.guarded && not (List.has w s.settings.guard))
+          (Result.done s (record quiet { drive = Drive.releases }))
+          (Result.done s (drives (out_pins d w s)))
+
+unfoldable pub shifts_out : Target → (count : ℕ) → StateMachine → Result
+unfolding sends refill
+shifts_out to n s =
+    cond (drained s)
+      (pulled (Result.stays (record s { starved = true }) quiet) (λ s. Result.stays s quiet) s)
+      let right : Bool = s.settings.out_right in
+        let w : ℕ = cond right (s.output % 2 ^ n) (s.output / 2 ^ (32 - n)) in
+        let rest : ℕ = cond right (s.output / 2 ^ n) (s.output * 2 ^ n % 0x100000000) in
+        let count : ℕ = cond (leb 32 (s.shifted_out + n)) 32 (s.shifted_out + n) in
+        sends to w n (refill (record s { output = rest; shifted_out = count }))
+
+unfoldable pub pushes : View → (if_full blocks : Bool) → StateMachine → Result
+unfolding queued_in
+pushes v c b s = cond (as_registers s) Result.lost (
+    cond (c && ltb s.shifted_in s.settings.push_threshold) (ends s) (
+      cond (not (receiving_full s))
+        (ends (queued_in s.input (record s { input = 0; shifted_in = 0 })))
+        (cond b (Result.stays (record s { choked = true }) quiet)
+          -- The word is gone. Whether its count is too isn't said.
+          (ends (record s {
+            input = 0;
+            shifted_in = cond (List.has v.noise 2) s.shifted_in 0;
+            choked = true;
+          })))))
+
+unfoldable pub pulls : (if_empty blocks : Bool) → StateMachine → Result
+pulls c b s =
+    cond
+      (c && ltb s.shifted_out s.settings.pull_threshold
+        || s.settings.autopull && eqb s.shifted_out 0)
+      (ends s)
+      (pulled
+        (cond b (Result.stays (record s { starved = true }) quiet)
+          (ends (record s { output = s.x; shifted_out = 0 })))
+        ends s)
+
+unfoldable pub moves : View → Target → Change → Source → StateMachine → Result
+unfolding value
+moves v to how from s = elim (value v from s) [
+  | none ↦ Result.lost
+  | some w ↦ elim how [
+    | Change.same ↦ put w
+    | Change.inverted ↦ put (bit_xor w 0xffffffff)
+    | Change.reversed ↦ put (Words.mask_of 32 0 λ i. List.has w (31 - i))
+  ]
+]
+  where
+    drive : Bool → ℕ → Result
+    drive d w = cond s.settings.guarded Result.lost (Result.done s (drives (out_pins d w s)))
+
+    put : ℕ → Result
+    put w = elim to [
+      | Target.levels ↦ drive false w
+      | Target.to_x ↦ ends (record s { x = w })
+      | Target.to_y ↦ ends (record s { y = w })
+      | Target.nowhere ↦ Result.lost
+      | Target.directions ↦ drive true w
+      | Target.pc ↦ Result.done s (record quiet { jump = some (w % 32) })
+      | Target.to_input ↦ ends (record s { input = w; shifted_in = 0 })
+      | Target.to_output ↦ ends (record s { output = w; shifted_out = 0 })
+      | Target.exec ↦ Result.done s (record quiet { runs = some (w % 0x10000) })
+    ]
+
+unfoldable pub interrupts :
+    (number : ℕ) → View → (clears waits : Bool) → Flag → StateMachine → Result
+interrupts n v clears waits f s = elim (is_raised n v f) [
+  | none ↦ Result.lost
+  | some up ↦
+      let turns : Bool → Effects = λ b. record quiet { flag = some (f.whose, (index_of n f, b)) } in
+      cond clears (Result.done s (turns false)) (
+        cond (not waits) (Result.done s (turns true)) (
+          cond (not s.waiting) (Result.stays (record s { waiting = true }) (turns true))
+            (cond up (Result.stays s quiet) (ends (record s { waiting = false })))))
+]
+
+unfoldable pub sets : Target → ℕ → StateMachine → Result
+sets to w s = elim to [
+  | Target.levels ↦ drive false
+  | Target.to_x ↦ ends (record s { x = w })
+  | Target.to_y ↦ ends (record s { y = w })
+  | Target.directions ↦ drive true
+  | _ ↦ Result.lost
+]
+  where
+    drive : Bool → Result
+    drive d = Result.done s (drives (onto d s.settings.set_base s.settings.set_count w))
+
+abbrev slot : Option ℕ → StateMachine → ℕ
+slot i s = elim i [ none ↦ s.y % 4 | some k ↦ k ]
+
+unfoldable pub execute : (number : ℕ) → View → Instruction → StateMachine → Result
+unfolding jumps waits shifts_in shifts_out pushes pulls moves interrupts sets refill
+execute n v i s = elim i [
+  | Instruction.jump c to ↦ filled (jumps v c to s)
+  | Instruction.wait p e ↦ filled (waits n v p e s)
+  | Instruction.shift_in from k ↦ filled (shifts_in v from k s)
+  | Instruction.shift_out to k ↦ shifts_out to k s
+  | Instruction.push c b ↦ filled (pushes v c b s)
+  | Instruction.pull c b ↦ filled (pulls c b s)
+  | Instruction.put i ↦
+      cond s.settings.puts
+        (filled (ends (record s { storage = List.replace s.storage (slot i s) (some s.input) })))
+        Result.lost
+  | Instruction.get i ↦
+      cond s.settings.gets
+        (elim (List.nth s.storage (slot i s) none) [
+          | none ↦ Result.lost
+          | some w ↦ ends (record s { output = w; shifted_out = 0 })
+        ])
+        Result.lost
+  | Instruction.move to how from ↦ filled (moves v to how from s)
+  | Instruction.interrupt c w f ↦ filled (interrupts n v c w f s)
+  | Instruction.set to w ↦ filled (sets to w s)
+]
+  where
+    -- In every cycle without an `out`, autopull may fill the output shift register.
+    filled : Result → Result
+    filled r = elim r [
+      | Result.lost ↦ Result.lost
+      | Result.stays s e ↦ Result.stays (refill s) e
+      | Result.done s e ↦ Result.done (refill s) e
+    ]
+
+-- ## A cycle
+
+pub data Origin : Type 0 where
+  program : Origin
+  left : Origin  -- by an `exec`
+  outside : (again : Bool) → Origin
+
+pub record Turn : Type 0 where
+  pub after : StateMachine
+  pub asks : List Write  -- a later one goes first
+  pub flag : Option (Whose × (ℕ × Bool))
+
+abbrev doubted : Write → Write
+doubted w = record w { sure = false }
+
+-- What is still asserted once there is a new write of one kind. Whether an older one of the other kind
+-- is too isn't said.
+unfoldable pub others : (directions : Bool) → List Write → List Write
+others d [] = []
+others d (w ∷ rest) = cond (eqb_kind d w.directions) (others d rest) (doubted w ∷ others d rest)
+  where
+    eqb_kind : Bool → Bool → Bool
+    eqb_kind a b = cond a b (not b)
+
+unfoldable pub all_doubted : List Write → List Write
+all_doubted [] = []
+all_doubted (w ∷ rest) = doubted w ∷ all_doubted rest
+
+-- The same once the newest write is taken back.
+unfoldable pub without_newest : List Write → List Write
+without_newest [] = []
+without_newest (_ ∷ rest) = all_doubted rest
+
+unfoldable pub joined : List Write → List Write → List Write
+joined [] l = l
+joined (w ∷ rest) l = w ∷ joined rest l
+
+abbrev next_pc : StateMachine → ℕ
+next_pc s = cond (eqb s.pc s.settings.top) s.settings.bottom ((s.pc + 1) % 32)
+
+abbrev delay_bits : StateMachine → ℕ
+delay_bits s = 5 - s.settings.side_count
+
+-- The pins that an instruction sets beside what it does. It surely does so in its first cycle.
+unfoldable pub beside : (word : ℕ) (again : Bool) → StateMachine → List Write
+beside w again s =
+    let count : ℕ = s.settings.side_count in
+    let bits : ℕ = field w 8 5 / 2 ^ delay_bits s in
+    let optional : Bool = s.settings.side_optional in
+    let n : ℕ = cond optional (count - 1) count in
+    cond (eqb count 0 || optional && not (List.has bits n)) []
+      [ record (onto s.settings.side_directions s.settings.side_base n bits) { sure = not again } ]
+
+-- The cycle of an instruction.
+unfoldable pub perform : (number : ℕ) → View → Origin → (word : ℕ) → StateMachine → Option Turn
+unfolding execute beside others without_newest joined
+perform n v from w s = elim (decode w) [
+  | none ↦ none
+  | some i ↦ elim (execute n v i s) [
+    | Result.lost ↦ none
+    | Result.stays s e ↦ turn e (record s {
+      -- What the program does next has begun only if it had before.
+      stalled = elim from [ outside _ ↦ s.stalled | _ ↦ true ];
+      latch = elim from [ outside _ ↦ Latch.stalled w | _ ↦ s.latch ];
+    })
+    | Result.done s e ↦ turn e (record s {
+      pc = elim e.jump [ some to ↦ to | none ↦ elim from [ program ↦ next_pc s | _ ↦ s.pc ] ];
+      delay = elim from [
+        | outside _ ↦ s.delay
+        | _ ↦ elim e.runs [ some _ ↦ 0 | none ↦ field w 8 5 % 2 ^ delay_bits s ]
+      ];
+      stalled = elim from [
+        | outside _ ↦ elim e.jump [ some _ ↦ false | none ↦ s.stalled ]
+        | _ ↦ false
+      ];
+      latch = elim e.runs [
+        | some i ↦ Latch.queued i
+        | none ↦ elim from [
+          | outside _ ↦ elim s.latch [ Latch.queued i ↦ Latch.queued i | _ ↦ Latch.empty ]
+          | _ ↦ Latch.empty
+        ]
+      ];
+    })
+  ]
+]
+  where
+    again : Bool
+    again = elim from [ outside b ↦ b | _ ↦ s.stalled ]
+
+    turn : Effects → StateMachine → Option Turn
+    turn e s =
+        let asserted : List Write = elim e.drive [
+          | Drive.nothing ↦ s.asserted
+          | Drive.writes w ↦ record w { sure = s.settings.sticky } ∷ others w.directions s.asserted
+          | Drive.releases ↦ without_newest s.asserted
+        ] in
+        let now : List Write = elim e.drive [ Drive.writes w ↦ [ w ] | _ ↦ [] ] in
+        some (record {
+          after = record s { asserted = asserted };
+          asks = joined (cond s.settings.sticky asserted now) (beside w again s);
+          flag = e.flag;
+        })
+
+-- A cycle without an instruction. In one of its own, autopull goes on. Whether it does so while the
+-- state machine is off isn't said.
+unfoldable pub rests : View → (own : Bool) → StateMachine → Turn
+rests v own s = record {
+  after =
+      cond ((own || not s.enabled && (s.settings.autopull && List.has v.noise 1)) && drained s)
+        (pulled s (λ s. s) s) s;
+  asks = cond s.settings.sticky (cond s.enabled s.asserted (all_doubted s.asserted)) [];
+  flag = none;
+}
+
+-- A cycle of the block's clock.
+unfoldable pub cycle : (number : ℕ) → View → (memory : List ℕ) → StateMachine → Option Turn
+unfolding perform Divider.next rests
+cycle n v memory s =
+    let runs : Bool = s.enabled && Divider.is_due s.divider in
+    let t : StateMachine = record s { divider = Divider.next s.divider } in
+    elim s.forced [
+      | some w ↦ perform n v (Origin.outside false) w (record t { forced = none })
+      | none ↦ elim s.latch [
+        -- When a stalled instruction from the processor tries again isn't said, if the divider is slow
+        -- or the state machine is off.
+        | Latch.stalled w ↦
+            cond (runs || not (List.has v.noise 0)) (perform n v (Origin.outside true) w t)
+              (some (rests v false t))
+        | Latch.queued w ↦ elim runs [
+          | false ↦ some (rests v false t)
+          | true ↦ perform n v Origin.left w t
+        ]
+        | Latch.empty ↦ cond (not runs) (some (rests v false t)) (
+            cond (not (eqb s.delay 0)) (some (rests v true (record t { delay = s.delay - 1 })))
+              (perform n v Origin.program (List.nth memory s.pc 0) t))
+      ]
+    ]
+
+-- What was forced happens before anything else does, even without a cycle.
+unfoldable pub hurries : (number : ℕ) → View → StateMachine → Option Turn
+unfolding perform
+hurries n v s = elim s.forced [
+  | none ↦ some (record { after = s; asks = []; flag = none })
+  | some w ↦ perform n v (Origin.outside false) w (record s { forced = none })
+]
+
+-- ## Orders
+
+pub data Order : Type 0 where
+  configure : Settings → Order
+  divide : (whole fraction : ℕ) → Order
+  force : (word : ℕ) → Order  -- an instruction for now
+  give : (word : ℕ) → Order  -- a word to send
+  take : Order  -- the first word received
+  keep : (index word : ℕ) → Order  -- in the registers that the program reads
+  forget : (starved overfilled choked : Bool) → Order  -- what has gone wrong
+
+-- The period that a divider is in, where that isn't said.
+abbrev started_at : (noise whole : ℕ) → ℕ
+started_at noise whole = 1 + noise % whole
+
+abbrev is_bool : Bool → Bool → Bool
+is_bool a b = cond a b (not b)
+
+-- An instruction for now. In the middle of a delay or a wait, or for one that would run another, the
+-- datasheet doesn't say enough.
+abbrev may_force : ℕ → StateMachine → Bool
+may_force w s = eqb s.delay 0 && not s.waiting && elim (decode w) [
+  | none ↦ false
+  | some i ↦ elim i [
+    | Instruction.shift_out to _ ↦ runs_none to
+    | Instruction.move to _ _ ↦ runs_none to
+    | _ ↦ true
+  ]
+]
+  where
+    runs_none : Target → Bool
+    runs_none t = elim t [ Target.exec ↦ false | _ ↦ true ]
+
+-- New settings. To join the queues otherwise empties them. What becomes of words in the receiving queue
+-- when it turns into registers, or back, isn't said.
+unfoldable pub configured : Settings → StateMachine → Option StateMachine
+unfolding all_doubted
+configured new s =
+    let old : Settings = s.settings in
+    let same_joins : Bool =
+      is_bool new.joins_receiving old.joins_receiving
+      && is_bool new.joins_sending old.joins_sending in
+    let s : StateMachine = cond same_joins s (record s { to_send = []; received = [] }) in
+    Words.only_if
+      (is_bool new.puts old.puts && is_bool new.gets old.gets || eqb (List.length s.received) 0)
+      (some (record s {
+        settings = new;
+        asserted = cond (is_bool new.sticky old.sticky) s.asserted (all_doubted s.asserted);
+      }))
+
+unfoldable pub given : (word : ℕ) → StateMachine → StateMachine
+unfolding appended
+given v s =
+    cond (sending_full s) (record s { overfilled = true })
+      (record s {
+        to_send = appended s.to_send v;
+        storage = cond s.settings.joins_sending (List.repeat 4 none) s.storage;
+      })
+
+unfoldable pub obeys : (noise : ℕ) → Order → StateMachine → Option StateMachine
+unfolding configured given
+obeys noise o s = elim o [
+  | Order.configure new ↦ configured new s
+  | Order.divide whole fraction ↦ some (record s {
+    divider = record {
+      whole = whole;
+      fraction = fraction;
+      countdown = started_at (noise / 0x100) whole;
+      part = noise % 0x100;
+    };
+  })
+  | Order.force w ↦ Words.only_if (may_force w s) (some (record s { forced = some w }))
+  | Order.give w ↦ some (given w s)
+  | Order.take ↦ elim s.received [ [] ↦ none | _ ∷ rest ↦ some (record s { received = rest }) ]
+  | Order.keep i w ↦
+      Words.only_if (s.settings.gets && not s.settings.puts)
+        (some (record s { storage = List.replace s.storage i (some w) }))
+  | Order.forget a b c ↦ some (record s {
+    starved = s.starved && not a;
+    overfilled = s.overfilled && not b;
+    choked = s.choked && not c;
+  })
+]
+
+-- ## Switches, which several state machines can take at once
+
+-- What a restart does to an instruction that an `exec` has left and that hasn't begun isn't said.
+unfoldable pub restarted : StateMachine → Option StateMachine
+restarted s =
+    Words.only_if (elim s.latch [ Latch.queued _ ↦ s.stalled | _ ↦ true ])
+      (some (record s {
+        input = 0;
+        shifted_in = 0;
+        shifted_out = 32;
+        delay = 0;
+        stalled = false;
+        waiting = false;
+        latch = Latch.empty;
+        asserted = [];
+      }))
+
+-- The divider from the start of a period. Whether the first one already counts the fraction isn't said.
+unfoldable pub aligned : (noise : ℕ) → StateMachine → StateMachine
+aligned noise s = record s {
+  divider = record s.divider {
+    countdown = started_at (noise / 2) s.divider.whole;
+    part = cond (eqb (noise % 2) 1) s.divider.fraction 0;
+  };
+}

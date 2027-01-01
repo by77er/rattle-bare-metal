@@ -1,0 +1,148 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- The nine instructions of a PIO state machine, and how 16 bits encode them (11.4). Reserved encodings
+-- have no instruction, and the model stops at one that is executed.
+from Peripherals.Words use bit, field
+from Prim.Native.Nat use ℕ, ◌%◌, ◌/◌
+from native.Bool use eqb, ltb
+from std.Bool use Bool, cond, true, ◌||◌
+from std.Option use Option, none, some
+
+-- When a jump is taken.
+pub data Condition : Type 0 where
+  always : Condition
+  x_zero x_counts : Condition  -- "counts": it isn't zero, and goes down by one either way
+  y_zero y_counts : Condition
+  x_differs : Condition  -- from y
+  high_pin : Condition
+  more_to_send : Condition  -- the output shift register isn't empty
+
+-- One of the 24 flags for interrupts: of this block, of the block before it, or of the one after it.
+pub data Whose : Type 0 where
+  own previous next : Whose
+
+pub record Flag : Type 0 where
+  pub whose : Whose
+  pub relative : Bool  -- the number of the state machine is added to the lower two bits
+  pub index : ℕ
+
+pub data Event : Type 0 where
+  gpio : (number : ℕ) → Event  -- whatever the state machine's own pins are
+  pin : (number : ℕ) → Event  -- counted from its first input pin
+  jump_pin : (offset : ℕ) → Event
+  flag : Flag → Event
+
+pub data Source : Type 0 where
+  pins x y null status input output : Source  -- the last two are the shift registers
+
+pub data Target : Type 0 where
+  levels directions : Target  -- of pins
+  to_x to_y to_input to_output pc exec nowhere : Target
+
+pub data Change : Type 0 where
+  same inverted reversed : Change
+
+pub data Instruction : Type 0 where
+  jump : Condition → (to : ℕ) → Instruction
+  wait : (polarity : Bool) → Event → Instruction
+  shift_in : Source → (count : ℕ) → Instruction
+  shift_out : Target → (count : ℕ) → Instruction
+  push : (if_full blocks : Bool) → Instruction
+  pull : (if_empty blocks : Bool) → Instruction
+  -- The storage of the receiving queue as four registers. Without an index, `y` has it.
+  put : Option ℕ → Instruction
+  get : Option ℕ → Instruction
+  move : Target → Change → Source → Instruction
+  interrupt : (clears waits : Bool) → Flag → Instruction
+  set : Target → (value : ℕ) → Instruction
+
+unfoldable pub condition : ℕ → Condition
+condition k = cond (eqb k 0) Condition.always (
+    cond (eqb k 1) Condition.x_zero (
+      cond (eqb k 2) Condition.x_counts (
+        cond (eqb k 3) Condition.y_zero (
+          cond (eqb k 4) Condition.y_counts (
+            cond (eqb k 5) Condition.x_differs
+              (cond (eqb k 6) Condition.high_pin Condition.more_to_send))))))
+
+-- The five bits that name a flag. The upper two say how.
+unfoldable pub flag_of : ℕ → Flag
+flag_of k =
+    let how : ℕ = field k 3 2 in
+    record {
+      whose = cond (eqb how 1) Whose.previous (cond (eqb how 3) Whose.next Whose.own);
+      relative = eqb how 2;
+      index = field k 0 3;
+    }
+
+-- What an `in` takes its bits from, and what a `mov` copies. Only a `mov` has the status.
+unfoldable pub source_of : (moves : Bool) → ℕ → Option Source
+source_of moves k = cond (eqb k 0) (some Source.pins) (
+    cond (eqb k 1) (some Source.x) (
+      cond (eqb k 2) (some Source.y) (
+        cond (eqb k 3) (some Source.null) (
+          cond (eqb k 4) none (
+            cond (eqb k 5) (cond moves (some Source.status) none)
+              (cond (eqb k 6) (some Source.input) (some Source.output)))))))
+
+unfoldable pub target_of_out : ℕ → Target
+target_of_out k = cond (eqb k 0) Target.levels (
+    cond (eqb k 1) Target.to_x (
+      cond (eqb k 2) Target.to_y (
+        cond (eqb k 3) Target.nowhere (
+          cond (eqb k 4) Target.directions
+            (cond (eqb k 5) Target.pc (cond (eqb k 6) Target.to_input Target.exec))))))
+
+unfoldable pub target_of_move : ℕ → Target
+target_of_move k = cond (eqb k 0) Target.levels (
+    cond (eqb k 1) Target.to_x (
+      cond (eqb k 2) Target.to_y (
+        cond (eqb k 3) Target.directions (
+          cond (eqb k 4) Target.exec
+            (cond (eqb k 5) Target.pc (cond (eqb k 6) Target.to_input Target.to_output))))))
+
+unfoldable pub target_of_set : ℕ → Option Target
+target_of_set k = cond (eqb k 0) (some Target.levels) (
+    cond (eqb k 1) (some Target.to_x)
+      (cond (eqb k 2) (some Target.to_y) (cond (eqb k 4) (some Target.directions) none)))
+
+-- Without the bits for the delay and the side-set, which depend on the state machine's settings.
+unfoldable pub decode : (word : ℕ) → Option Instruction
+unfolding condition flag_of source_of target_of_out target_of_move target_of_set
+decode w =
+    let kind : ℕ = field w 13 3 in
+    let a : ℕ = field w 5 3 in
+    let b : ℕ = field w 0 5 in
+    let count : ℕ = cond (eqb b 0) 32 b in
+    cond (eqb kind 0) (some (jump (condition a) b)) (
+      cond (eqb kind 1) (waiting (bit w 7) (field w 5 2) b) (
+        cond (eqb kind 2)
+          (elim (source_of std.Bool.false a) [ none ↦ none | some s ↦ some (shift_in s count) ])
+          (cond (eqb kind 3) (some (shift_out (target_of_out a) count)) (
+            cond (eqb kind 4) (queue (bit w 7) (bit w 6) (bit w 5) b) (
+              cond (eqb kind 5)
+                (moving (target_of_move a) (field w 3 2) (source_of true (field w 0 3)))
+                (cond (eqb kind 6)
+                  (cond (bit w 7) none (some (interrupt (bit w 6) (bit w 5) (flag_of b))))
+                  (elim (target_of_set a) [ none ↦ none | some t ↦ some (set t b) ])))))))
+  where
+    waiting : Bool → (kind index : ℕ) → Option Instruction
+    waiting p k i = cond (eqb k 0) (some (wait p (Event.gpio i))) (
+        cond (eqb k 1) (some (wait p (Event.pin i))) (
+          cond (eqb k 2) (some (wait p (Event.flag (flag_of i))))
+            (cond (ltb i 4) (some (wait p (Event.jump_pin i))) none)))
+
+    -- Push, pull, and the two that use the queue as registers.
+    queue : (out conditional blocks : Bool) (rest : ℕ) → Option Instruction
+    queue out c k rest = cond (eqb rest 0) (some (cond out (pull c k) (push c k))) (
+        cond (c || k) none (
+          cond (eqb rest 0x10) (some (cond out (get none) (put none))) (
+            cond (eqb (rest / 4) 6)
+              (some (cond out (get (some (rest % 4))) (put (some (rest % 4))))) none)))
+
+    moving : Target → ℕ → Option Source → Option Instruction
+    moving t how s = elim s [
+      | none ↦ none
+      | some s ↦ cond (eqb how 0) (some (move t Change.same s)) (
+          cond (eqb how 1) (some (move t Change.inverted s))
+            (cond (eqb how 2) (some (move t Change.reversed s)) none))
+    ]

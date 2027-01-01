@@ -1,0 +1,127 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- The shape of every peripheral: a state machine, and what follows for all of them.
+--
+-- Whatever a peripheral reacts to is an input: a cycle of its clock, levels on its pins, a command that
+-- a register carries to it, and a choice that its manual leaves open. So a machine has one next state at
+-- most for each input, and a theorem about all inputs is one about all that it may do. Without a next
+-- state, the manual doesn't say what happens, and nothing more is known.
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use refl, ◌≡◌
+
+pub record Machine : Type 1 where
+  pub State : Type 0
+  pub Input : Type 0
+  pub Output : Type 0
+  pub initial : State
+  pub step : Input → State → Option State
+  pub output : State → Output
+
+abbrev pub and_then : {A B : Type 0} → Option A → (A → Option B) → Option B
+and_then x f = elim x [ none ↦ none | some a ↦ f a ]
+
+module _ (m : Machine) where
+  unfoldable pub run : List m.Input → m.State → Option m.State
+  run [] s = some s
+  run (i ∷ rest) s = and_then (m.step i s) (run rest)
+
+  -- Its transitions, and where it can get.
+  abbrev pub Goes : m.State → m.Input → m.State → Type 0
+  Goes s i s' = m.step i s ≡ some s'
+
+  abbrev pub Reaches : m.State → m.State → Type 0
+  Reaches s s' = (l : List m.Input) × (run l s ≡ some s')
+
+  -- What holds at first and survives every step.
+  pub record Invariant (P : m.State → Type 0) : Type 0 where
+    pub first : P m.initial
+    pub kept : (i : m.Input) (s s' : m.State) → P s → Goes s i s' → P s'
+
+-- The outputs after each input, for as long as it goes on.
+module _ {Input Output S : Type 0} (step : Input → S → Option S) (output : S → Output) where
+  unfoldable pub trace : List Input → S → List Output
+  trace [] s = []
+  trace (i ∷ rest) s = elim (step i s) [ none ↦ [] | some s ↦ output s ∷ trace rest s ]
+
+none_is : {A : Type 0} {x : A} → none ≡ some x → ⊥
+none_is e = cc only e
+
+some_is : {A : Type 0} {x y : A} → some x ≡ some y → x ≡ y
+some_is e = cc only e
+
+-- ## What survives
+
+module _ (m : Machine) (P : m.State → Type 0) where
+  pub kept_by_run :
+      ((i : m.Input) (s s' : m.State) → P s → Goes m s i s' → P s')
+      → (l : List m.Input) (s s' : m.State) → P s
+      → run m l s ≡ some s'
+      → P s'
+  unfolding run
+  kept_by_run kept [] s s' p e = rw (← some_is e) p
+  kept_by_run kept (i ∷ rest) s s' p e =
+      go (m.step i s) refl e λ t h e. kept_by_run kept rest t s' (kept i s t p h) e
+    where
+      go : (x : Option m.State)
+          → m.step i s ≡ x
+          → and_then x (run m rest) ≡ some s'
+          → ((t : m.State) → m.step i s ≡ some t → run m rest t ≡ some s' → P s')
+          → P s'
+      go none _ e _ = absurd (none_is e)
+      go (some t) h e then_ = then_ t h e
+
+  pub always : Invariant m P → (s : m.State) → Reaches m m.initial s → P s
+  always inv s (l, e) = kept_by_run inv.kept l m.initial s inv.first e
+
+-- ## Two machines that show the same
+
+-- Both stop, or both go on to states that fit together.
+pub data Both {A B : Type 0} (R : A → B → Type 0) : Option A → Option B → Type 0 where
+  stop : Both R none none
+  on : (a : A) (b : B) → R a b → Both R (some a) (some b)
+
+-- `Input` may be fewer things than either of them takes, such as those that a theorem allows.
+module _ {Input Output A B : Type 0} (a : Input → A → Option A) (a_shows : A → Output)
+    (b : Input → B → Option B) (b_shows : B → Output) where
+  -- A relation that no input breaks, between states that show the same.
+  pub record Match (R : A → B → Type 0) : Type 0 where
+    pub steps : (i : Input) (s : A) (t : B) → R s t → Both R (a i s) (b i t)
+    pub shows : (s : A) (t : B) → R s t → a_shows s ≡ b_shows t
+
+  pub same_trace : {R : A → B → Type 0}
+      → Match R
+      → (l : List Input) (s : A) (t : B) → R s t
+      → trace a a_shows l s ≡ trace b b_shows l t
+  unfolding trace
+  same_trace m [] s t r = refl
+  same_trace {R = R} m (i ∷ rest) s t r =
+      go (a i s) (b i t) (m.steps i s t r) λ x y k. same_trace m rest x y k
+    where
+      go : (x : Option A) (y : Option B)
+          → Both R x y
+          → ((s : A) (t : B) → R s t → trace a a_shows rest s ≡ trace b b_shows rest t)
+          → (elim x [ none ↦ [] | some s ↦ a_shows s ∷ trace a a_shows rest s ])
+            ≡ (elim y [ none ↦ [] | some t ↦ b_shows t ∷ trace b b_shows rest t ])
+      go _ _ Both.stop _ = refl
+      go _ _ (Both.on x y k) later = rw (m.shows x y k, later x y k) refl
+
+-- ## A machine inside another system
+
+-- `part` finds the machine in a system, which moves it only by its own inputs: `means` has those that a
+-- move of the system comes to.
+pub record Part {World Move : Type 0} (step : Move → World → Option World) (m : Machine)
+    (part : World → m.State) (means : Move → World → List m.Input) : Type 0 where
+  pub follows :
+      (i : Move) (w w' : World) → step i w ≡ some w' → run m (means i w) (part w) ≡ some (part w')
+
+-- So what every step of the machine keeps, the system keeps too.
+pub lifted :
+    {World Move : Type 0} {step : Move → World → Option World} {m : Machine}
+    {part : World → m.State} {means : Move → World → List m.Input}
+    → Part step m part means
+    → (P : m.State → Type 0) → ((i : m.Input) (s s' : m.State) → P s → Goes m s i s' → P s')
+    → (i : Move) (w w' : World) → P (part w)
+    → step i w ≡ some w'
+    → P (part w')
+lifted {m = m} {part = part} {means = means} p P kept i w w' h e =
+    kept_by_run m P kept (means i w) (part w) (part w') h (p.follows i w w' e)

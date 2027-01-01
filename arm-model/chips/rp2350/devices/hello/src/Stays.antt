@@ -35,6 +35,19 @@ either n a b e = go (eqb n a) refl e
     go true h _ = inl ((eqb-eq-true_iff n a).0 h)
     go false _ h = inr ((eqb-eq-true_iff n b).0 h)
 
+-- The PIO blocks, which the program never uses, stay in their reset.
+abbrev pub Spare : Moving → Type 0
+Spare d =
+    (List.has d.ready 11 ≡ false) × ((List.has d.ready 12 ≡ false) × (List.has d.ready 13 ≡ false))
+
+pub spared : {s : Settings} {d : Moving}
+    → (List.has s.held 11 && List.has s.held 12 && List.has s.held 13) ≡ true
+    → ((i : ℕ) → List.has s.held i ≡ true → List.has d.ready i ≡ false)
+    → Spare d
+spared held down =
+    let three = Engine.parts _ _ held in
+    let two = Engine.parts _ _ three.0 in (down 11 two.0, (down 12 two.1, down 13 three.1))
+
 -- ## What the two pins show
 
 module _ (m : Memory) (s : Settings) where
@@ -512,9 +525,9 @@ module _ (m : Memory) (text : List ℕ) (f : Seen) (s : Settings) (sane : Sane f
                   few' = k.base.few';
                   locked = k.base.locked;
                   ready = λ i e. rw (has_or d.ready (2 ^ n) i, k.base.ready i e) refl;
-                  down = λ held.
-                      rw (has_or d.ready (2 ^ n) 26, k.base.down held, has_power n 26)
-                        (other free held);
+                  down = λ i held.
+                      rw (has_or d.ready (2 ^ n) i, k.base.down i held, has_power n i)
+                        (other free i held);
                   fed = λ feeds on. now may feeds on (List.has d.ready 26) refl;
                   unfed = k.base.unfed;
                 })
@@ -524,15 +537,15 @@ module _ (m : Memory) (text : List ℕ) (f : Seen) (s : Settings) (sane : Sane f
     where
       other :
           (ltb n 29 && not (List.has s.held n)) ≡ true
-          → List.has s.held 26 ≡ true
-          → eqb 26 n ≡ false
-      other free held = go (eqb 26 n) refl
+          → (i : ℕ) → List.has s.held i ≡ true
+          → eqb i n ≡ false
+      other free i held = go (eqb i n) refl
         where
-          go : (b : Bool) → eqb 26 n ≡ b → b ≡ false
+          go : (b : Bool) → eqb i n ≡ b → b ≡ false
           go false _ = refl
           go true e = absurd (clash (
                 sym held
-                ∙ ap (λ i. List.has s.held i) ((eqb-eq-true_iff 26 n).0 e)
+                ∙ ap (λ i. List.has s.held i) ((eqb-eq-true_iff i n).0 e)
                 ∙ Engine.off _ (Engine.parts (ltb n 29) (not (List.has s.held n)) free).1))
 
       now :
@@ -580,9 +593,13 @@ module _ (m : Memory) (text : List ℕ) (f : Seen) (s : Settings) (sane : Sane f
   system_cycle =
       split (λ w. w) false false (not (Clocks.system_runs hertz clocks)) _ _ (λ _. kept)
         λ _.
-          rw (and-false (List.has d.ready 23), and-false (List.has d.ready 24))
+          rw (and-false (List.has d.ready 23), and-false (List.has d.ready 24), off.0, off.1.0,
+              off.1.1)
             (plain false _ (record d { stage = _; seen = _; edges = _; inputs = _ }) refl k.base
               timed k.line)
+    where
+      off : Spare d
+      off = spared {s = s} {d = d} sane.spare k.base.down
 
   -- `first`: whether it is the UART that the program uses.
   new_modem : (first : Bool) (lines : ℕ)

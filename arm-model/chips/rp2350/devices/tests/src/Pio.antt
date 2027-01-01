@@ -1,0 +1,42 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Entry points for running the PIO blocks alone, each through its registers.
+from Prim.Native.Nat use ℕ
+from RP2350.Registers use Way
+use RP2350Devices.Face
+use RP2350Devices.Machines.Pio.Blocks
+from RP2350Devices.Machines.Pio.Blocks use Pios, Scene, What
+use RP2350Devices.Registers.Pio as Registers
+from std.Option use none, some
+
+-- The state once the block is used, and what it gives. 2 ^ 32 stands for a stop.
+pub record Entry : Type 0 where
+  pub initial : Pios
+  pub cycle : (now synchronised noise : ℕ) → Pios → ℕ × Pios
+  pub read : (now synchronised noise unit offset : ℕ) → Pios → ℕ × Pios
+  pub write : (now synchronised noise unit offset value : ℕ) → Pios → ℕ × Pios
+
+scene : ℕ → ℕ → ℕ → Scene
+scene now synchronised noise = record {
+  usable = 7;
+  now = now;
+  synchronised = synchronised;
+  noise = noise;
+}
+
+pub entry : Entry
+entry = record {
+  initial = Blocks.initial;
+  cycle = λ a b c s. elim (Blocks.step (record { scene = scene a b c; what = What.cycle }) s) [
+    | none ↦ (0x100000000, s)
+    | some s ↦ (0, s)
+  ];
+  read = λ a b c u o s. elim (Face.reads (Registers.face (scene a b c) u) o (Registers.shut, s)) [
+    | none ↦ (0x100000000, s)
+    | some r ↦ (r.0, r.1.1)
+  ];
+  write = λ a b c u o v s.
+      elim (Face.writes (Registers.face (scene a b c) u) Way.put o v (Registers.shut, s)) [
+        | none ↦ (0x100000000, s)
+        | some r ↦ (0, r.1)
+      ];
+}

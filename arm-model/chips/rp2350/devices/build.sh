@@ -16,7 +16,7 @@ fi
 [ -e "$deps/antt-lib" ] || { echo "set ANTT_HOME to the antt folder of a checkout of Rattle" >&2; exit 1; }
 only=${1:-}
 [ $# -gt 0 ] && shift
-for project in . tests hello; do
+for project in ../../../peripherals . tests hello; do
   echo "== devices/$project"
   report=$(cd "$project" && "$ANTT" check "$@" src 2>&1) || { echo "$report" | grep -v ': note:' >&2; exit 1; }
   echo "$report" | tail -1

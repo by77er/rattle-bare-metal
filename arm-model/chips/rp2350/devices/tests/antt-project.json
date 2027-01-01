@@ -2,7 +2,7 @@
   "name": "DeviceTests",
   "mounts": {
     "std": "../../../../../.deps/antt-lib", "native": "../../../../../.deps/antt-lib/native",
-    "ArmM": "../../../../core", "CortexM": "../../../../cortex", "RP2350": "../..", "RP2350Devices": ".."
+    "ArmM": "../../../../core", "Peripherals": "../../../../peripherals", "CortexM": "../../../../cortex", "RP2350": "../..", "RP2350Devices": ".."
   },
   "native-extensions": ["nat"]
 }

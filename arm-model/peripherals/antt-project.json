@@ -1,0 +1,7 @@
+{
+  "name": "Peripherals",
+  "mounts": {
+    "std": "../../.deps/antt-lib", "native": "../../.deps/antt-lib/native", "ArmM": "../core"
+  },
+  "native-extensions": ["nat"]
+}

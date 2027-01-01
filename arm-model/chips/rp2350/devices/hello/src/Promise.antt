@@ -165,15 +165,17 @@ module _ (m : Memory) (stored : Stored m.flash) where
       at true _ Bus.Place.empty _ _ _ h = absurd (none_is h)
       at true _ Bus.Place.uncovered _ _ _ h = absurd (none_is h)
 
-  quiet_at : (s : Settings) (d : Moving) (p : ℕ) → chip.device.lines p (build m s d) ≡ 0
+  quiet_at :
+      (s : Settings) (d : Moving) → Stays.Spare d → (p : ℕ) → chip.device.lines p (build m s d) ≡ 0
   unfolding Model
-  quiet_at s d zero = refl
-  quiet_at s d (suc p) = rw ((eqb-eq-false_iff (suc p) 0).1 omega) refl
+  quiet_at s d off zero = rw (off.0, off.1.0, off.1.1) refl
+  quiet_at s d off (suc p) = rw (off.0, off.1.0, off.1.1, (eqb-eq-false_iff (suc p) 0).1 omega) refl
 
-  easy_at : (s : Settings) (d : Moving) (p : ℕ) → chip.urgent p (build m s d) ≡ false
+  easy_at :
+      (s : Settings) (d : Moving) → Stays.Spare d → (p : ℕ) → chip.urgent p (build m s d) ≡ false
   unfolding Model
-  easy_at s d zero = refl
-  easy_at s d (suc p) = rw ((eqb-eq-false_iff (suc p) 0).1 omega) refl
+  easy_at s d off zero = rw (off.0, off.1.0, off.1.1) refl
+  easy_at s d off (suc p) = rw (off.0, off.1.0, off.1.1, (eqb-eq-false_iff (suc p) 0).1 omega) refl
 
   rests_at : (f : Seen) (s : Settings) (d : Moving) (o : Log)
       → Sane f s
@@ -224,8 +226,10 @@ module _ (m : Memory) (stored : Stored m.flash) where
       → Steady chip Watch.observe allowed Promise code (Phase f s)
   steady f s sane = record {
     promised = λ (d, e, k). rw e (promised f s d _ sane k);
-    silent = λ (d, e, k) p. rw e (quiet_at s d p);
-    easy = λ (d, e, k) p. rw e (easy_at s d p);
+    silent =
+        λ (d, e, k) p. rw e (quiet_at s d (Stays.spared {s = s} {d = d} sane.spare k.base.down) p);
+    easy =
+        λ (d, e, k) p. rw e (easy_at s d (Stays.spared {s = s} {d = d} sane.spare k.base.down) p);
     alone = λ {w} _ n. alone_at w n;
     reads = λ (d, e, k) x v found. rw e (reads s d x v found);
     rests = λ (d, e, k) x own. rw e (at_rest f s d _ sane k x own);

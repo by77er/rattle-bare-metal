@@ -1,0 +1,31 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Numbers that stand for words and sets of bits, as the state machines use them.
+from Prim.Native.Nat use bit_and, bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌^◌
+from native.Bool use eqb
+from std.Bool use Bool, cond
+from std.Option use Option, none
+
+abbrev pub only_if : {A : Type 0} → Bool → Option A → Option A
+only_if b x = cond b x none
+
+abbrev pub clear : (mask bits : ℕ) → ℕ
+clear mask bits = bit_xor mask (bit_and mask bits)
+
+abbrev pub flag : Bool → (weight : ℕ) → ℕ
+flag b w = cond b w 0
+
+-- The mask of those of `count` numbers, from `first` on, that `f` holds of.
+unfoldable pub mask_of : (count first : ℕ) → (ℕ → Bool) → ℕ
+mask_of zero first f = 0
+mask_of (suc k) first f = flag (f first) (2 ^ first) + mask_of k (suc first) f
+
+-- `width` bits of a word, from bit `low` on.
+abbrev pub field : (word low width : ℕ) → ℕ
+field w l n = w / 2 ^ l % 2 ^ n
+
+abbrev pub bit : (word number : ℕ) → Bool
+bit w n = eqb (field w n 1) 1
+
+-- A word of 32 bits turned towards its upper end, where what leaves it comes back at the lower one.
+abbrev pub turned : (word by : ℕ) → ℕ
+turned w n = w * 2 ^ n % 0x100000000 + w * 2 ^ n / 0x100000000

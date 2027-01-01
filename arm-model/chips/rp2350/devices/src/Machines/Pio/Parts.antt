@@ -1,0 +1,174 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Each PIO block among the three does only what it can do alone. So what is proved about one block holds
+-- for it beside the others, whatever those do.
+use Peripherals.Machine
+from Peripherals.Machine use Part
+from Prim.Native.Nat use ℕ
+use RP2350Devices.Machines.Pio.Blocks
+from RP2350Devices.Machines.Pio.Blocks use Pios, Scene, What
+use RP2350Devices.Machines.Pio.Unit
+from RP2350Devices.Machines.Pio.Unit use Mark, Pio, Round
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, sym, ◌≡◌
+
+-- What each block has to do with the three: what came of it, and the marks of its neighbours.
+pub record Three (f : ℕ → Pio → Option Round) (s s' : Pios) : Type 0 where
+  pub r0 : Round
+  pub r1 : Round
+  pub r2 : Round
+  pub first : f 0 s.pio0 ≡ some r0
+  pub second : f 1 s.pio1 ≡ some r1
+  pub third : f 2 s.pio2 ≡ some r2
+  pub same0 : s'.pio0 ≡ Unit.mark r0.marks r2.marks r1.marks r0.after
+  pub same1 : s'.pio1 ≡ Unit.mark r1.marks r0.marks r2.marks r1.after
+  pub same2 : s'.pio2 ≡ Unit.mark r2.marks r1.marks r0.marks r2.after
+
+pub none_is : {A : Type 0} {x : A} → none ≡ some x → ⊥
+none_is e = cc only e
+
+pub some_is : {A : Type 0} {x y : A} → some x ≡ some y → x ≡ y
+some_is e = cc only e
+
+pub three : (f : ℕ → Pio → Option Round) (s s' : Pios) → Blocks.all_do f s ≡ some s' → Three f s s'
+unfolding Blocks.all_do
+three f s s' e = go (f 0 s.pio0) (f 1 s.pio1) (f 2 s.pio2) refl refl refl e
+  where
+    go : (x y z : Option Round)
+        → f 0 s.pio0 ≡ x
+        → f 1 s.pio1 ≡ y
+        → f 2 s.pio2 ≡ z
+        → (elim x [
+          | none ↦ none
+          | some r0 ↦ elim y [
+            | none ↦ none
+            | some r1 ↦ elim z [
+              | none ↦ none
+              | some r2 ↦ some (record {
+                pio0 = Unit.mark r0.marks r2.marks r1.marks r0.after;
+                pio1 = Unit.mark r1.marks r0.marks r2.marks r1.after;
+                pio2 = Unit.mark r2.marks r1.marks r0.marks r2.after;
+              })
+            ]
+          ]
+        ])
+          ≡ some s'
+        → Three f s s'
+    go none _ _ _ _ _ e = absurd (none_is e)
+    go (some _) none _ _ _ _ e = absurd (none_is e)
+    go (some _) (some _) none _ _ _ e = absurd (none_is e)
+    go (some a) (some b) (some c) x y z e = record {
+      r0 = a;
+      r1 = b;
+      r2 = c;
+      first = x;
+      second = y;
+      third = z;
+      same0 = sym (ap (λ s. s.pio0) (some_is e));
+      same1 = sym (ap (λ s. s.pio1) (some_is e));
+      same2 = sym (ap (λ s. s.pio2) (some_is e));
+    }
+
+abbrev marks_of : Option Round → List Mark
+marks_of r = elim r [ none ↦ [] | some r ↦ r.marks ]
+
+-- Which block a number means: 2 and all after it mean the last.
+abbrev slot : ℕ → ℕ
+slot u = cond (eqb u 0) 0 (cond (eqb u 1) 1 2)
+
+-- What an input of the three is for block `u`, one of 0, 1 and 2, with the blocks before and after it.
+unfoldable pub means : (u before after : ℕ) → Blocks.Input → Pios → List Unit.Input
+means u before after i s =
+    let c : Scene = i.scene in
+    let others : (ℕ → Pio → Option Round) → ℕ → List Mark =
+      λ f k. marks_of (f k (Blocks.pio s k)) in
+    elim i.what [
+      | What.cycle ↦
+          let a : List Mark = others (Blocks.turn c s) before in
+          let b : List Mark = others (Blocks.turn c s) after in
+          cond (Blocks.is_usable c u) [ Unit.Input.runs (Blocks.around c s u) a b ]
+            [ Unit.Input.touched a b ]
+      | What.settle to ↦
+          let a : List Mark = others (Blocks.settling c s to) before in
+          let b : List Mark = others (Blocks.settling c s to) after in
+          cond (eqb u to) [ Unit.Input.settles (Blocks.around c s u) a b ]
+            [ Unit.Input.touched a b ]
+      | What.order to o ↦ cond (eqb (slot to) u) [ Unit.Input.orders (Blocks.noise_of c to) o ] []
+      | What.reset to ↦ cond (eqb (slot to) u) [ Unit.Input.resets ] []
+    ]
+
+module _ (p : Pio) (before after : List Mark) (r : Round) where
+  -- A block that moves, or only hears of its neighbours.
+  moves : (b : Bool) (i : Unit.Input) (x : Option Round)
+      → Unit.step i p ≡ Unit.marks_with before after x
+      → cond b x (Blocks.still p) ≡ some r
+      → Machine.run Unit.machine_of_four (cond b [ i ] [ Unit.Input.touched before after ]) p
+        ≡ some (Unit.mark r.marks before after r.after)
+  unfolding Machine.run Unit.step
+  moves true i x same e = rw (same, e) refl
+  moves false i x same e = ap (λ r. some (Unit.mark r.marks before after r.after)) (some_is e)
+
+-- An order to a block, for each of the three.
+ordered : (s s' : Pios) (to : ℕ) (x : Option Pio) (i : Unit.Input)
+    → Unit.step i (Blocks.pio s to) ≡ x
+    → (elim x [ none ↦ none | some p ↦ some (Blocks.with_pio s to p) ]) ≡ some s'
+    → (Machine.run Unit.machine_of_four (cond (eqb (slot to) 0) [ i ] []) s.pio0 ≡ some s'.pio0)
+      × ((Machine.run Unit.machine_of_four (cond (eqb (slot to) 1) [ i ] []) s.pio1 ≡ some s'.pio1)
+          × (Machine.run Unit.machine_of_four (cond (eqb (slot to) 2) [ i ] []) s.pio2
+              ≡ some s'.pio2))
+unfolding Machine.run
+ordered s s' to none i _ e = absurd (none_is e)
+ordered s s' to (some p) i now e = rw (← some_is e) (go (eqb to 0) (eqb to 1) now)
+  where
+    go : (a b : Bool)
+        → Unit.step i (cond a s.pio0 (cond b s.pio1 s.pio2)) ≡ some p
+        → let k : ℕ = cond a 0 (cond b 1 2) in
+          let s' : Pios =
+            cond a
+              (record s { pio0 = p })
+              (cond b (record s { pio1 = p }) (record s { pio2 = p })) in
+          (Machine.run Unit.machine_of_four (cond (eqb k 0) [ i ] []) s.pio0 ≡ some s'.pio0)
+          × ((Machine.run Unit.machine_of_four (cond (eqb k 1) [ i ] []) s.pio1 ≡ some s'.pio1)
+              × (Machine.run Unit.machine_of_four (cond (eqb k 2) [ i ] []) s.pio2 ≡ some s'.pio2))
+    go true b now = (rw now refl, (refl, refl))
+    go false true now = (refl, (rw now refl, refl))
+    go false false now = (refl, (refl, rw now refl))
+
+-- All three at once.
+all_follow : (i : Blocks.Input) (s s' : Pios)
+    → Blocks.step i s ≡ some s'
+    → (Machine.run Unit.machine_of_four (means 0 2 1 i s) s.pio0 ≡ some s'.pio0)
+      × ((Machine.run Unit.machine_of_four (means 1 0 2 i s) s.pio1 ≡ some s'.pio1)
+          × (Machine.run Unit.machine_of_four (means 2 1 0 i s) s.pio2 ≡ some s'.pio2))
+unfolding Blocks.step means Unit.step
+all_follow (record { scene = c; what = What.cycle }) s s' e =
+    let t = three (Blocks.turn c s) s s' e in
+    (rw (t.same0, t.second, t.third)
+        (moves s.pio0 t.r2.marks t.r1.marks t.r0 (Blocks.is_usable c 0) _ _ refl t.first),
+      (rw (t.same1, t.first, t.third)
+        (moves s.pio1 t.r0.marks t.r2.marks t.r1 (Blocks.is_usable c 1) _ _ refl t.second),
+      rw (t.same2, t.first, t.second)
+        (moves s.pio2 t.r1.marks t.r0.marks t.r2 (Blocks.is_usable c 2) _ _ refl t.third)))
+all_follow (record { scene = c; what = What.settle to }) s s' e =
+    let t = three (Blocks.settling c s to) s s' e in
+    (rw (t.same0, t.second, t.third)
+        (moves s.pio0 t.r2.marks t.r1.marks t.r0 (eqb 0 to) _ _ refl t.first),
+      (rw (t.same1, t.first, t.third)
+        (moves s.pio1 t.r0.marks t.r2.marks t.r1 (eqb 1 to) _ _ refl t.second),
+      rw (t.same2, t.first, t.second)
+        (moves s.pio2 t.r1.marks t.r0.marks t.r2 (eqb 2 to) _ _ refl t.third)))
+all_follow (record { scene = c; what = What.order to o }) s s' e =
+    ordered s s' to _ (Unit.Input.orders (Blocks.noise_of c to) o) refl e
+all_follow (record { scene = c; what = What.reset to }) s s' e =
+    ordered s s' to (some Unit.initial) Unit.Input.resets refl e
+
+pub first : Part Blocks.step Unit.machine_of_four (λ s. s.pio0) (means 0 2 1)
+first = record { follows = λ i s s' e. (all_follow i s s' e).0 }
+
+pub second : Part Blocks.step Unit.machine_of_four (λ s. s.pio1) (means 1 0 2)
+second = record { follows = λ i s s' e. (all_follow i s s' e).1.0 }
+
+pub third : Part Blocks.step Unit.machine_of_four (λ s. s.pio2) (means 2 1 0)
+third = record { follows = λ i s s' e. (all_follow i s s' e).1.1 }

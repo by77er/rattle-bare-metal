@@ -2,9 +2,19 @@
 
 Each library has its own version. See [Versioning](README.md#versioning) for what counts as a breaking change. All were checked with AnTT from Rattle's commit `3237c1496`.
 
+## rp2350-devices 0.2.0
+
+Needs `arm-model` 0.2.0 and `peripherals` 0.1.0. The PIO: all three blocks with their nine instructions, and proofs [about its timing](arm-model/chips/rp2350/devices/README.md#the-pio-and-what-is-proved-of-it). Breaking:
+
+- `Devices` also has the state of the PIO, and `write_place` takes that of the SIO. The blocks' pins and interrupts show on the chip.
+
+## peripherals 0.1.0
+
+First release. [The shape](arm-model/peripherals/README.md) that the state machines of all peripherals share, and what follows for each of them.
+
 ## rp2350-devices 0.1.0
 
-First release. Needs `arm-model` 0.2.0. Clocks, resets, GPIO, timers and UARTs of the RP2350, [read against its datasheet](arm-model/chips/rp2350/devices/docs/COVERAGE.md), and a program in machine code that boots, prints a line and blinks an LED, with [a proof](arm-model/chips/rp2350/devices/README.md#the-program-and-what-is-proved-of-it) about every run of it.
+First release. Needs `arm-model` 0.2.0. Clocks, resets, GPIO, timers and UARTs of the RP2350, [read against its datasheet](arm-model/chips/rp2350/devices/docs/COVERAGE.md), and a program in machine code that boots, prints a line and blinks an LED, with [a proof](arm-model/chips/rp2350/devices/README.md#the-first-program-and-what-is-proved-of-it) about every run of it.
 
 ## cortex-m 0.2.0
 

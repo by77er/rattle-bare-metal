@@ -54,7 +54,7 @@ pub record Base (f : Seen) (s : Settings) (driven starting : ℕ)
   pub few' : Few reference_now
   pub locked : f.locked ≡ true → locked_now ≡ true
   pub ready : (i : ℕ) → List.has f.ready i ≡ true → List.has ready_now i ≡ true
-  pub down : List.has s.held 26 ≡ true → List.has ready_now 26 ≡ false
+  pub down : (i : ℕ) → List.has s.held i ≡ true → List.has ready_now i ≡ false
   pub fed : s.feeds ≡ true → List.has ready_now 26 ≡ true → fed_now ≡ true
   pub unfed : s.feeds ≡ false → fed_now ≡ false
 
@@ -160,4 +160,5 @@ pub record Sane (f : Seen) (s : Settings) : Type 0 where
   pub lamp : (eqb s.last 5 || eqb s.last 31) ≡ true
   pub slack : f.slack ≤ 500000
   pub deaf : (List.has s.control 0 && List.has s.control 9) ≡ false
+  pub spare : (List.has s.held 11 && List.has s.held 12 && List.has s.held 13) ≡ true  -- the PIO
   pub wired : cond f.talks (Wired f s) (s.first_pad ≡ 0x116)

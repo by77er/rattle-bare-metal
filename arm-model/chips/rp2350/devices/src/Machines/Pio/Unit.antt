@@ -1,0 +1,307 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- A PIO block: four state machines with the 32 instructions, the eight flags and the pins that they
+-- share.
+use ArmM.Base.List
+from Peripherals.Machine use Machine
+use Peripherals.Words
+from Prim.Native.Nat use bit_and, bit_or, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌^◌
+from RP2350Devices.Machines.Pio.Instruction use Whose
+use RP2350Devices.Machines.Pio.StateMachine
+from RP2350Devices.Machines.Pio.StateMachine use StateMachine, Turn, View
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+
+pub record Pio : Type 0 where
+  pub m0 : StateMachine
+  pub m1 : StateMachine
+  pub m2 : StateMachine
+  pub m3 : StateMachine
+  pub memory : List ℕ
+  pub flags : ℕ
+  pub levels : ℕ  -- of the 32 pins, and whether the block drives them
+  pub directions : ℕ
+  pub bypass : ℕ  -- the pins that it sees at once
+  pub upper : Bool  -- its pins begin with 16
+
+abbrev pub initial : Pio
+initial = record {
+  m0 = StateMachine.initial;
+  m1 = StateMachine.initial;
+  m2 = StateMachine.initial;
+  m3 = StateMachine.initial;
+  memory = List.repeat 32 0;
+  flags = 0;
+  levels = 0;
+  directions = 0;
+  bypass = 0;
+  upper = false;
+}
+
+abbrev pub machine : Pio → ℕ → StateMachine
+machine p k = cond (eqb k 0) p.m0 (cond (eqb k 1) p.m1 (cond (eqb k 2) p.m2 p.m3))
+
+abbrev pub with_machine : Pio → ℕ → StateMachine → Pio
+with_machine p k s =
+    cond (eqb k 0) (record p { m0 = s })
+      (cond (eqb k 1) (record p { m1 = s })
+        (cond (eqb k 2) (record p { m2 = s }) (record p { m3 = s })))
+
+-- ## What is around a block
+
+pub record Around : Type 0 where
+  pub now : ℕ  -- the levels of all pins
+  pub synchronised : ℕ  -- the same two cycles late
+  pub previous : Option ℕ  -- the flags of the other blocks, if those can be used
+  pub next : Option ℕ
+  pub noise : ℕ  -- picks what the datasheet leaves open
+
+abbrev pub window : Pio → (pins : ℕ) → ℕ
+window p w = cond p.upper (w / 0x10000) w % 0x100000000
+
+-- What state machine `k` sees.
+abbrev pub view : Around → Pio → (k : ℕ) → View
+view a p k = record {
+  pins =
+      cond (eqb p.bypass 0) (window p a.synchronised) (
+        bit_or (Words.clear (window p a.synchronised) p.bypass)
+          (bit_and (window p a.now) p.bypass));
+  from_zero = not p.upper;
+  own = p.flags;
+  previous = a.previous;
+  next = a.next;
+  noise = a.noise / 2 ^ (4 * k) % 16;
+}
+
+-- ## A cycle
+
+-- A change of a flag: whose, which, and whether it goes up.
+abbrev pub Mark : Type 0
+Mark = Whose × (ℕ × Bool)
+
+pub record Round : Type 0 where
+  pub after : Pio
+  pub marks : List Mark
+
+unfoldable pub written : (directions : Bool) → List StateMachine.Write → (old : ℕ) → ℕ
+written d [] old = old
+written d (w ∷ rest) old =
+    written d rest
+      (cond (cond d w.directions (not w.directions)) (bit_or (Words.clear old w.mask) w.bits) old)
+
+unfoldable pub sure_ones : List StateMachine.Write → List StateMachine.Write
+sure_ones [] = []
+sure_ones (w ∷ rest) = cond w.sure (w ∷ sure_ones rest) (sure_ones rest)
+
+unfoldable pub all_sure : List StateMachine.Write → Bool
+all_sure [] = true
+all_sure (w ∷ rest) = w.sure && all_sure rest
+
+abbrev marked : Turn → List Mark → List Mark
+marked t l = elim t.flag [ none ↦ l | some m ↦ m ∷ l ]
+
+-- Each state machine has its turn, and all of them see what was there before. Of several writes to a
+-- pin, the one of the highest state machine holds. A write that may or may not happen must make no
+-- difference.
+unfoldable pub together : (ℕ → StateMachine → Option Turn) → Pio → Option Round
+unfolding written sure_ones all_sure StateMachine.joined
+together f p = elim (f 0 p.m0) [
+  | none ↦ none
+  | some t0 ↦ elim (f 1 p.m1) [
+    | none ↦ none
+    | some t1 ↦ elim (f 2 p.m2) [
+      | none ↦ none
+      | some t2 ↦ elim (f 3 p.m3) [
+        | none ↦ none
+        | some t3 ↦
+            let asks : List StateMachine.Write =
+              StateMachine.joined t0.asks
+                (StateMachine.joined t1.asks (StateMachine.joined t2.asks t3.asks)) in
+            let levels : ℕ = written false asks p.levels in
+            let directions : ℕ = written true asks p.directions in
+            Words.only_if
+              (all_sure asks
+                || eqb levels (written false (sure_ones asks) p.levels)
+                  && eqb directions (written true (sure_ones asks) p.directions))
+              (some (record {
+                after = record p {
+                  m0 = t0.after;
+                  m1 = t1.after;
+                  m2 = t2.after;
+                  m3 = t3.after;
+                  levels = levels;
+                  directions = directions;
+                };
+                marks = marked t0 (marked t1 (marked t2 (marked t3 [])));
+              }))
+      ]
+    ]
+  ]
+]
+
+unfoldable pub cycle : Around → Pio → Option Round
+unfolding StateMachine.cycle together
+cycle a p = together (λ k. StateMachine.cycle k (view a p k) p.memory) p
+
+-- The instructions that the processor has written take effect before the block is used again.
+unfoldable pub hurries : Around → Pio → Option Round
+unfolding StateMachine.hurries together
+hurries a p = together (λ k. StateMachine.hurries k (view a p k)) p
+
+-- ## Flags
+
+abbrev is_whose : Whose → Whose → Bool
+is_whose a b = elim a [
+  | Whose.own ↦ elim b [ Whose.own ↦ true | _ ↦ false ]
+  | Whose.previous ↦ elim b [ Whose.previous ↦ true | _ ↦ false ]
+  | Whose.next ↦ elim b [ Whose.next ↦ true | _ ↦ false ]
+]
+
+-- The flags once those marks that name them by `w` are made, either the ones that raise one or the
+-- ones that clear one.
+unfoldable pub after_marks : Whose → (up : Bool) → List Mark → (flags : ℕ) → ℕ
+after_marks w up [] m = m
+after_marks w up (x ∷ rest) m =
+    after_marks w up rest
+      (cond (is_whose w x.0 && cond up x.1.1 (not x.1.1)) (List.put m x.1.0 up) m)
+
+-- The flags after the marks that the block, the one before it and the one after it have made in the same
+-- cycle. To raise a flag goes before to clear it.
+unfoldable pub flags_after : (own previous next : List Mark) (flags : ℕ) → ℕ
+unfolding after_marks
+flags_after own previous next m = all true (all false m)
+  where
+    all : Bool → ℕ → ℕ
+    all up m =
+        after_marks Whose.own up own
+          (after_marks Whose.next up previous (after_marks Whose.previous up next m))
+
+abbrev pub mark : (own previous next : List Mark) → Pio → Pio
+mark own previous next p = record p { flags = flags_after own previous next p.flags }
+
+-- ## What the block shows
+
+abbrev pub of_all : Pio → (StateMachine → Bool) → ℕ
+of_all p f = Words.mask_of 4 0 λ k. f (machine p k)
+
+-- Which receiving queues hold something, and which are full. For one that serves as registers, the
+-- datasheet doesn't say what it shows.
+abbrev pub has_received : (noise : ℕ) → Pio → ℕ
+has_received noise p = Words.mask_of 4 0 λ k.
+    cond (StateMachine.as_registers (machine p k)) (List.has noise (16 + k))
+      (not (eqb (List.length (machine p k).received) 0))
+
+abbrev pub is_choking : (noise : ℕ) → Pio → ℕ
+is_choking noise p = Words.mask_of 4 0 λ k.
+    cond (StateMachine.as_registers (machine p k)) (List.has noise (20 + k))
+      (StateMachine.receiving_full (machine p k))
+
+abbrev pub can_send : Pio → ℕ
+can_send p = of_all p λ s. not (StateMachine.sending_full s)
+
+-- What it can interrupt a processor for: the queues and its flags.
+unfoldable pub raised : (noise : ℕ) → Pio → ℕ
+raised noise p = has_received noise p + can_send p * 2 ^ 4 + p.flags * 2 ^ 8
+
+-- ## Orders
+
+pub data Order : Type 0 where
+  to : (number : ℕ) → StateMachine.Order → Order
+  load : (address word : ℕ) → Order  -- an instruction
+  raises : (flags : ℕ) → Order
+  clears : (flags : ℕ) → Order
+  sees_at_once : (pins : ℕ) → Order
+  moves_up : Bool → Order  -- its pins are to begin with 16
+  -- Which state machines are to be on, which start anew, and which dividers do, all at once.
+  switch : (on restarts aligns : ℕ) → Order
+  -- Only for the state machines in `mask`. To go off wins over on.
+  nudge : (mask : ℕ) (on off aligns : Bool) → Order
+
+-- Something for each state machine.
+unfoldable pub each : (ℕ → StateMachine → Option StateMachine) → Pio → Option Pio
+each f p = elim (f 0 p.m0) [
+  | none ↦ none
+  | some a ↦ elim (f 1 p.m1) [
+    | none ↦ none
+    | some b ↦ elim (f 2 p.m2) [
+      | none ↦ none
+      | some c ↦ elim (f 3 p.m3) [
+        | none ↦ none
+        | some d ↦ some (record p { m0 = a; m1 = b; m2 = c; m3 = d })
+      ]
+    ]
+  ]
+]
+
+abbrev noise_for : (noise : ℕ) → ℕ
+noise_for n = n / 2 ^ 32
+
+unfoldable pub obeys : (noise : ℕ) → Order → Pio → Option Pio
+unfolding StateMachine.obeys StateMachine.restarted StateMachine.aligned each
+obeys noise o p = elim o [
+  | Order.to k o ↦ elim (StateMachine.obeys (noise_for noise) o (machine p k)) [
+    | none ↦ none
+    | some s ↦ some (with_machine p k s)
+  ]
+  | Order.load a w ↦ some (record p { memory = List.replace p.memory a w })
+  | Order.raises m ↦ some (record p { flags = bit_or p.flags m })
+  | Order.clears m ↦ some (record p { flags = Words.clear p.flags m })
+  | Order.sees_at_once m ↦ some (record p { bypass = m })
+  | Order.moves_up b ↦ some (record p { upper = b })
+  | Order.switch on restarts aligns ↦
+      each
+        (λ k s.
+          let s : StateMachine = record s { enabled = List.has on k } in
+          elim (cond (List.has restarts k) (StateMachine.restarted s) (some s)) [
+            | none ↦ none
+            | some s ↦ some (align (List.has aligns k) s)
+          ])
+        p
+  | Order.nudge mask on off aligns ↦
+      each
+        (λ k s. some (
+          cond (List.has mask k)
+            (align aligns (record s { enabled = (s.enabled || on) && not off })) s))
+        p
+]
+  where
+    align : Bool → StateMachine → StateMachine
+    align b s = cond b (StateMachine.aligned (noise_for noise) s) s
+
+-- ## The block as a machine of its own
+
+-- What the other two blocks do comes in as their marks.
+pub data Input : Type 0 where
+  runs : Around → (previous next : List Mark) → Input
+  settles : Around → (previous next : List Mark) → Input
+  orders : (noise : ℕ) → Order → Input
+  touched : (previous next : List Mark) → Input
+  resets : Input
+
+abbrev pub marks_with : (previous next : List Mark) → Option Round → Option Pio
+marks_with previous next r = elim r [
+  | none ↦ none
+  | some r ↦ some (mark r.marks previous next r.after)
+]
+
+unfoldable pub step : Input → Pio → Option Pio
+unfolding cycle hurries obeys
+step i p = elim i [
+  | Input.runs a previous next ↦ marks_with previous next (cycle a p)
+  | Input.settles a previous next ↦ marks_with previous next (hurries a p)
+  | Input.orders noise o ↦ obeys noise o p
+  | Input.touched previous next ↦ some (mark [] previous next p)
+  | Input.resets ↦ some initial
+]
+
+-- It shows the levels that it gives to its 32 pins, and which of them it drives.
+abbrev pub machine_of_four : Machine
+machine_of_four = record {
+  State = Pio;
+  Input = Input;
+  Output = ℕ × ℕ;
+  initial = initial;
+  step = step;
+  output = λ p. (p.levels, p.directions);
+}

@@ -17,6 +17,7 @@ from RP2350Hello.Phase use Memory, Moving
 use RP2350Hello.Program
 use RP2350Hello.Promise
 from RP2350Hello.Promise use Promise, Stored, text
+use RP2350Hello.Steps
 use RP2350Hello.Watch
 from RP2350Hello.Watch use Log
 from std.Bool use Bool, false, true, ◌&&◌
@@ -100,7 +101,7 @@ known = record {
     few' = Few.zeroth;
     locked = λ e. absurd (cc only e);
     ready = λ _ e. e;
-    down = λ _. refl;
+    down = λ i _. Steps.empty i;
     fed = λ e _. absurd (cc only e);
     unfed = λ _. refl;
   };

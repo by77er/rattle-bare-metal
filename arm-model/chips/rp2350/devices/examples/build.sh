@@ -1,12 +1,15 @@
 #!/bin/sh
 # SPDX-License-Identifier: Apache-2.0
-# Assembles hello.s with LLVM into ../out/hello.bin, and writes its words to ../hello/src/Image.antt.
+# Assembles the programs with LLVM into ../out, and writes the words of hello.s to
+# ../hello/src/Image.antt.
 set -eu
 cd "$(dirname "$0")"
 mkdir -p ../out
-clang --target=thumbv8m.main-none-eabi -c hello.s -o ../out/hello.o
-ld.lld -Ttext 0x10000000 -e 0x10000000 ../out/hello.o -o ../out/hello.elf
-llvm-objcopy -O binary ../out/hello.elf ../out/hello.bin
+for name in hello pio; do
+  clang --target=thumbv8m.main-none-eabi -c $name.s -o ../out/$name.o
+  ld.lld -Ttext 0x10000000 -e 0x10000000 ../out/$name.o -o ../out/$name.elf
+  llvm-objcopy -O binary ../out/$name.elf ../out/$name.bin
+done
 python3 -I - ../out/hello.bin ../hello/src/Image.antt <<'P'
 import struct, sys
 data = open(sys.argv[1], 'rb').read()

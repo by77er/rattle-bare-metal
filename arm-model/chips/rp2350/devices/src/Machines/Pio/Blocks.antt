@@ -1,0 +1,118 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- The three PIO blocks as one machine. They share the cycles of their clock, and can reach each other's
+-- flags, where each one's neighbours are the other two.
+use ArmM.Base.List
+from Peripherals.Machine use Machine
+use Peripherals.Words
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌^◌
+use RP2350Devices.Machines.Pio.Unit
+from RP2350Devices.Machines.Pio.Unit use Around, Pio, Round
+from native.Bool use eqb
+from std.Bool use Bool, cond
+from std.List use []
+from std.Option use Option, none, some
+
+pub record Pios : Type 0 where
+  pub pio0 : Pio
+  pub pio1 : Pio
+  pub pio2 : Pio
+
+abbrev pub initial : Pios
+initial = record { pio0 = Unit.initial; pio1 = Unit.initial; pio2 = Unit.initial }
+
+abbrev pub pio : Pios → ℕ → Pio
+pio s u = cond (eqb u 0) s.pio0 (cond (eqb u 1) s.pio1 s.pio2)
+
+abbrev pub with_pio : Pios → ℕ → Pio → Pios
+with_pio s u p =
+    cond (eqb u 0) (record s { pio0 = p })
+      (cond (eqb u 1) (record s { pio1 = p }) (record s { pio2 = p }))
+
+-- What is around them at an input: the levels of all pins, now and as the synchronisers show them, which
+-- blocks can be used, as a mask, and what picks what is left open.
+pub record Scene : Type 0 where
+  pub usable : ℕ
+  pub now : ℕ
+  pub synchronised : ℕ
+  pub noise : ℕ
+
+-- The part of the noise that block `u` takes.
+abbrev pub noise_of : Scene → (u : ℕ) → ℕ
+noise_of c u = c.noise / 2 ^ (128 * u) % 2 ^ 128
+
+abbrev pub is_usable : Scene → ℕ → Bool
+is_usable c u = List.has c.usable (u % 3)
+
+abbrev flags_of : Scene → Pios → ℕ → Option ℕ
+flags_of c s u = Words.only_if (is_usable c u) (some (pio s (u % 3)).flags)
+
+abbrev pub around : Scene → Pios → ℕ → Around
+around c s u = record {
+  now = c.now;
+  synchronised = c.synchronised;
+  previous = flags_of c s (u + 2);
+  next = flags_of c s (u + 1);
+  noise = noise_of c u;
+}
+
+abbrev pub still : Pio → Option Round
+still p = some (record { after = p; marks = [] })
+
+-- What block `u` does in a cycle, and when block `to` is to settle.
+abbrev pub turn : Scene → Pios → (u : ℕ) → Pio → Option Round
+turn c s u p = cond (is_usable c u) (Unit.cycle (around c s u) p) (still p)
+
+abbrev pub settling : Scene → Pios → (to u : ℕ) → Pio → Option Round
+settling c s to u p = cond (eqb u to) (Unit.hurries (around c s u) p) (still p)
+
+-- What each block does, and then what they do to each other's flags.
+unfoldable pub all_do : (ℕ → Pio → Option Round) → Pios → Option Pios
+all_do f s = elim (f 0 s.pio0) [
+  | none ↦ none
+  | some r0 ↦ elim (f 1 s.pio1) [
+    | none ↦ none
+    | some r1 ↦ elim (f 2 s.pio2) [
+      | none ↦ none
+      | some r2 ↦ some (record {
+        pio0 = Unit.mark r0.marks r2.marks r1.marks r0.after;
+        pio1 = Unit.mark r1.marks r0.marks r2.marks r1.after;
+        pio2 = Unit.mark r2.marks r1.marks r0.marks r2.after;
+      })
+    ]
+  ]
+]
+
+pub data What : Type 0 where
+  cycle : What
+  settle : (block : ℕ) → What  -- its forced instructions take effect, which comes before any order
+  order : (block : ℕ) → Unit.Order → What
+  reset : (block : ℕ) → What
+
+pub record Input : Type 0 where
+  pub scene : Scene
+  pub what : What
+
+unfoldable pub step : Input → Pios → Option Pios
+unfolding all_do Unit.cycle Unit.hurries Unit.obeys
+step i s =
+    let c : Scene = i.scene in
+    elim i.what [
+      | What.cycle ↦ all_do (turn c s) s
+      | What.settle u ↦ all_do (settling c s u) s
+      | What.order u o ↦ elim (Unit.obeys (noise_of c u) o (pio s u)) [
+        | none ↦ none
+        | some p ↦ some (with_pio s u p)
+      ]
+      | What.reset u ↦ some (with_pio s u Unit.initial)
+    ]
+
+-- It shows the levels that each block gives to its 32 pins, and which of them it drives.
+abbrev pub machine : Machine
+machine = record {
+  State = Pios;
+  Input = Input;
+  Output = ℕ → ℕ × ℕ;
+  initial = initial;
+  step = step;
+  output = λ s u. ((pio s u).levels, (pio s u).directions);
+}

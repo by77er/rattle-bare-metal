@@ -1,0 +1,5 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- What chips share of their peripherals: the shape of a state machine, and the standard designs that
+-- several chips use.
+pub mod Machine
+pub mod Words

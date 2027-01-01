@@ -9,14 +9,16 @@ use RP2350.Sio
 use RP2350Devices.Block
 use RP2350Devices.Clocks
 from RP2350Devices.Devices use Devices
+use RP2350Devices.Machines.Pio.Blocks
 use RP2350Devices.Pll
+use RP2350Devices.Registers.Pio as PioRegisters
 use RP2350Devices.Ticks
 use RP2350Devices.Timer
 use RP2350Devices.Uart
 from RP2350Devices.Uart use Sending
 from std.Bool use Bool, cond, false
 from std.List use List, [], ◌∷◌
-from std.Option use Option
+from std.Option use Option, some
 
 pub record Memory : Type 0 where
   pub rom : Tree
@@ -159,5 +161,7 @@ build m s d = record {
       raised = d.raised1;
       modem = Uart.shown d.modem1;
     };
+    pios = some Blocks.initial;
+    pio_gates = record { g0 = PioRegisters.shut; g1 = PioRegisters.shut; g2 = PioRegisters.shut };
   };
 }

@@ -1,0 +1,10 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- The PIO (chapter 11), without its registers: blocks of four small state machines that move bits
+-- between queues and pins.
+pub mod Instruction
+pub mod Divider
+pub mod StateMachine
+pub mod Unit
+pub mod Blocks
+pub mod Parts
+pub mod Serial

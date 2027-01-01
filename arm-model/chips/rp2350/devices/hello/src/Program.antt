@@ -464,7 +464,7 @@ module _ (m : Memory) (stored : Stored m.flash) (old : Core) where
       few' = k.base.few';
       locked = k.base.locked;
       ready = λ i e. Steps.stays_out 0 d.ready 0x1f7fbdbf refl i e (k.base.ready i e);
-      down = Steps.goes_in d.ready 0x1f7fbdbf 26;
+      down = Steps.goes_in d.ready 0x1f7fbdbf;
       fed = λ e _. absurd (Stays.clash (sym e));
       unfed = k.base.unfed;
     };
@@ -495,9 +495,9 @@ module _ (m : Memory) (stored : Stored m.flash) (old : Core) where
       few' = k.base.few';
       locked = k.base.locked;
       ready = λ i e. Steps.stays_out 0x804240 d.ready 0x1b7fbdbf refl i e (k.base.ready i e);
-      down = λ e. absurd (Stays.clash (sym e));
-      fed = λ _ out.
-          absurd (Stays.clash (sym out ∙ Steps.still_in d.ready 0x1b7fbdbf 26 (k.base.down refl)));
+      down = Steps.goes_in d.ready 0x1b7fbdbf;
+      fed = λ _ out. absurd (Stays.clash
+            (sym out ∙ Steps.still_in d.ready 0x1b7fbdbf 26 (k.base.down 26 refl)));
       unfed = k.base.unfed;
     };
     time = record {

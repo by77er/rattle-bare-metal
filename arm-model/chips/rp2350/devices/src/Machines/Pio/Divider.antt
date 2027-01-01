@@ -1,0 +1,137 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- A divider, which gives a state machine one cycle in `whole` and `fraction` / 256 of the block's. The
+-- fractions never get lost, so that the time of each cycle is exact, however long it runs.
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from native.Bool use leb, leb-eq-false_iff, leb-eq-true_iff
+from native.Nat use add-mul
+from std.Bool use Bool, cond, false, true
+from std.Path use ap, refl, ◌≡◌
+
+pub record Divider : Type 0 where
+  pub whole : ℕ
+  pub fraction : ℕ
+  pub countdown : ℕ  -- cycles until the next one that it gives
+  pub part : ℕ  -- the fractions so far
+
+-- It gives the cycle that comes.
+abbrev pub is_due : Divider → Bool
+is_due s = leb s.countdown 1
+
+unfoldable pub next : Divider → Divider
+next s =
+    cond (is_due s)
+      (let sum : ℕ = s.part + s.fraction in
+        record s { countdown = s.whole + sum / 0x100; part = sum % 0x100 })
+      (record s { countdown = s.countdown - 1 })
+
+-- ## Its time
+
+-- The divider after `n` cycles of the block's clock, and how many of them the state machine got.
+unfoldable pub later : ℕ → Divider → Divider
+later zero s = s
+later (suc n) s = later n (next s)
+
+unfoldable pub got : ℕ → Divider → ℕ
+got zero s = 0
+got (suc n) s = cond (is_due s) 1 0 + got n (next s)
+
+-- A period in parts of 256.
+abbrev pub period : Divider → ℕ
+period s = s.whole * 256 + s.fraction
+
+-- What its settings promise.
+pub record Sound (s : Divider) : Type 0 where
+  pub whole : 1 ≤ s.whole
+  pub fraction : s.fraction < 256
+  pub countdown : 1 ≤ s.countdown
+  pub part : s.part < 256
+  pub soon : s.countdown * 256 + s.part < period s + 256
+
+-- What a cycle does, in numbers.
+pub record Turned (s t : Divider) (given : ℕ) : Type 0 where
+  pub sound : Sound t
+  pub whole : t.whole ≡ s.whole
+  pub fraction : t.fraction ≡ s.fraction
+  pub time : (1 + t.countdown) * 256 + t.part ≡ s.countdown * 256 + s.part + given * period s
+
+pub turns : (s : Divider) → Sound s → Turned s (next s) (cond (is_due s) 1 0)
+unfolding next
+turns s ok = go (is_due s) refl
+  where
+    sum : ℕ
+    sum = s.part + s.fraction
+
+    go : (b : Bool)
+        → leb s.countdown 1 ≡ b
+        → Turned s
+            (cond b
+              (record s { countdown = s.whole + sum / 256; part = sum % 256 })
+              (record s { countdown = s.countdown - 1 }))
+            (cond b 1 0)
+    go true e =
+        let now : s.countdown ≤ 1 = (leb-eq-true_iff s.countdown 1).0 e in
+        record {
+          sound = record {
+            whole = ok.whole;
+            fraction = ok.fraction;
+            countdown = omega ok.whole;
+            part = omega;
+            soon = omega ok.fraction;
+          };
+          whole = refl;
+          fraction = refl;
+          time = omega (now, ok.countdown);
+        }
+    go false e =
+        let later : 1 < s.countdown = (leb-eq-false_iff s.countdown 1).0 e in
+        record {
+          sound = record {
+            whole = ok.whole;
+            fraction = ok.fraction;
+            countdown = omega later;
+            part = ok.part;
+            soon = omega ok.soon;
+          };
+          whole = refl;
+          fraction = refl;
+          time = omega later;
+        }
+
+-- After `n` cycles of which the state machine got `k`, `k` whole periods have gone by since the first
+-- one that it got, to the exact 256th.
+pub exact : (n : ℕ) (s : Divider)
+    → Sound s
+    → (n + (later n s).countdown) * 256 + (later n s).part
+      ≡ s.countdown * 256 + s.part + got n s * period s
+unfolding later got
+exact zero s ok = omega
+exact (suc n) s ok =
+    let t = turns s ok in
+    let all = exact n (next s) t.sound in
+    let more : got (suc n) s * period s
+        ≡ cond (is_due s) 1 0 * period s + got n (next s) * period s =
+      add-mul (cond (is_due s) 1 0) (got n (next s)) (period s) in
+    let same : period (next s) ≡ period s = rw (t.whole, t.fraction) refl in
+    let kept = ap (λ p. got n (next s) * p) same in omega (all, t.time, more, kept)
+
+pub still_sound :
+    (n : ℕ) (s : Divider) → Sound s → Sound (later n s) × (period (later n s) ≡ period s)
+unfolding later
+still_sound zero s ok = (ok, refl)
+still_sound (suc n) s ok =
+    let t = turns s ok in
+    let (sound, same) = still_sound n (next s) t.sound in
+    (sound, rw same (rw (t.whole, t.fraction) refl))
+
+-- The same as bounds: the cycles that it got are never a period and a cycle off from where an ideal
+-- divider would be, which has no fractions of a cycle to round.
+pub steady : (n : ℕ) (s : Divider)
+    → Sound s
+    → (got n s * period s < n * 256 + period s + 256)
+      × (n * 256 < got n s * period s + period s + 256)
+steady n s ok =
+    let all = exact n s ok in
+    let (sound, same) = still_sound n s ok in
+    let soon : (later n s).countdown * 256 + (later n s).part < period s + 256 =
+      rw same at sound.soon in
+    (omega (all, soon, ok.countdown), omega (all, ok.soon, sound.countdown))

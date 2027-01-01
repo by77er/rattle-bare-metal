@@ -54,7 +54,8 @@ checks f s = [ imp f.stable s.on, eqb s.system 0 || eqb s.system 1,
       (all [ eqb s.first 2, eqb s.first_pad 0x56, eqb s.format 0x70, eqb s.control 0x101,
         leb 64 s.divisor, s.feeds, List.has f.ready 26 ])
       (eqb s.first_pad 0x116),
-    eqb s.reference 0 || eqb s.reference 2 ]
+    eqb s.reference 0 || eqb s.reference 2,
+    List.has s.held 11 && List.has s.held 12 && List.has s.held 13 ]
 
 use_imp : (a b : Bool) → imp a b ≡ true → a ≡ true → b ≡ true
 unfolding imp
@@ -85,6 +86,7 @@ sane f s h = record {
   lamp = at 7;
   slack = (leb-eq-true_iff f.slack 500000).0 (at 8);
   deaf = Engine.off _ (at 9);
+  spare = at 12;
   wired = wires f.talks (at 10);
 }
   where
@@ -160,7 +162,7 @@ carry f f' s s' d o ready held target slack talks room rest h k = record {
     few' = b.few';
     locked = λ e. b.locked (use_imp f'.locked _ (at 3) e);
     ready = λ i e. b.ready i (rw ready e);
-    down = λ e. b.down (rw held e);
+    down = λ i e. b.down i (rw held e);
     fed = λ e out. feeds (at 4) e out;
     unfed = λ e. b.unfed (back s.feeds s'.feeds (at 5) e);
   };
@@ -193,7 +195,7 @@ carry f f' s s' d o ready held target slack talks room rest h k = record {
       where
         go : (x : Bool) → s.feeds ≡ x → (x || List.has s.held 26) ≡ true → d.fed ≡ true
         go true fed _ = b.fed fed out
-        go false _ holds = absurd (Stays.clash (sym out ∙ b.down holds))
+        go false _ holds = absurd (Stays.clash (sym out ∙ b.down 26 holds))
 
     back : (x y : Bool) → imp x y ≡ true → y ≡ false → x ≡ false
     back false y h e = refl
@@ -402,6 +404,10 @@ stays_out known ready held apart i k r = rw (has_clear ready held i, r, other) r
         ∙ ap (λ n. List.has n i) apart
         ∙ sym (test_bit_def 0 i)
         ∙ zero-test_bit i
+
+pub empty : (i : ℕ) → List.has 0 i ≡ false
+unfolding List.has
+empty i = sym (test_bit_def 0 i) ∙ zero-test_bit i
 
 pub goes_in :
     (ready held i : ℕ) → List.has held i ≡ true → List.has (Block.clear ready held) i ≡ false

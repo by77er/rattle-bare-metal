@@ -14,7 +14,8 @@ This is a research project. It is unofficial, isn't affiliated with Anthropic, a
 | [`instances/cortex-m`](instances/cortex-m) | The same for Cortex-M, proved against `arm-model` | vectors, reset, MPU and masking |
 | [`platform`](platform) | Device registers as calls of Rattle's platform | first version, proved against Rattle's own machine |
 | [`arm-model`](arm-model) | A formal model of Cortex-M processors and the RP2350 | tested against simulators, and read against Arm's manual and the datasheet |
-| [`arm-model/chips/rp2350/devices`](arm-model/chips/rp2350/devices) | Devices of the RP2350, and a proved program that uses them | clocks, resets, GPIO, timers and UARTs, read against the datasheet |
+| [`arm-model/peripherals`](arm-model/peripherals) | The shape of a peripheral's state machine, and designs that several chips share | the shape, proved |
+| [`arm-model/chips/rp2350/devices`](arm-model/chips/rp2350/devices) | Devices of the RP2350, and proved programs that use them | clocks, resets, GPIO, timers, UARTs and PIO, read against the datasheet |
 | [`lowering`](lowering) | Compiling Rattle to Thumb, with a proof | later |
 
 `shared` imports no processor, and `platform` only Rattle's semantics. An instance imports `shared` and one processor model. `lowering` will import all three.
@@ -46,7 +47,8 @@ Releases follow [semantic versioning](https://semver.org). AnTT's project files 
 | `instances/x86-64` | 0.1.0 | `x86-64-v0.1.0` | `shared` 0.1 |
 | `instances/cortex-m` | 0.2.0 | `cortex-m-v0.2.0` | `shared` 0.1, `arm-model` 0.2 |
 | `arm-model`, as a whole | 0.2.0 | `arm-model-v0.2.0` | |
-| `arm-model/chips/rp2350/devices` | 0.1.0 | `rp2350-devices-v0.1.0` | `arm-model` 0.2 |
+| `arm-model/peripherals` | 0.1.0 | `peripherals-v0.1.0` | `arm-model` 0.2 |
+| `arm-model/chips/rp2350/devices` | 0.2.0 | `rp2350-devices-v0.2.0` | `arm-model` 0.2, `arm-model/peripherals` 0.1 |
 | `lowering` | none yet | | |
 
 While a version is 0.x, a minor release (0.1 → 0.2) may break what uses it, and a patch release (0.1.0 → 0.1.1) only fixes. The public API is a library's public definitions and the statements of its public theorems. These are breaking changes:
