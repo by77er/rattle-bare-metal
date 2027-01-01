@@ -75,7 +75,7 @@ wrapped_round : (ty : IntTy) (n : ℤ) (v : Value) → int_result wrapping ty n 
 wrapped_round ty n v is =
     record { own = _; is = some-injective _ _ is; bits = to_bits-from_bits ty (to_bits ty n) (to_bits-lt ty n) }
 
-same_order : (a b c d : ℕ) → (a < b → c < d) → (c < d → a < b) → ltb a b ≡ ltb c d
+pub same_order : (a b c d : ℕ) → (a < b → c < d) → (c < d → a < b) → ltb a b ≡ ltb c d
 same_order a b c d up down = by_test (ltb a b) refl
   where
     by_test : (t : Bool) → ltb a b ≡ t → ltb a b ≡ ltb c d
@@ -86,7 +86,7 @@ same_order a b c d up down = by_test (ltb a b) refl
         by_order (inl less) = absurd (omega (down less, (ltb-eq-false_iff a b).0 is))
         by_order (inr more) = more
 
-same_equality : (a b c d : ℕ) → (a ≡ b → c ≡ d) → (c ≡ d → a ≡ b) → eqb a b ≡ eqb c d
+pub same_equality : (a b c d : ℕ) → (a ≡ b → c ≡ d) → (c ≡ d → a ≡ b) → eqb a b ≡ eqb c d
 same_equality a b c d up down = by_test (eqb a b) refl
   where
     by_test : (t : Bool) → eqb a b ≡ t → eqb a b ≡ eqb c d
@@ -145,7 +145,7 @@ borrowed two x y few = omega
 borrowed four x y few = omega
 borrowed eight x y few = omega
 
-not_below : (p q : ℕ) → leb p q ≡ not (ltb q p)
+pub not_below : (p q : ℕ) → leb p q ≡ not (ltb q p)
 not_below p q = by_test (ltb q p) refl
   where
     by_test : (t : Bool) → ltb q p ≡ t → leb p q ≡ not t
@@ -167,6 +167,21 @@ mod _ (target : Target) (base : ℕ) (places : Places) (bytes : ℕ → ℕ) whe
       small : (c : Bool) → flag c % 256 ^ 1 ≡ flag c
       small true = refl
       small false = refl
+
+  pub as_flag : {t : Term} {c : Bool} {v : Value}
+      → Good base places bytes 4 t × (value base bytes t ≡ flag c)
+      → some (bool c) ≡ some v
+      → Delivers (as_wide t) v
+  as_flag {t} (good, is) given =
+      gives_flag (record { good = more_room base places bytes 5 omega good; is = is }) (some-injective _ _ given)
+
+  pub as_not : {t : Term} {c d : Bool} {v : Value}
+      → Good base places bytes 4 t × (value base bytes t ≡ flag c)
+      → d ≡ not c
+      → some (bool d) ≡ some v
+      → Delivers (as_wide (negated t)) v
+  as_not {t} {c} {d} (good, is) turned_is given =
+      gives_flag (not_flag base places bytes {t = t} {b = c} good is) (ap bool (sym turned_is) ∙ some-injective _ _ given)
 
   mod _ (ty : IntTy) (span : Span) (span_is : int_span ty ≡ some span) where
     size_is : 2 ^ width ty ≡ 256 ^ length_of span
@@ -254,21 +269,6 @@ mod _ (target : Target) (base : ℕ) (places : Places) (bytes : ℕ → ℕ) whe
             (λ j. ltb (first.is j) (second.is j))
             ∙ scaled (is_signed ty) span (placed ty m) (placed ty n)
             ∙ sym (in_place ty span m n span_is a_is.fit b_is.fit)))
-
-    as_flag : {t : Term} {c : Bool} {v : Value}
-        → Good base places bytes 4 t × (value base bytes t ≡ flag c)
-        → some (bool c) ≡ some v
-        → Delivers (as_wide t) v
-    as_flag {t} (good, is) given =
-        gives_flag (record { good = more_room base places bytes 5 omega good; is = is }) (some-injective _ _ given)
-
-    as_not : {t : Term} {c d : Bool} {v : Value}
-        → Good base places bytes 4 t × (value base bytes t ≡ flag c)
-        → d ≡ not c
-        → some (bool d) ≡ some v
-        → Delivers (as_wide (negated t)) v
-    as_not {t} {c} {d} (good, is) turned_is given =
-        gives_flag (not_flag base places bytes {t = t} {b = c} good is) (ap bool (sym turned_is) ∙ some-injective _ _ given)
 
     mod _ (a b : Wide) (m n : ℤ) (a_is : Operand a m) (b_is : Operand b n) where
       done : {w u : Wide} {v : Value} → some u ≡ some w → Delivers u v → Delivers w v
