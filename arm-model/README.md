@@ -19,6 +19,7 @@ Read more:
 - [Which rules were checked against the manuals](docs/CHECKED.md)
 - [How it was tested, and where it differs from simulators](docs/DIFFERENCES.md)
 - [How to compare it with a real Pico 2](tests/hardware/README.md)
+- [Where the work stands, and how to go on](HANDOFF.md)
 
 **No real RP2350 has been compared with it.** What the documents call tested was tested against simulators.
 

@@ -58,7 +58,7 @@ Left out, and stopping the model:
 - The sharing of GPIO pins between the security states, which starts with none for Non-secure code.
 - All other devices, until they are plugged in as a parameter. The access control (`ACCESSCTRL`) is one of them, so ROM, flash and SRAM are open to all, as they are after a reset.
 
-The boot ROM's program isn't included, but [it runs](../tests/bootrom.py): compiled from Raspberry Pi's source, it finds an image by its block of metadata, checks its hash or signature, loads it and starts it, with simple stand-ins for the devices that it uses. `RP2350.Chip.power_on` starts both processors in a ROM that you supply. `start_at` starts processor 0 from a vector table with every other register as after a reset, where a real boot ROM leaves some of them changed: at least the MPU, the SAU, the redundancy coprocessor and CPACR.
+The boot ROM's program isn't included, but [it runs](../tests/bootrom.py): compiled from Raspberry Pi's source, it finds an image by its block of metadata, checks its hash, loads it and starts it, with simple stand-ins for the devices that it uses. `RP2350.Chip.power_on` starts both processors in a ROM that you supply. `start_at` starts processor 0 from a vector table with every other register as after a reset, where a real boot ROM leaves some of them changed: at least the MPU, the SAU, the redundancy coprocessor and CPACR.
 
 **Resets while it runs:** code asks for one of its processor with `AIRCR.SYSRESETREQ`, and a device can hold a processor in reset (`Device.holds`). Either comes as a `Choice.restart` at any later point, even within an instruction. The chip's private registers and coprocessors start afresh with it (`Chip.restarts`), and R0 to R12 and the floats hold anything.
 

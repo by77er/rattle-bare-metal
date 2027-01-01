@@ -1,0 +1,117 @@
+# Handoff
+
+For whoever goes on with the model and starts with nothing but this repository. Written on 1 January 2027. Delete it once it is no longer needed.
+
+## The goal
+
+A detailed formal model of the RP2350's Arm side, with **nothing left out but the RISC-V cores**, whose base other Cortex-M and small Arm cores can use, and under which Rattle's lowering to Thumb is proved. Behaviour that Arm calls UNPREDICTABLE may go on stopping the model. Everything gets a semantic version when it is ready.
+
+## What is done
+
+Everything below is on `main`, and every proof passes there.
+
+- **The processors:** all of Armv8-M Mainline as the Cortex-M33 has it, with TrustZone, memory protection, floats, exceptions, sleep and debugging, and settings for Cortex-M0 to M7 that were checked against the older manuals.
+- **The chip:** address map, SIO with interpolators, TMDS and platform timer, the GPIO, double-precision and redundancy coprocessors, private registers, the ports by which one processor debugs the other, two processors in any order.
+- **The boot ROM** runs on it, compiled from Raspberry Pi's source: it finds an image in flash by its block of metadata, checks its hash, loads and starts it, serves Non-secure callers, and wakes the second processor. Turning away a wrong hash, the button for USB, a restart by the watchdog and `AIRCR.SYSRESETREQ` work, too.
+- **Proved:** see [THEOREMS.md](docs/THEOREMS.md). **Tested:** see [DIFFERENCES.md](docs/DIFFERENCES.md). **Checked against the manuals:** see [CHECKED.md](docs/CHECKED.md). **Covered and left out:** see [COVERAGE.md](docs/COVERAGE.md) and [SCOPE.md](docs/SCOPE.md).
+
+No real RP2350 has been compared with it. The last release is 0.2.0, and what came since is listed in [README.md](README.md#version).
+
+Nothing is parked on another branch.
+
+## What is left, in order
+
+1. **Finish the boot ROM.**
+   - A secure boot with a signature is written (`SIGNED=1 tests/bootrom.py`), but no run of it has ended yet. It stood at over a quarter of an hour. Find out whether it is only slow, by printing where processor 0 is, or whether it hangs. Until it has passed, don't claim it.
+   - Run it with the real models of the devices once they exist, in place of the stand-ins in `tests/bootrom/devices.js`: one-time memory, boot RAM, flash and its cache, SHA-256, random numbers, watchdog, power manager, access control, clocks and resets. The power-on state machine and the watchdog should then drive `Device.holds`.
+   - Images in partitions and in the second slot need the flash's address translation.
+   - The ROM's own USB and UART boot (`nsboot`) isn't compiled, as Raspberry Pi's build makes it with a program of its own, and it needs the USB device. The exact image of the chip would do as well: `bootrom.py` takes a file of 32 KB, which the owner could read from a Pico 2 (`picotool save -r 0 0x8000 rom.bin`). Ours comes from another compiler, so its bytes differ.
+2. **A memory system as weak as Arm allows,** beside `ArmM.World.Board`, so that proofs about two processors assume no more than the architecture promises. `Request.barrier` already reaches the board with its kind and option, and accesses carry their memory type and `ordered` for acquire and release. The rules are in DDI 0553, B7.2. Armv8-M is multi-copy atomic, so a view of each processor on one memory should do. Prove that what the present board can do, the weak one can, too, and that programs with the right barriers see no difference. Try it on the usual litmus tests.
+3. **Time,** apart from the model without it. Arm publishes cycle counts for Cortex-M0+, M3 and M4 in their reference manuals, but none for the Cortex-M33 in its own. The datasheet has the bus: SRAM and ROM answer in one cycle, APB takes at least three, with the order of bus masters in section 2.1 and the order within one cycle under the rules for exclusives (2.1.6). It also has the double-precision coprocessor and the flash interface. Give bounds where only bounds are published, and mark every figure that was measured, or that nobody publishes.
+4. **Smaller gaps,** all listed in `COVERAGE.md`: the trace macrocell and cross trigger beyond their registers, ACTLR, CPPWR, bus errors that come late, pinned lines of the flash cache and its memory, writes through the flash windows, GPIO shared between the security states (`GPIO_NSMASK`, which belongs to the access control), and coprocessor 5 from Non-secure code.
+5. **Release 0.3.0:** it breaks code, and the README lists how. Add it to the table in the top README, to `CHANGELOG.md` and to `tags.sh`. Pushing tags was refused (HTTP 403) from where this was written, so the tags that `tags.sh` lists may still be missing: `DRY_RUN=1 ./tags.sh` says which.
+
+The devices (`chips/rp2350/devices`, `peripherals`) and the lowering (`../lowering`) are separate pieces of work with plans of their own, and others may be pushing to them. Keep `SCOPE.md` and `COVERAGE.md` true as things change.
+
+## Setting up
+
+AnTT comes from Rattle at commit `3237c1496`, and its own toolchain file names the Rust that it wants:
+
+```sh
+git clone https://github.com/anthropics/rattle && git -C rattle checkout 3237c1496
+cd rattle/antt && cargo build --release --locked -p antt -p antt-core
+export PATH="$PWD/target/release:$PATH" ANTT_HOME="$PWD"
+```
+
+The tests were run with Node.js 22, Python 3.13 with `unicorn` 2.1.4 and `capstone` 5.0.9, GCC 13.2 (`arm-none-eabi-gcc`), LLVM 18 (`llvm-mc`) and QEMU 8.2.2 (`qemu-system-arm`). `dcp.py` needs `PICO_SDK_PATH`, for which `pico-sdk` at `079c6f39` was used.
+
+For the boot ROM, put these side by side, and give `bootrom.py` the folder above them:
+
+| Folder | From | Commit |
+|---|---|---|
+| `pico-bootrom` | `https://github.com/raspberrypi/pico-bootrom-rp2350` | `c6cdb171` |
+| `rom-libs/sdk` | `https://github.com/raspberrypi/pico-sdk` | `a1438dff` |
+| `rom-libs/rpi-sweet-b` | `https://github.com/raspberrypi/sweet-b` | `824183c4` |
+
+`tests/bootrom/build.py` compiles them without running any of their scripts.
+
+## Checking
+
+Each of these has to end without an error and with `0 not` admitted. The first three take a few minutes each without the cache.
+
+```sh
+arm-model/build.sh check --no-cache
+./check.sh --no-cache                                  # the shared libraries and both instances
+lowering/check.sh --no-cache
+arm-model/chips/rp2350/devices/build.sh check --no-cache
+```
+
+`arm-model/build.sh` without arguments also compiles the model for the tests. Then, in `arm-model/tests`, where the numbers are seeds and counts:
+
+```sh
+for c in m0 m3 m4 m7 m33; do CPU=$c python3 single.py 21 4000; done
+python3 agree.py 31
+python3 lockstep.py 41 30
+FLOATS=1 python3 lockstep.py 51 60
+python3 dcp.py
+python3 sio.py
+python3 debug.py 11 4000
+python3 board.py 21 12
+python3 bootrom.py /path/to/the/folder
+python3 provided.py
+python3 decoding.py                                    # ends with 1 for LLVM's known differences in hints
+python3 hardware/simulator.py
+LEVELS=-O1 python3 one.py
+PROGRAM=regions LEVELS=-O1 python3 one.py
+```
+
+They don't depend on each other, so run a few side by side.
+
+## What to know before you change something
+
+- **A change to the model reaches four places.** A new request, choice, field or constructor usually needs a case in `core/src/Laws/Isolation.antt`, in `../lowering` (`Aboard.antt`, `Board.antt`, `Arrival.antt`), in `chips/rp2350/devices/hello` (`Engine.antt`, `Steps.antt`, `Promise.antt`) and in `../instances/cortex-m`. Repair them in the same push.
+- **`hello/src/Open.antt` is written by `hello/open.py`.** Run that again when an `unfoldable` definition comes or goes, and never merge the file by hand.
+- **Proofs about a program assume that nothing but the program acts on the processor:** `Debug.is_idle` says that no debugger, watchpoint or reset is on its way. A new thing of that kind fits there, and then old proofs hold as they are.
+- **In the address map (`RP2350.Bus.place`), new places go behind SRAM,** since a proof in the lowering works through the first cases.
+- **What the manual leaves open:** UNPREDICTABLE ends in `stuck`. An UNKNOWN value is a question (`Request.any`, `Request.unknown`, or `Reply.varies` from a device), so that a theorem covers every answer. Where Arm settled a choice for its own processors, `Arch.part` picks it.
+- **AnTT:** it trusts its cache, so finish with `--no-cache`. `unfolding` can't stand in a `where` block. What a proof elsewhere must compute has to be `unfoldable pub`. A new module has to be listed in its `Lib.antt`. Projections of nested pairs are safest with explicit parentheses in the type. Its error messages usually name the missing import or `unfolding` line.
+- **The compiled model** is JavaScript made by `tools/to_js.py`. Values are lazy, so a harness has to work them out after each move (`finish` in `tests/bootrom/run.js`), or memory fills up. A device written in JavaScript needs every field of `Device`.
+- **Reading found more than testing.** The tests had shown none of the 140 points that differed from the manuals, and real code (the boot ROM) then found four more. Do both.
+
+## The manuals
+
+They are copyrighted. **Never commit them, or text, tables or pseudocode copied from them.** Rules here are in our own words and name the section or rule. The same goes for code of other projects whose licence doesn't allow it.
+
+| Manual | Number | From |
+|---|---|---|
+| Armv8-M Architecture Reference Manual | DDI 0553B.y | <https://developer.arm.com/documentation/ddi0553/latest> |
+| Armv7-M Architecture Reference Manual | DDI 0403E.e | <https://developer.arm.com/documentation/ddi0403/latest> |
+| Armv6-M Architecture Reference Manual | DDI 0419E | <https://developer.arm.com/documentation/ddi0419/latest> |
+| Technical reference manuals of Cortex-M0+ (r0p1), M3 (r2p1), M4 (r0p1), M7 (r1p1) and M33 (r1p0) | | <https://developer.arm.com/documentation> |
+| RP2350 Datasheet, the build of 19 November 2026 | | <https://datasheets.raspberrypi.com/rp2350/rp2350-datasheet.pdf> |
+
+`pdftotext -layout` makes them searchable. If a network refuses these sites, ask the owner to allow them, and don't use copies from elsewhere.
+
+## Ask the owner first
+
+Before you run another emulator, run Raspberry Pi's own build scripts or any other downloaded program, install what a project's files ask for, create a repository, open a pull request, or publish anything outside this repository. Work goes to `main` by ordinary pushes, never forced, after a fetch and a rebase.
