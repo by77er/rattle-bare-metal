@@ -1,10 +1,11 @@
 -- SPDX-License-Identifier: Apache-2.0
 -- Copying bytes from one place in memory to another: words first, and then the bytes that are left.
-from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
 use ArmM.Syntax.Instr
 from ArmM.Syntax.Instr use Size
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
 from ThumbLowering.Assembly use bytes_of
-from ThumbLowering.Bytes use Apart, byte_of_read, compare, inside, outside, read_number, stays_small, write_number
+from ThumbLowering.Bytes use
+    Apart, byte_of_read, compare, inside, outside, read_number, stays_small, write_number
 from ThumbLowering.Commands use CanRun, Command, Roomy, after, nothing, store, ◌⨾◌
 from ThumbLowering.Reaching use covered, covering
 use ThumbLowering.Terms
@@ -15,12 +16,12 @@ from std.Logic use inl, inr, ◌⊎◌
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
 -- `to` and `from` give the address so many bytes on.
-abbrev pub copies : Size → (count at : ℕ) → (to from : ℕ → Term) → Command
+abbrev pub copies : Size → (count at : ℕ) (to from : ℕ → Term) → Command
 copies size zero at to from = nothing
 copies size (suc n) at to from =
     store size (to at) (Terms.load size (from at)) ⨾ copies size n (at + bytes_of size) to from
 
-abbrev pub copy : (size : ℕ) → (to from : ℕ → Term) → Command
+abbrev pub copy : (size : ℕ) (to from : ℕ → Term) → Command
 copy size to from =
     copies Instr.word (size / 4) 0 to from ⨾ copies Instr.byte (size % 4) (size / 4 * 4) to from
 
@@ -33,7 +34,10 @@ mod _ (base : ℕ) (places : Places) where
   pub record Steady (terms : ℕ → Term) (a size b length : ℕ) (bytes : ℕ → ℕ) : Type 0 where
     pub inside : 0 < size → covers places.ram a size ≡ true
     pub few : (i : ℕ) → depth (terms i) ≤ 6
-    pub is : (changed : ℕ → ℕ) (i : ℕ) → ((k : ℕ) → changed k < 256) → Keeps b length bytes changed → i < size
+    pub is : (changed : ℕ → ℕ) (i : ℕ)
+        → ((k : ℕ) → changed k < 256)
+        → Keeps b length bytes changed
+        → i < size
         → (value base changed (terms i) ≡ a + i) × Readable base changed places.ram (terms i)
 
   pub record Copied (a b size at : ℕ) (bytes changed : ℕ → ℕ) : Type 0 where
@@ -44,17 +48,23 @@ mod _ (base : ℕ) (places : Places) where
   mod _ (to from : ℕ → Term) (a b size : ℕ) (bytes : ℕ → ℕ)
       (steady_to : Steady to a size a size bytes) (steady_from : Steady from b size a size bytes)
       (apart : 0 < size → Apart a size b size) where
-    part : (c at n : ℕ) → covers places.ram c size ≡ true → at + n ≤ size → covers places.ram (c + at) n ≡ true
+    part : (c at n : ℕ)
+        → covers places.ram c size ≡ true
+        → at + n ≤ size
+        → covers places.ram (c + at) n ≡ true
     part c at n all fits =
-        let (low, high) = covered places.ram c size all in covering places.ram (c + at) n omega (omega (high, fits))
+        let (low, high) = covered places.ram c size all in
+        covering places.ram (c + at) n omega (omega (high, fits))
 
     one : (unit : Size) (at : ℕ) (changed : ℕ → ℕ)
         → at + bytes_of unit ≤ size
         → 0 < bytes_of unit
         → Copied a b size at bytes changed
         → CanRun base places (store unit (to at) (Terms.load unit (from at))) changed
-          × Copied a b size (at + bytes_of unit) bytes
-            (after base (store unit (to at) (Terms.load unit (from at))) changed)
+          × Copied a b size
+              (at + bytes_of unit)
+              bytes
+              (after base (store unit (to at) (Terms.load unit (from at))) changed)
     one unit at changed fits some so_far =
         let n : ℕ = bytes_of unit in
         let (to_is, to_reads) = steady_to.is changed at so_far.small so_far.kept omega in
@@ -62,18 +72,31 @@ mod _ (base : ℕ) (places : Places) where
         let v : ℕ = read_number changed (b + at) n in
         let done : Copied a b size (at + n) bytes (write_number changed (a + at) n v) = record {
           same = λ i less. by_order i less (compare i at);
-          kept = λ o out. outside changed (a + at) n v o (elim out [ inl low ↦ inl omega | inr high ↦ inr (omega (high, fits)) ])
-            ∙ so_far.kept o out;
+          kept = λ o out.
+              outside changed (a + at) n v o
+                (elim out [ inl low ↦ inl omega | inr high ↦ inr (omega (high, fits)) ])
+              ∙ so_far.kept o out;
           small = stays_small changed (a + at) n v so_far.small;
         } in
-        ((to_reads, (from_reads, ap (λ p. covers places.ram p n) from_is ∙ part b at n (steady_from.inside omega) fits),
-          ap (λ p. covers places.ram p n) to_is ∙ part a at n (steady_to.inside omega) fits),
-         subst (Copied a b size (at + n) bytes)
-           (λ j. write_number changed (sym to_is j) n (read_number changed (sym from_is j) n)) done)
+        ((to_reads, (from_reads,
+              ap (λ p. covers places.ram p n) from_is
+                ∙ part b at n (steady_from.inside omega) fits),
+            ap (λ p. covers places.ram p n) to_is ∙ part a at n (steady_to.inside omega) fits),
+          subst (Copied a b size (at + n) bytes)
+            (λ j. write_number changed (sym to_is j) n (read_number changed (sym from_is j) n))
+            done)
       where
-        by_order : (i : ℕ) → i < at + bytes_of unit → (i < at) ⊎ (at ≤ i)
-            → write_number changed (a + at) (bytes_of unit) (read_number changed (b + at) (bytes_of unit)) (a + i) ≡ bytes (b + i)
-        by_order i less (inl before) = outside changed (a + at) _ _ (a + i) (inl omega) ∙ so_far.same i before
+        by_order : (i : ℕ)
+            → i < at + bytes_of unit
+            → (i < at) ⊎ (at ≤ i)
+            → write_number changed
+                (a + at)
+                (bytes_of unit)
+                (read_number changed (b + at) (bytes_of unit))
+                (a + i)
+              ≡ bytes (b + i)
+        by_order i less (inl before) =
+            outside changed (a + at) _ _ (a + i) (inl omega) ∙ so_far.same i before
         by_order i less (inr here) =
             let k : ℕ = i - at in
             let n : ℕ = bytes_of unit in
@@ -81,7 +104,8 @@ mod _ (base : ℕ) (places : Places) where
             ap (write_number changed (a + at) n v) {y = a + at + k} omega
             ∙ inside changed (a + at) n v k omega
             ∙ byte_of_read changed (b + at) n k so_far.small omega
-            ∙ so_far.kept (b + at + k) (elim (apart omega) [ inl low ↦ inr omega | inr high ↦ inl omega ])
+            ∙ so_far.kept (b + at + k)
+                (elim (apart omega) [ inl low ↦ inr omega | inr high ↦ inl omega ])
             ∙ ap bytes {y = b + i} omega
 
     some_bytes : (unit : Size) → 0 < bytes_of unit
@@ -91,27 +115,45 @@ mod _ (base : ℕ) (places : Places) where
         → at + count * bytes_of unit ≤ size
         → Copied a b size at bytes changed
         → CanRun base places (copies unit count at to from) changed
-          × Copied a b size (at + count * bytes_of unit) bytes (after base (copies unit count at to from) changed)
-    each unit zero at changed fits so_far = (tt, subst (λ n. Copied a b size n bytes changed) omega so_far)
+          × Copied a b size
+              (at + count * bytes_of unit)
+              bytes
+              (after base (copies unit count at to from) changed)
+    each unit zero at changed fits so_far =
+        (tt, subst (λ n. Copied a b size n bytes changed) omega so_far)
     each unit (suc n) at changed fits so_far =
         let (runs, next) = one unit at changed omega (some_bytes unit) so_far in
-        let (others, done) = each unit n (at + bytes_of unit)
-          (after base (store unit (to at) (Terms.load unit (from at))) changed) omega next in
+        let (others, done) =
+          each unit n (at + bytes_of unit)
+            (after base (store unit (to at) (Terms.load unit (from at))) changed) omega next in
         ((runs, others),
-         subst (λ m. Copied a b size m bytes (after base (copies unit (suc n) at to from) changed)) omega done)
+          subst (λ m. Copied a b size m bytes (after base (copies unit (suc n) at to from) changed))
+            omega done)
 
     roomy : (unit : Size) (count at : ℕ) → Roomy (copies unit count at to from)
     roomy unit zero at = tt
-    roomy unit (suc n) at = ((omega (steady_to.few at), omega (steady_from.few at)), roomy unit n (at + bytes_of unit))
+    roomy unit (suc n) at =
+        ((omega (steady_to.few at), omega (steady_from.few at)), roomy unit n (at + bytes_of unit))
 
-    pub copying : ((k : ℕ) → bytes k < 256)
-        → Roomy (copy size to from) × CanRun base places (copy size to from) bytes
+    pub copying :
+        ((k : ℕ) → bytes k < 256)
+        → Roomy (copy size to from)
+          × CanRun base places (copy size to from) bytes
           × Copied a b size size bytes (after base (copy size to from) bytes)
     copying small =
-        let (first, words) = each Instr.word (size / 4) 0 bytes omega
-          (record { same = λ i never. absurd (omega never); kept = λ _ _. refl; small = small }) in
-        let (second, all) = each Instr.byte (size % 4) (size / 4 * 4)
-          (after base (copies Instr.word (size / 4) 0 to from) bytes) omega
-          (subst (λ n. Copied a b size n bytes (after base (copies Instr.word (size / 4) 0 to from) bytes)) omega words) in
-        ((roomy Instr.word (size / 4) 0, roomy Instr.byte (size % 4) (size / 4 * 4)), (first, second),
-         subst (λ n. Copied a b size n bytes (after base (copy size to from) bytes)) omega all)
+        let (first, words) =
+          each Instr.word (size / 4) 0 bytes omega (record {
+            same = λ i never. absurd (omega never);
+            kept = λ _ _. refl;
+            small = small;
+          }) in
+        let (second, all) =
+          each Instr.byte (size % 4) (size / 4 * 4)
+            (after base (copies Instr.word (size / 4) 0 to from) bytes) omega
+            (subst
+              (λ n.
+                Copied a b size n bytes (after base (copies Instr.word (size / 4) 0 to from) bytes))
+              omega words) in
+        ((roomy Instr.word (size / 4) 0, roomy Instr.byte (size % 4) (size / 4 * 4)),
+          (first, second),
+          subst (λ n. Copied a b size n bytes (after base (copy size to from) bytes)) omega all)

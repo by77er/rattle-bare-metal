@@ -1,6 +1,6 @@
 -- SPDX-License-Identifier: Apache-2.0
 -- Operands of MIR: as numbers at hand, and as bytes to be put somewhere.
-from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
 from RattleDenotation.Context use Context, concrete, has_type, type_layout
 from RattleDenotation.Expressions use Locals, read, scalar_value
 from RattleLanguage.Bytes use Bytes
@@ -11,20 +11,19 @@ from RattleLanguage.Options use bind, is_some, only_if, repeat
 from RattleLanguage.Proofs.Options use bind_found, only_if_found
 from RattleLanguage.Proofs.Value use to_bits-from_bits
 from RattleLanguage.Syntax use Local, Operand, Ty, constant, non_null, raw_pointer
-use RattleLanguage.Syntax
 from RattleLanguage.Target use Target, little_endian
 from RattleLanguage.Types use Concrete, maybe_uninit_of, scalar
 from RattleLanguage.Value use Value, any_bytes, uninit, width
-from ThumbLowering.Arithmetic use Good, Light
-from ThumbLowering.Bytes use read_number
+from ThumbLowering.Arithmetic use Light
 from ThumbLowering.Copies use Steady
 from ThumbLowering.Homes use HasValue, Home, at_home
 from ThumbLowering.Matching use IsHome, Setting, home_steady, plan
-from ThumbLowering.Numbers use Span, eight, four, length_of, one, two, of_scalar, read_shown, value_number
-from ThumbLowering.Operands use AtHand, Shape, shape_of, span_of
+from ThumbLowering.Numbers use
+    Span, eight, four, length_of, of_scalar, one, read_shown, two, value_number
+from ThumbLowering.Operands use AtHand, shape_of, span_of
 use ThumbLowering.Terms
-from ThumbLowering.Terms use Term, depth
-from ThumbLowering.Wides use Usable, Wide, fetch, fetches, number_at
+from ThumbLowering.Terms use depth
+from ThumbLowering.Wides use Usable, Wide, fetch, fetches
 from native.Bool use eqb, eqb-eq-false_iff, eqb-eq-true_iff, ltb, ltb-eq-true_iff
 from native.List use get_elem?
 from native.Nat use mod-eq_of_lt
@@ -48,16 +47,12 @@ constant_wide n = record { low = Terms.number (n % 2 ^ 32); high = Terms.number 
 mod _ (context : Context) (homes : List Home) where
   -- There is none for a type whose values aren't numbers.
   abbrev pub operand_number : Operand → Option (Ty × Wide)
-  operand_number (Operand.copy x) =
-      bind (get_elem? homes (suc x)) λ home.
+  operand_number (Operand.copy x) = bind (get_elem? homes (suc x)) λ home.
       bind (scalar_of home.type) λ ty.
-      bind (span_of context.declarations.target ty) λ span.
-      some (ty, fetch span (at_home home))
-  operand_number (constant written bits) =
-      bind (concrete context written) λ own.
-      bind (scalar_of own) λ ty.
-      bind (span_of context.declarations.target ty) λ span.
-      some (ty, constant_wide bits)
+        bind (span_of context.declarations.target ty) λ span. some (ty, fetch span (at_home home))
+  operand_number (constant written bits) = bind (concrete context written) λ own.
+      bind (scalar_of own)
+        λ ty. bind (span_of context.declarations.target ty) λ span. some (ty, constant_wide bits)
 
 scalar_found : (c : Concrete) (ty : Ty) → scalar_of c ≡ some ty → c ≡ scalar ty
 scalar_found (scalar own) ty is = ap scalar (some-injective own ty is)
@@ -76,9 +71,11 @@ some_found : {A : Type 0} (o : Option A) → is_some o ≡ true → (a : A) × (
 some_found (some a) _ = (a, refl)
 some_found none never = absurd (false≢true never)
 
-pub typed_found : (context : Context) (v : Value) (ty : Ty) → has_type context v ty ≡ true → Typed context v ty
+pub typed_found :
+    (context : Context) (v : Value) (ty : Ty) → has_type context v ty ≡ true → Typed context v ty
 typed_found context v ty typed =
-    let (encoded, found) = some_found (bind (type_layout context ty) λ layout. layout.encode 0 v) typed in
+    let (encoded, found) =
+      some_found (bind (type_layout context ty) λ layout. layout.encode 0 v) typed in
     let (layout, laid, is) = bind_found (type_layout context ty) _ found in
     let (own, own_is, laid) = bind_found (concrete context ty) _ laid in
     record { own = own; layout = layout; encoded = encoded; own_is = own_is; laid = laid; is = is }
@@ -92,7 +89,8 @@ constant_number : (target : Target) (ty : Ty) (span : Span) (bits : ℕ) (v : Va
     → value_number target v ≡ bits
 constant_number target Ty.bool span bits v _ is =
     let (small, same) = only_if_found (ltb bits 2) _ is in
-    ap (value_number target) (sym same) ∙ by_test (eqb bits 1) refl ((ltb-eq-true_iff bits 2).0 small)
+    ap (value_number target) (sym same)
+    ∙ by_test (eqb bits 1) refl ((ltb-eq-true_iff bits 2).0 small)
   where
     by_test : (b : Bool) → eqb bits 1 ≡ b → bits < 2 → cond b 1 0 ≡ bits
     by_test true is small = sym ((eqb-eq-true_iff bits 1).0 is)
@@ -100,7 +98,8 @@ constant_number target Ty.bool span bits v _ is =
 constant_number target (Ty.int ty) span bits v _ is =
     let (small, same) = only_if_found (ltb bits (2 ^ width ty)) _ is in
     ap (value_number target) (sym same) ∙ to_bits-from_bits ty bits ((ltb-eq-true_iff _ _).0 small)
-constant_number target raw_pointer span bits v _ is = ap (value_number target) (sym (some-injective _ _ is))
+constant_number target raw_pointer span bits v _ is =
+    ap (value_number target) (sym (some-injective _ _ is))
 constant_number target non_null span bits v _ never = absurd (none-ne-some _ never)
 constant_number target _ span bits v never _ = absurd (none-ne-some _ never)
 
@@ -126,7 +125,8 @@ mod _ (s : Setting) (little : s.context.declarations.target.endianness ≡ littl
   abbrev target : Target
   target = s.context.declarations.target
 
-  home_light : (bytes : ℕ → ℕ) (home : Home) (span : Span) → Usable s.base s.places bytes (fetch span (at_home home))
+  home_light : (bytes : ℕ → ℕ) (home : Home) (span : Span)
+      → Usable s.base s.places bytes (fetch span (at_home home))
       → Light s.base s.places bytes (fetch span (at_home home))
   home_light bytes home span it = record {
     low = record { reads = it.low_reads; few = it.low_few; deep = low_deep span };
@@ -135,10 +135,13 @@ mod _ (s : Setting) (little : s.context.declarations.target.endianness ≡ littl
     where
       low_deep : (span : Span) → depth (fetch span (at_home home)).low ≤ 1
       low_deep = elim [ one ↦ omega | two ↦ omega | four ↦ omega | eight ↦ omega ]
+
       high_deep : (span : Span) → depth (fetch span (at_home home)).high ≤ 1
       high_deep = elim [ one ↦ omega | two ↦ omega | four ↦ omega | eight ↦ omega ]
 
-  from_home : {bytes : ℕ → ℕ} {locals : Locals} (x : Local) (home : Home) (ty : Ty) (span : Span) (v : Value)
+  from_home :
+      {bytes : ℕ → ℕ} {locals : Locals} (x : Local) (home : Home) (ty : Ty) (span : Span)
+      (v : Value)
       → Shows (eqb x) bytes locals
       → IsHome s (suc x) home
       → home.type ≡ scalar ty
@@ -147,30 +150,38 @@ mod _ (s : Setting) (little : s.context.declarations.target.endianness ≡ littl
       → AtHand target s.base s.places bytes ty (fetch span (at_home home)) v
   from_home {bytes} x home ty span v shows home_is type_is span_is given =
       let it = (plan s).each (suc x) home home_is in
-      let laid : scalar_layout target ty ≡ some home.layout = ap (layout_of s.context.declarations) (sym type_is) ∙ it.laid in
+      let laid : scalar_layout target ty ≡ some home.layout =
+        ap (layout_of s.context.declarations) (sym type_is) ∙ it.laid in
       let (size_is, encodes) = of_scalar target little ty home.layout span span_is laid in
       let has = shows.shown x home v ((eqb-eq-true_iff x x).1 refl) home_is given in
       let number = encodes has.nans v has.encoded has.is in
-      let fetched = fetches s.base s.places span (at_home home) (s.base + home.offset) 0 0 bytes shows.small
-        (subst (λ n. Steady s.base s.places (at_home home) (s.base + home.offset) n 0 0 bytes) size_is
-          (home_steady s (suc x) home 0 0 bytes home_is)) in
+      let fetched =
+        fetches s.base s.places span (at_home home) (s.base + home.offset) 0 0 bytes shows.small (
+          subst (λ n. Steady s.base s.places (at_home home) (s.base + home.offset) n 0 0 bytes)
+            size_is (home_steady s (suc x) home 0 0 bytes home_is)) in
       record {
         light = home_light bytes home span fetched.usable;
         shape = shape_of target ty span home.layout span_is laid has.nans v has.encoded has.is;
-        is = fetched.is
-          ∙ read_shown bytes (s.base + home.offset) (length_of span) (value_number target v) number.from
-            (λ i n p less same. has.shown i n p (subst (λ k. i < k) (sym size_is) less) (ap (λ (f : Bytes). f i) number.is ∙ same))
-          ∙ mod-eq_of_lt number.few;
+        is =
+            fetched.is
+            ∙ read_shown bytes (s.base + home.offset) (length_of span) (value_number target v)
+                number.from
+                (λ i n p less same.
+                  has.shown i n p (subst (λ k. i < k) (sym size_is) less)
+                    (ap (λ (f : Bytes). f i) number.is ∙ same))
+            ∙ mod-eq_of_lt number.few;
       }
 
-  from_constant : (bytes : ℕ → ℕ) (written : Ty) (own : Concrete) (ty : Ty) (bits : ℕ) (span : Span) (v : Value)
+  from_constant :
+      (bytes : ℕ → ℕ) (written : Ty) (own : Concrete) (ty : Ty) (bits : ℕ) (span : Span) (v : Value)
       → concrete s.context written ≡ some own
       → own ≡ scalar ty
       → span_of target ty ≡ some span
       → scalar_value s.context written bits ≡ some v
       → AtHand target s.base s.places bytes ty (constant_wide bits) v
   from_constant bytes written own ty bits span v own_is scalar_is span_is given =
-      let (value, value_is, more) = bind_found (bind {B = Value} (concrete s.context written) _) _ given in
+      let (value, value_is, more) =
+        bind_found (bind {B = Value} (concrete s.context written) _) _ given in
       let (typed, same) = only_if_found (has_type s.context value written) value more in
       let (own', own'_is, value_is) = bind_found (concrete s.context written) _ value_is in
       let whole : own' ≡ scalar ty = some-injective _ _ (sym own'_is ∙ own_is) ∙ scalar_is in
@@ -178,11 +189,15 @@ mod _ (s : Setting) (little : s.context.declarations.target.endianness ≡ littl
         ap (constant_of s.context written bits) (sym whole) ∙ value_is in
       let found = typed_found s.context value written typed in
       let laid : scalar_layout target ty ≡ some found.layout =
-        ap (layout_of s.context.declarations) (sym (some-injective _ _ (sym found.own_is ∙ own_is) ∙ scalar_is)) ∙ found.laid in
+        ap (layout_of s.context.declarations)
+          (sym (some-injective _ _ (sym found.own_is ∙ own_is) ∙ scalar_is))
+        ∙ found.laid in
       let (size_is, encodes) = of_scalar target little ty found.layout span span_is laid in
       let number = encodes 0 value found.encoded found.is in
-      let bits_is : value_number target value ≡ bits = constant_number target ty span bits value span_is it in
-      let small : bits < 2 ^ 64 = omega (subst (λ n. n < 256 ^ length_of span) bits_is number.few, at_most span) in
+      let bits_is : value_number target value ≡ bits =
+        constant_number target ty span bits value span_is it in
+      let small : bits < 2 ^ 64 =
+        omega (subst (λ n. n < 256 ^ length_of span) bits_is number.few, at_most span) in
       subst (AtHand target s.base s.places bytes ty (constant_wide bits)) same (record {
         light = record {
           low = record { reads = tt; few = omega; deep = omega };
@@ -192,7 +207,8 @@ mod _ (s : Setting) (little : s.context.declarations.target.endianness ≡ littl
         is = omega small ∙ sym bits_is;
       })
 
-  pub operand_right : {bytes : ℕ → ℕ} {locals : Locals} (o : Operand) (ty : Ty) (w : Wide) (v : Value)
+  pub operand_right :
+      {bytes : ℕ → ℕ} {locals : Locals} (o : Operand) (ty : Ty) (w : Wide) (v : Value)
       → Shows (is_read o) bytes locals
       → operand_number s.context s.homes o ≡ some (ty, w)
       → read s.context locals o ≡ some v
@@ -201,11 +217,15 @@ mod _ (s : Setting) (little : s.context.declarations.target.endianness ≡ littl
       let (home, home_is, more) = bind_found (get_elem? s.homes (suc x)) _ compiled in
       let (own, own_is, more) = bind_found (scalar_of home.type) _ more in
       let (span, span_is, same) = bind_found (span_of target own) _ more in
-      subst (λ (p : Ty × Wide). AtHand target s.base s.places bytes p.0 p.1 v) (some-injective _ _ same)
-        (from_home x home own span v shows home_is (scalar_found home.type own own_is) span_is given)
+      subst (λ (p : Ty × Wide). AtHand target s.base s.places bytes p.0 p.1 v)
+        (some-injective _ _ same)
+        (from_home x home own span v shows home_is (scalar_found home.type own own_is) span_is
+          given)
   operand_right {bytes} {locals} (constant written bits) ty w v shows compiled given =
       let (own, own_is, more) = bind_found (concrete s.context written) _ compiled in
       let (scalar_ty, scalar_is, more) = bind_found (scalar_of own) _ more in
       let (span, span_is, same) = bind_found (span_of target scalar_ty) _ more in
-      subst (λ (p : Ty × Wide). AtHand target s.base s.places bytes p.0 p.1 v) (some-injective _ _ same)
-        (from_constant bytes written own scalar_ty bits span v own_is (scalar_found own scalar_ty scalar_is) span_is given)
+      subst (λ (p : Ty × Wide). AtHand target s.base s.places bytes p.0 p.1 v)
+        (some-injective _ _ same)
+        (from_constant bytes written own scalar_ty bits span v own_is
+          (scalar_found own scalar_ty scalar_is) span_is given)

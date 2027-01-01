@@ -1,6 +1,5 @@
 -- SPDX-License-Identifier: Apache-2.0
 -- Jumps and tests, and runs of the processor that are only known up to a number of steps.
-from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌
 use ArmM.Arith
 use ArmM.Base.Bits
 from ArmM.Base.Bits use Word
@@ -10,13 +9,14 @@ from ArmM.State.Core use Core
 from ArmM.State.Regs use Flags
 use ArmM.Step
 from ArmM.Syntax.Instr use Cond
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌
 use ThumbLowering.Assembly
 from ThumbLowering.Effects use val
 from ThumbLowering.Ground use Ground, Here, core_of
 from ThumbLowering.Ops use Coded, Fits, Loaded, Op, byte, does, halves, jump, skip
 from ThumbLowering.Registers use upper
 from ThumbLowering.Steps use past
-from ThumbLowering.Walking use Goes, Ready, joined, goes_both, goes_past, one_step, walk
+from ThumbLowering.Walking use Goes, Ready, goes_both, goes_past, joined, one_step, walk
 from ThumbLowering.World use Places, Ran, World, serve, then
 from native.Bool use eqb, eqb-eq-false_iff, eqb-eq-true_iff
 from std.Bool use Bool, cond, false, not, true
@@ -45,10 +45,12 @@ mod _ {i : Implementation} {places : Places} {b : Core} where
         (ap (λ n. walk i places b n s w) {x = suc (m + k)} {y = suc m + k} omega ∙ is)
     where
       through : (o : Ran (Unit × Core))
-          → ((u : Core) (z : World) → walk i places b (m + k) u z ≡ some (t, v)
-            → (u' : Core) × (z' : World) × (walk i places b m u z ≡ some (u', z')))
+          → ((u : Core) (z : World)
+              → walk i places b (m + k) u z ≡ some (t, v)
+              → (u' : Core) × (z' : World) × (walk i places b m u z ≡ some (u', z')))
           → then o (λ after z. walk i places b (m + k) after.1 z) ≡ some (t, v)
-          → (u : Core) × (z : World) × (then o (λ after z. walk i places b m after.1 z) ≡ some (u, z))
+          → (u : Core) × (z : World) × (then o (λ after z. walk i places b m after.1 z)
+              ≡ some (u, z))
       through none _ never = absurd (none-ne-some _ never)
       through (some ((_, u), z)) later is = later u z is
 
@@ -58,14 +60,18 @@ mod _ {i : Implementation} {places : Places} {b : Core} where
       → Busy i places b n x w
   unfolding Busy Goes
   busy_after {x} {y} {w} {v} m n goes (s, z, later) =
-      let whole = joined i places b m (n - m) (core_of b x) (core_of b y) w v (some (s, z)) goes later in
-      first_part n (m + (n - m) - n) (core_of b x) w s z
-        (ap (λ k. walk i places b k (core_of b x) w) {x = n + (m + (n - m) - n)} {y = m + (n - m)} omega ∙ whole)
+      let whole =
+        joined i places b m (n - m) (core_of b x) (core_of b y) w v (some (s, z)) goes later in
+      first_part n (m + (n - m) - n) (core_of b x) w s z (
+        ap (λ k. walk i places b k (core_of b x) w) {x = n + (m + (n - m) - n)} {y = m + (n - m)}
+          omega
+        ∙ whole)
 
 -- ## Jumps
 
 -- Where a jump leads to, with registers and memory as they were.
-pub record Jumped (i : Implementation) (places : Places) (b : Core) (x : Here) (w : World) (to : ℕ) : Type 0 where
+pub record Jumped (i : Implementation) (places : Places) (b : Core) (x : Here) (w : World) (to : ℕ)
+    : Type 0 where
   pub steps : ℕ
   pub y : Here
   pub goes : Goes i places b (suc steps) x w y w
@@ -76,7 +82,8 @@ pub record Jumped (i : Implementation) (places : Places) (b : Core) (x : Here) (
 abbrev pub test_to : ℕ → List Op
 test_to other = [ byte Assembly.compare_byte Assembly.t0 0, skip Cond.ne, jump other ]
 
-mod _ {i : Implementation} {places : Places} {b : Core} {image : ℕ → ℕ} (ground : Ground i b.system b.regs places) where
+mod _ {i : Implementation} {places : Places} {b : Core} {image : ℕ → ℕ}
+    (ground : Ground i b.system b.regs places) where
   pub jumps : (to : ℕ) (x : Here) (w : World)
       → Loaded places image w
       → Ready places image x.pc.val [ jump to ]
@@ -85,18 +92,25 @@ mod _ {i : Implementation} {places : Places} {b : Core} {image : ℕ → ℕ} (g
     steps = 0;
     y = (does (jump to) x w).0;
     goes = one_step {b = b} ground (jump to) x w loaded coded fits tt;
-    there = (let (_, _, _, _, small, _) = fits in Bits.val-of-small 32 to small);
+    there = let (_, _, _, _, small, _) = fits in Bits.val-of-small 32 to small;
     above = refl;
   }
 
   differs_zero : (v : Word) (f : Flags) (c : Bool)
       → not (eqb v.val 0) ≡ c
       → let s = Arith.add_with_carry v (Bits.invert (Bits.word 0)) true in
-        Common.holds Cond.ne (record f { n = Bits.top s.result; z = Bits.is_zero s.result; c = s.carry; v = s.overflow }) ≡ c
+        Common.holds Cond.ne (record f {
+          n = Bits.top s.result;
+          z = Bits.is_zero s.result;
+          c = s.carry;
+          v = s.overflow;
+        })
+        ≡ c
   unfolding Common.holds Arith.add_with_carry Bits.is_zero Bits.invert Bits.of
   differs_zero v f c is =
-      ap (λ n. not (eqb n 0)) {x = (v.val + (2 ^ 32 - 1 - 0 % 2 ^ 32) % 2 ^ 32 + 1) % 2 ^ 32} {y = v.val}
-        (omega (Bits.val-lt {n = 32} v)) ∙ is
+      ap (λ n. not (eqb n 0)) {x = (v.val + (2 ^ 32 - 1 - 0 % 2 ^ 32) % 2 ^ 32 + 1) % 2 ^ 32}
+        {y = v.val} (omega (Bits.val-lt {n = 32} v))
+      ∙ is
 
   pub tests : (c : Bool) (other : ℕ) (x : Here) (w : World)
       → Loaded places image w
@@ -108,54 +122,79 @@ mod _ {i : Implementation} {places : Places} {b : Core} {image : ℕ → ℕ} (g
     where
       compare : Op
       compare = byte Assembly.compare_byte Assembly.t0 0
+
       y : Here
       y = (does compare x w).0
+
       y_at : y.pc.val ≡ x.pc.val + 2
       y_at = goes_past {b = b} {image = image} ground compare x w tt coded
+
       one : Goes i places b 1 x w y w
       one = one_step {b = b} ground compare x w loaded coded fits tt
+
       other_one : Goes i places b 1 y w (does (skip Cond.ne) y w).0 w
-      other_one = one_step {b = b} ground (skip Cond.ne) y w loaded
-          (subst (λ n. Coded places image n (halves n (skip Cond.ne))) (sym y_at) coded')
-          (subst (λ n. Fits n (skip Cond.ne)) (sym y_at) fits') tt
+      other_one =
+          one_step {b = b} ground (skip Cond.ne) y w loaded
+            (subst (λ n. Coded places image n (halves n (skip Cond.ne))) (sym y_at) coded')
+            (subst (λ n. Fits n (skip Cond.ne)) (sym y_at) fits') tt
+
       third : Ready places image (x.pc.val + 4) [ jump other ]
-      third = subst (λ n. Ready places image n [ jump other ]) {x = x.pc.val + 2 + 2} omega (coded'', fits'', tt)
+      third =
+          subst (λ n. Ready places image n [ jump other ]) {x = x.pc.val + 2 + 2} omega
+            (coded'', fits'', tt)
 
       room : x.pc.val + 2 + 6 < 2 ^ 32
-      room = (let (_, _, small) = fits' in small)
+      room = let (_, _, small) = fits' in small
 
       is_flag : (c : Bool) → (val x Assembly.t0).val ≡ cond c 1 0 → Common.holds Cond.ne y.flags ≡ c
-      is_flag true is = differs_zero (val x Assembly.t0) x.flags true (ap not ((eqb-eq-false_iff _ _).1 (omega is)))
-      is_flag false is = differs_zero (val x Assembly.t0) x.flags false (ap not ((eqb-eq-true_iff _ _).1 is))
+      is_flag true is =
+          differs_zero (val x Assembly.t0) x.flags true
+            (ap not ((eqb-eq-false_iff _ _).1 (omega is)))
+      is_flag false is =
+          differs_zero (val x Assembly.t0) x.flags false (ap not ((eqb-eq-true_iff _ _).1 is))
 
       -- Past a test, by what it says.
       then_at : Bool → Here
       then_at t =
-          let z = cond t (record (past false y) { next = Bits.word (y.pc.val + 6) }) (past false y) in record z { pc = z.next }
+          let z =
+            cond t (record (past false y) { next = Bits.word (y.pc.val + 6) }) (past false y) in
+          record z { pc = z.next }
 
-      past_test : Common.holds Cond.ne y.flags ≡ false → Goes i places b 1 x w y w → Goes i places b 1 y w (does (skip Cond.ne) y w).0 w
-          → Jumped i places b (then_at false) w other → Jumped i places b x w other
-      past_test holds first second it =
-          record {
-            steps = suc (suc it.steps);
-            y = it.y;
-            goes = subst (λ n. Goes i places b n x w it.y w) {x = 1 + 1 + suc it.steps} omega
-              (goes_both i places b (goes_both i places b first (subst (λ z. Goes i places b 1 y w z w) (ap then_at holds) second)) it.goes);
-            there = it.there;
-            above = it.above;
-          }
+      past_test :
+          Common.holds Cond.ne y.flags ≡ false
+          → Goes i places b 1 x w y w
+          → Goes i places b 1 y w (does (skip Cond.ne) y w).0 w
+          → Jumped i places b (then_at false) w other
+          → Jumped i places b x w other
+      past_test holds first second it = record {
+        steps = suc (suc it.steps);
+        y = it.y;
+        goes =
+            subst (λ n. Goes i places b n x w it.y w) {x = 1 + 1 + suc it.steps} omega
+              (goes_both i places b
+                (goes_both i places b first
+                  (subst (λ z. Goes i places b 1 y w z w) (ap then_at holds) second))
+                it.goes);
+        there = it.there;
+        above = it.above;
+      }
 
-      by_flag : (c : Bool) → Common.holds Cond.ne y.flags ≡ c
+      by_flag : (c : Bool)
+          → Common.holds Cond.ne y.flags ≡ c
           → Goes i places b 1 x w y w × Goes i places b 1 y w (does (skip Cond.ne) y w).0 w
           → Jumped i places b x w (cond c (x.pc.val + 8) other)
       by_flag true holds (first, second) = record {
         steps = 1;
         y = then_at true;
-        goes = goes_both i places b first (subst (λ z. Goes i places b 1 y w z w) (ap then_at holds) second);
+        goes =
+            goes_both i places b first
+              (subst (λ z. Goes i places b 1 y w z w) (ap then_at holds) second);
         there = Bits.val-of-small 32 (y.pc.val + 6) (omega (y_at, room)) ∙ omega y_at;
         above = refl;
       }
       by_flag false holds (first, second) =
           let z_at : (then_at false).pc.val ≡ x.pc.val + 4 =
             Bits.val-of-small 32 (y.pc.val + 2) (omega (y_at, room)) ∙ omega y_at in
-          past_test holds first second (jumps other (then_at false) w loaded (subst (λ n. Ready places image n [ jump other ]) (sym z_at) third))
+          past_test holds first second (
+            jumps other (then_at false) w loaded
+              (subst (λ n. Ready places image n [ jump other ]) (sym z_at) third))

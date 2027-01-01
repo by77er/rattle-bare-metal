@@ -32,3 +32,4 @@ pub mod Transfers
 pub mod Branching
 pub mod Compile
 pub mod Correct
+pub mod Examples

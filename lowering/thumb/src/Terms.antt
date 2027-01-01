@@ -1,8 +1,8 @@
 -- SPDX-License-Identifier: Apache-2.0
 -- A small language of 32-bit words, as functions of memory's bytes. Everything that compiled code
 -- computes is written in it first.
-from Prim.Native.Nat use bit_and, bit_or, bit_xor, max, suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
 from ArmM.Syntax.Instr use Size
+from Prim.Native.Nat use bit_and, bit_or, bit_xor, max, suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
 from ThumbLowering.Assembly use bytes_of
 from ThumbLowering.Bytes use read_number
 from ThumbLowering.World use Area, covers

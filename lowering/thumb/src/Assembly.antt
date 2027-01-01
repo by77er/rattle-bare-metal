@@ -1,13 +1,13 @@
 -- SPDX-License-Identifier: Apache-2.0
 -- The instructions that the compiler emits: their encodings, and that the model decodes each to what
 -- is meant. All but the last few work on R0 to R7.
-from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌
 use ArmM.Base.Bits
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌
 from ArmM.Base.Bits use
 use ArmM.Decode.Narrow
 use ArmM.Decode.Rows
-use ArmM.Decode.Wide
 from ArmM.Decode.Rows use Row
+use ArmM.Decode.Wide
 from ArmM.Syntax.Instr use Alu, Cond, Decoded, Instr, Offset, Operand, Place, Shift, Size, Test
 use ArmM.Syntax.Reg
 from ArmM.Syntax.Reg use Reg
@@ -26,30 +26,63 @@ number = elim [ t0 ↦ 0 | t1 ↦ 1 | t2 ↦ 2 | t3 ↦ 3 | t4 ↦ 4 | t5 ↦ 5 
 
 abbrev pub reg : Low → Reg
 reg = elim [
-  | t0 ↦ Reg.r0 | t1 ↦ Reg.r1 | t2 ↦ Reg.r2 | t3 ↦ Reg.r3 | t4 ↦ Reg.r4 | t5 ↦ Reg.r5
-  | t6 ↦ Reg.r6 | t7 ↦ Reg.r7
+  | t0 ↦ Reg.r0
+  | t1 ↦ Reg.r1
+  | t2 ↦ Reg.r2
+  | t3 ↦ Reg.r3
+  | t4 ↦ Reg.r4
+  | t5 ↦ Reg.r5
+  | t6 ↦ Reg.r6
+  | t7 ↦ Reg.r7
 ]
 
 pub few : (t : Low) → number t < 8
 few = elim [
-  | t0 ↦ omega | t1 ↦ omega | t2 ↦ omega | t3 ↦ omega | t4 ↦ omega | t5 ↦ omega | t6 ↦ omega
+  | t0 ↦ omega
+  | t1 ↦ omega
+  | t2 ↦ omega
+  | t3 ↦ omega
+  | t4 ↦ omega
+  | t5 ↦ omega
+  | t6 ↦ omega
   | t7 ↦ omega
 ]
 
 pub named : (t : Low) → Reg.named (number t) ≡ reg t
 unfolding Reg.named
 named = elim [
-  | t0 ↦ refl | t1 ↦ refl | t2 ↦ refl | t3 ↦ refl | t4 ↦ refl | t5 ↦ refl | t6 ↦ refl | t7 ↦ refl
+  | t0 ↦ refl
+  | t1 ↦ refl
+  | t2 ↦ refl
+  | t3 ↦ refl
+  | t4 ↦ refl
+  | t5 ↦ refl
+  | t6 ↦ refl
+  | t7 ↦ refl
 ]
 
 not_13 : (t : Low) → eqb (number t) 13 ≡ false
 not_13 = elim [
-  | t0 ↦ refl | t1 ↦ refl | t2 ↦ refl | t3 ↦ refl | t4 ↦ refl | t5 ↦ refl | t6 ↦ refl | t7 ↦ refl
+  | t0 ↦ refl
+  | t1 ↦ refl
+  | t2 ↦ refl
+  | t3 ↦ refl
+  | t4 ↦ refl
+  | t5 ↦ refl
+  | t6 ↦ refl
+  | t7 ↦ refl
 ]
 
 not_15 : (t : Low) → eqb (number t) 15 ≡ false
 not_15 = elim [
-  | t0 ↦ refl | t1 ↦ refl | t2 ↦ refl | t3 ↦ refl | t4 ↦ refl | t5 ↦ refl | t6 ↦ refl | t7 ↦ refl
+  | t0 ↦ refl
+  | t1 ↦ refl
+  | t2 ↦ refl
+  | t3 ↦ refl
+  | t4 ↦ refl
+  | t5 ↦ refl
+  | t6 ↦ refl
+  | t7 ↦ refl
 ]
 
 -- Two registers, of which the first is also the destination.
@@ -58,8 +91,20 @@ pub data Pair : Type 0 where
 
 abbrev pub code : Pair → ℕ
 code = elim [
-  | and ↦ 0 | eor ↦ 1 | lsl ↦ 2 | lsr ↦ 3 | asr ↦ 4 | adc ↦ 5 | sbc ↦ 6 | tst ↦ 8 | rsb ↦ 9
-  | cmp ↦ 10 | orr ↦ 12 | mul ↦ 13 | bic ↦ 14 | mvn ↦ 15
+  | and ↦ 0
+  | eor ↦ 1
+  | lsl ↦ 2
+  | lsr ↦ 3
+  | asr ↦ 4
+  | adc ↦ 5
+  | sbc ↦ 6
+  | tst ↦ 8
+  | rsb ↦ 9
+  | cmp ↦ 10
+  | orr ↦ 12
+  | mul ↦ 13
+  | bic ↦ 14
+  | mvn ↦ 15
 ]
 
 abbrev pub pair_instr : Pair → (rd rm : Reg) → Instr
@@ -83,15 +128,26 @@ pair_instr p d m =
       | mvn ↦ Instr.move true true d o
     ]
 
-
 -- The top `j` bits of a halfword.
 top_bits : (k j : ℕ) → ℕ → Known
 top_bits k j value = record { mask = (2 ^ j - 1) * 2 ^ k; value = value }
 
 pub codes_few : (p : Pair) → code p < 16
 codes_few = elim [
-  | and ↦ omega | eor ↦ omega | lsl ↦ omega | lsr ↦ omega | asr ↦ omega | adc ↦ omega | sbc ↦ omega
-  | tst ↦ omega | rsb ↦ omega | cmp ↦ omega | orr ↦ omega | mul ↦ omega | bic ↦ omega | mvn ↦ omega
+  | and ↦ omega
+  | eor ↦ omega
+  | lsl ↦ omega
+  | lsr ↦ omega
+  | asr ↦ omega
+  | adc ↦ omega
+  | sbc ↦ omega
+  | tst ↦ omega
+  | rsb ↦ omega
+  | cmp ↦ omega
+  | orr ↦ omega
+  | mul ↦ omega
+  | bic ↦ omega
+  | mvn ↦ omega
 ]
 
 -- A row that the decoder finds.
@@ -115,8 +171,10 @@ pair_row p d m =
 mod _ (p : Pair) (d m : Low) where
   pair_0 : Rows.bits (pair_code p d m) 0 3 ≡ number d
   pair_0 = omega (few d, few m)
+
   pair_3 : Rows.bits (pair_code p d m) 3 3 ≡ number m
   pair_3 = omega (few d, few m)
+
   pair_6 : Rows.bits (pair_code p d m) 6 4 ≡ code p
   pair_6 = omega (few d, few m, codes_few p)
 
@@ -173,7 +231,8 @@ byte_instr o d n =
       | sub_byte ↦ Instr.alu Alu.sub true d d x
     ]
 
-pub byte_means : (o : Byte_op) (d : Low) (n : ℕ) → n < 256
+pub byte_means : (o : Byte_op) (d : Low) (n : ℕ)
+    → n < 256
     → meaning false (byte_code o d n) ≡ Decoded.instruction (byte_instr o (reg d) n)
 unfolding Narrow.decode row_of top_bits
 byte_means move_byte d n small =
@@ -203,10 +262,10 @@ byte_means sub_byte d n small =
 
 -- ## Sums of two registers
 
-abbrev pub sum_code : (subtracts : Bool) → (d n m : Low) → ℕ
+abbrev pub sum_code : (subtracts : Bool) (d n m : Low) → ℕ
 sum_code subtracts d n m = cond subtracts 0x1a00 0x1800 + number m * 64 + number n * 8 + number d
 
-abbrev pub sum_instr : (subtracts : Bool) → (d n m : Reg) → Instr
+abbrev pub sum_instr : (subtracts : Bool) (d n m : Reg) → Instr
 sum_instr subtracts d n m =
     Instr.alu (cond subtracts Alu.sub Alu.add) true d n (Operand.shifted m Shift.lsl 0)
 
@@ -244,11 +303,14 @@ abbrev pub shift_code : Way → (d m : Low) → ℕ → ℕ
 shift_code way d m k = way_top way * 2048 + k * 64 + number m * 8 + number d
 
 abbrev pub shift_instr : Way → (d m : Reg) → ℕ → Instr
-shift_instr way d m k = Instr.move false true d
-    (Operand.shifted m (elim way [ left ↦ Shift.lsl | right ↦ Shift.lsr | right_signed ↦ Shift.asr ]) k)
+shift_instr way d m k = Instr.move false true d (
+    Operand.shifted m (elim way [ left ↦ Shift.lsl | right ↦ Shift.lsr | right_signed ↦ Shift.asr ])
+      k)
 
-pub shift_means : (way : Way) (d m : Low) (k : ℕ) → k < 31
-    → meaning false (shift_code way d m (suc k)) ≡ Decoded.instruction (shift_instr way (reg d) (reg m) (suc k))
+pub shift_means : (way : Way) (d m : Low) (k : ℕ)
+    → k < 31
+    → meaning false (shift_code way d m (suc k))
+      ≡ Decoded.instruction (shift_instr way (reg d) (reg m) (suc k))
 unfolding Narrow.decode row_of top_bits
 shift_means left d m k small =
     let w : ℕ = shift_code left d m (suc k) in
@@ -262,14 +324,16 @@ shift_means right d m k small =
     let at_0 : Rows.bits w 0 3 ≡ number d = omega (few d, few m, small) in
     let at_3 : Rows.bits w 3 3 ≡ number m = omega (few d, few m, small) in
     let at_6 : Rows.bits w 6 5 ≡ suc k = omega (few d, few m, small) in
-    decodes (top_bits 11 5 2048) _ _ open_ground w (picked 11 5 w ∙ omega (few d, few m, small)) refl
+    decodes (top_bits 11 5 2048) _ _ open_ground w (picked 11 5 w ∙ omega (few d, few m, small))
+      refl
     ∙ rw (at_0, at_3, at_6, named d, named m, not_zero k) refl
 shift_means right_signed d m k small =
     let w : ℕ = shift_code right_signed d m (suc k) in
     let at_0 : Rows.bits w 0 3 ≡ number d = omega (few d, few m, small) in
     let at_3 : Rows.bits w 3 3 ≡ number m = omega (few d, few m, small) in
     let at_6 : Rows.bits w 6 5 ≡ suc k = omega (few d, few m, small) in
-    decodes (top_bits 11 5 4096) _ _ open_ground w (picked 11 5 w ∙ omega (few d, few m, small)) refl
+    decodes (top_bits 11 5 4096) _ _ open_ground w (picked 11 5 w ∙ omega (few d, few m, small))
+      refl
     ∙ rw (at_0, at_3, at_6, named d, named m, not_zero k) refl
 
 -- ## Memory at a register, plus a small multiple of the size
@@ -292,7 +356,8 @@ near_instr loads size t n offset =
     let place : Place = Place.based n (Offset.by_constant true offset) true false in
     cond loads (Instr.load size false false t place) (Instr.store size false t place)
 
-pub near_means : (loads : Bool) (size : Size) (t n : Low) (k : ℕ) → k < 32
+pub near_means : (loads : Bool) (size : Size) (t n : Low) (k : ℕ)
+    → k < 32
     → meaning false (near_code loads size t n k)
       ≡ Decoded.instruction (near_instr loads size (reg t) (reg n) (k * bytes_of size))
 unfolding Narrow.decode row_of top_bits
@@ -301,42 +366,48 @@ near_means true Size.word t n k small =
     let at_0 : Rows.bits w 0 3 ≡ number t = omega (few t, few n, small) in
     let at_3 : Rows.bits w 3 3 ≡ number n = omega (few t, few n, small) in
     let at_6 : Rows.bits w 6 5 ≡ k = omega (few t, few n, small) in
-    decodes (top_bits 11 5 26624) _ _ open_ground w (picked 11 5 w ∙ omega (few t, few n, small)) refl
+    decodes (top_bits 11 5 26624) _ _ open_ground w (picked 11 5 w ∙ omega (few t, few n, small))
+      refl
     ∙ rw (at_0, at_3, at_6, named t, named n) refl
 near_means false Size.word t n k small =
     let w : ℕ = near_code false Size.word t n k in
     let at_0 : Rows.bits w 0 3 ≡ number t = omega (few t, few n, small) in
     let at_3 : Rows.bits w 3 3 ≡ number n = omega (few t, few n, small) in
     let at_6 : Rows.bits w 6 5 ≡ k = omega (few t, few n, small) in
-    decodes (top_bits 11 5 24576) _ _ open_ground w (picked 11 5 w ∙ omega (few t, few n, small)) refl
+    decodes (top_bits 11 5 24576) _ _ open_ground w (picked 11 5 w ∙ omega (few t, few n, small))
+      refl
     ∙ rw (at_0, at_3, at_6, named t, named n) refl
 near_means true Size.byte t n k small =
     let w : ℕ = near_code true Size.byte t n k in
     let at_0 : Rows.bits w 0 3 ≡ number t = omega (few t, few n, small) in
     let at_3 : Rows.bits w 3 3 ≡ number n = omega (few t, few n, small) in
     let at_6 : Rows.bits w 6 5 ≡ k * 1 = omega (few t, few n, small) in
-    decodes (top_bits 11 5 30720) _ _ open_ground w (picked 11 5 w ∙ omega (few t, few n, small)) refl
+    decodes (top_bits 11 5 30720) _ _ open_ground w (picked 11 5 w ∙ omega (few t, few n, small))
+      refl
     ∙ rw (at_0, at_3, at_6, named t, named n) refl
 near_means false Size.byte t n k small =
     let w : ℕ = near_code false Size.byte t n k in
     let at_0 : Rows.bits w 0 3 ≡ number t = omega (few t, few n, small) in
     let at_3 : Rows.bits w 3 3 ≡ number n = omega (few t, few n, small) in
     let at_6 : Rows.bits w 6 5 ≡ k * 1 = omega (few t, few n, small) in
-    decodes (top_bits 11 5 28672) _ _ open_ground w (picked 11 5 w ∙ omega (few t, few n, small)) refl
+    decodes (top_bits 11 5 28672) _ _ open_ground w (picked 11 5 w ∙ omega (few t, few n, small))
+      refl
     ∙ rw (at_0, at_3, at_6, named t, named n) refl
 near_means true Size.half t n k small =
     let w : ℕ = near_code true Size.half t n k in
     let at_0 : Rows.bits w 0 3 ≡ number t = omega (few t, few n, small) in
     let at_3 : Rows.bits w 3 3 ≡ number n = omega (few t, few n, small) in
     let at_6 : Rows.bits w 6 5 ≡ k = omega (few t, few n, small) in
-    decodes (top_bits 11 5 34816) _ _ open_ground w (picked 11 5 w ∙ omega (few t, few n, small)) refl
+    decodes (top_bits 11 5 34816) _ _ open_ground w (picked 11 5 w ∙ omega (few t, few n, small))
+      refl
     ∙ rw (at_0, at_3, at_6, named t, named n) refl
 near_means false Size.half t n k small =
     let w : ℕ = near_code false Size.half t n k in
     let at_0 : Rows.bits w 0 3 ≡ number t = omega (few t, few n, small) in
     let at_3 : Rows.bits w 3 3 ≡ number n = omega (few t, few n, small) in
     let at_6 : Rows.bits w 6 5 ≡ k = omega (few t, few n, small) in
-    decodes (top_bits 11 5 32768) _ _ open_ground w (picked 11 5 w ∙ omega (few t, few n, small)) refl
+    decodes (top_bits 11 5 32768) _ _ open_ground w (picked 11 5 w ∙ omega (few t, few n, small))
+      refl
     ∙ rw (at_0, at_3, at_6, named t, named n) refl
 
 -- ## A word of the frame, whose base is R11
@@ -350,7 +421,8 @@ slot_code loads t k = cond loads 0xf8db0000 0xf8cb0000 + number t * 4096 + k * 4
 abbrev pub slot_instr : (loads : Bool) → Reg → ℕ → Instr
 slot_instr loads t k = near_instr loads Size.word t frame (k * 4)
 
-pub slot_means : (loads : Bool) (t : Low) (k : ℕ) → k < 1024
+pub slot_means : (loads : Bool) (t : Low) (k : ℕ)
+    → k < 1024
     → meaning true (slot_code loads t k) ≡ Decoded.instruction (slot_instr loads (reg t) k)
 unfolding Wide.decode row_of top_bits Reg.named
 slot_means true t k small =
@@ -363,8 +435,9 @@ slot_means true t k small =
     let at_16 : Rows.bits w 16 4 ≡ 11 = omega (few t, small) in
     let at_0 : Rows.bits w 0 12 ≡ k * 4 = omega (few t, small) in
     rw (four, one, two, three)
-      (decodes (top_bits 15 17 4175101952) _ _ open_ground w (picked 15 17 w ∙ omega (few t, small)) refl
-      ∙ rw (at_12, at_16, at_0, not_13 t, not_15 t, named t) refl)
+      (decodes (top_bits 15 17 4175101952) _ _ open_ground w (picked 15 17 w ∙ omega (few t, small))
+          refl
+        ∙ rw (at_12, at_16, at_0, not_13 t, not_15 t, named t) refl)
 slot_means false t k small =
     let w : ℕ = slot_code false t k in
     let one : Rows.bits w 27 5 ≡ 31 = omega (few t, small) in
@@ -375,8 +448,9 @@ slot_means false t k small =
     let at_16 : Rows.bits w 16 4 ≡ 11 = omega (few t, small) in
     let at_0 : Rows.bits w 0 12 ≡ k * 4 = omega (few t, small) in
     rw (four, one, two, three)
-      (decodes (top_bits 15 17 4174053376) _ _ open_ground w (picked 15 17 w ∙ omega (few t, small)) refl
-      ∙ rw (at_12, at_16, at_0, not_13 t, not_15 t, named t) refl)
+      (decodes (top_bits 15 17 4174053376) _ _ open_ground w (picked 15 17 w ∙ omega (few t, small))
+          refl
+        ∙ rw (at_12, at_16, at_0, not_13 t, not_15 t, named t) refl)
 
 -- ## The frame's address, and the limit of the room for frames in R9
 
@@ -397,16 +471,32 @@ framed_instr d = Instr.alu Alu.add false d d (Operand.shifted frame Shift.lsl 0)
 abbrev pub sized_instr : Reg → Instr
 sized_instr d = Instr.test Test.cmp d (Operand.shifted limit Shift.lsl 0)
 
-pub framed_means : (d : Low) → meaning false (framed_code d) ≡ Decoded.instruction (framed_instr (reg d))
+pub framed_means :
+    (d : Low) → meaning false (framed_code d) ≡ Decoded.instruction (framed_instr (reg d))
 unfolding Narrow.decode Rows.first_of Rows.fits Reg.named
 framed_means = elim [
-  | t0 ↦ refl | t1 ↦ refl | t2 ↦ refl | t3 ↦ refl | t4 ↦ refl | t5 ↦ refl | t6 ↦ refl | t7 ↦ refl
+  | t0 ↦ refl
+  | t1 ↦ refl
+  | t2 ↦ refl
+  | t3 ↦ refl
+  | t4 ↦ refl
+  | t5 ↦ refl
+  | t6 ↦ refl
+  | t7 ↦ refl
 ]
 
-pub sized_means : (d : Low) → meaning false (sized_code d) ≡ Decoded.instruction (sized_instr (reg d))
+pub sized_means :
+    (d : Low) → meaning false (sized_code d) ≡ Decoded.instruction (sized_instr (reg d))
 unfolding Narrow.decode Rows.first_of Rows.fits Reg.named
 sized_means = elim [
-  | t0 ↦ refl | t1 ↦ refl | t2 ↦ refl | t3 ↦ refl | t4 ↦ refl | t5 ↦ refl | t6 ↦ refl | t7 ↦ refl
+  | t0 ↦ refl
+  | t1 ↦ refl
+  | t2 ↦ refl
+  | t3 ↦ refl
+  | t4 ↦ refl
+  | t5 ↦ refl
+  | t6 ↦ refl
+  | t7 ↦ refl
 ]
 
 -- ## The 64-bit product of two neighbours, whose low word goes to the second
@@ -420,26 +510,58 @@ product_code d = 0xfba00000 + number d * 0x10100 + number (next d) * 0x1001
 abbrev pub product_instr : Low → Instr
 product_instr d = Instr.multiply_long false false (reg (next d)) (reg d) (reg d) (reg (next d))
 
-pub product_means : (d : Low) → meaning true (product_code d) ≡ Decoded.instruction (product_instr d)
+pub product_means :
+    (d : Low) → meaning true (product_code d) ≡ Decoded.instruction (product_instr d)
 unfolding Wide.decode Rows.first_of Rows.fits Reg.named Rows.all_plain
 product_means = elim [
-  | t0 ↦ refl | t1 ↦ refl | t2 ↦ refl | t3 ↦ refl | t4 ↦ refl | t5 ↦ refl | t6 ↦ refl | t7 ↦ refl
+  | t0 ↦ refl
+  | t1 ↦ refl
+  | t2 ↦ refl
+  | t3 ↦ refl
+  | t4 ↦ refl
+  | t5 ↦ refl
+  | t6 ↦ refl
+  | t7 ↦ refl
 ]
 
 -- ## Going past the next wide instruction on a condition
 
 abbrev pub condition_code : Cond → ℕ
 condition_code = elim [
-  | Cond.eq ↦ 0 | Cond.ne ↦ 1 | Cond.cs ↦ 2 | Cond.cc ↦ 3 | Cond.mi ↦ 4 | Cond.pl ↦ 5 | Cond.vs ↦ 6
-  | Cond.vc ↦ 7 | Cond.hi ↦ 8 | Cond.ls ↦ 9 | Cond.ge ↦ 10 | Cond.lt ↦ 11 | Cond.gt ↦ 12
-  | Cond.le ↦ 13 | Cond.al ↦ 0
+  | Cond.eq ↦ 0
+  | Cond.ne ↦ 1
+  | Cond.cs ↦ 2
+  | Cond.cc ↦ 3
+  | Cond.mi ↦ 4
+  | Cond.pl ↦ 5
+  | Cond.vs ↦ 6
+  | Cond.vc ↦ 7
+  | Cond.hi ↦ 8
+  | Cond.ls ↦ 9
+  | Cond.ge ↦ 10
+  | Cond.lt ↦ 11
+  | Cond.gt ↦ 12
+  | Cond.le ↦ 13
+  | Cond.al ↦ 0
 ]
 
 pub conditions_few : (c : Cond) → condition_code c < 14
 conditions_few = elim [
-  | Cond.eq ↦ omega | Cond.ne ↦ omega | Cond.cs ↦ omega | Cond.cc ↦ omega | Cond.mi ↦ omega
-  | Cond.pl ↦ omega | Cond.vs ↦ omega | Cond.vc ↦ omega | Cond.hi ↦ omega | Cond.ls ↦ omega
-  | Cond.ge ↦ omega | Cond.lt ↦ omega | Cond.gt ↦ omega | Cond.le ↦ omega | Cond.al ↦ omega
+  | Cond.eq ↦ omega
+  | Cond.ne ↦ omega
+  | Cond.cs ↦ omega
+  | Cond.cc ↦ omega
+  | Cond.mi ↦ omega
+  | Cond.pl ↦ omega
+  | Cond.vs ↦ omega
+  | Cond.vc ↦ omega
+  | Cond.hi ↦ omega
+  | Cond.ls ↦ omega
+  | Cond.ge ↦ omega
+  | Cond.lt ↦ omega
+  | Cond.gt ↦ omega
+  | Cond.le ↦ omega
+  | Cond.al ↦ omega
 ]
 
 -- Any condition but `al`.
@@ -449,12 +571,26 @@ Real c = elim c [ Cond.al ↦ ⊥ | _ ↦ Unit ]
 abbrev pub skip_code : Cond → ℕ
 skip_code c = 0xd001 + condition_code c * 256
 
-pub skip_means : (c : Cond) → Real c
+pub skip_means : (c : Cond)
+    → Real c
     → meaning false (skip_code c) ≡ Decoded.instruction (Instr.branch c (Rows.signed_offset 9 2))
 unfolding Narrow.decode Rows.first_of Rows.fits Rows.condition
 skip_means = elim [
   | Cond.al ↦ λ never. absurd never
-  | Cond.eq ↦ λ _. refl | Cond.ne ↦ λ _. refl | Cond.cs ↦ λ _. refl | Cond.cc ↦ λ _. refl | Cond.mi ↦ λ _. refl | Cond.pl ↦ λ _. refl | Cond.vs ↦ λ _. refl | Cond.vc ↦ λ _. refl | Cond.hi ↦ λ _. refl | Cond.ls ↦ λ _. refl | Cond.ge ↦ λ _. refl | Cond.lt ↦ λ _. refl | Cond.gt ↦ λ _. refl | Cond.le ↦ λ _. refl
+  | Cond.eq ↦ λ _. refl
+  | Cond.ne ↦ λ _. refl
+  | Cond.cs ↦ λ _. refl
+  | Cond.cc ↦ λ _. refl
+  | Cond.mi ↦ λ _. refl
+  | Cond.pl ↦ λ _. refl
+  | Cond.vs ↦ λ _. refl
+  | Cond.vc ↦ λ _. refl
+  | Cond.hi ↦ λ _. refl
+  | Cond.ls ↦ λ _. refl
+  | Cond.ge ↦ λ _. refl
+  | Cond.lt ↦ λ _. refl
+  | Cond.gt ↦ λ _. refl
+  | Cond.le ↦ λ _. refl
 ]
 
 -- ## Jumps, by an even distance of up to 16 MiB. The distance is given modulo 2 ^ 25.
@@ -465,39 +601,48 @@ flipped i s = (i + s + 1) % 2
 abbrev pub jump_code : (distance : ℕ) → ℕ
 jump_code d =
     let s : ℕ = d / 2 ^ 24 in
-    0xf0009000 + s * 2 ^ 26 + d / 4096 % 1024 * 2 ^ 16 + flipped (d / 2 ^ 23 % 2) s * 2 ^ 13
-    + flipped (d / 2 ^ 22 % 2) s * 2 ^ 11 + d / 2 % 2048
+    0xf0009000
+    + s * 2 ^ 26
+    + d / 4096 % 1024 * 2 ^ 16
+    + flipped (d / 2 ^ 23 % 2) s * 2 ^ 13
+    + flipped (d / 2 ^ 22 % 2) s * 2 ^ 11
+    + d / 2 % 2048
 
 flips : (i s k : ℕ) → i < 2 → s < 2 → cond (eqb (flipped i s) s) k 0 ≡ i * k
 flips i s k few_i few_s = go i few_i
   where
     at_0 : (s : ℕ) → s < 2 → eqb (flipped 0 s) s ≡ false
     at_0 s few = (eqb-eq-false_iff _ _).1 omega
+
     at_1 : (s : ℕ) → s < 2 → eqb (flipped 1 s) s ≡ true
     at_1 s few = (eqb-eq-true_iff _ _).1 omega
+
     go : (i : ℕ) → i < 2 → cond (eqb (flipped i s) s) k 0 ≡ i * k
     go zero _ = ap (λ b. cond b k 0) (at_0 s few_s) ∙ omega
     go (suc zero) _ = ap (λ b. cond b k 0) (at_1 s few_s) ∙ omega
     go (suc (suc _)) bad = absurd (omega bad)
 
-pub jump_means : (d : ℕ) → d < 2 ^ 25 → d % 2 ≡ 0
-    → meaning true (jump_code d) ≡ Decoded.instruction (Instr.branch Cond.al (Rows.signed_offset 25 d))
+pub jump_means : (d : ℕ)
+    → d < 2 ^ 25
+    → d % 2 ≡ 0
+    → meaning true (jump_code d)
+      ≡ Decoded.instruction (Instr.branch Cond.al (Rows.signed_offset 25 d))
 unfolding Wide.decode row_of top_bits Rows.condition
 jump_means d small even =
     let w : ℕ = jump_code d in
     let s : ℕ = d / 2 ^ 24 in
     let x : ℕ = d / 2 ^ 23 % 2 in
     let y : ℕ = d / 2 ^ 22 % 2 in
-    let one : Rows.bits w 27 5 ≡ 30 = omega only (small) in
-    let two : w / 2 ^ 27 % 2 ≡ 0 = omega only (small) in
-    let three : w / 2 ^ 15 % 2 ≡ 1 = omega only (small) in
-    let at_26 : Rows.bits w 26 1 ≡ s = omega only (small) in
-    let at_13 : Rows.bits w 13 1 ≡ flipped x s = omega only (small) in
-    let at_11 : Rows.bits w 11 1 ≡ flipped y s = omega only (small) in
-    let at_16 : Rows.bits w 16 10 ≡ d / 4096 % 1024 = omega only (small) in
-    let at_0 : Rows.bits w 0 11 ≡ d / 2 % 2048 = omega only (small) in
-    let fourteen : Rows.bits w 14 2 ≡ 2 = omega only (small) in
-    let twelve : Rows.bits w 12 1 ≡ 1 = omega only (small) in
+    let one : Rows.bits w 27 5 ≡ 30 = omega only small in
+    let two : w / 2 ^ 27 % 2 ≡ 0 = omega only small in
+    let three : w / 2 ^ 15 % 2 ≡ 1 = omega only small in
+    let at_26 : Rows.bits w 26 1 ≡ s = omega only small in
+    let at_13 : Rows.bits w 13 1 ≡ flipped x s = omega only small in
+    let at_11 : Rows.bits w 11 1 ≡ flipped y s = omega only small in
+    let at_16 : Rows.bits w 16 10 ≡ d / 4096 % 1024 = omega only small in
+    let at_0 : Rows.bits w 0 11 ≡ d / 2 % 2048 = omega only small in
+    let fourteen : Rows.bits w 14 2 ≡ 2 = omega only small in
+    let twelve : Rows.bits w 12 1 ≡ 1 = omega only small in
     let shows : Shows (record { mask = 0xf800d000; value = 0xf0009000 }) w =
       split w 0xf8000000 0xd000 refl
       ∙ (λ i. picked 27 5 w i + split w 0xc000 0x1000 refl i)
@@ -505,5 +650,7 @@ jump_means d small even =
       ∙ λ i. one i * 2 ^ 27 + (fourteen i * 2 ^ 14 + twelve i * 2 ^ 12) in
     rw (two, one, three)
       (decodes (record { mask = 0xf800d000; value = 0xf0009000 }) _ _ open_ground w shows refl
-      ∙ rw (at_26, at_13, at_11, at_16, at_0, flips x s (2 ^ 23) omega omega, flips y s (2 ^ 22) omega omega)
-          (ap (λ k. Decoded.instruction (Instr.branch Cond.al (Rows.signed_offset 25 k))) (omega only (small, even))))
+        ∙ rw (at_26, at_13, at_11, at_16, at_0, flips x s (2 ^ 23) omega omega,
+              flips y s (2 ^ 22) omega omega)
+            (ap (λ k. Decoded.instruction (Instr.branch Cond.al (Rows.signed_offset 25 k)))
+              (omega only (small, even))))

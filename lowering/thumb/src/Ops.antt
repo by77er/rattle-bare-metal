@@ -1,6 +1,5 @@
 -- SPDX-License-Identifier: Apache-2.0
 -- The emitted instructions as one type: where each lies in memory, and what a step does with it.
-from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
 use ArmM.Base.Bits
 from ArmM.Base.Bits use Word, ◌⊞◌
 from ArmM.Config.Arch use Arch, is_mainline
@@ -14,20 +13,22 @@ from ArmM.State.Core use Core
 use ArmM.State.Regs
 use ArmM.Step
 from ArmM.Syntax.Instr use Cond, Decoded, Instr, Size
-from ThumbLowering.Assembly use
-    Byte_op, Low, Pair, Real, Way, byte_code, byte_instr, bytes_of, codes_few, conditions_few, few, framed_code, framed_instr, jump_code,
-   
-    near_code, near_instr, next, pair_code, pair_instr, product_code, product_instr, reg, shift_code, shift_instr, sized_code,
-    sized_instr, skip_code, slot_code, slot_instr, sum_code, sum_instr
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
 use ThumbLowering.Assembly
+from ThumbLowering.Assembly use
+    Byte_op, Low, Pair, Real, Way, byte_code, byte_instr, bytes_of, codes_few, conditions_few, few,
+    framed_code, framed_instr, jump_code, near_code, near_instr, next, pair_code, pair_instr,
+    product_code, product_instr, reg, shift_code, shift_instr, sized_code, sized_instr, skip_code,
+    slot_code, slot_instr, sum_code, sum_instr
+from ThumbLowering.Bytes use read_number, write_number
 use ThumbLowering.Effects
 from ThumbLowering.Effects use
-    Effect, after_framed, after_byte, after_pair, after_product, after_shift, after_sized, after_sum, get_low, put, val
+    Effect, after_byte, after_framed, after_pair, after_product, after_shift, after_sized,
+    after_sum, get_low, put, val
 from ThumbLowering.Ground use Ground, Here, core_of, narrow_fetched, wide_fetched
 from ThumbLowering.Reaching use covered
 from ThumbLowering.Steps use meaning, past, steps, trying
 from ThumbLowering.World use Places, World, covers, serve
-from ThumbLowering.Bytes use read_number, write_number
 from native.Bool use leb, leb-eq-false_iff, leb-eq-true_iff
 from std.Bool use Bool, cond, false, true, ◌||◌
 from std.List use List, [], ◌∷◌
@@ -37,10 +38,10 @@ from std.Path use ap, refl, ◌∙◌, ◌≡◌
 pub data Op : Type 0 where
   pair : Pair → (d m : Low) → Op
   byte : Byte_op → Low → (n : ℕ) → Op
-  sum : (subtracts : Bool) → (d n m : Low) → Op
-  shift : Way → (d m : Low) → (less_one : ℕ) → Op  -- by one place more than `less_one`
+  sum : (subtracts : Bool) (d n m : Low) → Op
+  shift : Way → (d m : Low) (less_one : ℕ) → Op  -- by one place more than `less_one`
   slot : (loads : Bool) → Low → (word : ℕ) → Op  -- of the frame
-  near : (loads : Bool) → Size → (t n : Low) → (place : ℕ) → Op  -- at a register, plus so many of the size
+  near : (loads : Bool) → Size → (t n : Low) (place : ℕ) → Op  -- at a register, plus so many of the size
   framed : Low → Op
   sized : Low → Op
   product : Low → Op  -- of it and its neighbour
@@ -92,14 +93,21 @@ Fits at = elim [
   | slot _ _ k ↦ k < 1024
   | near _ _ _ _ k ↦ k < 32
   | skip c ↦ Real c × (at % 2 ≡ 0) × (at + 6 < 2 ^ 32)
-  | jump to ↦ (at + 4 ≤ to + 2 ^ 24) × (to < at + 4 + 2 ^ 24) × (to % 2 ≡ 0) × (at % 2 ≡ 0) × (to < 2 ^ 32) × (at + 4 < 2 ^ 32)
+  | jump to ↦
+      (at + 4 ≤ to + 2 ^ 24)
+      × (to < at + 4 + 2 ^ 24)
+      × (to % 2 ≡ 0)
+      × (at % 2 ≡ 0)
+      × (to < 2 ^ 32)
+      × (at + 4 < 2 ^ 32)
   | _ ↦ Unit
 ]
 
 even_distance : (at to : ℕ) → at % 2 ≡ 0 → to % 2 ≡ 0 → at + 4 < 2 ^ 32 → distance at to % 2 ≡ 0
 even_distance at to even even' small = omega
 
-pub means : (at : ℕ) (op : Op) → Fits at op
+pub means : (at : ℕ) (op : Op)
+    → Fits at op
     → meaning (is_wide op) (encoding at op) ≡ Decoded.instruction (instr at op)
 means at (pair p d m) _ = Assembly.pair_means p d m
 means at (byte o d n) small = Assembly.byte_means o d n small
@@ -118,7 +126,8 @@ or_true : (b : Bool) → (b || true) ≡ true
 or_true true = refl
 or_true false = refl
 
-pub provided : (a : Arch) (at : ℕ) (op : Op) → is_mainline a ≡ true
+pub provided : (a : Arch) (at : ℕ) (op : Op)
+    → is_mainline a ≡ true
     → Provided.provides a (is_wide op) (encoding at op) (instr at op) ≡ true
 unfolding Provided.provides Provided.is_dsp Provided.is_new
 provided a at (pair Assembly.and d m) main = simp (or_true, main)
@@ -199,21 +208,35 @@ Needs places op x = elim op [
   | _ ↦ Unit
 ]
 
-past_next : (pc : Word) → pc.val % 2 ≡ 0 → pc.val + 6 < 2 ^ 32
-    → Bits.word ((Bits.word (pc.val + 4) ⊞ Rows.signed_offset 9 2).val / 2 * 2) ≡ Bits.word (pc.val + 6)
+past_next : (pc : Word)
+    → pc.val % 2 ≡ 0
+    → pc.val + 6 < 2 ^ 32
+    → Bits.word ((Bits.word (pc.val + 4) ⊞ Rows.signed_offset 9 2).val / 2 * 2)
+      ≡ Bits.word (pc.val + 6)
 unfolding Bits.of Bits.◌⊞◌ Bits.sign_extend Bits.top
 past_next pc even small = Bits.ext omega
 
 -- A signed distance leads back to where it was taken from.
-arrives : (pc : Word) (to : ℕ) → Fits pc.val (jump to)
-    → Bits.word ((Bits.word (pc.val + 4) ⊞ Rows.signed_offset 25 (distance pc.val to)).val / 2 * 2) ≡ Bits.word to
+arrives : (pc : Word) (to : ℕ)
+    → Fits pc.val (jump to)
+    → Bits.word ((Bits.word (pc.val + 4) ⊞ Rows.signed_offset 25 (distance pc.val to)).val / 2 * 2)
+      ≡ Bits.word to
 unfolding Bits.of Bits.◌⊞◌ Bits.sign_extend Bits.top
 arrives pc to (low, high, even, even', small, small') = by_sign (leb (2 ^ 24) (d % 2 ^ 25)) refl
   where
     d : ℕ
     d = distance pc.val to
-    by_sign : (up : Bool) → leb (2 ^ 24) (d % 2 ^ 25) ≡ up
-        → Bits.word ((Bits.word (pc.val + 4) ⊞ cond (leb (2 ^ 24) (d % 2 ^ 25)) (Bits.word (d % 2 ^ 25 + (2 ^ 32 - 2 ^ 25))) (Bits.word (d % 2 ^ 25))).val / 2 * 2)
+
+    by_sign : (up : Bool)
+        → leb (2 ^ 24) (d % 2 ^ 25) ≡ up
+        → Bits.word (
+            (Bits.word (pc.val + 4)
+              ⊞ cond
+                  (leb (2 ^ 24) (d % 2 ^ 25))
+                  (Bits.word (d % 2 ^ 25 + (2 ^ 32 - 2 ^ 25)))
+                  (Bits.word (d % 2 ^ 25))).val
+            / 2
+            * 2)
           ≡ Bits.word to
     by_sign true is =
         let far : 2 ^ 24 ≤ d % 2 ^ 25 = (leb-eq-true_iff _ _).0 is in
@@ -231,8 +254,12 @@ begins_wide : (e : ℕ) → 0xe800 ≤ e → Narrow.starts_wide e ≡ true
 unfolding Narrow.starts_wide
 begins_wide e big = (leb-eq-true_iff _ _).1 omega
 
-kinds : (at : ℕ) (op : Op) → Fits at op
-    → cond (is_wide op) ((0xe8000000 ≤ encoding at op) × (encoding at op < 2 ^ 32)) (encoding at op < 0xe800)
+kinds : (at : ℕ) (op : Op)
+    → Fits at op
+    → cond
+        (is_wide op)
+        ((0xe8000000 ≤ encoding at op) × (encoding at op < 2 ^ 32))
+        (encoding at op < 0xe800)
 kinds at (pair p d m) _ = omega (few d, few m, codes_few p)
 kinds at (byte Assembly.move_byte d n) small = omega (few d, small)
 kinds at (byte Assembly.compare_byte d n) small = omega (few d, small)
@@ -255,7 +282,8 @@ kinds at (framed d) _ = omega (few d)
 kinds at (sized d) _ = omega (few d)
 kinds at (product d) _ = omega (few d, few (next d))
 kinds at (skip c) _ = omega (conditions_few c)
-kinds at (jump to) _ = let d : ℕ = distance at to in let small : d < 2 ^ 25 = omega in omega only (small)
+kinds at (jump to) _ =
+    let d : ℕ = distance at to in let small : d < 2 ^ 25 = omega in omega only small
 
 -- ## Where it lies
 
@@ -269,10 +297,12 @@ mod _ (places : Places) (image : ℕ → ℕ) where
   Coded at (h ∷ rest) = (image at ≡ h) × (covers places.code at 2 ≡ true) × Coded (at + 2) rest
 
   pub record Loaded (w : World) : Type 0 where
-    pub same : (at : ℕ) → covers places.code at 2 ≡ true → read_number w.bytes at 2 % 0x10000 ≡ image at
+    pub same :
+        (at : ℕ) → covers places.code at 2 ≡ true → read_number w.bytes at 2 % 0x10000 ≡ image at
     pub small : (at : ℕ) → w.bytes at < 256
 
-mod _ {i : Implementation} {b : Core} {places : Places} (ground : Ground i b.system b.regs places) where
+mod _ {i : Implementation} {b : Core} {places : Places}
+    (ground : Ground i b.system b.regs places) where
   runs : (op : Op) (x : Here) (w : World)
       → ((k : ℕ) → w.bytes k < 256)
       → Needs places op x
@@ -284,25 +314,36 @@ mod _ {i : Implementation} {b : Core} {places : Places} (ground : Ground i b.sys
   runs (sum s d n m) x w small needs fits = Effects.sum_effect places i b w x s d n m
   runs (shift way d m k) x w small needs fits = Effects.shift_effect places i b w x way d m (suc k)
   runs (slot true t k) x w small needs fits =
-      Effects.read_effect {b = b} ground x Size.word t Assembly.frame x.general.g11 (k * 4) w refl needs small
+      Effects.read_effect {b = b} ground x Size.word t Assembly.frame x.general.g11 (k * 4) w refl
+        needs small
   runs (slot false t k) x w small needs fits =
-      Effects.write_effect {b = b} ground x Size.word t Assembly.frame x.general.g11 (k * 4) w refl needs
+      Effects.write_effect {b = b} ground x Size.word t Assembly.frame x.general.g11 (k * 4) w refl
+        needs
   runs (near true size t n k) x w small needs fits =
-      Effects.read_effect {b = b} ground x size t (reg n) (val x n) (k * bytes_of size) w (get_low b x n) needs small
+      Effects.read_effect {b = b} ground x size t (reg n) (val x n) (k * bytes_of size) w
+        (get_low b x n) needs small
   runs (near false size t n k) x w small needs fits =
-      Effects.write_effect {b = b} ground x size t (reg n) (val x n) (k * bytes_of size) w (get_low b x n) needs
+      Effects.write_effect {b = b} ground x size t (reg n) (val x n) (k * bytes_of size) w
+        (get_low b x n) needs
   runs (framed d) x w small needs fits = Effects.framed_effect places i b w x d
   runs (sized d) x w small needs fits = Effects.sized_effect places i b w x d
   runs (product d) x w small needs fits = Effects.product_effect places i b w x d
   runs (skip c) x w small needs fits =
       Effects.branch_effect places i b w x c (Rows.signed_offset 9 2)
-      ∙ ap (λ n. some ((After.goes_on, core_of b (cond (Common.holds c x.flags) (record x { next = n }) x)), w)) (past_next x.pc fits.1 fits.2)
+      ∙ ap
+          (λ n. some ((After.goes_on,
+              core_of b (cond (Common.holds c x.flags) (record x { next = n }) x)),
+            w))
+          (past_next x.pc fits.1 fits.2)
   runs (jump to) x w small needs fits =
       Effects.branch_effect places i b w x Cond.al (Rows.signed_offset 25 (distance x.pc.val to))
-      ∙ ap (λ n. some ((After.goes_on, core_of b (record x { next = n })), w)) (arrives x.pc to fits)
+      ∙ ap (λ n. some ((After.goes_on, core_of b (record x { next = n })), w))
+          (arrives x.pc to fits)
 
 mod _ {i : Implementation} {places : Places} {image : ℕ → ℕ} where
-  fetches : {b : Core} (ground : Ground i b.system b.regs places) (x : Here) (w : World) (wide : Bool) (e : ℕ)
+  fetches :
+      {b : Core} (ground : Ground i b.system b.regs places) (x : Here) (w : World) (wide : Bool)
+      (e : ℕ)
       → Loaded places image w
       → cond wide ((0xe8000000 ≤ e) × (e < 2 ^ 32)) (e < 0xe800)
       → Coded places image x.pc.val (cond wide [ e / 0x10000, e % 0x10000 ] [ e ])
@@ -312,17 +353,22 @@ mod _ {i : Implementation} {places : Places} {image : ℕ → ℕ} where
       narrow_fetched {b = b} ground x w inside (ap Narrow.starts_wide it ∙ is_narrow e small)
       ∙ ap (λ n. some (((n, false), core_of b x), w)) it
   fetches {b} ground x w true e loaded (big, small) (first, inside, (second, inside', _)) =
-      let it : read_number w.bytes x.pc.val 2 % 0x10000 ≡ e / 0x10000 = loaded.same x.pc.val inside ∙ first in
+      let it : read_number w.bytes x.pc.val 2 % 0x10000 ≡ e / 0x10000 =
+        loaded.same x.pc.val inside ∙ first in
       let after : (Bits.word (x.pc.val + 2)).val ≡ x.pc.val + 2 =
-        Bits.val-of-small 32 (x.pc.val + 2) (omega ((covered places.code (x.pc.val + 2) 2 inside').1, ground.code_fits)) in
+        Bits.val-of-small 32 (x.pc.val + 2)
+          (omega ((covered places.code (x.pc.val + 2) 2 inside').1, ground.code_fits)) in
       let other : read_number w.bytes (Bits.word (x.pc.val + 2)).val 2 % 0x10000 ≡ e % 0x10000 =
-        ap (λ n. read_number w.bytes n 2 % 0x10000) after ∙ loaded.same (x.pc.val + 2) inside' ∙ second in
+        ap (λ n. read_number w.bytes n 2 % 0x10000) after
+        ∙ loaded.same (x.pc.val + 2) inside'
+        ∙ second in
       wide_fetched {b = b} ground x w inside (ap (λ n. covers places.code n 2) after ∙ inside')
         (ap Narrow.starts_wide it ∙ begins_wide (e / 0x10000) omega)
       ∙ (λ k. some (((it k * 0x10000 + other k, true), core_of b x), w))
       ∙ ap (λ n. some (((n, true), core_of b x), w)) omega
 
-  pub op_steps : {b : Core} (ground : Ground i b.system b.regs places) (op : Op) (x : Here) (w : World)
+  pub op_steps :
+      {b : Core} (ground : Ground i b.system b.regs places) (op : Op) (x : Here) (w : World)
       → Loaded places image w
       → Coded places image x.pc.val (halves x.pc.val op)
       → Fits x.pc.val op
@@ -330,8 +376,9 @@ mod _ {i : Implementation} {places : Places} {image : ℕ → ℕ} where
       → serve places (Step.step i (core_of b x)) w
         ≡ some ((tt, core_of b (does op x w).0), (does op x w).1)
   op_steps {b} ground op x w loaded coded fits needs =
-      steps {b = b} {x = x} {y = (effect op (past (is_wide op) x) w).0} {is_wide = is_wide op} {e = encoding x.pc.val op} ground
-        (fetches {b = trying b x} ground x w (is_wide op) (encoding x.pc.val op) loaded (kinds x.pc.val op fits) coded)
-        (means x.pc.val op fits)
-        (provided i.arch x.pc.val op ground.mainline)
+      steps {b = b} {x = x} {y = (effect op (past (is_wide op) x) w).0} {is_wide = is_wide op}
+        {e = encoding x.pc.val op} ground
+        (fetches {b = trying b x} ground x w (is_wide op) (encoding x.pc.val op) loaded
+          (kinds x.pc.val op fits) coded)
+        (means x.pc.val op fits) (provided i.arch x.pc.val op ground.mainline)
         (runs {b = trying b x} ground op (past (is_wide op) x) w loaded.small needs fits)

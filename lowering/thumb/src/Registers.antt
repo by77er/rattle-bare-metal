@@ -1,57 +1,78 @@
 -- SPDX-License-Identifier: Apache-2.0
 -- What the instructions that touch no memory do to registers, in numbers.
-from Prim.Native.Nat use bit_and, bit_or, bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
-use ArmM.Arith
-use ArmM.Base.Bits
 from ArmM.Base.Bits use Word
 use ArmM.State.Regs
-from ThumbLowering.Assembly use Low, next, number
+from Prim.Native.Nat use suc, ◌<◌
 use ThumbLowering.Assembly
+from ThumbLowering.Assembly use Low, next, number
 from ThumbLowering.Effects use put, val
 from ThumbLowering.Ground use Here
-from ThumbLowering.Ops use Op, byte, does, framed, near, pair, product, shift, sized, slot, sum
-use ThumbLowering.Ops
-use ThumbLowering.Terms
-from ThumbLowering.Terms use Binary, apply
-from ThumbLowering.World use World
-from native.Bool use eqb, eqb-eq-false_iff, eqb-eq-true_iff, leb, leb-eq-false_iff, leb-eq-true_iff, ltb, ltb-eq-false_iff, ltb-eq-true_iff
-from std.Bool use Bool, cond, false, true
-from std.List use List, [], ◌∷◌
-from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+from std.Path use refl, ◌≡◌
 
 pub put_same : (x : Here) (t : Low) (v : Word) → val (put x t v) t ≡ v
 unfolding Regs.get_general Regs.set_general
 put_same x t v = elim t as (λ t. val (put x t v) t ≡ v) [
-  | Assembly.t0 ↦ refl | Assembly.t1 ↦ refl | Assembly.t2 ↦ refl | Assembly.t3 ↦ refl
-  | Assembly.t4 ↦ refl | Assembly.t5 ↦ refl | Assembly.t6 ↦ refl | Assembly.t7 ↦ refl
+  | Assembly.t0 ↦ refl
+  | Assembly.t1 ↦ refl
+  | Assembly.t2 ↦ refl
+  | Assembly.t3 ↦ refl
+  | Assembly.t4 ↦ refl
+  | Assembly.t5 ↦ refl
+  | Assembly.t6 ↦ refl
+  | Assembly.t7 ↦ refl
 ]
 
-pub put_other : (x : Here) (t s : Low) (v : Word) → ¬ (number s ≡ number t) → val (put x t v) s ≡ val x s
+pub put_other :
+    (x : Here) (t s : Low) (v : Word) → ¬ (number s ≡ number t) → val (put x t v) s ≡ val x s
 unfolding Regs.get_general Regs.set_general
-put_other x Assembly.t0 s v other = elim s as (λ s. ¬ (number s ≡ 0) → val (put x Assembly.t0 v) s ≡ val x s) [
-  | Assembly.t0 ↦ λ never. absurd (never refl) | _ ↦ λ _. refl
-] other
-put_other x Assembly.t1 s v other = elim s as (λ s. ¬ (number s ≡ 1) → val (put x Assembly.t1 v) s ≡ val x s) [
-  | Assembly.t1 ↦ λ never. absurd (never refl) | _ ↦ λ _. refl
-] other
-put_other x Assembly.t2 s v other = elim s as (λ s. ¬ (number s ≡ 2) → val (put x Assembly.t2 v) s ≡ val x s) [
-  | Assembly.t2 ↦ λ never. absurd (never refl) | _ ↦ λ _. refl
-] other
-put_other x Assembly.t3 s v other = elim s as (λ s. ¬ (number s ≡ 3) → val (put x Assembly.t3 v) s ≡ val x s) [
-  | Assembly.t3 ↦ λ never. absurd (never refl) | _ ↦ λ _. refl
-] other
-put_other x Assembly.t4 s v other = elim s as (λ s. ¬ (number s ≡ 4) → val (put x Assembly.t4 v) s ≡ val x s) [
-  | Assembly.t4 ↦ λ never. absurd (never refl) | _ ↦ λ _. refl
-] other
-put_other x Assembly.t5 s v other = elim s as (λ s. ¬ (number s ≡ 5) → val (put x Assembly.t5 v) s ≡ val x s) [
-  | Assembly.t5 ↦ λ never. absurd (never refl) | _ ↦ λ _. refl
-] other
-put_other x Assembly.t6 s v other = elim s as (λ s. ¬ (number s ≡ 6) → val (put x Assembly.t6 v) s ≡ val x s) [
-  | Assembly.t6 ↦ λ never. absurd (never refl) | _ ↦ λ _. refl
-] other
-put_other x Assembly.t7 s v other = elim s as (λ s. ¬ (number s ≡ 7) → val (put x Assembly.t7 v) s ≡ val x s) [
-  | Assembly.t7 ↦ λ never. absurd (never refl) | _ ↦ λ _. refl
-] other
+put_other x Assembly.t0 s v other =
+    elim s as (λ s. ¬ (number s ≡ 0) → val (put x Assembly.t0 v) s ≡ val x s) [
+      | Assembly.t0 ↦ λ never. absurd (never refl)
+      | _ ↦ λ _. refl
+    ]
+      other
+put_other x Assembly.t1 s v other =
+    elim s as (λ s. ¬ (number s ≡ 1) → val (put x Assembly.t1 v) s ≡ val x s) [
+      | Assembly.t1 ↦ λ never. absurd (never refl)
+      | _ ↦ λ _. refl
+    ]
+      other
+put_other x Assembly.t2 s v other =
+    elim s as (λ s. ¬ (number s ≡ 2) → val (put x Assembly.t2 v) s ≡ val x s) [
+      | Assembly.t2 ↦ λ never. absurd (never refl)
+      | _ ↦ λ _. refl
+    ]
+      other
+put_other x Assembly.t3 s v other =
+    elim s as (λ s. ¬ (number s ≡ 3) → val (put x Assembly.t3 v) s ≡ val x s) [
+      | Assembly.t3 ↦ λ never. absurd (never refl)
+      | _ ↦ λ _. refl
+    ]
+      other
+put_other x Assembly.t4 s v other =
+    elim s as (λ s. ¬ (number s ≡ 4) → val (put x Assembly.t4 v) s ≡ val x s) [
+      | Assembly.t4 ↦ λ never. absurd (never refl)
+      | _ ↦ λ _. refl
+    ]
+      other
+put_other x Assembly.t5 s v other =
+    elim s as (λ s. ¬ (number s ≡ 5) → val (put x Assembly.t5 v) s ≡ val x s) [
+      | Assembly.t5 ↦ λ never. absurd (never refl)
+      | _ ↦ λ _. refl
+    ]
+      other
+put_other x Assembly.t6 s v other =
+    elim s as (λ s. ¬ (number s ≡ 6) → val (put x Assembly.t6 v) s ≡ val x s) [
+      | Assembly.t6 ↦ λ never. absurd (never refl)
+      | _ ↦ λ _. refl
+    ]
+      other
+put_other x Assembly.t7 s v other =
+    elim s as (λ s. ¬ (number s ≡ 7) → val (put x Assembly.t7 v) s ≡ val x s) [
+      | Assembly.t7 ↦ λ never. absurd (never refl)
+      | _ ↦ λ _. refl
+    ]
+      other
 
 -- All but R0 to R7, the flags and the two program counters.
 pub record Upper : Type 0 where
@@ -64,19 +85,35 @@ pub record Upper : Type 0 where
 
 abbrev pub upper : Here → Upper
 upper x = record {
-  g8 = x.general.g8; g9 = x.general.g9; g10 = x.general.g10; g11 = x.general.g11; g12 = x.general.g12; lr = x.lr;
+  g8 = x.general.g8;
+  g9 = x.general.g9;
+  g10 = x.general.g10;
+  g11 = x.general.g11;
+  g12 = x.general.g12;
+  lr = x.lr;
 }
 
 pub put_upper : (x : Here) (t : Low) (v : Word) → upper (put x t v) ≡ upper x
 unfolding Regs.set_general
 put_upper x t v = elim t as (λ t. upper (put x t v) ≡ upper x) [
-  | Assembly.t0 ↦ refl | Assembly.t1 ↦ refl | Assembly.t2 ↦ refl | Assembly.t3 ↦ refl
-  | Assembly.t4 ↦ refl | Assembly.t5 ↦ refl | Assembly.t6 ↦ refl | Assembly.t7 ↦ refl
+  | Assembly.t0 ↦ refl
+  | Assembly.t1 ↦ refl
+  | Assembly.t2 ↦ refl
+  | Assembly.t3 ↦ refl
+  | Assembly.t4 ↦ refl
+  | Assembly.t5 ↦ refl
+  | Assembly.t6 ↦ refl
+  | Assembly.t7 ↦ refl
 ]
 
 pub next_number : (t : Low) → number t < 7 → number (next t) ≡ suc (number t)
 next_number = elim [
-  | Assembly.t0 ↦ λ _. refl | Assembly.t1 ↦ λ _. refl | Assembly.t2 ↦ λ _. refl | Assembly.t3 ↦ λ _. refl
-  | Assembly.t4 ↦ λ _. refl | Assembly.t5 ↦ λ _. refl | Assembly.t6 ↦ λ _. refl
+  | Assembly.t0 ↦ λ _. refl
+  | Assembly.t1 ↦ λ _. refl
+  | Assembly.t2 ↦ λ _. refl
+  | Assembly.t3 ↦ λ _. refl
+  | Assembly.t4 ↦ λ _. refl
+  | Assembly.t5 ↦ λ _. refl
+  | Assembly.t6 ↦ λ _. refl
   | Assembly.t7 ↦ λ never. absurd (omega never)
 ]

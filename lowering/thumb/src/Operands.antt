@@ -1,28 +1,27 @@
 -- SPDX-License-Identifier: Apache-2.0
 -- Operators on any values that are numbers, by the types of their operands.
-from Prim.Native.Nat use bit_and, bit_or, bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
-from RattleIntegers.Integer use ℤ, eqb_ℤ, leb_ℤ, ltb_ℤ, pos
+from Prim.Native.Nat use bit_and, bit_or, bit_xor, ℕ, ◌%◌, ◌+◌, ◌<◌, ◌^◌
+from RattleIntegers.Integer use eqb_ℤ, leb_ℤ, ltb_ℤ, pos, ℤ
 from RattleLanguage.Bytes use Bytes
 from RattleLanguage.Layout.Scalars use Layout, pointer_layout, scalar_layout
 from RattleLanguage.Operators use binary_value, bool_binary, comparison, int_binary, is_shift
-from RattleLanguage.Options use bind, only_if
+from RattleLanguage.Options use bind
 from RattleLanguage.Proofs.Options use bind_found, only_if_found
 from RattleLanguage.Proofs.Value use eq_of_eqb_IntTy
-use RattleLanguage.Syntax
 from RattleLanguage.Syntax use BinaryOp, IntTy, Ty, eq, ge, gt, le, lt, ne, non_null, raw_pointer
 from RattleLanguage.Target use Target, word_bytes
 from RattleLanguage.Types use scalar
 from RattleLanguage.Value use Pointer, Value, bool, eqb_IntTy, fits, int, ptr, to_bits
-use RattleLanguage.Value
 from ThumbLowering.Arithmetic use
-    Good, Light, Ordered, Result, and_good, as_it_is, below_good, below_of, bitwise_of, comparable, equal_good, equal_of, flag, negated,
-    or_good, xor_good
+    Good, Light, Ordered, Result, and_good, as_it_is, below_good, below_of, bitwise_of, comparable,
+    equal_good, equal_of, flag, negated, or_good, xor_good
 from ThumbLowering.Known use both_true
 from ThumbLowering.Numbers use
     Span, int_span, length_of, numeric, one, pointer_length, pointer_span, value_number
-from ThumbLowering.Operators use Delivers, as_flag, as_not, as_wide, int_operate, int_right, not_below, same_equality, same_order
+from ThumbLowering.Operators use
+    Delivers, as_flag, as_not, as_wide, int_operate, int_right, not_below, same_equality, same_order
 use ThumbLowering.Terms
-from ThumbLowering.Terms use Term, value
+from ThumbLowering.Terms use value
 from ThumbLowering.Wides use Wide, number_at
 from ThumbLowering.World use Places
 from native.Bool use eqb, leb, ltb, ltb-eq-true_iff
@@ -47,29 +46,38 @@ span_of target ty = numeric target (scalar ty)
 
 mod _ (target : Target) where
   abbrev Shapes : Ty → Layout → Type 0
-  Shapes ty layout = (nans : ℕ) (v : Value) (encoded : Bytes) → layout.encode nans v ≡ some encoded → Shape target ty v
+  Shapes ty layout =
+      (nans : ℕ) (v : Value) (encoded : Bytes)
+      → layout.encode nans v ≡ some encoded
+      → Shape target ty v
 
-  pointer_shape : (lowest : ℕ) (layout : Layout) → some (pointer_layout target lowest) ≡ some layout → Shapes raw_pointer layout
-  pointer_shape lowest layout laid = subst (Shapes raw_pointer) (some-injective _ _ laid) λ nans. elim [
-    | ptr p ↦ λ encoded is.
-        let (fits_it, _) = only_if_found (leb lowest p.address && ltb p.address (256 ^ word_bytes target)) _ is in
-        (p, refl, (ltb-eq-true_iff _ _).0 (both_true (leb lowest p.address) _ fits_it).1)
-    | _ ↦ λ encoded never. absurd (none-ne-some _ never)
-  ]
+  pointer_shape : (lowest : ℕ) (layout : Layout)
+      → some (pointer_layout target lowest) ≡ some layout
+      → Shapes raw_pointer layout
+  pointer_shape lowest layout laid = subst (Shapes raw_pointer) (some-injective _ _ laid) λ nans.
+      elim [
+        | ptr p ↦ λ encoded is.
+            let (fits_it, _) =
+              only_if_found (leb lowest p.address && ltb p.address (256 ^ word_bytes target)) _
+                is in
+            (p, refl, (ltb-eq-true_iff _ _).0 (both_true (leb lowest p.address) _ fits_it).1)
+        | _ ↦ λ encoded never. absurd (none-ne-some _ never)
+      ]
 
-  pub shape_of : (ty : Ty) (span : Span) (layout : Layout) → span_of target ty ≡ some span
-      → scalar_layout target ty ≡ some layout → Shapes ty layout
-  shape_of Ty.bool span layout _ laid = subst (Shapes Ty.bool) (some-injective _ _ laid) λ nans. elim [
-    | bool b ↦ λ encoded is. (b, refl)
-    | _ ↦ λ encoded never. absurd (none-ne-some _ never)
-  ]
-  shape_of (Ty.int ty) span layout _ laid = subst (Shapes (Ty.int ty)) (some-injective _ _ laid) λ nans. elim [
-    | int own m ↦ λ encoded is.
-        let (fits_it, _) = only_if_found (eqb_IntTy own ty && fits ty m) _ is in
-        let (same, in_range) = both_true (eqb_IntTy own ty) (fits ty m) fits_it in
-        (m, ap (λ t. int t m) (eq_of_eqb_IntTy own ty same), in_range)
-    | _ ↦ λ encoded never. absurd (none-ne-some _ never)
-  ]
+  pub shape_of : (ty : Ty) (span : Span) (layout : Layout)
+      → span_of target ty ≡ some span
+      → scalar_layout target ty ≡ some layout
+      → Shapes ty layout
+  shape_of Ty.bool span layout _ laid = subst (Shapes Ty.bool) (some-injective _ _ laid) λ nans.
+      elim [ bool b ↦ λ encoded is. (b, refl) | _ ↦ λ encoded never. absurd (none-ne-some _ never) ]
+  shape_of (Ty.int ty) span layout _ laid =
+      subst (Shapes (Ty.int ty)) (some-injective _ _ laid) λ nans. elim [
+        | int own m ↦ λ encoded is.
+            let (fits_it, _) = only_if_found (eqb_IntTy own ty && fits ty m) _ is in
+            let (same, in_range) = both_true (eqb_IntTy own ty) (fits ty m) fits_it in
+            (m, ap (λ t. int t m) (eq_of_eqb_IntTy own ty same), in_range)
+        | _ ↦ λ encoded never. absurd (none-ne-some _ never)
+      ]
   shape_of raw_pointer span layout _ laid = pointer_shape 0 layout laid
   shape_of non_null span layout _ laid = pointer_shape 1 layout laid
   shape_of _ span layout never _ = absurd (none-ne-some _ never)
@@ -92,8 +100,9 @@ bool_operate BinaryOp.bit_xor a b = some (bitwise_of Terms.xor one a b)
 bool_operate op a b = plain_operate op one a b
 
 -- By the types of both operands. There is none for those that aren't compiled yet.
-abbrev pub operate : Target → BinaryOp → (left right : Ty) → (a b : Wide) → Option Wide
-operate target op (Ty.int ty) (Ty.int own) a b = cond (eqb_IntTy ty own) (bind (int_span ty) λ span. int_operate op ty span a b) none
+abbrev pub operate : Target → BinaryOp → (left right : Ty) (a b : Wide) → Option Wide
+operate target op (Ty.int ty) (Ty.int own) a b =
+    cond (eqb_IntTy ty own) (bind (int_span ty) λ span. int_operate op ty span a b) none
 operate target op Ty.bool Ty.bool a b = bool_operate op a b
 operate target op raw_pointer raw_pointer a b = plain_operate op (pointer_span target) a b
 operate target op raw_pointer non_null a b = plain_operate op (pointer_span target) a b
@@ -113,16 +122,26 @@ test op x y = elim op [
   | _ ↦ none
 ]
 
-two_ways : (p q : Bool) (P : Bool → Bool → Type 0) → P true true → P true false → P false true → P false false → P p q
+two_ways : (p q : Bool) (P : Bool → Bool → Type 0)
+    → P true true
+    → P true false
+    → P false true
+    → P false false
+    → P p q
 two_ways true true P tt' tf ft ff = tt'
 two_ways true false P tt' tf ft ff = tf
 two_ways false true P tt' tf ft ff = ft
 two_ways false false P tt' tf ft ff = ff
 
 mod _ (target : Target) (base : ℕ) (places : Places) (bytes : ℕ → ℕ) where
-  subst2 : {w u : Wide} {v r : Value} → w ≡ u → v ≡ r → Delivers target base places bytes w v → Delivers target base places bytes u r
+  subst2 : {w u : Wide} {v r : Value}
+      → w ≡ u
+      → v ≡ r
+      → Delivers target base places bytes w v
+      → Delivers target base places bytes u r
   subst2 {u = u} {v = v} w_is v_is it =
-      subst (Delivers target base places bytes u) v_is (subst (λ w. Delivers target base places bytes w v) w_is it)
+      subst (Delivers target base places bytes u) v_is
+        (subst (λ w. Delivers target base places bytes w v) w_is it)
 
   -- A value at hand.
   pub record AtHand (ty : Ty) (w : Wide) (v : Value) : Type 0 where
@@ -130,30 +149,51 @@ mod _ (target : Target) (base : ℕ) (places : Places) (bytes : ℕ → ℕ) whe
     pub shape : Shape target ty v
     pub is : number_at base places bytes w ≡ value_number target v
 
-  mod _ (span : Span) (a b : Wide) (x y : ℕ) (a_light : Light base places bytes a) (b_light : Light base places bytes b)
-      (a_is : number_at base places bytes a ≡ x) (b_is : number_at base places bytes b ≡ y)
-      (a_few : x < 256 ^ length_of span) (b_few : y < 256 ^ length_of span) where
+  mod _ (span : Span) (a b : Wide) (x y : ℕ) (a_light : Light base places bytes a)
+      (b_light : Light base places bytes b) (a_is : number_at base places bytes a ≡ x)
+      (b_is : number_at base places bytes b ≡ y) (a_few : x < 256 ^ length_of span)
+      (b_few : y < 256 ^ length_of span) where
     a_plain : Ordered base places bytes span a (number_at base places bytes a)
-    a_plain = as_it_is base places bytes a span a_light (subst (λ n. n < 256 ^ length_of span) (sym a_is) a_few)
-    b_plain : Ordered base places bytes span b (number_at base places bytes b)
-    b_plain = as_it_is base places bytes b span b_light (subst (λ n. n < 256 ^ length_of span) (sym b_is) b_few)
+    a_plain =
+        as_it_is base places bytes a span a_light
+          (subst (λ n. n < 256 ^ length_of span) (sym a_is) a_few)
 
-    same_numbers : Good base places bytes 4 (equal_of span a b) × (value base bytes (equal_of span a b) ≡ flag (eqb x y))
+    b_plain : Ordered base places bytes span b (number_at base places bytes b)
+    b_plain =
+        as_it_is base places bytes b span b_light
+          (subst (λ n. n < 256 ^ length_of span) (sym b_is) b_few)
+
+    same_numbers :
+        Good base places bytes 4 (equal_of span a b)
+        × (value base bytes (equal_of span a b) ≡ flag (eqb x y))
     same_numbers =
-        let (good, is) = equal_good base places bytes a b span (comparable base places bytes span a_plain b_plain) in
+        let (good, is) =
+          equal_good base places bytes a b span
+            (comparable base places bytes span a_plain b_plain) in
         (good, is ∙ λ j. flag (eqb (a_is j) (b_is j)))
 
-    first_below : Good base places bytes 4 (below_of span a b) × (value base bytes (below_of span a b) ≡ flag (ltb x y))
+    first_below :
+        Good base places bytes 4 (below_of span a b)
+        × (value base bytes (below_of span a b) ≡ flag (ltb x y))
     first_below =
-        let (good, is) = below_good base places bytes a b span (comparable base places bytes span a_plain b_plain) in
+        let (good, is) =
+          below_good base places bytes a b span
+            (comparable base places bytes span a_plain b_plain) in
         (good, is ∙ λ j. flag (ltb (a_is j) (b_is j)))
 
-    second_below : Good base places bytes 4 (below_of span b a) × (value base bytes (below_of span b a) ≡ flag (ltb y x))
+    second_below :
+        Good base places bytes 4 (below_of span b a)
+        × (value base bytes (below_of span b a) ≡ flag (ltb y x))
     second_below =
-        let (good, is) = below_good base places bytes b a span (comparable base places bytes span b_plain a_plain) in
+        let (good, is) =
+          below_good base places bytes b a span
+            (comparable base places bytes span b_plain a_plain) in
         (good, is ∙ λ j. flag (ltb (b_is j) (a_is j)))
 
-    done : {w u : Wide} {v : Value} → some u ≡ some w → Delivers target base places bytes u v → Delivers target base places bytes w v
+    done : {w u : Wide} {v : Value}
+        → some u ≡ some w
+        → Delivers target base places bytes u v
+        → Delivers target base places bytes w v
     done {v = v} same = subst (λ u. Delivers target base places bytes u v) (some-injective _ _ same)
 
     plain_right : (op : BinaryOp) (w : Wide) (v : Value)
@@ -175,12 +215,18 @@ mod _ (target : Target) (base : ℕ) (places : Places) (bytes : ℕ → ℕ) whe
   pointers_test span op x y a b w v compiled given = by_op op compiled given
     where
       same : eqb x y ≡ eqb_ℤ (pos x) (pos y)
-      same = same_equality x y (x + 0) (y + 0) (λ same. omega same) (λ same. omega same)
+      same = same_equality x y (x + 0) (y + 0) (λ same. omega same) λ same. omega same
+
       less : (x y : ℕ) → ltb x y ≡ ltb_ℤ (pos x) (pos y)
-      less x y = same_order x y (x + 0) (y + 0) (λ less. omega less) (λ less. omega less)
+      less x y = same_order x y (x + 0) (y + 0) (λ less. omega less) λ less. omega less
+
       more : (x y : ℕ) → not (ltb y x) ≡ leb_ℤ (pos x) (pos y)
       more x y = ap not (less y x) ∙ sym (not_below (x + 0) (y + 0))
-      by_op : (op : BinaryOp) → plain_operate op span a b ≡ some w → comparison op (pos x) (pos y) ≡ some v → test op x y ≡ some v
+
+      by_op : (op : BinaryOp)
+          → plain_operate op span a b ≡ some w
+          → comparison op (pos x) (pos y) ≡ some v
+          → test op x y ≡ some v
       by_op eq c g = (λ j. some (bool (same j))) ∙ g
       by_op ne c g = (λ j. some (bool (not (same j)))) ∙ g
       by_op lt c g = (λ j. some (bool (less x y j))) ∙ g
@@ -194,12 +240,30 @@ mod _ (target : Target) (base : ℕ) (places : Places) (bytes : ℕ → ℕ) whe
       → bind (bool_binary op p q) (λ c. some (bool c)) ≡ some v
       → test op (flag p) (flag q) ≡ some v
   unfolding xor
-  bools_test eq p q a b w v c g = two_ways p q (λ p q. test eq (flag p) (flag q) ≡ bind (bool_binary eq p q) λ c. some (bool c)) refl refl refl refl ∙ g
-  bools_test ne p q a b w v c g = two_ways p q (λ p q. test ne (flag p) (flag q) ≡ bind (bool_binary ne p q) λ c. some (bool c)) refl refl refl refl ∙ g
-  bools_test lt p q a b w v c g = two_ways p q (λ p q. test lt (flag p) (flag q) ≡ bind (bool_binary lt p q) λ c. some (bool c)) refl refl refl refl ∙ g
-  bools_test gt p q a b w v c g = two_ways p q (λ p q. test gt (flag p) (flag q) ≡ bind (bool_binary gt p q) λ c. some (bool c)) refl refl refl refl ∙ g
-  bools_test le p q a b w v c g = two_ways p q (λ p q. test le (flag p) (flag q) ≡ bind (bool_binary le p q) λ c. some (bool c)) refl refl refl refl ∙ g
-  bools_test ge p q a b w v c g = two_ways p q (λ p q. test ge (flag p) (flag q) ≡ bind (bool_binary ge p q) λ c. some (bool c)) refl refl refl refl ∙ g
+  bools_test eq p q a b w v c g =
+      two_ways p q (λ p q. test eq (flag p) (flag q) ≡ bind (bool_binary eq p q) λ c. some (bool c))
+        refl refl refl refl
+      ∙ g
+  bools_test ne p q a b w v c g =
+      two_ways p q (λ p q. test ne (flag p) (flag q) ≡ bind (bool_binary ne p q) λ c. some (bool c))
+        refl refl refl refl
+      ∙ g
+  bools_test lt p q a b w v c g =
+      two_ways p q (λ p q. test lt (flag p) (flag q) ≡ bind (bool_binary lt p q) λ c. some (bool c))
+        refl refl refl refl
+      ∙ g
+  bools_test gt p q a b w v c g =
+      two_ways p q (λ p q. test gt (flag p) (flag q) ≡ bind (bool_binary gt p q) λ c. some (bool c))
+        refl refl refl refl
+      ∙ g
+  bools_test le p q a b w v c g =
+      two_ways p q (λ p q. test le (flag p) (flag q) ≡ bind (bool_binary le p q) λ c. some (bool c))
+        refl refl refl refl
+      ∙ g
+  bools_test ge p q a b w v c g =
+      two_ways p q (λ p q. test ge (flag p) (flag q) ≡ bind (bool_binary ge p q) λ c. some (bool c))
+        refl refl refl refl
+      ∙ g
   bools_test _ p q a b w v c g = absurd (none-ne-some _ c)
 
   flag_few : (b : Bool) → flag b < 256 ^ 1
@@ -207,13 +271,18 @@ mod _ (target : Target) (base : ℕ) (places : Places) (bytes : ℕ → ℕ) whe
   flag_few false = omega
 
   -- One byte of a bitwise result is that of two flags.
-  from_result : {w : Wide} {n : ℕ} (c : Bool) → Result base places bytes one w n → n ≡ flag c → Delivers target base places bytes w (bool c)
+  from_result : {w : Wide} {n : ℕ} (c : Bool)
+      → Result base places bytes one w n
+      → n ≡ flag c
+      → Delivers target base places bytes w (bool c)
   from_result c it is = record {
-    low = it.low; high = it.high;
+    low = it.low;
+    high = it.high;
     means = it.is ∙ ap (λ n. n % 256 ^ 1) is ∙ mod-eq_of_lt (flag_few c);
   }
 
-  mod _ (a b w : Wide) (a_light : Light base places bytes a) (b_light : Light base places bytes b) where
+  mod _ (a b w : Wide) (a_light : Light base places bytes a)
+      (b_light : Light base places bytes b) where
     bools_right : (op : BinaryOp) (p q : Bool) (r : Value)
         → number_at base places bytes a ≡ flag p
         → number_at base places bytes b ≡ flag q
@@ -222,16 +291,23 @@ mod _ (target : Target) (base : ℕ) (places : Places) (bytes : ℕ → ℕ) whe
         → Delivers target base places bytes w r
     unfolding xor
     bools_right BinaryOp.bit_and p q r a_is b_is c g =
-        subst2 (some-injective _ _ c) (some-injective _ _ g) (from_result (p && q) (and_good base places bytes a b a_light b_light one)
-          ((λ j. bit_and (a_is j) (b_is j)) ∙ two_ways p q (λ p q. bit_and (flag p) (flag q) ≡ flag (p && q)) refl refl refl refl))
+        subst2 (some-injective _ _ c) (some-injective _ _ g) (
+          from_result (p && q) (and_good base places bytes a b a_light b_light one) (
+            (λ j. bit_and (a_is j) (b_is j))
+            ∙ two_ways p q (λ p q. bit_and (flag p) (flag q) ≡ flag (p && q)) refl refl refl refl))
     bools_right BinaryOp.bit_or p q r a_is b_is c g =
-        subst2 (some-injective _ _ c) (some-injective _ _ g) (from_result (p || q) (or_good base places bytes a b a_light b_light one)
-          ((λ j. bit_or (a_is j) (b_is j)) ∙ two_ways p q (λ p q. bit_or (flag p) (flag q) ≡ flag (p || q)) refl refl refl refl))
+        subst2 (some-injective _ _ c) (some-injective _ _ g) (
+          from_result (p || q) (or_good base places bytes a b a_light b_light one) (
+            (λ j. bit_or (a_is j) (b_is j))
+            ∙ two_ways p q (λ p q. bit_or (flag p) (flag q) ≡ flag (p || q)) refl refl refl refl))
     bools_right BinaryOp.bit_xor p q r a_is b_is c g =
-        subst2 (some-injective _ _ c) (some-injective _ _ g) (from_result (xor p q) (xor_good base places bytes a b a_light b_light one)
-          ((λ j. bit_xor (a_is j) (b_is j)) ∙ two_ways p q (λ p q. bit_xor (flag p) (flag q) ≡ flag (xor p q)) refl refl refl refl))
+        subst2 (some-injective _ _ c) (some-injective _ _ g) (
+          from_result (xor p q) (xor_good base places bytes a b a_light b_light one) (
+            (λ j. bit_xor (a_is j) (b_is j))
+            ∙ two_ways p q (λ p q. bit_xor (flag p) (flag q) ≡ flag (xor p q)) refl refl refl refl))
     bools_right op p q r a_is b_is c g =
-        plain_right one a b (flag p) (flag q) a_light b_light a_is b_is (flag_few p) (flag_few q) op w r c (bools_test op p q a b w r c g)
+        plain_right one a b (flag p) (flag q) a_light b_light a_is b_is (flag_few p) (flag_few q) op
+          w r c (bools_test op p q a b w r c g)
 
     pointers_right : (op : BinaryOp) (p q : Pointer) (r : Value)
         → number_at base places bytes a ≡ p.address
@@ -244,7 +320,8 @@ mod _ (target : Target) (base : ℕ) (places : Places) (bytes : ℕ → ℕ) whe
     pointers_right op p q r a_is b_is p_few q_few c g =
         let sized : word_bytes target ≡ length_of (pointer_span target) = pointer_length target in
         plain_right (pointer_span target) a b p.address q.address a_light b_light a_is b_is
-          (subst (λ n. p.address < 256 ^ n) sized p_few) (subst (λ n. q.address < 256 ^ n) sized q_few) op w r c
+          (subst (λ n. p.address < 256 ^ n) sized p_few)
+          (subst (λ n. q.address < 256 ^ n) sized q_few) op w r c
           (pointers_test (pointer_span target) op p.address q.address a b w r c g)
 
   both_pointers : (op : BinaryOp) (a b w : Wide) (v u r : Value)
@@ -257,7 +334,8 @@ mod _ (target : Target) (base : ℕ) (places : Places) (bytes : ℕ → ℕ) whe
       let (p, v_is, p_few) = a_is.shape in
       let (q, u_is, q_few) = b_is.shape in
       pointers_right a b w a_is.light b_is.light op p q r (a_is.is ∙ ap (value_number target) v_is)
-        (b_is.is ∙ ap (value_number target) u_is) p_few q_few c ((λ j. binary_value op (sym v_is j) (sym u_is j)) ∙ g)
+        (b_is.is ∙ ap (value_number target) u_is) p_few q_few c
+        ((λ j. binary_value op (sym v_is j) (sym u_is j)) ∙ g)
 
   integers_right : (op : BinaryOp) (ty own : IntTy) (a b w : Wide) (v u r : Value)
       → operate target op (Ty.int ty) (Ty.int own) a b ≡ some w
@@ -279,12 +357,16 @@ mod _ (target : Target) (base : ℕ) (places : Places) (bytes : ℕ → ℕ) whe
           is = b_is.is ∙ ap (value_number target) u_is ∙ ap (λ t. to_bits t n) (sym same);
         })
         op w r compiled
-        (sym (ap (λ t. cond (is_shift op || t) (int_binary op ty m n) none) alike ∙ always (is_shift op) (int_binary op ty m n))
-          ∙ (λ j. binary_value op (sym v_is j) (sym u_is j)) ∙ g)
+        (sym (
+            ap (λ t. cond (is_shift op || t) (int_binary op ty m n) none) alike
+            ∙ always (is_shift op) (int_binary op ty m n))
+          ∙ (λ j. binary_value op (sym v_is j) (sym u_is j))
+          ∙ g)
     where
       always : (s : Bool) (o : Option Value) → cond (s || true) o none ≡ o
       always true o = refl
       always false o = refl
+
       guarded : (t : Bool) (o : Option Wide) → cond t o none ≡ some w → (t ≡ true) × (o ≡ some w)
       guarded true o is = (refl, is)
       guarded false o never = absurd (none-ne-some _ never)
@@ -295,18 +377,24 @@ mod _ (target : Target) (base : ℕ) (places : Places) (bytes : ℕ → ℕ) whe
       → AtHand other b u
       → binary_value op v u ≡ some r
       → Delivers target base places bytes w r
-  right op (Ty.int ty) (Ty.int own) a b w v u r c a_is b_is g = integers_right op ty own a b w v u r c a_is b_is g
+  right op (Ty.int ty) (Ty.int own) a b w v u r c a_is b_is g =
+      integers_right op ty own a b w v u r c a_is b_is g
   right op Ty.bool Ty.bool a b w v u r c a_is b_is g =
       let (p, v_is) = a_is.shape in
       let (q, u_is) = b_is.shape in
       bools_right a b w a_is.light b_is.light op p q r (a_is.is ∙ ap (value_number target) v_is)
-        (b_is.is ∙ ap (value_number target) u_is) c ((λ j. binary_value op (sym v_is j) (sym u_is j)) ∙ g)
-  right op raw_pointer raw_pointer a b w v u r c a_is b_is g = both_pointers op a b w v u r c a_is b_is g
+        (b_is.is ∙ ap (value_number target) u_is) c
+        ((λ j. binary_value op (sym v_is j) (sym u_is j)) ∙ g)
+  right op raw_pointer raw_pointer a b w v u r c a_is b_is g =
+      both_pointers op a b w v u r c a_is b_is g
   right op raw_pointer non_null a b w v u r c a_is b_is g =
-      both_pointers op a b w v u r c a_is (record { light = b_is.light; shape = b_is.shape; is = b_is.is }) g
+      both_pointers op a b w v u r c a_is
+        (record { light = b_is.light; shape = b_is.shape; is = b_is.is }) g
   right op non_null raw_pointer a b w v u r c a_is b_is g =
-      both_pointers op a b w v u r c (record { light = a_is.light; shape = a_is.shape; is = a_is.is }) b_is g
+      both_pointers op a b w v u r c
+        (record { light = a_is.light; shape = a_is.shape; is = a_is.is }) b_is g
   right op non_null non_null a b w v u r c a_is b_is g =
-      both_pointers op a b w v u r c (record { light = a_is.light; shape = a_is.shape; is = a_is.is })
+      both_pointers op a b w v u r c
+        (record { light = a_is.light; shape = a_is.shape; is = a_is.is })
         (record { light = b_is.light; shape = b_is.shape; is = b_is.is }) g
   right op _ _ a b w v u r c a_is b_is g = absurd (none-ne-some _ c)

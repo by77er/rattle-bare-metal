@@ -1,33 +1,34 @@
 -- SPDX-License-Identifier: Apache-2.0
 -- Rattle's operators in words, and that they give what Rattle says.
-from Prim.Native.Nat use bit_and, bit_or, bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Prim.Native.Nat use bit_and, bit_or, bit_xor, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
 from RattleIntegers.Integer use
-    ℤ, eqb_ℤ, leb_ℤ, ltb_ℤ, modulo, negative_part, negsuc, pos, positive_part, ◌*ℤ◌, ◌+ℤ◌, ◌-ℤ◌
+    eqb_ℤ, ltb_ℤ, negative_part, negsuc, pos, positive_part, ℤ, ◌*ℤ◌, ◌+ℤ◌, ◌-ℤ◌
 from RattleIntegers.Proofs.Integer use eq_of_parts, parts_of_eq
 from RattleIntegers.Proofs.Modulo use modulo-add, modulo-mul, modulo-sub
-from RattleLanguage.Operators use bool_binary, comparison, int_binary, int_result
+from RattleLanguage.Operators use int_binary, int_result
 from RattleLanguage.Proofs.Options use only_if_found
-from RattleLanguage.Proofs.Value use from_bits-to_bits, to_bits-from_bits, fits_iff, to_bits-lt
-use RattleLanguage.Syntax
+from RattleLanguage.Proofs.Value use fits_iff, from_bits-to_bits, to_bits-from_bits, to_bits-lt
 from RattleLanguage.Syntax use
-    BinaryOp, IntTy, Mode, add, eq, ge, gt, i16, i32, i64, i8, le, lt, mul, ne, strict, sub, u16, u32, u64,
-    u8, wrapping
+    BinaryOp, IntTy, add, eq, ge, gt, le, lt, mul, ne, strict, sub, u8, wrapping
 from RattleLanguage.Target use Target
 from RattleLanguage.Value use Value, bool, fits, from_bits, int, is_signed, to_bits, width
 from ThumbLowering.Arithmetic use
-    Comparable, Good, IsFlag, Light, Ordered, Result, below_of, bitwise_of, difference_of, comparable, equal_of,
-    flag, flag_result, and_good, as_it_is, below_good, difference_good, equal_good, more_room, negated, not_flag, or_good, product_good, product_of, scale, sum_good, sum_of, turned, turned_round, xor_good
-use ThumbLowering.Arithmetic
+    Good, IsFlag, Light, Ordered, Result, and_good, as_it_is, below_good, below_of, bitwise_of,
+    comparable, difference_good, difference_of, equal_good, equal_of, flag, flag_result, more_room,
+    negated, not_flag, or_good, product_good, product_of, scale, sum_good, sum_of, turned,
+    turned_round, xor_good
 from ThumbLowering.Bytes use compare
-from ThumbLowering.Numbers use Means, Span, eight, four, int_length, int_span, length_of, one, two, whole_bytes
+from ThumbLowering.Numbers use
+    Means, Span, eight, four, int_length, int_span, length_of, one, two, whole_bytes
 use ThumbLowering.Terms
 from ThumbLowering.Terms use Term, value
 from ThumbLowering.Wides use Wide, number_at, zero_term
 from ThumbLowering.World use Places
 from native.Bits use bit_and-le_left, bit_or-lt-two-pow, bit_xor-lt-two-pow, two-pow-pos
-from native.Nat use mod-eq_of_lt
 from native.Bool use
-    eqb, eqb-eq-false_iff, eqb-eq-true_iff, leb, leb-eq-false_iff, leb-eq-true_iff, ltb, ltb-eq-false_iff, ltb-eq-true_iff
+    eqb, eqb-eq-false_iff, eqb-eq-true_iff, leb, leb-eq-false_iff, leb-eq-true_iff, ltb,
+    ltb-eq-false_iff, ltb-eq-true_iff
+from native.Nat use mod-eq_of_lt
 from std.Bool use Bool, cond, false, not, true
 from std.Logic use inl, inr, ◌⊎◌
 from std.Option use Option, none, none-ne-some, some, some-injective
@@ -52,10 +53,14 @@ int_operate BinaryOp.bit_or ty span a b = some (bitwise_of Terms.or span a b)
 int_operate BinaryOp.bit_xor ty span a b = some (bitwise_of Terms.xor span a b)
 int_operate eq ty span a b = some (as_wide (equal_of span a b))
 int_operate ne ty span a b = some (as_wide (negated (equal_of span a b)))
-int_operate lt ty span a b = some (as_wide (below_of span (in_order ty span a) (in_order ty span b)))
-int_operate gt ty span a b = some (as_wide (below_of span (in_order ty span b) (in_order ty span a)))
-int_operate le ty span a b = some (as_wide (negated (below_of span (in_order ty span b) (in_order ty span a))))
-int_operate ge ty span a b = some (as_wide (negated (below_of span (in_order ty span a) (in_order ty span b))))
+int_operate lt ty span a b =
+    some (as_wide (below_of span (in_order ty span a) (in_order ty span b)))
+int_operate gt ty span a b =
+    some (as_wide (below_of span (in_order ty span b) (in_order ty span a)))
+int_operate le ty span a b =
+    some (as_wide (negated (below_of span (in_order ty span b) (in_order ty span a))))
+int_operate ge ty span a b =
+    some (as_wide (negated (below_of span (in_order ty span a) (in_order ty span b))))
 int_operate _ ty span a b = none
 
 -- ## Integers and their bits
@@ -69,11 +74,18 @@ pub record Given (ty : IntTy) (v : Value) (n : ℤ) : Type 0 where
   pub bits : to_bits ty own ≡ to_bits ty n
 
 strictly : (ty : IntTy) (n : ℤ) (v : Value) → int_result strict ty n ≡ some v → Given ty v n
-strictly ty n v is = record { own = n; is = (only_if_found (fits ty n) (int ty n) is).1; bits = refl }
+strictly ty n v is = record {
+  own = n;
+  is = (only_if_found (fits ty n) (int ty n) is).1;
+  bits = refl;
+}
 
 wrapped_round : (ty : IntTy) (n : ℤ) (v : Value) → int_result wrapping ty n ≡ some v → Given ty v n
-wrapped_round ty n v is =
-    record { own = _; is = some-injective _ _ is; bits = to_bits-from_bits ty (to_bits ty n) (to_bits-lt ty n) }
+wrapped_round ty n v is = record {
+  own = _;
+  is = some-injective _ _ is;
+  bits = to_bits-from_bits ty (to_bits ty n) (to_bits-lt ty n);
+}
 
 pub same_order : (a b c d : ℕ) → (a < b → c < d) → (c < d → a < b) → ltb a b ≡ ltb c d
 same_order a b c d up down = by_test (ltb a b) refl
@@ -91,20 +103,27 @@ same_equality a b c d up down = by_test (eqb a b) refl
   where
     by_test : (t : Bool) → eqb a b ≡ t → eqb a b ≡ eqb c d
     by_test true is = is ∙ sym ((eqb-eq-true_iff c d).1 (up ((eqb-eq-true_iff a b).0 is)))
-    by_test false is = is ∙ sym ((eqb-eq-false_iff c d).1 λ same. (eqb-eq-false_iff a b).0 is (down same))
+    by_test false is =
+        is ∙ sym ((eqb-eq-false_iff c d).1 λ same. (eqb-eq-false_iff a b).0 is (down same))
 
-pub same_integer : (ty : IntTy) (m n : ℤ) → fits ty m ≡ true → fits ty n ≡ true
+pub same_integer : (ty : IntTy) (m n : ℤ)
+    → fits ty m ≡ true
+    → fits ty n ≡ true
     → eqb_ℤ m n ≡ eqb (to_bits ty m) (to_bits ty n)
-same_integer ty m n m_fits n_fits = same_equality _ _ _ _
-  (λ same. ap (to_bits ty) (eq_of_parts m n same))
-  (λ same. parts_of_eq m n
-    (sym (from_bits-to_bits ty m m_fits) ∙ ap (from_bits ty) same ∙ from_bits-to_bits ty n n_fits))
+same_integer ty m n m_fits n_fits =
+    same_equality _ _ _ _ (λ same. ap (to_bits ty) (eq_of_parts m n same))
+      λ same. parts_of_eq m n (
+        sym (from_bits-to_bits ty m m_fits)
+        ∙ ap (from_bits ty) same
+        ∙ from_bits-to_bits ty n n_fits)
 
 -- Where an integer stands among all of its type, from the lowest on.
 abbrev pub half : IntTy → ℕ
 half ty = cond (is_signed ty) (2 ^ (width ty - 1)) 0
 
-pub stands : (ty : IntTy) (span : Span) (m : ℤ) → int_span ty ≡ some span → fits ty m ≡ true
+pub stands : (ty : IntTy) (span : Span) (m : ℤ)
+    → int_span ty ≡ some span
+    → fits ty m ≡ true
     → ((to_bits ty m + half ty) % 2 ^ width ty ≡ positive_part m + half ty - negative_part m)
       × (negative_part m ≤ half ty)
 stands u8 _ (pos m) _ m_fits = omega ((fits_iff u8 (pos m)).0 m_fits)
@@ -115,13 +134,16 @@ stands ty _ (negsuc m) _ m_fits = omega ((fits_iff ty (negsuc m)).0 m_fits)
 abbrev pub placed : IntTy → ℤ → ℕ
 placed ty m = (to_bits ty m + half ty) % 2 ^ width ty
 
-pub in_place : (ty : IntTy) (span : Span) (m n : ℤ) → int_span ty ≡ some span
-    → fits ty m ≡ true → fits ty n ≡ true
+pub in_place : (ty : IntTy) (span : Span) (m n : ℤ)
+    → int_span ty ≡ some span
+    → fits ty m ≡ true
+    → fits ty n ≡ true
     → ltb_ℤ m n ≡ ltb (placed ty m) (placed ty n)
 in_place ty span m n is m_fits n_fits =
     let (m_is, m_low) = stands ty span m is m_fits in
     let (n_is, n_low) = stands ty span n is n_fits in
-    same_order _ _ _ _ (λ less. omega only (m_is, n_is, m_low, n_low, less)) (λ less. omega only (m_is, n_is, m_low, n_low, less))
+    same_order _ _ _ _ (λ less. omega only (m_is, n_is, m_low, n_low, less))
+      λ less. omega only (m_is, n_is, m_low, n_low, less)
 
 half_is : (ty : IntTy) → 256 ^ (width ty / 8) / 2 ≡ 2 ^ (width ty - 1)
 half_is u8 = refl
@@ -132,14 +154,16 @@ scale_of ty span = cond (is_signed ty) (scale span) 1
 
 scaled : (signed : Bool) (span : Span) (p q : ℕ)
     → ltb (cond signed (scale span) 1 * p) (cond signed (scale span) 1 * q) ≡ ltb p q
-scaled false span p q = same_order _ _ _ _ (λ less. omega less) (λ less. omega less)
-scaled true one p q = same_order _ _ _ _ (λ less. omega less) (λ less. omega less)
-scaled true two p q = same_order _ _ _ _ (λ less. omega less) (λ less. omega less)
-scaled true four p q = same_order _ _ _ _ (λ less. omega less) (λ less. omega less)
-scaled true eight p q = same_order _ _ _ _ (λ less. omega less) (λ less. omega less)
+scaled false span p q = same_order _ _ _ _ (λ less. omega less) λ less. omega less
+scaled true one p q = same_order _ _ _ _ (λ less. omega less) λ less. omega less
+scaled true two p q = same_order _ _ _ _ (λ less. omega less) λ less. omega less
+scaled true four p q = same_order _ _ _ _ (λ less. omega less) λ less. omega less
+scaled true eight p q = same_order _ _ _ _ (λ less. omega less) λ less. omega less
 
-borrowed : (span : Span) (x y : ℕ) → y < 256 ^ length_of span
-    → (x + (256 ^ 8 - y)) % 256 ^ length_of span ≡ (x + (256 ^ length_of span - y)) % 256 ^ length_of span
+borrowed : (span : Span) (x y : ℕ)
+    → y < 256 ^ length_of span
+    → (x + (256 ^ 8 - y)) % 256 ^ length_of span
+      ≡ (x + (256 ^ length_of span - y)) % 256 ^ length_of span
 borrowed one x y few = omega
 borrowed two x y few = omega
 borrowed four x y few = omega
@@ -159,10 +183,14 @@ mod _ (target : Target) (base : ℕ) (places : Places) (bytes : ℕ → ℕ) whe
     pub high : Good base places bytes 6 w.high
     pub means : Means target v (number_at base places bytes w)
 
-  pub gives_flag : {t : Term} {c : Bool} {v : Value} → IsFlag base places bytes t c → bool c ≡ v → Delivers (as_wide t) v
-  gives_flag {t} {c} it is = subst (Delivers (as_wide t)) is (
-    let result = flag_result base places bytes {t = t} {b = c} one it in
-    record { low = result.low; high = result.high; means = result.is ∙ small c })
+  pub gives_flag : {t : Term} {c : Bool} {v : Value}
+      → IsFlag base places bytes t c
+      → bool c ≡ v
+      → Delivers (as_wide t) v
+  gives_flag {t} {c} it is =
+      subst (Delivers (as_wide t)) is
+        let result = flag_result base places bytes {t = t} {b = c} one it in
+          record { low = result.low; high = result.high; means = result.is ∙ small c }
     where
       small : (c : Bool) → flag c % 256 ^ 1 ≡ flag c
       small true = refl
@@ -173,7 +201,8 @@ mod _ (target : Target) (base : ℕ) (places : Places) (bytes : ℕ → ℕ) whe
       → some (bool c) ≡ some v
       → Delivers (as_wide t) v
   as_flag {t} (good, is) given =
-      gives_flag (record { good = more_room base places bytes 5 omega good; is = is }) (some-injective _ _ given)
+      gives_flag (record { good = more_room base places bytes 5 omega good; is = is })
+        (some-injective _ _ given)
 
   pub as_not : {t : Term} {c d : Bool} {v : Value}
       → Good base places bytes 4 t × (value base bytes t ≡ flag c)
@@ -181,20 +210,26 @@ mod _ (target : Target) (base : ℕ) (places : Places) (bytes : ℕ → ℕ) whe
       → some (bool d) ≡ some v
       → Delivers (as_wide (negated t)) v
   as_not {t} {c} {d} (good, is) turned_is given =
-      gives_flag (not_flag base places bytes {t = t} {b = c} good is) (ap bool (sym turned_is) ∙ some-injective _ _ given)
+      gives_flag (not_flag base places bytes {t = t} {b = c} good is)
+        (ap bool (sym turned_is) ∙ some-injective _ _ given)
 
   mod _ (ty : IntTy) (span : Span) (span_is : int_span ty ≡ some span) where
     size_is : 2 ^ width ty ≡ 256 ^ length_of span
     size_is = whole_bytes target ty ∙ ap (λ n. 256 ^ n) (int_length ty span span_is)
 
-    gives_int : {w : Wide} {k : ℕ} {v : Value} {r : ℤ} → Result base places bytes span w k → Given ty v r
+    gives_int : {w : Wide} {k : ℕ} {v : Value} {r : ℤ}
+        → Result base places bytes span w k
+        → Given ty v r
         → k % 256 ^ length_of span ≡ to_bits ty r
         → Delivers w v
     gives_int {w} {k} {v} {r} result given is = subst (Delivers w) given.is (record {
       low = result.low;
       high = result.high;
-      means = ap (λ n. number_at base places bytes w % 256 ^ n) (int_length ty span span_is)
-        ∙ result.is ∙ is ∙ sym given.bits;
+      means =
+          ap (λ n. number_at base places bytes w % 256 ^ n) (int_length ty span span_is)
+          ∙ result.is
+          ∙ is
+          ∙ sym given.bits;
     })
 
     -- An operand of that type.
@@ -204,23 +239,31 @@ mod _ (target : Target) (base : ℕ) (places : Places) (bytes : ℕ → ℕ) whe
       pub is : number_at base places bytes w ≡ to_bits ty m
 
     few : {w : Wide} {m : ℤ} → Operand w m → number_at base places bytes w < 256 ^ length_of span
-    few {w} {m} it = subst (λ n. n < 256 ^ length_of span) (sym it.is) (subst (λ n. to_bits ty m < n) size_is (to_bits-lt ty m))
+    few {w} {m} it =
+        subst (λ n. n < 256 ^ length_of span) (sym it.is)
+          (subst (λ n. to_bits ty m < n) size_is (to_bits-lt ty m))
 
-    ordered : {w : Wide} {m : ℤ} → Operand w m → Ordered base places bytes span (in_order ty span w) (scale_of ty span * placed ty m)
+    ordered : {w : Wide} {m : ℤ}
+        → Operand w m
+        → Ordered base places bytes span (in_order ty span w) (scale_of ty span * placed ty m)
     ordered {w} {m} it = by_sign (is_signed ty) refl
       where
-        by_sign : (signed : Bool) → is_signed ty ≡ signed
-            → Ordered base places bytes span (cond signed (turned span w) w)
-              (cond signed (scale span) 1 * ((to_bits ty m + cond signed (2 ^ (width ty - 1)) 0) % 2 ^ width ty))
-        by_sign true _ = subst (Ordered base places bytes span (turned span w))
-          (λ j. scale span * ((it.is j + half_size j) % sym size_is j))
-          (turned_round base places bytes w span it.light (few it))
+        by_sign : (signed : Bool)
+            → is_signed ty ≡ signed
+            → Ordered base places bytes span (cond signed (turned span w) w) (
+                cond signed (scale span) 1
+                * ((to_bits ty m + cond signed (2 ^ (width ty - 1)) 0) % 2 ^ width ty))
+        by_sign true _ =
+            subst (Ordered base places bytes span (turned span w))
+              (λ j. scale span * ((it.is j + half_size j) % sym size_is j))
+              (turned_round base places bytes w span it.light (few it))
           where
             half_size : 256 ^ length_of span / 2 ≡ 2 ^ (width ty - 1)
             half_size = ap (λ n. 256 ^ n / 2) (sym (int_length ty span span_is)) ∙ half_is ty
-        by_sign false _ = subst (Ordered base places bytes span w)
-          (it.is ∙ sym (mod-eq_of_lt (to_bits-lt ty m)) ∙ plain (to_bits ty m) (2 ^ width ty))
-          (as_it_is base places bytes w span it.light (few it))
+        by_sign false _ =
+            subst (Ordered base places bytes span w)
+              (it.is ∙ sym (mod-eq_of_lt (to_bits-lt ty m)) ∙ plain (to_bits ty m) (2 ^ width ty))
+              (as_it_is base places bytes w span it.light (few it))
           where
             plain : (x n : ℕ) → x % n ≡ 1 * ((x + 0) % n)
             plain x n = ap (λ y. y % n) {y = x + 0} omega ∙ omega
@@ -228,12 +271,15 @@ mod _ (target : Target) (base : ℕ) (places : Places) (bytes : ℕ → ℕ) whe
     mod _ (a b : Wide) (m n : ℤ) (a_is : Operand a m) (b_is : Operand b n) where
       abbrev x : ℕ
       x = number_at base places bytes a
+
       abbrev y : ℕ
       y = number_at base places bytes b
 
       -- The sum of the bits, and so on, has the bits of the sum.
       add_bits : (x + y) % 256 ^ length_of span ≡ to_bits ty (m +ℤ n)
-      add_bits = (λ j. (a_is.is j + b_is.is j) % sym size_is j) ∙ sym (modulo-add (2 ^ width ty) (congruent ty) m n)
+      add_bits =
+          (λ j. (a_is.is j + b_is.is j) % sym size_is j)
+          ∙ sym (modulo-add (2 ^ width ty) (congruent ty) m n)
 
       sub_bits : (x + (256 ^ 8 - y)) % 256 ^ length_of span ≡ to_bits ty (m -ℤ n)
       sub_bits =
@@ -242,33 +288,49 @@ mod _ (target : Target) (base : ℕ) (places : Places) (bytes : ℕ → ℕ) whe
           ∙ sym (modulo-sub (2 ^ width ty) (congruent ty) m n)
 
       mul_bits : x * y % 256 ^ length_of span ≡ to_bits ty (m *ℤ n)
-      mul_bits = (λ j. a_is.is j * b_is.is j % sym size_is j) ∙ sym (modulo-mul (2 ^ width ty) (congruent ty) m n)
+      mul_bits =
+          (λ j. a_is.is j * b_is.is j % sym size_is j)
+          ∙ sym (modulo-mul (2 ^ width ty) (congruent ty) m n)
 
-      bits_of : (f : ℕ → ℕ → ℕ) (k : ℕ) → f (to_bits ty m) (to_bits ty n) < 2 ^ width ty → k ≡ f x y
+      bits_of : (f : ℕ → ℕ → ℕ) (k : ℕ)
+          → f (to_bits ty m) (to_bits ty n) < 2 ^ width ty
+          → k ≡ f x y
           → k % 256 ^ length_of span ≡ to_bits ty (from_bits ty (f (to_bits ty m) (to_bits ty n)))
       bits_of f k small is =
-          (λ j. is j % sym size_is j) ∙ ap (λ k. k % 2 ^ width ty) (λ j. f (a_is.is j) (b_is.is j))
-          ∙ mod-eq_of_lt small ∙ sym (to_bits-from_bits ty _ small)
+          (λ j. is j % sym size_is j)
+          ∙ ap (λ k. k % 2 ^ width ty) (λ j. f (a_is.is j) (b_is.is j))
+          ∙ mod-eq_of_lt small
+          ∙ sym (to_bits-from_bits ty _ small)
 
-      same_flag : Good base places bytes 4 (equal_of span a b)
+      same_flag :
+          Good base places bytes 4 (equal_of span a b)
           × (value base bytes (equal_of span a b) ≡ flag (eqb_ℤ m n))
       same_flag =
-          let (good, is) = equal_good base places bytes a b span
-            (comparable base places bytes span (as_it_is base places bytes a span a_is.light (few a_is))
+          let (good, is) = equal_good base places bytes a b span (
+            comparable base places bytes span
+              (as_it_is base places bytes a span a_is.light (few a_is))
               (as_it_is base places bytes b span b_is.light (few b_is))) in
-          (good, is ∙ ap flag ((λ j. eqb (a_is.is j) (b_is.is j)) ∙ sym (same_integer ty m n a_is.fit b_is.fit)))
+          (good,
+            is
+              ∙ ap flag (
+                  (λ j. eqb (a_is.is j) (b_is.is j)) ∙ sym (same_integer ty m n a_is.fit b_is.fit)))
 
-      below_flag : Good base places bytes 4 (below_of span (in_order ty span a) (in_order ty span b))
-          × (value base bytes (below_of span (in_order ty span a) (in_order ty span b)) ≡ flag (ltb_ℤ m n))
+      below_flag :
+          Good base places bytes 4 (below_of span (in_order ty span a) (in_order ty span b))
+          × (value base bytes (below_of span (in_order ty span a) (in_order ty span b))
+              ≡ flag (ltb_ℤ m n))
       below_flag =
           let first = ordered a_is in
           let second = ordered b_is in
-          let (good, is) = below_good base places bytes (in_order ty span a) (in_order ty span b) span
-            (comparable base places bytes span first second) in
-          (good, is ∙ ap flag (
-            (λ j. ltb (first.is j) (second.is j))
-            ∙ scaled (is_signed ty) span (placed ty m) (placed ty n)
-            ∙ sym (in_place ty span m n span_is a_is.fit b_is.fit)))
+          let (good, is) =
+            below_good base places bytes (in_order ty span a) (in_order ty span b) span
+              (comparable base places bytes span first second) in
+          (good,
+            is
+              ∙ ap flag (
+                  (λ j. ltb (first.is j) (second.is j))
+                  ∙ scaled (is_signed ty) span (placed ty m) (placed ty n)
+                  ∙ sym (in_place ty span m n span_is a_is.fit b_is.fit)))
 
     mod _ (a b : Wide) (m n : ℤ) (a_is : Operand a m) (b_is : Operand b n) where
       done : {w u : Wide} {v : Value} → some u ≡ some w → Delivers u v → Delivers w v
@@ -281,18 +343,36 @@ mod _ (target : Target) (base : ℕ) (places : Places) (bytes : ℕ → ℕ) whe
           → int_operate op ty span a b ≡ some w
           → int_binary op ty m n ≡ some v
           → Delivers w v
-      int_right (add strict) w v c g = done c (gives_int (sum_good base places bytes a b a_is.light b_is.light span) (strictly ty _ v g) (add_bits a b m n a_is b_is))
-      int_right (add wrapping) w v c g = done c (gives_int (sum_good base places bytes a b a_is.light b_is.light span) (wrapped_round ty _ v g) (add_bits a b m n a_is b_is))
-      int_right (sub strict) w v c g = done c (gives_int (difference_good base places bytes a b a_is.light b_is.light span) (strictly ty _ v g) (sub_bits a b m n a_is b_is))
-      int_right (sub wrapping) w v c g = done c (gives_int (difference_good base places bytes a b a_is.light b_is.light span) (wrapped_round ty _ v g) (sub_bits a b m n a_is b_is))
-      int_right (mul strict) w v c g = done c (gives_int (product_good base places bytes a b a_is.light b_is.light span) (strictly ty _ v g) (mul_bits a b m n a_is b_is))
-      int_right (mul wrapping) w v c g = done c (gives_int (product_good base places bytes a b a_is.light b_is.light span) (wrapped_round ty _ v g) (mul_bits a b m n a_is b_is))
-      int_right BinaryOp.bit_and w v c g = done c (gives_int (and_good base places bytes a b a_is.light b_is.light span)
-        (exactly g) (bits_of a b m n a_is b_is bit_and _ (omega (bit_and-le_left (to_bits ty m) (to_bits ty n), to_bits-lt ty m)) refl))
-      int_right BinaryOp.bit_or w v c g = done c (gives_int (or_good base places bytes a b a_is.light b_is.light span)
-        (exactly g) (bits_of a b m n a_is b_is bit_or _ (bit_or-lt-two-pow (width ty) _ _ (to_bits-lt ty m) (to_bits-lt ty n)) refl))
-      int_right BinaryOp.bit_xor w v c g = done c (gives_int (xor_good base places bytes a b a_is.light b_is.light span)
-        (exactly g) (bits_of a b m n a_is b_is bit_xor _ (bit_xor-lt-two-pow (width ty) _ _ (to_bits-lt ty m) (to_bits-lt ty n)) refl))
+      int_right (add strict) w v c g = done c (
+          gives_int (sum_good base places bytes a b a_is.light b_is.light span) (strictly ty _ v g)
+            (add_bits a b m n a_is b_is))
+      int_right (add wrapping) w v c g = done c (
+          gives_int (sum_good base places bytes a b a_is.light b_is.light span)
+            (wrapped_round ty _ v g) (add_bits a b m n a_is b_is))
+      int_right (sub strict) w v c g = done c (
+          gives_int (difference_good base places bytes a b a_is.light b_is.light span)
+            (strictly ty _ v g) (sub_bits a b m n a_is b_is))
+      int_right (sub wrapping) w v c g = done c (
+          gives_int (difference_good base places bytes a b a_is.light b_is.light span)
+            (wrapped_round ty _ v g) (sub_bits a b m n a_is b_is))
+      int_right (mul strict) w v c g = done c (
+          gives_int (product_good base places bytes a b a_is.light b_is.light span)
+            (strictly ty _ v g) (mul_bits a b m n a_is b_is))
+      int_right (mul wrapping) w v c g = done c (
+          gives_int (product_good base places bytes a b a_is.light b_is.light span)
+            (wrapped_round ty _ v g) (mul_bits a b m n a_is b_is))
+      int_right BinaryOp.bit_and w v c g = done c (
+          gives_int (and_good base places bytes a b a_is.light b_is.light span) (exactly g) (
+            bits_of a b m n a_is b_is bit_and _
+              (omega (bit_and-le_left (to_bits ty m) (to_bits ty n), to_bits-lt ty m)) refl))
+      int_right BinaryOp.bit_or w v c g = done c (
+          gives_int (or_good base places bytes a b a_is.light b_is.light span) (exactly g) (
+            bits_of a b m n a_is b_is bit_or _
+              (bit_or-lt-two-pow (width ty) _ _ (to_bits-lt ty m) (to_bits-lt ty n)) refl))
+      int_right BinaryOp.bit_xor w v c g = done c (
+          gives_int (xor_good base places bytes a b a_is.light b_is.light span) (exactly g) (
+            bits_of a b m n a_is b_is bit_xor _
+              (bit_xor-lt-two-pow (width ty) _ _ (to_bits-lt ty m) (to_bits-lt ty n)) refl))
       int_right eq w v c g = done c (as_flag (same_flag a b m n a_is b_is) g)
       int_right ne w v c g = done c (as_not (same_flag a b m n a_is b_is) refl g)
       int_right lt w v c g = done c (as_flag (below_flag a b m n a_is b_is) g)

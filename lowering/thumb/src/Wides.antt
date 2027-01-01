@@ -1,10 +1,11 @@
 -- SPDX-License-Identifier: Apache-2.0
 -- Numbers of up to 64 bits, as two words: reading them from memory and storing them.
-from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
 use ArmM.Syntax.Instr
 from ArmM.Syntax.Instr use Size
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
 from ThumbLowering.Assembly use bytes_of
-from ThumbLowering.Bytes use inside, outside, read_apart, read_back, read_number, read_small, stays_small, write_number
+from ThumbLowering.Bytes use
+    inside, outside, read_apart, read_back, read_number, read_small, stays_small, write_number
 from ThumbLowering.Commands use CanRun, Command, Roomy, after, store, store_two
 from ThumbLowering.Copies use Keeps, Steady
 from ThumbLowering.Numbers use Span, eight, four, length_of, number_read, one, two
@@ -26,7 +27,10 @@ abbrev pub fetch : Span → (from : ℕ → Term) → Wide
 fetch one from = record { low = Terms.load Instr.byte (from 0); high = zero_term }
 fetch two from = record { low = Terms.load Instr.half (from 0); high = zero_term }
 fetch four from = record { low = Terms.load Instr.word (from 0); high = zero_term }
-fetch eight from = record { low = Terms.load Instr.word (from 0); high = Terms.load Instr.word (from 4) }
+fetch eight from = record {
+  low = Terms.load Instr.word (from 0);
+  high = Terms.load Instr.word (from 4);
+}
 
 abbrev pub put_number : Span → (to : ℕ → Term) → Wide → Command
 put_number one to w = store Instr.byte (to 0) w.low
@@ -39,7 +43,12 @@ pub two_words : (bytes : ℕ → ℕ) (a : ℕ)
 two_words bytes a =
     let later : read_number bytes (a + 1 + 1 + 1 + 1) 4 ≡ read_number bytes (a + 4) 4 =
       ap (λ n. read_number bytes n 4) omega in
-    ap (λ n. bytes a + 256 * (bytes (a + 1) + 256 * (bytes (a + 1 + 1) + 256 * (bytes (a + 1 + 1 + 1) + 256 * n)))) later
+    ap
+      (λ n.
+        bytes a
+        + 256
+          * (bytes (a + 1) + 256 * (bytes (a + 1 + 1) + 256 * (bytes (a + 1 + 1 + 1) + 256 * n))))
+      later
     ∙ omega
 
 mod _ (base : ℕ) (places : Places) where
@@ -59,7 +68,8 @@ mod _ (base : ℕ) (places : Places) where
     pub usable : Usable bytes (fetch size from)
     pub is : number_at bytes (fetch size from) ≡ read_number bytes a (length_of size)
 
-  mod _ (from : ℕ → Term) (a length b changing : ℕ) (bytes : ℕ → ℕ) (small : (k : ℕ) → bytes k < 256)
+  mod _ (from : ℕ → Term) (a length b changing : ℕ) (bytes : ℕ → ℕ)
+      (small : (k : ℕ) → bytes k < 256)
       (steady : Steady base places from a length b changing bytes) where
     -- A load of one part.
     record Piece (unit : Size) (k : ℕ) : Type 0 where
@@ -72,8 +82,9 @@ mod _ (base : ℕ) (places : Places) where
         let (at_is, at_reads) = steady.is bytes k small (λ _ _. refl) omega in
         let (low, high) = covered places.ram a length (steady.inside omega) in
         record {
-          reads = (at_reads, ap (λ n. covers places.ram n (bytes_of unit)) at_is
-            ∙ covering places.ram (a + k) (bytes_of unit) omega omega);
+          reads = (at_reads,
+              ap (λ n. covers places.ram n (bytes_of unit)) at_is
+                ∙ covering places.ram (a + k) (bytes_of unit) omega omega);
           is = ap (λ n. read_number bytes n (bytes_of unit)) at_is;
           few = read_small bytes (value base bytes (from k)) (bytes_of unit) small;
         }
@@ -85,53 +96,81 @@ mod _ (base : ℕ) (places : Places) where
   fetches one from a b changing bytes small steady =
       let it = piece from a 1 b changing bytes small steady Instr.byte 0 omega omega in
       record {
-        usable = record { low_reads = it.reads; high_reads = tt; low_few = omega (it.few); high_few = omega;
-          low_depth = omega (steady.few 0); high_depth = omega };
+        usable = record {
+          low_reads = it.reads;
+          high_reads = tt;
+          low_few = omega it.few;
+          high_few = omega;
+          low_depth = omega (steady.few 0);
+          high_depth = omega;
+        };
         is = omega (it.is, ap (λ n. read_number bytes n 1) {x = a + 0} {y = a} omega);
       }
   fetches two from a b changing bytes small steady =
       let it = piece from a 2 b changing bytes small steady Instr.half 0 omega omega in
       record {
-        usable = record { low_reads = it.reads; high_reads = tt; low_few = omega (it.few); high_few = omega;
-          low_depth = omega (steady.few 0); high_depth = omega };
+        usable = record {
+          low_reads = it.reads;
+          high_reads = tt;
+          low_few = omega it.few;
+          high_few = omega;
+          low_depth = omega (steady.few 0);
+          high_depth = omega;
+        };
         is = omega (it.is, ap (λ n. read_number bytes n 2) {x = a + 0} {y = a} omega);
       }
   fetches four from a b changing bytes small steady =
       let it = piece from a 4 b changing bytes small steady Instr.word 0 omega omega in
       record {
-        usable = record { low_reads = it.reads; high_reads = tt; low_few = omega (it.few); high_few = omega;
-          low_depth = omega (steady.few 0); high_depth = omega };
+        usable = record {
+          low_reads = it.reads;
+          high_reads = tt;
+          low_few = omega it.few;
+          high_few = omega;
+          low_depth = omega (steady.few 0);
+          high_depth = omega;
+        };
         is = omega (it.is, ap (λ n. read_number bytes n 4) {x = a + 0} {y = a} omega);
       }
   fetches eight from a b changing bytes small steady =
       let it = piece from a 8 b changing bytes small steady Instr.word 0 omega omega in
       let more = piece from a 8 b changing bytes small steady Instr.word 4 omega omega in
       record {
-        usable = record { low_reads = it.reads; high_reads = more.reads; low_few = omega (it.few); high_few = omega (more.few);
-          low_depth = omega (steady.few 0); high_depth = omega (steady.few 4) };
-        is = omega only (it.is, more.is, two_words bytes a, ap (λ n. read_number bytes n 4) {x = a + 0} {y = a} omega);
+        usable = record {
+          low_reads = it.reads;
+          high_reads = more.reads;
+          low_few = omega it.few;
+          high_few = omega more.few;
+          low_depth = omega (steady.few 0);
+          high_depth = omega (steady.few 4);
+        };
+        is = omega only (it.is, more.is, two_words bytes a,
+            ap (λ n. read_number bytes n 4) {x = a + 0} {y = a} omega);
       }
 
-  pub record PutNumber (to : ℕ → Term) (a : ℕ) (size : Span) (w : Wide) (bytes : ℕ → ℕ) : Type 0 where
+  pub record PutNumber (to : ℕ → Term) (a : ℕ) (size : Span) (w : Wide) (bytes : ℕ → ℕ)
+      : Type 0 where
     pub roomy : Roomy (put_number size to w)
     pub can : CanRun base places (put_number size to w) bytes
     pub kept : Keeps base places a (length_of size) bytes (after base (put_number size to w) bytes)
     pub small : (k : ℕ) → after base (put_number size to w) bytes k < 256
-    pub is : read_number (after base (put_number size to w) bytes) a (length_of size) ≡ number_at bytes w % 256 ^ length_of size
+    pub is :
+        read_number (after base (put_number size to w) bytes) a (length_of size)
+        ≡ number_at bytes w % 256 ^ length_of size
 
   record StoredOne (to : ℕ → Term) (a : ℕ) (w : Wide) (bytes : ℕ → ℕ) (unit : Size) : Type 0 where
     roomy : Roomy (store unit (to 0) w.low)
     can : CanRun base places (store unit (to 0) w.low) bytes
     kept : Keeps base places a (bytes_of unit) bytes (after base (store unit (to 0) w.low) bytes)
     small : (k : ℕ) → after base (store unit (to 0) w.low) bytes k < 256
-    is : read_number (after base (store unit (to 0) w.low) bytes) a (bytes_of unit)
-      ≡ value base bytes w.low % 256 ^ bytes_of unit
+    is :
+        read_number (after base (store unit (to 0) w.low) bytes) a (bytes_of unit)
+        ≡ value base bytes w.low % 256 ^ bytes_of unit
 
   store_one : (to : ℕ → Term) (a : ℕ) (w : Wide) (bytes : ℕ → ℕ)
       → ((k : ℕ) → bytes k < 256)
       → Usable bytes w
-      → (unit : Size)
-      → Steady base places to a (bytes_of unit) a (bytes_of unit) bytes
+      → (unit : Size) → Steady base places to a (bytes_of unit) a (bytes_of unit) bytes
       → 0 < bytes_of unit
       → bytes_of unit ≤ 4
       → StoredOne to a w bytes unit
@@ -140,16 +179,21 @@ mod _ (base : ℕ) (places : Places) where
       let inside_it = steady.inside some in
       let at : value base bytes (to 0) ≡ a = to_is ∙ omega in
       let v : ℕ = value base bytes w.low in
-      let wrote : after base (store unit (to 0) w.low) bytes ≡ write_number bytes a (bytes_of unit) v =
+      let wrote : after base (store unit (to 0) w.low) bytes
+          ≡ write_number bytes a (bytes_of unit) v =
         λ j. write_number bytes (at j) (bytes_of unit) v in
       record {
-        roomy = (omega (steady.few 0), omega (usable.low_depth));
-        can = (to_reads, usable.low_reads, ap (λ n. covers places.ram n (bytes_of unit)) at ∙ inside_it);
+        roomy = (omega (steady.few 0), omega usable.low_depth);
+        can = (to_reads, usable.low_reads,
+            ap (λ n. covers places.ram n (bytes_of unit)) at ∙ inside_it);
         kept = λ o out. ap (λ (f : ℕ → ℕ). f o) wrote ∙ outside bytes a (bytes_of unit) v o out;
-        small = subst (λ (f : ℕ → ℕ). (k : ℕ) → f k < 256) (sym wrote) (stays_small bytes a (bytes_of unit) v small);
-        is = ap (λ (f : ℕ → ℕ). read_number f a (bytes_of unit)) wrote
-          ∙ number_read (write_number bytes a (bytes_of unit) v) a (bytes_of unit) v
-            (λ i less. inside bytes a (bytes_of unit) v i less);
+        small =
+            subst (λ (f : ℕ → ℕ). (k : ℕ) → f k < 256) (sym wrote)
+              (stays_small bytes a (bytes_of unit) v small);
+        is =
+            ap (λ (f : ℕ → ℕ). read_number f a (bytes_of unit)) wrote
+            ∙ number_read (write_number bytes a (bytes_of unit) v) a (bytes_of unit) v
+                λ i less. inside bytes a (bytes_of unit) v i less;
       }
 
   pub puts : (size : Span) (to : ℕ → Term) (a : ℕ) (w : Wide) (bytes : ℕ → ℕ)
@@ -159,13 +203,31 @@ mod _ (base : ℕ) (places : Places) where
       → PutNumber to a size w bytes
   puts one to a w bytes small usable steady =
       let it = store_one to a w bytes small usable Instr.byte steady omega omega in
-      record { roomy = it.roomy; can = it.can; kept = it.kept; small = it.small; is = it.is ∙ omega }
+      record {
+        roomy = it.roomy;
+        can = it.can;
+        kept = it.kept;
+        small = it.small;
+        is = it.is ∙ omega;
+      }
   puts two to a w bytes small usable steady =
       let it = store_one to a w bytes small usable Instr.half steady omega omega in
-      record { roomy = it.roomy; can = it.can; kept = it.kept; small = it.small; is = it.is ∙ omega }
+      record {
+        roomy = it.roomy;
+        can = it.can;
+        kept = it.kept;
+        small = it.small;
+        is = it.is ∙ omega;
+      }
   puts four to a w bytes small usable steady =
       let it = store_one to a w bytes small usable Instr.word steady omega omega in
-      record { roomy = it.roomy; can = it.can; kept = it.kept; small = it.small; is = it.is ∙ omega }
+      record {
+        roomy = it.roomy;
+        can = it.can;
+        kept = it.kept;
+        small = it.small;
+        is = it.is ∙ omega;
+      }
   puts eight to a w bytes small usable steady =
       let (to_is, to_reads) = steady.is bytes 0 small (λ _ _. refl) omega in
       let inside_it = steady.inside omega in
@@ -178,15 +240,22 @@ mod _ (base : ℕ) (places : Places) where
       let wrote : after base (store_two (to 0) w.low w.high) bytes ≡ both =
         λ j. write_number (write_number bytes (at j) 4 m) (at j + 4) 4 n in
       record {
-        roomy = (omega (steady.few 0), omega (usable.low_depth), usable.high_depth);
-        can = (to_reads, usable.low_reads, usable.high_reads, ap (λ n. covers places.ram n 8) at ∙ inside_it);
-        kept = λ o out. ap (λ (f : ℕ → ℕ). f o) wrote
-          ∙ outside first (a + 4) 4 n o (elim out [ inl low ↦ inl omega | inr high ↦ inr omega ])
-          ∙ outside bytes a 4 m o (elim out [ inl low ↦ inl low | inr high ↦ inr omega ]);
-        small = subst (λ (f : ℕ → ℕ). (k : ℕ) → f k < 256) (sym wrote)
-          (stays_small first (a + 4) 4 n (stays_small bytes a 4 m small));
-        is = ap (λ (f : ℕ → ℕ). read_number f a 8) wrote ∙ two_words both a
-          ∙ (λ j. (read_apart first (a + 4) 4 n a 4 (inr omega) ∙ read_back bytes a m (usable.low_few)) j
-            + 2 ^ 32 * read_back first (a + 4) n (usable.high_few) j)
-          ∙ omega (usable.low_few, usable.high_few);
+        roomy = (omega (steady.few 0), omega usable.low_depth, usable.high_depth);
+        can = (to_reads, usable.low_reads, usable.high_reads,
+            ap (λ n. covers places.ram n 8) at ∙ inside_it);
+        kept = λ o out.
+            ap (λ (f : ℕ → ℕ). f o) wrote
+            ∙ outside first (a + 4) 4 n o (elim out [ inl low ↦ inl omega | inr high ↦ inr omega ])
+            ∙ outside bytes a 4 m o (elim out [ inl low ↦ inl low | inr high ↦ inr omega ]);
+        small =
+            subst (λ (f : ℕ → ℕ). (k : ℕ) → f k < 256) (sym wrote)
+              (stays_small first (a + 4) 4 n (stays_small bytes a 4 m small));
+        is =
+            ap (λ (f : ℕ → ℕ). read_number f a 8) wrote
+            ∙ two_words both a
+            ∙ (λ j.
+                (read_apart first (a + 4) 4 n a 4 (inr omega) ∙ read_back bytes a m usable.low_few)
+                  j
+                + 2 ^ 32 * read_back first (a + 4) n usable.high_few j)
+            ∙ omega (usable.low_few, usable.high_few);
       }

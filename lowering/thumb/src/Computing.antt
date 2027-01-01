@@ -1,12 +1,12 @@
 -- SPDX-License-Identifier: Apache-2.0
 -- The instructions for each binary operation on words, and the number that they leave.
-from Prim.Native.Nat use bit_and, bit_or, bit_xor, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
 use ArmM.Arith
 use ArmM.Base.Bits
 from ArmM.Base.Bits use Word
 from ArmM.Syntax.Instr use Shift
-from ThumbLowering.Assembly use Low, next, number
+from Prim.Native.Nat use bit_and, bit_or, bit_xor, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
 use ThumbLowering.Assembly
+from ThumbLowering.Assembly use Low, next, number
 from ThumbLowering.Effects use put, val
 from ThumbLowering.Ground use Here
 from ThumbLowering.Ops use Op, byte, does, pair, product, sum
@@ -15,8 +15,10 @@ from ThumbLowering.Steps use past
 use ThumbLowering.Terms
 from ThumbLowering.Terms use Binary, apply
 from ThumbLowering.World use World
-from native.Bool use eqb, eqb-eq-false_iff, eqb-eq-true_iff, leb, leb-eq-false_iff, leb-eq-true_iff, ltb, ltb-eq-false_iff, ltb-eq-true_iff
 from native.Bits use two-pow-le-two-pow
+from native.Bool use
+    eqb, eqb-eq-false_iff, eqb-eq-true_iff, leb, leb-eq-false_iff, leb-eq-true_iff, ltb,
+    ltb-eq-false_iff, ltb-eq-true_iff
 from native.Nat use div-eq_of_lt, mul_comm, pow-add
 from std.Bool use Bool, cond, false, true
 from std.List use List, [], ◌∷◌
@@ -66,7 +68,8 @@ word_carry : (a b : Word) → (Arith.add_with_carry a b false).carry ≡ leb (2 
 unfolding Arith.add_with_carry
 word_carry a b = ap (leb (2 ^ 32)) omega
 
-word_difference : (a b : Word) → (Arith.add_with_carry a (Bits.invert b) true).result.val ≡ (a.val + (2 ^ 32 - b.val)) % 2 ^ 32
+word_difference : (a b : Word)
+    → (Arith.add_with_carry a (Bits.invert b) true).result.val ≡ (a.val + (2 ^ 32 - b.val)) % 2 ^ 32
 unfolding Arith.add_with_carry Bits.of Bits.invert
 word_difference a b = omega (Bits.val-lt {n = 32} b)
 
@@ -75,30 +78,41 @@ word_borrow : (a b : Word) → (Arith.add_with_carry a (Bits.invert b) true).car
 unfolding Arith.add_with_carry Bits.of Bits.invert
 word_borrow a b = by_test (leb b.val a.val) refl
   where
-    by_test : (t : Bool) → leb b.val a.val ≡ t → leb (2 ^ 32) (a.val + (2 ^ 32 - 1 - b.val) % 2 ^ 32 + 1) ≡ leb b.val a.val
-    by_test true e = (leb-eq-true_iff _ _).1 (omega ((leb-eq-true_iff _ _).0 e, Bits.val-lt {n = 32} b)) ∙ sym e
-    by_test false e = (leb-eq-false_iff _ _).1 (omega ((leb-eq-false_iff _ _).0 e, Bits.val-lt {n = 32} b)) ∙ sym e
+    by_test : (t : Bool)
+        → leb b.val a.val ≡ t
+        → leb (2 ^ 32) (a.val + (2 ^ 32 - 1 - b.val) % 2 ^ 32 + 1) ≡ leb b.val a.val
+    by_test true e =
+        (leb-eq-true_iff _ _).1 (omega ((leb-eq-true_iff _ _).0 e, Bits.val-lt {n = 32} b)) ∙ sym e
+    by_test false e =
+        (leb-eq-false_iff _ _).1 (omega ((leb-eq-false_iff _ _).0 e, Bits.val-lt {n = 32} b))
+        ∙ sym e
 
-word_all : (a b : Word) (c : Bool) → (Arith.add_with_carry a b c).result.val ≡ (a.val + b.val + cond c 1 0) % 2 ^ 32
+word_all : (a b : Word) (c : Bool)
+    → (Arith.add_with_carry a b c).result.val ≡ (a.val + b.val + cond c 1 0) % 2 ^ 32
 unfolding Arith.add_with_carry Bits.of
 word_all a b c = refl
 
-negative : (a : Word) → (Arith.add_with_carry (Bits.invert a) (Bits.word 0) true).result.val ≡ (2 ^ 32 - a.val) % 2 ^ 32
+negative : (a : Word)
+    → (Arith.add_with_carry (Bits.invert a) (Bits.word 0) true).result.val
+      ≡ (2 ^ 32 - a.val) % 2 ^ 32
 unfolding Arith.add_with_carry Bits.of Bits.invert
 negative a = omega (Bits.val-lt {n = 32} a)
 
-negative_carry : (a : Word) → (Arith.add_with_carry (Bits.invert a) (Bits.word 0) true).carry ≡ eqb a.val 0
+negative_carry :
+    (a : Word) → (Arith.add_with_carry (Bits.invert a) (Bits.word 0) true).carry ≡ eqb a.val 0
 unfolding Arith.add_with_carry Bits.of Bits.invert
 negative_carry a = by_test (eqb a.val 0) refl
   where
-    by_test : (t : Bool) → eqb a.val 0 ≡ t → leb (2 ^ 32) ((2 ^ 32 - 1 - a.val) % 2 ^ 32 + 0 % 2 ^ 32 + 1) ≡ eqb a.val 0
+    by_test : (t : Bool)
+        → eqb a.val 0 ≡ t
+        → leb (2 ^ 32) ((2 ^ 32 - 1 - a.val) % 2 ^ 32 + 0 % 2 ^ 32 + 1) ≡ eqb a.val 0
     by_test true e = (leb-eq-true_iff _ _).1 (omega ((eqb-eq-true_iff _ _).0 e)) ∙ sym e
     by_test false e = (leb-eq-false_iff _ _).1 (omega ((eqb-eq-false_iff _ _).0 e)) ∙ sym e
 
 equal_number : (a b : Word)
-    → (let r : Word = (Arith.add_with_carry a (Bits.invert b) true).result in
-       let n : Arith.Sum = Arith.add_with_carry (Bits.invert r) (Bits.word 0) true in
-       (Arith.add_with_carry r n.result n.carry).result.val ≡ cond (eqb a.val b.val) 1 0)
+    → let r : Word = (Arith.add_with_carry a (Bits.invert b) true).result in
+      let n : Arith.Sum = Arith.add_with_carry (Bits.invert r) (Bits.word 0) true in
+      (Arith.add_with_carry r n.result n.carry).result.val ≡ cond (eqb a.val b.val) 1 0
 equal_number a b =
     let r : Word = (Arith.add_with_carry a (Bits.invert b) true).result in
     let n : Arith.Sum = Arith.add_with_carry (Bits.invert r) (Bits.word 0) true in
@@ -109,46 +123,60 @@ equal_number a b =
     ∙ (λ i. (r.val + negative r i + cond (negative_carry r i) 1 0) % 2 ^ 32)
     ∙ by_test r.val (word_difference a b) small_a small_b (eqb a.val b.val) refl (eqb r.val 0) refl
   where
-    by_test : (r : ℕ) → r ≡ (a.val + (2 ^ 32 - b.val)) % 2 ^ 32 → a.val < 2 ^ 32 → b.val < 2 ^ 32
-        → (t : Bool) → eqb a.val b.val ≡ t → (z : Bool) → eqb r 0 ≡ z
+    by_test : (r : ℕ)
+        → r ≡ (a.val + (2 ^ 32 - b.val)) % 2 ^ 32
+        → a.val < 2 ^ 32
+        → b.val < 2 ^ 32
+        → (t : Bool) → eqb a.val b.val ≡ t
+        → (z : Bool) → eqb r 0 ≡ z
         → (r + (2 ^ 32 - r) % 2 ^ 32 + cond (eqb r 0) 1 0) % 2 ^ 32 ≡ cond (eqb a.val b.val) 1 0
     by_test r is sa sb true e true z = rw (e, z) (omega ((eqb-eq-true_iff _ _).0 z))
     by_test r is sa sb false e false z = rw (e, z) (omega (is, sa, sb, (eqb-eq-false_iff _ _).0 z))
-    by_test r is sa sb true e false z = absurd (omega (is, sa, sb, (eqb-eq-true_iff _ _).0 e, (eqb-eq-false_iff _ _).0 z))
-    by_test r is sa sb false e true z = absurd (omega (is, sa, sb, (eqb-eq-false_iff _ _).0 e, (eqb-eq-true_iff _ _).0 z))
+    by_test r is sa sb true e false z =
+        absurd (omega (is, sa, sb, (eqb-eq-true_iff _ _).0 e, (eqb-eq-false_iff _ _).0 z))
+    by_test r is sa sb false e true z =
+        absurd (omega (is, sa, sb, (eqb-eq-false_iff _ _).0 e, (eqb-eq-true_iff _ _).0 z))
 
 -- A number less itself, and less one more unless the carry is set.
-only_carry : (a : Word) (c : Bool) → (Arith.add_with_carry a (Bits.invert a) c).result.val ≡ cond c 0 (2 ^ 32 - 1)
+only_carry : (a : Word) (c : Bool)
+    → (Arith.add_with_carry a (Bits.invert a) c).result.val ≡ cond c 0 (2 ^ 32 - 1)
 unfolding Arith.add_with_carry Bits.of Bits.invert
 only_carry a true = omega (Bits.val-lt {n = 32} a)
 only_carry a false = omega (Bits.val-lt {n = 32} a)
 
 below_number : (a b : Word)
-    → (let c : Bool = (Arith.add_with_carry a (Bits.invert b) true).carry in
-       let r : Word = (Arith.add_with_carry a (Bits.invert a) c).result in
-       (Arith.add_with_carry (Bits.invert r) (Bits.word 0) true).result.val ≡ cond (ltb a.val b.val) 1 0)
+    → let c : Bool = (Arith.add_with_carry a (Bits.invert b) true).carry in
+      let r : Word = (Arith.add_with_carry a (Bits.invert a) c).result in
+      (Arith.add_with_carry (Bits.invert r) (Bits.word 0) true).result.val
+      ≡ cond (ltb a.val b.val) 1 0
 below_number a b =
     let c : Bool = (Arith.add_with_carry a (Bits.invert b) true).carry in
     let r : Word = (Arith.add_with_carry a (Bits.invert a) c).result in
-    negative r ∙ ap (λ n. (2 ^ 32 - n) % 2 ^ 32) (only_carry a c ∙ ap (λ t. cond t 0 (2 ^ 32 - 1)) (word_borrow a b))
+    negative r
+    ∙ ap (λ n. (2 ^ 32 - n) % 2 ^ 32)
+        (only_carry a c ∙ ap (λ t. cond t 0 (2 ^ 32 - 1)) (word_borrow a b))
     ∙ by_test (leb b.val a.val) refl
   where
-    by_test : (t : Bool) → leb b.val a.val ≡ t
+    by_test : (t : Bool)
+        → leb b.val a.val ≡ t
         → (2 ^ 32 - cond (leb b.val a.val) 0 (2 ^ 32 - 1)) % 2 ^ 32 ≡ cond (ltb a.val b.val) 1 0
     by_test true e = rw (e, (ltb-eq-false_iff a.val b.val).1 ((leb-eq-true_iff _ _).0 e)) refl
-    by_test false e = rw (e, (ltb-eq-true_iff a.val b.val).1 (omega ((leb-eq-false_iff _ _).0 e))) refl
+    by_test false e =
+        rw (e, (ltb-eq-true_iff a.val b.val).1 (omega ((leb-eq-false_iff _ _).0 e))) refl
 
 carry_number : (a b : Word)
-    → (let s : Arith.Sum = Arith.add_with_carry a b false in
-       let r : Word = (Arith.add_with_carry s.result (Bits.invert s.result) s.carry).result in
-       (Arith.add_with_carry r (Bits.word 1) false).result.val ≡ cond (leb (2 ^ 32) (a.val + b.val)) 1 0)
+    → let s : Arith.Sum = Arith.add_with_carry a b false in
+      let r : Word = (Arith.add_with_carry s.result (Bits.invert s.result) s.carry).result in
+      (Arith.add_with_carry r (Bits.word 1) false).result.val
+      ≡ cond (leb (2 ^ 32) (a.val + b.val)) 1 0
 carry_number a b =
     let s : Arith.Sum = Arith.add_with_carry a b false in
     let r : Word = (Arith.add_with_carry s.result (Bits.invert s.result) s.carry).result in
     word_sum r (Bits.word 1)
     ∙ ap (λ n. (n + (Bits.word 1).val) % 2 ^ 32)
         (only_carry s.result s.carry ∙ ap (λ t. cond t 0 (2 ^ 32 - 1)) (word_carry a b))
-    ∙ ap (λ n. (cond (leb (2 ^ 32) (a.val + b.val)) 0 (2 ^ 32 - 1) + n) % 2 ^ 32) (Bits.val-of-small 32 1 omega)
+    ∙ ap (λ n. (cond (leb (2 ^ 32) (a.val + b.val)) 0 (2 ^ 32 - 1) + n) % 2 ^ 32)
+        (Bits.val-of-small 32 1 omega)
     ∙ by_test (leb (2 ^ 32) (a.val + b.val))
   where
     by_test : (t : Bool) → (cond t 0 (2 ^ 32 - 1) + 1) % 2 ^ 32 ≡ cond t 1 0
@@ -175,31 +203,44 @@ xor_number a b = refl
 far_power : (k : ℕ) → 32 ≤ k → 2 ^ k ≡ 2 ^ 32 * 2 ^ (k - 32)
 far_power k far = ap (λ n. 2 ^ n) omega ∙ pow-add 2 32 (k - 32)
 
-pub left_number : (a b : Word) (c : Bool) → (Arith.shift Shift.lsl (b.val % 256) a c).result.val ≡ a.val * 2 ^ (b.val % 256) % 2 ^ 32
+pub left_number : (a b : Word) (c : Bool)
+    → (Arith.shift Shift.lsl (b.val % 256) a c).result.val ≡ a.val * 2 ^ (b.val % 256) % 2 ^ 32
 unfolding Arith.shift Bits.shl Bits.of
 left_number a b c = by_none (b.val % 256) (eqb (b.val % 256) 0) refl (leb 32 (b.val % 256)) refl
   where
-    by_none : (k : ℕ) (t : Bool) → eqb k 0 ≡ t → (far : Bool) → leb 32 k ≡ far
+    by_none : (k : ℕ) (t : Bool)
+        → eqb k 0 ≡ t
+        → (far : Bool) → leb 32 k ≡ far
         → (Arith.shift Shift.lsl k a c).result.val ≡ a.val * 2 ^ k % 2 ^ 32
-    by_none k true e far f = rw e (omega (Bits.val-lt {n = 32} a) ∙ ap (λ n. a.val * 2 ^ n % 2 ^ 32) (sym ((eqb-eq-true_iff _ _).0 e)))
+    by_none k true e far f = rw e (
+        omega (Bits.val-lt {n = 32} a)
+        ∙ ap (λ n. a.val * 2 ^ n % 2 ^ 32) (sym ((eqb-eq-true_iff _ _).0 e)))
     by_none k false e false f = rw (e, f) refl
     by_none k false e true f =
-        rw (e, f) (omega ∙ ap (λ n. a.val * n % 2 ^ 32) (sym (far_power k ((leb-eq-true_iff _ _).0 f))))
+        rw (e, f)
+          (omega ∙ ap (λ n. a.val * n % 2 ^ 32) (sym (far_power k ((leb-eq-true_iff _ _).0 f))))
 
 none_left : (a n : ℕ) → a < n → a / n ≡ 0
 none_left a n less = div-eq_of_lt less
 
-right_number : (a b : Word) (c : Bool) → (Arith.shift Shift.lsr (b.val % 256) a c).result.val ≡ a.val / 2 ^ (b.val % 256) % 2 ^ 32
+right_number : (a b : Word) (c : Bool)
+    → (Arith.shift Shift.lsr (b.val % 256) a c).result.val ≡ a.val / 2 ^ (b.val % 256) % 2 ^ 32
 unfolding Arith.shift Bits.shr Bits.of
 right_number a b c = by_none (b.val % 256) (eqb (b.val % 256) 0) refl (leb 32 (b.val % 256)) refl
   where
     by_power : (k : ℕ) → 32 ≤ k → a.val < 2 ^ k
     by_power k far = omega (Bits.val-lt {n = 32} a, two-pow-le-two-pow 32 k far)
-    by_none : (k : ℕ) (t : Bool) → eqb k 0 ≡ t → (far : Bool) → leb 32 k ≡ far
+
+    by_none : (k : ℕ) (t : Bool)
+        → eqb k 0 ≡ t
+        → (far : Bool) → leb 32 k ≡ far
         → (Arith.shift Shift.lsr k a c).result.val ≡ a.val / 2 ^ k % 2 ^ 32
-    by_none k true e far f = rw e (omega (Bits.val-lt {n = 32} a) ∙ ap (λ n. a.val / 2 ^ n % 2 ^ 32) (sym ((eqb-eq-true_iff _ _).0 e)))
+    by_none k true e far f = rw e (
+        omega (Bits.val-lt {n = 32} a)
+        ∙ ap (λ n. a.val / 2 ^ n % 2 ^ 32) (sym ((eqb-eq-true_iff _ _).0 e)))
     by_none k false e false f = rw (e, f) refl
-    by_none k false e true f = rw (e, f) (omega (none_left a.val (2 ^ k) (by_power k ((leb-eq-true_iff _ _).0 f))))
+    by_none k false e true f =
+        rw (e, f) (omega (none_left a.val (2 ^ k) (by_power k ((leb-eq-true_iff _ _).0 f))))
 
 mod _ (t : Low) (x : Here) (room : number t < 7) where
   u : Low
@@ -275,14 +316,18 @@ mod _ (t : Low) (x : Here) (room : number t < 7) where
     is =
         let y : Here = turn (sum true t t (next t)) x in
         let z : Here = turn (pair Assembly.rsb (next t) t) y in
-        let r : Word = (Arith.add_with_carry (val x t) (Bits.invert (val x (next t))) true).result in
+        let r : Word =
+          (Arith.add_with_carry (val x t) (Bits.invert (val x (next t))) true).result in
         let first : val y t ≡ r = same_t (past false x) r in
         let n : Word → Arith.Sum = λ w. Arith.add_with_carry (Bits.invert w) (Bits.word 0) true in
         let kept : val z t ≡ val y t = at_t (past false y) (n (val y t)).result in
-        let second : val z (next t) ≡ (n (val y t)).result = same_u (past false y) (n (val y t)).result in
-        ap (λ (w : Word). w.val) (same_t (past false z) (Arith.add_with_carry (val z t) (val z (next t)) z.flags.c).result)
+        let second : val z (next t) ≡ (n (val y t)).result =
+          same_u (past false y) (n (val y t)).result in
+        ap (λ (w : Word). w.val)
+          (same_t (past false z) (Arith.add_with_carry (val z t) (val z (next t)) z.flags.c).result)
         ∙ (λ i. (Arith.add_with_carry (kept i) (second i) (n (val y t)).carry).result.val)
-        ∙ (λ i. (Arith.add_with_carry (first i) (n (first i)).result (n (first i)).carry).result.val)
+        ∙ (λ i.
+            (Arith.add_with_carry (first i) (n (first i)).result (n (first i)).carry).result.val)
         ∙ equal_number (val x t) (val x (next t));
     below = λ s less. simp (below_t s less, below_u s less);
     above = simp put_upper;
@@ -294,7 +339,9 @@ mod _ (t : Low) (x : Here) (room : number t < 7) where
         let z : Here = turn (pair Assembly.sbc t t) y in
         let r : Word = (Arith.add_with_carry (val x t) (Bits.invert (val x t)) c).result in
         let first : val z t ≡ r = same_t (past false y) r in
-        ap (λ (w : Word). w.val) (same_t (past false z) (Arith.add_with_carry (Bits.invert (val z t)) (Bits.word 0) true).result)
+        ap (λ (w : Word). w.val)
+          (same_t (past false z)
+            (Arith.add_with_carry (Bits.invert (val z t)) (Bits.word 0) true).result)
         ∙ (λ i. (Arith.add_with_carry (Bits.invert (first i)) (Bits.word 0) true).result.val)
         ∙ below_number (val x t) (val x (next t));
     below = λ s less. simp (below_t s less, below_u s less);
@@ -308,7 +355,8 @@ mod _ (t : Low) (x : Here) (room : number t < 7) where
         let first : val y t ≡ s.result = same_t (past false x) s.result in
         let less : Word → Word = λ w. (Arith.add_with_carry w (Bits.invert w) s.carry).result in
         let second : val z t ≡ less (val y t) = same_t (past false y) (less (val y t)) in
-        ap (λ (w : Word). w.val) (same_t (past false z) (Arith.add_with_carry (val z t) (Bits.word 1) false).result)
+        ap (λ (w : Word). w.val)
+          (same_t (past false z) (Arith.add_with_carry (val z t) (Bits.word 1) false).result)
         ∙ (λ i. (Arith.add_with_carry (second i) (Bits.word 1) false).result.val)
         ∙ (λ i. (Arith.add_with_carry (less (first i)) (Bits.word 1) false).result.val)
         ∙ carry_number (val x t) (val x (next t));

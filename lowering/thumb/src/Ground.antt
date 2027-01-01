@@ -1,6 +1,5 @@
 -- SPDX-License-Identifier: Apache-2.0
 -- What compiled code needs of the processor that it runs on, and that it finds its next instruction.
-from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
 use ArmM.Base.Bits
 from ArmM.Base.Bits use Word
 use ArmM.Base.List
@@ -19,9 +18,10 @@ use ArmM.State.Regs
 from ArmM.State.Regs use Flags, General, Regs
 from ArmM.State.System use System
 use ArmM.Step
-from ThumbLowering.World use Area, Places, World, covers, goes_on, serve
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
 from ThumbLowering.Bytes use read_number
-from std.Bool use Bool, beq, false, true, not, ◌&&◌
+from ThumbLowering.World use Area, Places, World, covers, goes_on, serve
+from std.Bool use Bool, beq, false, not, true, ◌&&◌
 from std.Logic use ◌⊎◌
 from std.Option use none, some
 from std.Path use refl, ◌≡◌
@@ -39,7 +39,13 @@ abbrev pub core_of : Core → Here → Core
 core_of b x = record b {
   activity = Activity.running;
   regs = record b.regs {
-    general = x.general; flags = x.flags; lr = x.lr; pc = x.pc; next = x.next; thumb = true; block = 0;
+    general = x.general;
+    flags = x.flags;
+    lr = x.lr;
+    pc = x.pc;
+    next = x.next;
+    thumb = true;
+    block = 0;
   };
 }
 
@@ -51,38 +57,48 @@ module _ (i : Implementation) (system : System) (regs : Regs) where
   attributed fetching at = Protection.attribute i system fetching regs.secure at
 
   abbrev pub permitted : (writes fetches : Bool) → Word → Permission
-  permitted writes fetches at = Protection.protect i.arch system
-      (Priority.wants_negative i.arch system regs regs.secure) regs.secure false
-      (record {
-        writes = writes; fetches = fetches; privileged = Regs.privileged_in regs regs.secure;
-      }) at
+  permitted writes fetches at =
+      Protection.protect i.arch system (Priority.wants_negative i.arch system regs regs.secure)
+        regs.secure false
+        (record {
+          writes = writes;
+          fetches = fetches;
+          privileged = Regs.privileged_in regs regs.secure;
+        })
+        at
 
   -- Loads and stores reach these addresses, in the processor's own security state.
   pub record Open (area : Area) : Type 0 where
-    pub own : (at : Word) (size : ℕ) → covers area at.val size ≡ true
+    pub own : (at : Word) (size : ℕ)
+        → covers area at.val size ≡ true
         → (attributed false at).to_secure ≡ regs.secure
-    pub allowed : (writes : Bool) (at : Word) (size : ℕ) → covers area at.val size ≡ true
+    pub allowed : (writes : Bool) (at : Word) (size : ℕ)
+        → covers area at.val size ≡ true
         → (permitted writes false at).allowed ≡ true
-    pub plain : (at : Word) (size : ℕ) → covers area at.val size ≡ true
+    pub plain : (at : Word) (size : ℕ)
+        → covers area at.val size ≡ true
         → Memory.in_system_space at.val ≡ false
 
   -- No interrupt is due, code can be fetched from its place, and the rest read and written.
   pub record Ground (places : Places) : Type 0 where
     pub quiet :
         Priority.preempts i.arch system (Priority.execution_priority i.arch system regs) ≡ none
-    pub code_own : (at : Word) → covers places.code at.val 2 ≡ true
+    pub code_own : (at : Word)
+        → covers places.code at.val 2 ≡ true
         → (attributed true at).to_secure ≡ regs.secure
-    pub code_open : (at : Word) → covers places.code at.val 2 ≡ true
-        → (permitted false true at).allowed ≡ true
+    pub code_open :
+        (at : Word) → covers places.code at.val 2 ≡ true → (permitted false true at).allowed ≡ true
     pub ram : Open places.ram
     pub devices : Open places.devices
-    pub ram_normal : (writes : Bool) (at : Word) (size : ℕ) → covers places.ram at.val size ≡ true
+    pub ram_normal : (writes : Bool) (at : Word) (size : ℕ)
+        → covers places.ram at.val size ≡ true
         → is_device (permitted writes false at).kind ≡ false
     -- The processor has the large instruction set, and lets loads and stores be unaligned.
     pub mainline : is_mainline i.arch ≡ true
     pub unaligned : List.has (Banked.at system.configuration regs.secure) 3 ≡ false
     -- The architecture promises nothing for an unaligned access across such a boundary.
-    pub ram_in_one_region : (at : Word) (size : ℕ) → covers places.ram at.val size ≡ true
+    pub ram_in_one_region : (at : Word) (size : ℕ)
+        → covers places.ram at.val size ≡ true
         → Memory.crosses at size ≡ false
     pub code_fits : places.code.end < 2 ^ 32
     pub ram_fits : places.ram.end ≤ 2 ^ 32
@@ -103,7 +119,8 @@ of_one_side : (s : Bool) → (not s && not (beq false s)) ≡ false
 of_one_side true = refl
 of_one_side false = refl
 
-module _ {i : Implementation} {b : Core} {places : Places} (ground : Ground i b.system b.regs places) where
+module _ {i : Implementation} {b : Core} {places : Places}
+    (ground : Ground i b.system b.regs places) where
   pub half_fetched : (x : Here) (at : Word) (w : World)
       → covers places.code at.val 2 ≡ true
       → serve places (Step.fetch_half at i (core_of b x)) w
@@ -111,7 +128,8 @@ module _ {i : Implementation} {b : Core} {places : Places} (ground : Ground i b.
   unfolding Step.fetch_half serve Prog.bind Priority.wants_negative
   half_fetched x at w inside =
       rw (ground.code_own at inside, never_both i.arch.security b.regs.secure,
-          never_neither b.regs.secure, ground.code_open at inside, inside) refl
+          never_neither b.regs.secure, ground.code_open at inside, inside)
+        refl
 
   abbrev pub half_at : World → ℕ → ℕ
   half_at w at = read_number w.bytes at 2 % 0x10000
@@ -119,17 +137,20 @@ module _ {i : Implementation} {b : Core} {places : Places} (ground : Ground i b.
   pub narrow_fetched : (x : Here) (w : World)
       → covers places.code x.pc.val 2 ≡ true
       → Narrow.starts_wide (half_at w x.pc.val) ≡ false
-      → serve places (Step.fetch i (core_of b x)) w ≡ some (((half_at w x.pc.val, false), core_of b x), w)
+      → serve places (Step.fetch i (core_of b x)) w
+        ≡ some (((half_at w x.pc.val, false), core_of b x), w)
   unfolding Step.fetch serve Prog.bind
-  narrow_fetched x w inside narrow =
-      goes_on places (half_fetched x x.pc w inside) (rw narrow refl)
+  narrow_fetched x w inside narrow = goes_on places (half_fetched x x.pc w inside) (rw narrow refl)
 
   pub wide_fetched : (x : Here) (w : World)
       → covers places.code x.pc.val 2 ≡ true
       → covers places.code (Bits.word (x.pc.val + 2)).val 2 ≡ true
       → Narrow.starts_wide (half_at w x.pc.val) ≡ true
       → serve places (Step.fetch i (core_of b x)) w
-        ≡ some (((half_at w x.pc.val * 0x10000 + half_at w (Bits.word (x.pc.val + 2)).val, true), core_of b x), w)
+        ≡ some (((half_at w x.pc.val * 0x10000 + half_at w (Bits.word (x.pc.val + 2)).val, true),
+              core_of b x),
+            w)
   unfolding Step.fetch serve Prog.bind
-  wide_fetched x w inside inside' wide =
-      goes_on places (half_fetched x x.pc w inside) (rw (wide, ground.code_own (Bits.word (x.pc.val + 2)) inside', of_one_side b.regs.secure) (goes_on places (half_fetched x (Bits.word (x.pc.val + 2)) w inside') refl))
+  wide_fetched x w inside inside' wide = goes_on places (half_fetched x x.pc w inside) (
+      rw (wide, ground.code_own (Bits.word (x.pc.val + 2)) inside', of_one_side b.regs.secure)
+        (goes_on places (half_fetched x (Bits.word (x.pc.val + 2)) w inside') refl))

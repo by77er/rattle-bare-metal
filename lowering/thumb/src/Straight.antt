@@ -1,44 +1,42 @@
 -- SPDX-License-Identifier: Apache-2.0
 -- Statements that only change locals and memory, as commands.
-from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
-from RattleDenotation.Context use Action, Context, concrete, gives, has_type
-from RattleDenotation.Denotation use Flow, finish_with, normally, or_fault, run_action, run_statement, write
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌+◌, ◌^◌
+from RattleDenotation.Context use Action, Context, gives, has_type
+from RattleDenotation.Denotation use
+    Flow, finish_with, normally, or_fault, run_action, run_statement
 from RattleDenotation.Expressions use Locals, evaluate, gives_in, read, read_as, update
 from RattleDenotation.Operations use Call, Op
-from RattleLanguage.Bytes use Bytes
 from RattleLanguage.Layout use layout_of
 from RattleLanguage.Layout.Scalars use Layout
 from RattleLanguage.Operators use binary_mode, binary_value
-from RattleLanguage.Options use bind, is_some, only_if
+from RattleLanguage.Options use bind, only_if
 from RattleLanguage.Proofs.Options use bind_found, only_if_found
-use RattleLanguage.Syntax
-from RattleLanguage.Syntax use BinaryOp, Local, Mode, Operand, Place, Rvalue, Statement, Ty, any_nan, saturating, strict, wrapping
+from RattleLanguage.Syntax use
+    BinaryOp, Local, Mode, Operand, Rvalue, Statement, Ty, any_nan, saturating, strict, wrapping
 from RattleLanguage.Target use Target, little_endian
-from RattleLanguage.Types use Concrete, same_type
-from RattleLanguage.Value use Pointer, Value
+from RattleLanguage.Types use same_type
+from RattleLanguage.Value use Value
 from RattleMemory.Memory use Memory
 from RattleTrees.Node use fault, ret, ◌⊕◌
 from RattleTrees.Proofs.Tree use pure-bind, root-node
 from RattleTrees.Tree use Tree, root, ◌>>=◌
 from ThumbLowering.Commands use CanRun, Command, Roomy, after, nothing
 from ThumbLowering.Copies use copy
-from ThumbLowering.Homes use HasValue, Home, Placed, at_home
-from ThumbLowering.Matching use IsHome, Matches, Setting, Taken, assigned, home_apart, home_steady, plan, within
+from ThumbLowering.Homes use Home, Placed, at_home
+from ThumbLowering.Matching use IsHome, Matches, Setting, assigned, home_apart, home_steady, plan
 from ThumbLowering.Numbers use Span, numeric
 from ThumbLowering.Operands use operate, right
 from ThumbLowering.Putting use Elsewhere, PutsValue, is_from, place_terms, put, put_right, put_wide
-from ThumbLowering.Reaches use Reaches, ends, faulted, faults, faults-bind, reaches-bind, returned
+from ThumbLowering.Reaches use Reaches, ends, faulted, faults, faults-bind, returned
 from ThumbLowering.Reading use Shows, is_read, operand_number, operand_right, typed_found
-use ThumbLowering.Terms
-from ThumbLowering.Terms use Term
 from ThumbLowering.Wides use Wide, fetch, number_at, put_number
-from native.Bool use eqb, eqb-eq-true_iff
+from native.Bool use eqb-eq-true_iff
 from native.List use get_elem?
 from native.Nat use mod-eq_of_lt, suc_inj
 from std.Bool use Bool, cond, false, false≢true, not, true, true≢false
 from std.List use List, ◌∷◌
 from std.Logic use inl, inr, ◌⊎◌
-from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Option use Option, none, some, some-injective
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
 -- Whether a result needs no choice of a NaN's bits.
@@ -49,29 +47,29 @@ mod _ (context : Context) (homes : List Home) where
   -- What puts an expression's value in the home of a local.
   abbrev pub compute : Home → Local → Rvalue → Option Command
   compute home target (Rvalue.operand o) =
-      cond (is_read o target) (some nothing) (put context homes home.type home.layout.size (at_home home) o)
+      cond (is_read o target) (some nothing)
+        (put context homes home.type home.layout.size (at_home home) o)
   compute home target (Rvalue.binary op _ left right) =
       bind (only_if (is_plain (binary_mode op)) tt) λ _.
-      bind (numeric context.declarations.target home.type) λ span.
-      bind (operand_number context homes left) λ (left_type, a).
-      bind (operand_number context homes right) λ (right_type, b).
-      bind (operate context.declarations.target op left_type right_type a b) λ w.
-      some (put_number span (at_home home) w)
-  compute home target (Rvalue.load place) =
-      bind (place_terms context homes place) λ (own, terms).
-      bind (only_if (same_type home.type own) tt) λ _. elim (numeric context.declarations.target home.type) [
-        | some span ↦ some (put_number span (at_home home) (fetch span terms))
-        | none ↦ only_if (not (is_from place target)) (copy home.layout.size (at_home home) terms)
-      ]
+        bind (numeric context.declarations.target home.type) λ span.
+          bind (operand_number context homes left) λ (left_type, a).
+            bind (operand_number context homes right) λ (right_type, b).
+              bind (operate context.declarations.target op left_type right_type a b)
+                λ w. some (put_number span (at_home home) w)
+  compute home target (Rvalue.load place) = bind (place_terms context homes place) λ (own, terms).
+      bind (only_if (same_type home.type own) tt) λ _.
+        elim (numeric context.declarations.target home.type) [
+          | some span ↦ some (put_number span (at_home home) (fetch span terms))
+          | none ↦ only_if (not (is_from place target)) (copy home.layout.size (at_home home) terms)
+        ]
   compute home target _ = none
 
   -- There is none for control flow, and for what isn't compiled yet.
   abbrev pub straight : Statement → Option Command
-  straight (Statement.assign target rvalue) = bind (get_elem? homes (suc target)) λ home. compute home target rvalue
-  straight (Statement.store place o) =
-      bind (place_terms context homes place) λ (own, terms).
-      bind (layout_of context.declarations own) λ layout.
-      put context homes own layout.size terms o
+  straight (Statement.assign target rvalue) =
+      bind (get_elem? homes (suc target)) λ home. compute home target rvalue
+  straight (Statement.store place o) = bind (place_terms context homes place) λ (own, terms).
+      bind (layout_of context.declarations own) λ layout. put context homes own layout.size terms o
   straight (Statement.label _) = some nothing
   straight _ = none
 
@@ -79,7 +77,8 @@ mod _ (s : Setting) (little : s.context.declarations.target.endianness ≡ littl
   abbrev target : Target
   target = s.context.declarations.target
 
-  pub record Did (tree : Tree (Op ⊕ Call) Flow) (c : Command) (bytes : ℕ → ℕ) (blocks : Memory) : Type 0 where
+  pub record Did (tree : Tree (Op ⊕ Call) Flow) (c : Command) (bytes : ℕ → ℕ) (blocks : Memory)
+      : Type 0 where
     pub locals : Locals
     pub new_blocks : Memory
     pub reaches : Reaches target blocks tree new_blocks (returned (normally locals))
@@ -89,128 +88,185 @@ mod _ (s : Setting) (little : s.context.declarations.target.endianness ≡ littl
 
   -- Either MIR is at fault, or both do the same.
   abbrev pub Agrees : Tree (Op ⊕ Call) Flow → Command → (ℕ → ℕ) → Memory → Type 0
-  Agrees tree c bytes blocks = ((m : Memory) × Reaches target blocks tree m faulted) ⊎ Did tree c bytes blocks
+  Agrees tree c bytes blocks =
+      ((m : Memory) × Reaches target blocks tree m faulted) ⊎ Did tree c bytes blocks
 
-  pub shows_all : {bytes : ℕ → ℕ} {locals : Locals} {blocks : Memory} (used : Local → Bool) → Matches s bytes locals blocks
+  pub shows_all : {bytes : ℕ → ℕ} {locals : Locals} {blocks : Memory} (used : Local → Bool)
+      → Matches s bytes locals blocks
       → Shows s little used bytes locals
-  shows_all used matches = record { small = matches.small; shown = λ x home v _. matches.shown x home v }
+  shows_all used matches = record {
+    small = matches.small;
+    shown = λ x home v _. matches.shown x home v;
+  }
 
   -- An assignment, once its value is at the local's home.
-  pub finishes : {bytes : ℕ → ℕ} {locals : Locals} {blocks : Memory} (target_local : Local) (home : Home) (v : Value) (c : Command)
+  pub finishes :
+      {bytes : ℕ → ℕ} {locals : Locals} {blocks : Memory} (target_local : Local) (home : Home)
+      (v : Value) (c : Command)
       → IsHome s (suc target_local) home
       → Matches s bytes locals blocks
       → PutsValue s little (s.base + home.offset) home.layout v bytes c
       → Agrees (finish_with s.context s.types locals target_local v) c bytes blocks
-  finishes {bytes} {locals} {blocks} x home v c home_is matches puts = by_type (has_type s.context v it.type) refl
+  finishes {bytes} {locals} {blocks} x home v c home_is matches puts =
+      by_type (has_type s.context v it.type) refl
     where
       it : Placed s.context 0 s.extent (s.result ∷ s.types) (suc x) home
       it = (plan s).each (suc x) home home_is
 
-      there : (b : Bool) → has_type s.context v it.type ≡ b
+      there : (b : Bool)
+          → has_type s.context v it.type ≡ b
           → finish_with s.context s.types locals x v
             ≡ or_fault (bind (only_if b (update locals x v)) λ changed. some (normally changed))
       there b typed =
-          (λ j. or_fault (bind (bind (it.typed j) λ ty. only_if (has_type s.context v ty) (update locals x v)) λ changed. some (normally changed)))
-          ∙ (λ j. or_fault (bind (only_if (typed j) (update locals x v)) λ changed. some (normally changed)))
+          (λ j. or_fault (
+            bind (bind (it.typed j) λ ty. only_if (has_type s.context v ty) (update locals x v))
+              λ changed. some (normally changed)))
+          ∙ λ j.
+              or_fault
+                (bind (only_if (typed j) (update locals x v)) λ changed. some (normally changed))
 
-      by_type : (b : Bool) → has_type s.context v it.type ≡ b
+      by_type : (b : Bool)
+          → has_type s.context v it.type ≡ b
           → Agrees (finish_with s.context s.types locals x v) c bytes blocks
       by_type false typed = inl (blocks, faults (ap root (there false typed) ∙ root-node fault))
       by_type true typed =
           let found = typed_found s.context v it.type typed in
-          let alike : found.layout ≡ home.layout = some-injective _ _
-            (sym found.laid ∙ ap (layout_of s.context.declarations) (some-injective _ _ (sym found.own_is ∙ it.own)) ∙ it.laid) in
+          let alike : found.layout ≡ home.layout = some-injective _ _ (
+            sym found.laid
+            ∙ ap (layout_of s.context.declarations) (some-injective _ _ (sym found.own_is ∙ it.own))
+            ∙ it.laid) in
           inr (record {
             locals = update locals x v;
             new_blocks = blocks;
-            reaches = ends (ap root (there true typed) ∙ root-node (ret (normally (update locals x v))));
+            reaches =
+                ends (ap root (there true typed) ∙ root-node (ret (normally (update locals x v))));
             roomy = puts.roomy;
             can = puts.can;
-            matches = assigned s {blocks = blocks} matches (after s.base c bytes) puts.small (suc x) home home_is puts.kept x v refl
-              (puts.shows 0 found.encoded (ap (λ (l : Layout). l.encode 0 v) (sym alike) ∙ found.is));
+            matches =
+                assigned s {blocks = blocks} matches (after s.base c bytes) puts.small (suc x) home
+                  home_is puts.kept x v refl
+                  (puts.shows 0 found.encoded
+                    (ap (λ (l : Layout). l.encode 0 v) (sym alike) ∙ found.is));
           })
 
   -- The address of a home is always the same.
-  nothing_moves : (x : Local) (home : Home) (o : Operand) → is_read o x ≡ false → IsHome s (suc x) home
+  nothing_moves : (x : Local) (home : Home) (o : Operand)
+      → is_read o x ≡ false
+      → IsHome s (suc x) home
       → Elsewhere s little o (s.base + home.offset) home.layout.size
   nothing_moves x home o other home_is y another used another_is filled _ =
       elim (home_apart s (suc x) (suc y) home another
-        (λ same. true≢false (sym used ∙ ap (is_read o) (sym (suc_inj same)) ∙ other)) home_is another_is) [
-          | inl before ↦ inl (omega before)
-          | inr past ↦ inr (omega past)
-        ]
+        (λ same. true≢false (sym used ∙ ap (is_read o) (sym (suc_inj same)) ∙ other)) home_is
+        another_is) [ inl before ↦ inl (omega before) | inr past ↦ inr (omega past) ]
 
   -- An expression that only computes. MIR gives it a value, or is at fault.
-  gives_value : {bytes : ℕ → ℕ} {locals : Locals} {blocks : Memory} (x : Local) (home : Home) (action : Option Action) (c : Command)
+  gives_value :
+      {bytes : ℕ → ℕ} {locals : Locals} {blocks : Memory} (x : Local) (home : Home)
+      (action : Option Action) (c : Command)
       → IsHome s (suc x) home
       → Matches s bytes locals blocks
-      → (v : Value)
-      → action ≡ gives v
+      → (v : Value) → action ≡ gives v
       → PutsValue s little (s.base + home.offset) home.layout v bytes c
       → Agrees (run_action action >>= finish_with s.context s.types locals x) c bytes blocks
   gives_value {bytes} {locals} {blocks} x home action c home_is matches v is puts =
-      subst (λ t. Agrees t c bytes blocks) (sym (ap (λ a. run_action a >>= finish_with s.context s.types locals x) is ∙ pure-bind v _))
-        (finishes {bytes = bytes} {locals = locals} {blocks = blocks} x home v c home_is matches puts)
+      subst (λ t. Agrees t c bytes blocks)
+        (sym (ap (λ a. run_action a >>= finish_with s.context s.types locals x) is ∙ pure-bind v _))
+        (finishes {bytes = bytes} {locals = locals} {blocks = blocks} x home v c home_is matches
+          puts)
 
-  no_value : {bytes : ℕ → ℕ} {locals : Locals} {blocks : Memory} (x : Local) (action : Option Action) (c : Command)
+  no_value :
+      {bytes : ℕ → ℕ} {locals : Locals} {blocks : Memory} (x : Local) (action : Option Action)
+      (c : Command)
       → action ≡ none
       → Agrees (run_action action >>= finish_with s.context s.types locals x) c bytes blocks
-  no_value {locals = locals} {blocks = blocks} x action c is =
-      inl (blocks, faults-bind (finish_with s.context s.types locals x)
+  no_value {locals = locals} {blocks = blocks} x action c is = inl (blocks,
+      faults-bind (finish_with s.context s.types locals x)
         (faults (ap (λ a. root (run_action a)) is ∙ root-node fault)))
 
-  pub assigns_operand : {bytes : ℕ → ℕ} {locals : Locals} {blocks : Memory} (x : Local) (home : Home) (o : Operand) (c : Command)
+  pub assigns_operand :
+      {bytes : ℕ → ℕ} {locals : Locals} {blocks : Memory} (x : Local) (home : Home) (o : Operand)
+      (c : Command)
       → IsHome s (suc x) home
       → compute s.context s.homes home x (Rvalue.operand o) ≡ some c
       → Matches s bytes locals blocks
-      → Agrees (run_statement s.context s.types (Statement.assign x (Rvalue.operand o)) locals) c bytes blocks
+      → Agrees
+          (run_statement s.context s.types (Statement.assign x (Rvalue.operand o)) locals)
+          c bytes blocks
   assigns_operand {bytes} {locals} {blocks} x home o c home_is compiled matches =
       by_value (read s.context locals o) refl
     where
-      here : (v : Value) → read s.context locals o ≡ some v → (b : Bool) → is_read o x ≡ b
-          → cond b (some nothing) (put s.context s.homes home.type home.layout.size (at_home home) o) ≡ some c
+      here : (v : Value)
+          → read s.context locals o ≡ some v
+          → (b : Bool) → is_read o x ≡ b
+          → cond b
+              (some nothing)
+              (put s.context s.homes home.type home.layout.size (at_home home) o)
+            ≡ some c
           → PutsValue s little (s.base + home.offset) home.layout v bytes c
       here v given false other compiled =
-          put_right s little {bytes = bytes} {locals = locals} home.type home.layout (at_home home) (s.base + home.offset) o c v
-            ((plan s).each (suc x) home home_is).laid compiled (shows_all (is_read o) matches) given
+          put_right s little {bytes = bytes} {locals = locals} home.type home.layout (at_home home)
+            (s.base + home.offset) o c v ((plan s).each (suc x) home home_is).laid compiled
+            (shows_all (is_read o) matches) given
             (home_steady s (suc x) home (s.base + home.offset) home.layout.size bytes home_is)
             (nothing_moves x home o other home_is)
-      here v given true same compiled = subst (PutsValue s little (s.base + home.offset) home.layout v bytes) (some-injective _ _ compiled) (record {
-        roomy = tt;
-        can = tt;
-        kept = λ _ _. refl;
-        small = matches.small;
-        shows = λ _ _ _. matches.shown x home v home_is (itself o same given);
-      })
+      here v given true same compiled =
+          subst (PutsValue s little (s.base + home.offset) home.layout v bytes)
+            (some-injective _ _ compiled)
+            (record {
+              roomy = tt;
+              can = tt;
+              kept = λ _ _. refl;
+              small = matches.small;
+              shows = λ _ _ _. matches.shown x home v home_is (itself o same given);
+            })
         where
-          itself : (o : Operand) → is_read o x ≡ true → read s.context locals o ≡ some v → locals x ≡ some v
-          itself (Operand.copy y) same given = ap locals (sym ((eqb-eq-true_iff y x).0 same)) ∙ given
+          itself : (o : Operand)
+              → is_read o x ≡ true
+              → read s.context locals o ≡ some v
+              → locals x ≡ some v
+          itself (Operand.copy y) same given =
+              ap locals (sym ((eqb-eq-true_iff y x).0 same)) ∙ given
           itself (Operand.constant _ _) never _ = absurd (false≢true never)
 
-      by_value : (found : Option Value) → read s.context locals o ≡ found
-          → Agrees (run_statement s.context s.types (Statement.assign x (Rvalue.operand o)) locals) c bytes blocks
-      by_value none given = no_value {bytes = bytes} {locals = locals} {blocks = blocks} x (evaluate s.context locals (Rvalue.operand o)) c (ap (λ o. bind o gives) given)
+      by_value : (found : Option Value)
+          → read s.context locals o ≡ found
+          → Agrees
+              (run_statement s.context s.types (Statement.assign x (Rvalue.operand o)) locals)
+              c bytes blocks
+      by_value none given =
+          no_value {bytes = bytes} {locals = locals} {blocks = blocks} x
+            (evaluate s.context locals (Rvalue.operand o)) c (ap (λ o. bind o gives) given)
       by_value (some v) given =
-          gives_value {bytes = bytes} {locals = locals} {blocks = blocks} x home (evaluate s.context locals (Rvalue.operand o)) c home_is matches v
+          gives_value {bytes = bytes} {locals = locals} {blocks = blocks} x home
+            (evaluate s.context locals (Rvalue.operand o)) c home_is matches v
             (ap (λ o. bind o gives) given) (here v given (is_read o x) refl compiled)
 
-  pub assigns_binary : {bytes : ℕ → ℕ} {locals : Locals} {blocks : Memory} (x : Local) (home : Home) (op : BinaryOp) (ty : Ty)
-      (left other : Operand) (c : Command)
+  pub assigns_binary :
+      {bytes : ℕ → ℕ} {locals : Locals} {blocks : Memory} (x : Local) (home : Home) (op : BinaryOp)
+      (ty : Ty) (left other : Operand) (c : Command)
       → IsHome s (suc x) home
       → compute s.context s.homes home x (Rvalue.binary op ty left other) ≡ some c
       → Matches s bytes locals blocks
-      → Agrees (run_statement s.context s.types (Statement.assign x (Rvalue.binary op ty left other)) locals) c bytes blocks
+      → Agrees
+          (run_statement s.context s.types
+            (Statement.assign x (Rvalue.binary op ty left other))
+            locals)
+          c bytes blocks
   assigns_binary {bytes} {locals} {blocks} x home op ty left other c home_is compiled matches =
       let (_, plain, more) = bind_found (only_if (is_plain (binary_mode op)) tt) _ compiled in
       let (span, span_is, more) = bind_found (numeric target home.type) _ more in
-      let ((left_type, a), a_is, more) = bind_found (operand_number s.context s.homes left) _ more in
-      let ((other_type, b), b_is, more) = bind_found (operand_number s.context s.homes other) _ more in
+      let ((left_type, a), a_is, more) =
+        bind_found (operand_number s.context s.homes left) _ more in
+      let ((other_type, b), b_is, more) =
+        bind_found (operand_number s.context s.homes other) _ more in
       let (w, w_is, same) = bind_found (operate target op left_type other_type a b) _ more in
-      by_left span left_type other_type a b w (only_if_found (is_plain (binary_mode op)) tt plain).0 span_is a_is b_is w_is (some-injective _ _ same)
-        (read_as s.context locals ty left) refl (read s.context locals other) refl
+      by_left span left_type other_type a b w (only_if_found (is_plain (binary_mode op)) tt plain).0
+        span_is a_is b_is w_is (some-injective _ _ same) (read_as s.context locals ty left) refl
+        (read s.context locals other) refl
     where
       steps : Option Value → Option Value → Option Action
-      steps first second = bind first λ v. bind second λ u. bind (binary_value op v u) (gives_in (binary_mode op))
+      steps first second =
+          bind first λ v. bind second λ u. bind (binary_value op v u) (gives_in (binary_mode op))
 
       with_mode : (mode : Mode) (v : Value) → is_plain mode ≡ true → gives_in mode v ≡ gives v
       with_mode strict v _ = refl
@@ -227,34 +283,64 @@ mod _ (s : Setting) (little : s.context.declarations.target.endianness ≡ littl
           → put_number span (at_home home) w ≡ c
           → (first : Option Value) → read_as s.context locals ty left ≡ first
           → (second : Option Value) → read s.context locals other ≡ second
-          → Agrees (run_action (evaluate s.context locals (Rvalue.binary op ty left other)) >>= finish_with s.context s.types locals x) c bytes blocks
-      by_left span left_type other_type a b w plain span_is a_is b_is w_is c_is none first second_value second =
-          no_value {bytes = bytes} {locals = locals} {blocks = blocks} x _ c (λ j. steps (first j) (read s.context locals other))
-      by_left span left_type other_type a b w plain span_is a_is b_is w_is c_is (some v) first none second =
-          no_value {bytes = bytes} {locals = locals} {blocks = blocks} x _ c (λ j. steps (first j) (second j))
-      by_left span left_type other_type a b w plain span_is a_is b_is w_is c_is (some v) first (some u) second =
+          → Agrees
+              (run_action (evaluate s.context locals (Rvalue.binary op ty left other))
+                >>= finish_with s.context s.types locals x)
+              c bytes blocks
+      by_left span left_type other_type a b w plain span_is a_is b_is w_is c_is none first
+            second_value second =
+          no_value {bytes = bytes} {locals = locals} {blocks = blocks} x _ c
+            λ j. steps (first j) (read s.context locals other)
+      by_left span left_type other_type a b w plain span_is a_is b_is w_is c_is (some v) first none
+            second =
+          no_value {bytes = bytes} {locals = locals} {blocks = blocks} x _ c
+            λ j. steps (first j) (second j)
+      by_left span left_type other_type a b w plain span_is a_is b_is w_is c_is (some v) first
+            (some u) second =
           by_result (binary_value op v u) refl
         where
-          by_result : (found : Option Value) → binary_value op v u ≡ found
-              → Agrees (run_action (evaluate s.context locals (Rvalue.binary op ty left other)) >>= finish_with s.context s.types locals x) c bytes blocks
+          by_result : (found : Option Value)
+              → binary_value op v u ≡ found
+              → Agrees
+                  (run_action (evaluate s.context locals (Rvalue.binary op ty left other))
+                    >>= finish_with s.context s.types locals x)
+                  c bytes blocks
           by_result none found =
-              no_value {bytes = bytes} {locals = locals} {blocks = blocks} x _ c
-                ((λ j. steps (first j) (second j)) ∙ λ j. bind (found j) (gives_in (binary_mode op)))
+              no_value {bytes = bytes} {locals = locals} {blocks = blocks} x _ c (
+                (λ j. steps (first j) (second j)) ∙ λ j. bind (found j) (gives_in (binary_mode op)))
           by_result (some r) found =
-              let (before, before_is, kept_value) = bind_found (read s.context locals left) _ first in
+              let (before, before_is, kept_value) =
+                bind_found (read s.context locals left) _ first in
               let given_left : read s.context locals left ≡ some v =
-                before_is ∙ ap some (only_if_found (has_type s.context before ty) before kept_value).1 in
-              let it = right target s.base s.places bytes op left_type other_type a b w v u r w_is
-                (operand_right s little {bytes = bytes} {locals = locals} left left_type a v (shows_all (is_read left) matches) a_is given_left)
-                (operand_right s little {bytes = bytes} {locals = locals} other other_type b u (shows_all (is_read other) matches) b_is second)
-                found in
-              gives_value {bytes = bytes} {locals = locals} {blocks = blocks} x home _ c home_is matches r
-                ((λ j. steps (first j) (second j)) ∙ (λ j. bind (found j) (gives_in (binary_mode op))) ∙ with_mode (binary_mode op) r plain)
-                (subst (PutsValue s little (s.base + home.offset) home.layout r bytes) c_is
-                  (put_wide s little {bytes = bytes} home.type home.layout span (at_home home) (s.base + home.offset) w r span_is
-                    ((plan s).each (suc x) home home_is).laid matches.small
-                    (record { low_reads = it.low.reads; high_reads = it.high.reads; low_few = it.low.few; high_few = it.high.few;
-                      low_depth = it.low.deep; high_depth = it.high.deep })
-                    (λ sized few. ap (λ n. number_at s.base s.places bytes w % 256 ^ n) (sym sized) ∙ it.means
+                before_is
+                ∙ ap some (only_if_found (has_type s.context before ty) before kept_value).1 in
+              let it =
+                right target s.base s.places bytes op left_type other_type a b w v u r w_is
+                  (operand_right s little {bytes = bytes} {locals = locals} left left_type a v
+                    (shows_all (is_read left) matches) a_is given_left)
+                  (operand_right s little {bytes = bytes} {locals = locals} other other_type b u
+                    (shows_all (is_read other) matches) b_is second)
+                  found in
+              gives_value {bytes = bytes} {locals = locals} {blocks = blocks} x home _ c home_is
+                matches r
+                ((λ j. steps (first j) (second j))
+                  ∙ (λ j. bind (found j) (gives_in (binary_mode op)))
+                  ∙ with_mode (binary_mode op) r plain)
+                (subst (PutsValue s little (s.base + home.offset) home.layout r bytes) c_is (
+                  put_wide s little {bytes = bytes} home.type home.layout span (at_home home)
+                    (s.base + home.offset) w r span_is ((plan s).each (suc x) home home_is).laid
+                    matches.small
+                    (record {
+                      low_reads = it.low.reads;
+                      high_reads = it.high.reads;
+                      low_few = it.low.few;
+                      high_few = it.high.few;
+                      low_depth = it.low.deep;
+                      high_depth = it.high.deep;
+                    })
+                    (λ sized few.
+                      ap (λ n. number_at s.base s.places bytes w % 256 ^ n) (sym sized)
+                      ∙ it.means
                       ∙ sym (mod-eq_of_lt few))
-                    (home_steady s (suc x) home (s.base + home.offset) home.layout.size bytes home_is)))
+                    (home_steady s (suc x) home (s.base + home.offset) home.layout.size bytes
+                      home_is)))

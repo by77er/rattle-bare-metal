@@ -1,38 +1,38 @@
 -- SPDX-License-Identifier: Apache-2.0
 -- Writing an operand's value somewhere, and the places of memory that MIR names.
-from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
 from RattleDenotation.Context use Action, Context, as_pointer, concrete
 from RattleDenotation.Expressions use Locals, read, with_place
 from RattleLanguage.Bytes use Bytes
 from RattleLanguage.Layout use layout_of
-from RattleLanguage.Layout.Scalars use Layout, scalar_layout, unit_layout
+from RattleLanguage.Layout.Scalars use Layout
 from RattleLanguage.Options use bind, only_if
 from RattleLanguage.Proofs.Bytes use same_type_iff
 from RattleLanguage.Proofs.Options use bind_found, only_if_found
-from RattleLanguage.Syntax use Local, Operand, Place, Ty, constant, deref, non_null, raw_pointer, unaligned
-use RattleLanguage.Syntax
+from RattleLanguage.Syntax use
+    Local, Operand, Place, Ty, constant, deref, non_null, raw_pointer, unaligned
 from RattleLanguage.Target use Target, little_endian
 from RattleLanguage.Types use Concrete, same_type, scalar
 from RattleLanguage.Value use Pointer, Value, ptr
-use RattleLanguage.Value
-from ThumbLowering.Arithmetic use Good, Light
+from ThumbLowering.Arithmetic use Light
 from ThumbLowering.Blocks use Reachable
 from ThumbLowering.Bytes use Apart, compare
 from ThumbLowering.Commands use CanRun, Command, Roomy, after, nothing
 from ThumbLowering.Copies use Keeps, Steady, copy, copying
 from ThumbLowering.Homes use HasValue, Home, at_home, has_still
 from ThumbLowering.Matching use IsHome, Setting, Taken, home_steady, plan
-from ThumbLowering.Numbers use Span, length_of, numeric, of_scalar, shown_read, value_number, value_size
-from ThumbLowering.Operands use AtHand, Shape
+from ThumbLowering.Numbers use
+    Span, length_of, numeric, of_scalar, shown_read, value_number, value_size
+from ThumbLowering.Operands use Shape
 from ThumbLowering.Reaching use covering
-from ThumbLowering.Reading use Shows, is_read, operand_number, operand_right, scalar_of
+from ThumbLowering.Reading use Shows, is_read, operand_number, operand_right
 use ThumbLowering.Terms
 from ThumbLowering.Terms use Readable, Term, binary, depth, value
 from ThumbLowering.Wides use Usable, Wide, number_at, put_number, puts
 from native.Bool use eqb, eqb-eq-true_iff
 from native.List use get_elem?
 from native.Nat use mod-eq_of_lt
-from std.Bool use Bool, cond, false, false≢true, true
+from std.Bool use Bool, false, false≢true, true
 from std.List use List
 from std.Logic use inl, inr, ◌⊎◌
 from std.Option use Option, none, none-ne-some, some, some-injective
@@ -40,13 +40,16 @@ from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
 -- ## Writing a value
 
-abbrev put_bytes : Context → List Home → Concrete → (size : ℕ) → (to : ℕ → Term) → Operand → Option Command
+abbrev put_bytes :
+    Context → List Home → Concrete → (size : ℕ) (to : ℕ → Term) → Operand → Option Command
 put_bytes context homes c size to (Operand.copy x) =
-    bind (get_elem? homes (suc x)) λ home. only_if (same_type home.type c) (copy size to (at_home home))
+    bind (get_elem? homes (suc x))
+      λ home. only_if (same_type home.type c) (copy size to (at_home home))
 put_bytes context homes c size to (constant _ _) = only_if (eqb size 0) nothing
 
 -- A number is at hand before anything is written. The rest is copied.
-abbrev pub put : Context → List Home → Concrete → (size : ℕ) → (to : ℕ → Term) → Operand → Option Command
+abbrev pub put :
+    Context → List Home → Concrete → (size : ℕ) (to : ℕ → Term) → Operand → Option Command
 put context homes c size to o = elim (numeric context.declarations.target c) [
   | some span ↦ bind (operand_number context homes o) λ (_, w). some (put_number span to w)
   | none ↦ put_bytes context homes c size to o
@@ -59,10 +62,9 @@ is_pointer = elim [ raw_pointer ↦ true | non_null ↦ true | _ ↦ false ]
 
 -- What lies at a place, and terms for its addresses. The other places come later.
 abbrev pub place_terms : Context → List Home → Place → Option (Concrete × (ℕ → Term))
-place_terms context homes (deref source ty) =
-    bind (concrete context ty) λ own.
-    bind (operand_number context homes source) λ (kind, w).
-    only_if (is_pointer kind) (own, λ i. binary Terms.add w.low (Terms.number i))
+place_terms context homes (deref source ty) = bind (concrete context ty) λ own.
+    bind (operand_number context homes source)
+      λ (kind, w). only_if (is_pointer kind) (own, λ i. binary Terms.add w.low (Terms.number i))
 place_terms context homes (unaligned place) = place_terms context homes place
 place_terms _ _ _ = none
 
@@ -77,65 +79,94 @@ mod _ (s : Setting) (little : s.context.declarations.target.endianness ≡ littl
   target = s.context.declarations.target
 
   -- The command writes the value at `a`, if the layout has bytes for it.
-  pub record PutsValue (a : ℕ) (layout : Layout) (v : Value) (bytes : ℕ → ℕ) (c : Command) : Type 0 where
+  pub record PutsValue (a : ℕ) (layout : Layout) (v : Value) (bytes : ℕ → ℕ) (c : Command)
+      : Type 0 where
     pub roomy : Roomy c
     pub can : CanRun s.base s.places c bytes
     pub kept : Keeps s.base s.places a layout.size bytes (after s.base c bytes)
     pub small : (k : ℕ) → after s.base c bytes k < 256
-    pub shows : (nans : ℕ) (encoded : Bytes) → layout.encode nans v ≡ some encoded
+    pub shows : (nans : ℕ) (encoded : Bytes)
+        → layout.encode nans v ≡ some encoded
         → HasValue (after s.base c bytes) a layout v
 
-  pub numeric_scalar : (c : Concrete) (span : Span) → numeric target c ≡ some span → (ty : Ty) × (c ≡ scalar ty)
+  pub numeric_scalar :
+      (c : Concrete) (span : Span) → numeric target c ≡ some span → (ty : Ty) × (c ≡ scalar ty)
   numeric_scalar (scalar ty) span _ = (ty, refl)
   numeric_scalar _ span never = absurd (none-ne-some _ never)
 
-  usable_light : (bytes : ℕ → ℕ) (w : Wide) → Light s.base s.places bytes w → Usable s.base s.places bytes w
+  usable_light :
+      (bytes : ℕ → ℕ) (w : Wide) → Light s.base s.places bytes w → Usable s.base s.places bytes w
   usable_light bytes w it = record {
-    low_reads = it.low.reads; high_reads = it.high.reads; low_few = it.low.few; high_few = it.high.few;
-    low_depth = omega (it.low.deep); high_depth = omega (it.high.deep);
+    low_reads = it.low.reads;
+    high_reads = it.high.reads;
+    low_few = it.low.few;
+    high_few = it.high.few;
+    low_depth = omega it.low.deep;
+    high_depth = omega it.high.deep;
   }
 
-  pub put_wide : {bytes : ℕ → ℕ} (c : Concrete) (layout : Layout) (span : Span) (to : ℕ → Term) (a : ℕ) (w : Wide) (v : Value)
+  pub put_wide :
+      {bytes : ℕ → ℕ} (c : Concrete) (layout : Layout) (span : Span) (to : ℕ → Term) (a : ℕ)
+      (w : Wide) (v : Value)
       → numeric target c ≡ some span
       → layout_of s.context.declarations c ≡ some layout
       → ((k : ℕ) → bytes k < 256)
       → Usable s.base s.places bytes w
-      → (value_size target v ≡ length_of span → value_number target v < 256 ^ length_of span
-        → number_at s.base s.places bytes w % 256 ^ length_of span ≡ value_number target v % 256 ^ length_of span)
+      → (value_size target v ≡ length_of span
+          → value_number target v < 256 ^ length_of span
+          → number_at s.base s.places bytes w % 256 ^ length_of span
+            ≡ value_number target v % 256 ^ length_of span)
       → Steady s.base s.places to a layout.size a layout.size bytes
       → PutsValue a layout v bytes (put_number span to w)
   put_wide {bytes} c layout span to a w v is laid small usable holds steady =
       let (ty, c_is) = numeric_scalar c span is in
-      let (size_is, encodes) = of_scalar target little ty layout span (ap (numeric target) (sym c_is) ∙ is)
-        (ap (layout_of s.context.declarations) (sym c_is) ∙ laid) in
-      let it = puts s.base s.places span to a w bytes small usable
-        (subst (λ n. Steady s.base s.places to a n a n bytes) size_is steady) in
+      let (size_is, encodes) =
+        of_scalar target little ty layout span (ap (numeric target) (sym c_is) ∙ is)
+          (ap (layout_of s.context.declarations) (sym c_is) ∙ laid) in
+      let it =
+        puts s.base s.places span to a w bytes small usable
+          (subst (λ n. Steady s.base s.places to a n a n bytes) size_is steady) in
       record {
         roomy = it.roomy;
         can = it.can;
-        kept = subst (λ n. Keeps s.base s.places a n bytes (after s.base (put_number span to w) bytes)) (sym size_is) it.kept;
+        kept =
+            subst (λ n. Keeps s.base s.places a n bytes (after s.base (put_number span to w) bytes))
+              (sym size_is) it.kept;
         small = it.small;
         shows = λ nans encoded encodes_it.
-          let number = encodes nans v encoded encodes_it in
-          record {
-            nans = nans;
-            encoded = encoded;
-            is = encodes_it;
-            shown = λ i n p less same.
-              shown_read (after s.base (put_number span to w) bytes) a (length_of span) (value_number target v) number.from it.small
-                (it.is ∙ holds number.sized number.few) i n p (subst (λ k. i < k) size_is less) (ap (λ (f : Bytes). f i) (sym number.is) ∙ same);
-          };
+            let number = encodes nans v encoded encodes_it in
+            record {
+              nans = nans;
+              encoded = encoded;
+              is = encodes_it;
+              shown = λ i n p less same.
+                  shown_read (after s.base (put_number span to w) bytes) a (length_of span)
+                    (value_number target v) number.from it.small
+                    (it.is ∙ holds number.sized number.few) i n p (subst (λ k. i < k) size_is less)
+                    (ap (λ (f : Bytes). f i) (sym number.is) ∙ same);
+            };
       }
 
   -- Nothing that an access of MIR may touch is in a home.
-  pub away : (x : ℕ) (home : Home) (n size : ℕ) → IsHome s x home → Reachable s.places.ram (Taken s) n size
-      → 0 < size → 0 < home.layout.size → Apart n size (s.base + home.offset) home.layout.size
+  pub away : (x : ℕ) (home : Home) (n size : ℕ)
+      → IsHome s x home
+      → Reachable s.places.ram (Taken s) n size
+      → 0 < size
+      → 0 < home.layout.size
+      → Apart n size (s.base + home.offset) home.layout.size
   away x home n size home_is reach some_size some_home =
-      by_order (compare n (s.base + home.offset + home.layout.size)) (compare (s.base + home.offset) (n + size))
+      by_order (compare n (s.base + home.offset + home.layout.size))
+        (compare (s.base + home.offset) (n + size))
     where
-      taken : (o : ℕ) → s.base + home.offset ≤ o → o < s.base + home.offset + home.layout.size → Taken s o
+      taken : (o : ℕ)
+          → s.base + home.offset ≤ o
+          → o < s.base + home.offset + home.layout.size
+          → Taken s o
       taken o from_it to_it = (omega from_it, omega (to_it, ((plan s).each x home home_is).high))
-      by_order : (n < s.base + home.offset + home.layout.size) ⊎ (s.base + home.offset + home.layout.size ≤ n)
+
+      by_order :
+          (n < s.base + home.offset + home.layout.size)
+            ⊎ (s.base + home.offset + home.layout.size ≤ n)
           → (s.base + home.offset < n + size) ⊎ (n + size ≤ s.base + home.offset)
           → Apart n size (s.base + home.offset) home.layout.size
       by_order (inr past) _ = inr past
@@ -146,10 +177,13 @@ mod _ (s : Setting) (little : s.context.declarations.target.endianness ≡ littl
           by_start (inl before) =
               let (_, _, free) = reach (s.base + home.offset - n) omega in
               free (subst (Taken s) omega (taken (s.base + home.offset) omega omega))
-          by_start (inr past) = let (_, _, free) = reach 0 omega in free (subst (Taken s) omega (taken n past first))
+          by_start (inr past) =
+              let (_, _, free) = reach 0 omega in free (subst (Taken s) omega (taken n past first))
 
-  pub numeric_size : (c : Concrete) (layout : Layout) (span : Span) → numeric target c ≡ some span
-      → layout_of s.context.declarations c ≡ some layout → layout.size ≡ length_of span
+  pub numeric_size : (c : Concrete) (layout : Layout) (span : Span)
+      → numeric target c ≡ some span
+      → layout_of s.context.declarations c ≡ some layout
+      → layout.size ≡ length_of span
   numeric_size c layout span is laid =
       let (ty, c_is) = numeric_scalar c span is in
       (of_scalar target little ty layout span (ap (numeric target) (sym c_is) ∙ is)
@@ -157,11 +191,17 @@ mod _ (s : Setting) (little : s.context.declarations.target.endianness ≡ littl
 
   -- What `v` needs to be put at `a`: nothing of it is where it goes.
   abbrev pub Elsewhere : (o : Operand) (a size : ℕ) → Type 0
-  Elsewhere o a size = (x : Local) (home : Home) → is_read o x ≡ true → IsHome s (suc x) home → 0 < size → 0 < home.layout.size
+  Elsewhere o a size =
+      (x : Local) (home : Home)
+      → is_read o x ≡ true
+      → IsHome s (suc x) home
+      → 0 < size
+      → 0 < home.layout.size
       → Apart a size (s.base + home.offset) home.layout.size
 
-  from_bytes : {bytes : ℕ → ℕ} {locals : Locals} (c : Concrete) (layout : Layout) (to : ℕ → Term) (a : ℕ) (o : Operand)
-      (command : Command) (v : Value)
+  from_bytes :
+      {bytes : ℕ → ℕ} {locals : Locals} (c : Concrete) (layout : Layout) (to : ℕ → Term) (a : ℕ)
+      (o : Operand) (command : Command) (v : Value)
       → layout_of s.context.declarations c ≡ some layout
       → put_bytes s.context s.homes c layout.size to o ≡ some command
       → Shows s little (is_read o) bytes locals
@@ -169,20 +209,28 @@ mod _ (s : Setting) (little : s.context.declarations.target.endianness ≡ littl
       → Steady s.base s.places to a layout.size a layout.size bytes
       → Elsewhere o a layout.size
       → PutsValue a layout v bytes command
-  from_bytes {bytes} c layout to a (Operand.copy x) command v laid compiled shows given steady elsewhere =
+  from_bytes {bytes} c layout to a (Operand.copy x) command v laid compiled shows given steady
+        elsewhere =
       let (home, home_is, more) = bind_found (get_elem? s.homes (suc x)) _ compiled in
       let (same, command_is) = only_if_found (same_type home.type c) _ more in
       let it = (plan s).each (suc x) home home_is in
-      let alike : home.layout ≡ layout = some-injective _ _
-        (sym it.laid ∙ ap (layout_of s.context.declarations) ((same_type_iff home.type c).0 same) ∙ laid) in
+      let alike : home.layout ≡ layout = some-injective _ _ (
+        sym it.laid
+        ∙ ap (layout_of s.context.declarations) ((same_type_iff home.type c).0 same)
+        ∙ laid) in
       let size_is : home.layout.size ≡ layout.size = ap (λ (l : Layout). l.size) alike in
       let used = (eqb-eq-true_iff x x).1 refl in
       let has = shows.shown x home v used home_is given in
-      let (roomy, can, copied) = copying s.base s.places to (at_home home) a (s.base + home.offset) layout.size bytes steady
-        (subst (λ n. Steady s.base s.places (at_home home) (s.base + home.offset) n a layout.size bytes) size_is
-          (home_steady s (suc x) home a layout.size bytes home_is))
-        (λ some. subst (λ n. Apart a layout.size (s.base + home.offset) n) size_is (elsewhere x home used home_is some (subst (λ n. 0 < n) (sym size_is) some)))
-        shows.small in
+      let (roomy, can, copied) =
+        copying s.base s.places to (at_home home) a (s.base + home.offset) layout.size bytes steady
+          (subst
+            (λ n.
+              Steady s.base s.places (at_home home) (s.base + home.offset) n a layout.size bytes)
+            size_is (home_steady s (suc x) home a layout.size bytes home_is))
+          (λ some.
+            subst (λ n. Apart a layout.size (s.base + home.offset) n) size_is
+              (elsewhere x home used home_is some (subst (λ n. 0 < n) (sym size_is) some)))
+          shows.small in
       subst (PutsValue a layout v bytes) command_is (record {
         roomy = roomy;
         can = can;
@@ -192,10 +240,12 @@ mod _ (s : Setting) (little : s.context.declarations.target.endianness ≡ littl
           nans = has.nans;
           encoded = has.encoded;
           is = (λ j. (sym alike j).encode has.nans v) ∙ has.is;
-          shown = λ i n p less is. copied.same i less ∙ has.shown i n p (subst (λ k. i < k) (sym size_is) less) is;
+          shown = λ i n p less is.
+              copied.same i less ∙ has.shown i n p (subst (λ k. i < k) (sym size_is) less) is;
         };
       })
-  from_bytes {bytes} c layout to a (constant _ _) command v laid compiled shows given steady elsewhere =
+  from_bytes {bytes} c layout to a (constant _ _) command v laid compiled shows given steady
+        elsewhere =
       let (empty, command_is) = only_if_found (eqb layout.size 0) _ compiled in
       let none_left : layout.size ≡ 0 = (eqb-eq-true_iff _ _).0 empty in
       subst (PutsValue a layout v bytes) command_is (record {
@@ -204,13 +254,16 @@ mod _ (s : Setting) (little : s.context.declarations.target.endianness ≡ littl
         kept = λ _ _. refl;
         small = shows.small;
         shows = λ nans encoded is. record {
-          nans = nans; encoded = encoded; is = is;
+          nans = nans;
+          encoded = encoded;
+          is = is;
           shown = λ i n p less _. absurd (omega (none_left, less));
         };
       })
 
-  pub put_right : {bytes : ℕ → ℕ} {locals : Locals} (c : Concrete) (layout : Layout) (to : ℕ → Term) (a : ℕ) (o : Operand)
-      (command : Command) (v : Value)
+  pub put_right :
+      {bytes : ℕ → ℕ} {locals : Locals} (c : Concrete) (layout : Layout) (to : ℕ → Term) (a : ℕ)
+      (o : Operand) (command : Command) (v : Value)
       → layout_of s.context.declarations c ≡ some layout
       → put s.context s.homes c layout.size to o ≡ some command
       → Shows s little (is_read o) bytes locals
@@ -224,37 +277,51 @@ mod _ (s : Setting) (little : s.context.declarations.target.endianness ≡ littl
       by_kind : (kind : Option Span)
           → numeric target c ≡ kind
           → elim kind [
-            | some span ↦ bind (operand_number s.context s.homes o) λ (_, w). some (put_number span to w)
+            | some span ↦
+                bind (operand_number s.context s.homes o) λ (_, w). some (put_number span to w)
             | none ↦ put_bytes s.context s.homes c layout.size to o
-          ] ≡ some command
+          ]
+            ≡ some command
           → PutsValue a layout v bytes command
-      by_kind none _ compiled = from_bytes {bytes = bytes} {locals = locals} c layout to a o command v laid compiled shows given steady elsewhere
+      by_kind none _ compiled =
+          from_bytes {bytes = bytes} {locals = locals} c layout to a o command v laid compiled shows
+            given steady elsewhere
       by_kind (some span) is compiled =
-          let ((ty, w), number, command_is) = bind_found (operand_number s.context s.homes o) _ compiled in
-          let it = operand_right s little {bytes = bytes} {locals = locals} o ty w v shows number given in
-          subst (PutsValue a layout v bytes) (some-injective _ _ command_is)
-            (put_wide {bytes = bytes} c layout span to a w v is laid shows.small (usable_light bytes w it.light)
-              (λ _ _. ap (λ n. n % 256 ^ length_of span) it.is) steady)
+          let ((ty, w), number, command_is) =
+            bind_found (operand_number s.context s.homes o) _ compiled in
+          let it =
+            operand_right s little {bytes = bytes} {locals = locals} o ty w v shows number given in
+          subst (PutsValue a layout v bytes) (some-injective _ _ command_is) (
+            put_wide {bytes = bytes} c layout span to a w v is laid shows.small
+              (usable_light bytes w it.light) (λ _ _. ap (λ n. n % 256 ^ length_of span) it.is)
+              steady)
 
   -- Terms for the addresses from `n` on, as long as the locals in `used` stay as they are.
-  pub record Points (used : Local → Bool) (terms : ℕ → Term) (n : ℕ) (bytes : ℕ → ℕ) (locals : Locals) : Type 0 where
+  pub record Points (used : Local → Bool) (terms : ℕ → Term) (n : ℕ) (bytes : ℕ → ℕ)
+      (locals : Locals) : Type 0 where
     pub few : (i : ℕ) → depth (terms i) ≤ 6
-    pub is : (changed : ℕ → ℕ) (i : ℕ) → Shows s little used changed locals
-        → (value s.base changed (terms i) ≡ (n + i) % 2 ^ 32) × Readable s.base changed s.places.ram (terms i)
+    pub is : (changed : ℕ → ℕ) (i : ℕ)
+        → Shows s little used changed locals
+        → (value s.base changed (terms i) ≡ (n + i) % 2 ^ 32)
+          × Readable s.base changed s.places.ram (terms i)
 
-  a_pointer : (ty : Ty) (v : Value) → is_pointer ty ≡ true → Shape target ty v → (p : Pointer) × (v ≡ ptr p)
+  a_pointer :
+      (ty : Ty) (v : Value) → is_pointer ty ≡ true → Shape target ty v → (p : Pointer) × (v ≡ ptr p)
   a_pointer raw_pointer v _ (p, is, _) = (p, is)
   a_pointer non_null v _ (p, is, _) = (p, is)
   a_pointer _ v never _ = absurd (false≢true never)
 
-  pub place_right : {bytes : ℕ → ℕ} {locals : Locals} (place : Place) (c : Concrete) (terms : ℕ → Term)
+  pub place_right :
+      {bytes : ℕ → ℕ} {locals : Locals} (place : Place) (c : Concrete) (terms : ℕ → Term)
       → place_terms s.context s.homes place ≡ some (c, terms)
       → Shows s little (is_from place) bytes locals
-      → ((next : Pointer → Concrete → Option Action) → with_place s.context locals place next ≡ none)
-        ⊎ ((p : Pointer)
-          × ((next : Pointer → Concrete → Option Action) → with_place s.context locals place next ≡ next p c)
-          × Points (is_from place) terms p.address bytes locals)
-  place_right {bytes} {locals} (unaligned place) c terms compiled shows = place_right {bytes = bytes} {locals = locals} place c terms compiled shows
+      → ((next : Pointer → Concrete → Option Action)
+          → with_place s.context locals place next ≡ none)
+        ⊎ ((p : Pointer) × ((next : Pointer → Concrete → Option Action)
+              → with_place s.context locals place next ≡ next p c)
+            × Points (is_from place) terms p.address bytes locals)
+  place_right {bytes} {locals} (unaligned place) c terms compiled shows =
+      place_right {bytes = bytes} {locals = locals} place c terms compiled shows
   place_right {bytes} {locals} (deref source ty) c terms compiled shows =
       let (own, own_is, more) = bind_found (concrete s.context ty) _ compiled in
       let ((kind, w), number, more) = bind_found (operand_number s.context s.homes source) _ more in
@@ -265,61 +332,87 @@ mod _ (s : Setting) (little : s.context.declarations.target.endianness ≡ littl
           → concrete s.context ty ≡ some own
           → operand_number s.context s.homes source ≡ some (kind, w)
           → is_pointer kind ≡ true
-          → ◌≡◌ {A = Concrete × (ℕ → Term)} (own, λ i. binary Terms.add w.low (Terms.number i)) (c, terms)
-          → (found : Option Value)
-          → read s.context locals source ≡ found
-          → ((next : Pointer → Concrete → Option Action) → with_place s.context locals (deref source ty) next ≡ none)
-            ⊎ ((p : Pointer)
-              × ((next : Pointer → Concrete → Option Action) → with_place s.context locals (deref source ty) next ≡ next p c)
-              × Points (is_from (deref source ty)) terms p.address bytes locals)
-      by_value own w kind own_is number pointer same none given =
-          inl λ next. ap (λ o. bind (bind o as_pointer) λ pointer. bind (concrete s.context ty) (next pointer)) given
+          → ◌≡◌ {A = Concrete × (ℕ → Term)}
+              (own, λ i. binary Terms.add w.low (Terms.number i))
+              (c, terms)
+          → (found : Option Value) → read s.context locals source ≡ found
+          → ((next : Pointer → Concrete → Option Action)
+              → with_place s.context locals (deref source ty) next ≡ none)
+            ⊎ ((p : Pointer) × ((next : Pointer → Concrete → Option Action)
+                  → with_place s.context locals (deref source ty) next ≡ next p c)
+                × Points (is_from (deref source ty)) terms p.address bytes locals)
+      by_value own w kind own_is number pointer same none given = inl λ next.
+          ap (λ o. bind (bind o as_pointer) λ pointer. bind (concrete s.context ty) (next pointer))
+            given
       by_value own w kind own_is number pointer same (some v) given =
-          let it = operand_right s little {bytes = bytes} {locals = locals} source kind w v shows number given in
+          let it =
+            operand_right s little {bytes = bytes} {locals = locals} source kind w v shows number
+              given in
           let (p, v_is) = a_pointer kind v pointer it.shape in
           inr (p,
-            (λ next. (λ j. bind (bind (given j) as_pointer) λ pointer. bind (own_is j) (next pointer))
-              ∙ ap (λ u. bind (as_pointer u) λ pointer. next pointer own) v_is ∙ ap (λ (t : Concrete × (ℕ → Term)). next p t.0) same),
-            subst (λ (t : Concrete × (ℕ → Term)). Points (is_from (deref source ty)) t.1 p.address bytes locals) same (record {
-              few = λ i. omega (it.light.low.deep);
-              is = λ changed i shows.
-                let now = operand_right s little {bytes = changed} {locals = locals} source kind w v shows number given in
-                (omega (now.light.low.few, now.is ∙ ap (value_number target) v_is), (now.light.low.reads, tt));
-            }))
+            λ next.
+              (λ j. bind (bind (given j) as_pointer) λ pointer. bind (own_is j) (next pointer))
+              ∙ ap (λ u. bind (as_pointer u) λ pointer. next pointer own) v_is
+              ∙ ap (λ (t : Concrete × (ℕ → Term)). next p t.0) same,
+            subst
+              (λ (t : Concrete × (ℕ → Term)).
+                Points (is_from (deref source ty)) t.1 p.address bytes locals)
+              same
+              (record {
+                few = λ i. omega it.light.low.deep;
+                is = λ changed i shows.
+                    let now =
+                      operand_right s little {bytes = changed} {locals = locals} source kind w v
+                        shows number given in
+                    (omega (now.light.low.few, now.is ∙ ap (value_number target) v_is),
+                      (now.light.low.reads, tt));
+              }))
   place_right _ c terms never _ = absurd (none-ne-some _ never)
 
   -- Terms for a place stay right while something is written at `b`, if that is in no home of the locals used.
-  pub steady_points : {bytes : ℕ → ℕ} {locals : Locals} (used : Local → Bool) (terms : ℕ → Term) (n size b length : ℕ)
+  pub steady_points :
+      {bytes : ℕ → ℕ} {locals : Locals} (used : Local → Bool) (terms : ℕ → Term)
+      (n size b length : ℕ)
       → Points used terms n bytes locals
       → Shows s little used bytes locals
       → Reachable s.places.ram (Taken s) n size
-      → ((x : Local) (home : Home) → used x ≡ true → IsHome s (suc x) home → 0 < length → 0 < home.layout.size
-        → Apart b length (s.base + home.offset) home.layout.size)
+      → ((x : Local) (home : Home)
+          → used x ≡ true
+          → IsHome s (suc x) home
+          → 0 < length
+          → 0 < home.layout.size
+          → Apart b length (s.base + home.offset) home.layout.size)
       → Steady s.base s.places terms n size b length bytes
   steady_points {bytes} {locals} used terms n size b length points shows reach apart = record {
     inside = λ some.
-      let (low, _, _) = reach 0 some in
-      let (_, high, _) = reach (size - 1) omega in
-      covering s.places.ram n size (omega low) (omega high);
+        let (low, _, _) = reach 0 some in
+        let (_, high, _) = reach (size - 1) omega in
+        covering s.places.ram n size (omega low) (omega high);
     few = points.few;
     is = λ changed i small kept less.
-      let (at_is, reads) = points.is changed i (record {
-        small = small;
-        shown = λ x home v is_used home_is given.
-          has_still {bytes = bytes} {changed = changed}
-            (λ j inside. kept (s.base + home.offset + j)
-              (elsewhere (s.base + home.offset + j) (s.base + home.offset) home.layout.size
-                (λ filled. apart x home is_used home_is filled omega) omega omega))
-            (shows.shown x home v is_used home_is given);
-      }) in
-      let (_, high, _) = reach i less in
-      (at_is ∙ mod-eq_of_lt (omega (high, s.low)), reads);
+        let (at_is, reads) = points.is changed i (record {
+          small = small;
+          shown = λ x home v is_used home_is given.
+              has_still {bytes = bytes} {changed = changed}
+                (λ j inside. kept (s.base + home.offset + j) (
+                  elsewhere (s.base + home.offset + j) (s.base + home.offset) home.layout.size
+                    (λ filled. apart x home is_used home_is filled omega) omega omega))
+                (shows.shown x home v is_used home_is given);
+        }) in
+        let (_, high, _) = reach i less in (at_is ∙ mod-eq_of_lt (omega (high, s.low)), reads);
   }
     where
-      elsewhere : (o a n : ℕ) → (0 < length → Apart b length a n) → a ≤ o → o < a + n → (o < b) ⊎ (b + length ≤ o)
+      elsewhere : (o a n : ℕ)
+          → (0 < length → Apart b length a n)
+          → a ≤ o
+          → o < a + n
+          → (o < b) ⊎ (b + length ≤ o)
       elsewhere o a n apart low high = by_order (compare o b) (compare 0 length)
         where
           by_order : (o < b) ⊎ (b ≤ o) → (0 < length) ⊎ (length ≤ 0) → (o < b) ⊎ (b + length ≤ o)
           by_order (inl before) _ = inl before
           by_order (inr past) (inr none_left) = inr omega
-          by_order (inr past) (inl filled) = elim (apart filled) [ inl left ↦ inr omega | inr right ↦ inl omega ]
+          by_order (inr past) (inl filled) = elim (apart filled) [
+            | inl left ↦ inr omega
+            | inr right ↦ inl omega
+          ]

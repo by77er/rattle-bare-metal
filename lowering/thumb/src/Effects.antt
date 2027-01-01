@@ -1,6 +1,5 @@
 -- SPDX-License-Identifier: Apache-2.0
 -- What each emitted instruction does to the state, as the model runs it.
-from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌
 use ArmM.Arith
 from ArmM.Arith use Sum
 use ArmM.Base.Bits
@@ -17,14 +16,15 @@ from ArmM.State.Core use Core
 use ArmM.State.Regs
 from ArmM.Syntax.Instr use Cond, Instr, Shift, Size
 from ArmM.Syntax.Reg use Reg
-from ThumbLowering.Assembly use
-    Byte_op, Low, Pair, Way, byte_instr, bytes_of, framed_instr, near_instr, next, pair_instr, product_instr, reg, shift_instr,
-    sized_instr, sum_instr
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌
 use ThumbLowering.Assembly
+from ThumbLowering.Assembly use
+    Byte_op, Low, Pair, Way, byte_instr, bytes_of, framed_instr, near_instr, next, pair_instr,
+    product_instr, reg, shift_instr, sized_instr, sum_instr
+from ThumbLowering.Bytes use read_number, write_number
 from ThumbLowering.Ground use Ground, Here, core_of
 from ThumbLowering.Reaching use reads, reads_byte, reads_half, writes, writes_byte, writes_half
 from ThumbLowering.World use Places, World, covers, goes_on, serve
-from ThumbLowering.Bytes use read_number, write_number
 from std.Bool use Bool, cond, false, true
 from std.Option use some
 from std.Path use refl, ◌≡◌
@@ -42,7 +42,10 @@ marked x z c = record x { flags = record x.flags { n = Bits.top z; z = Bits.is_z
 abbrev pub summed : Here → Sum → Here
 summed x s = record x {
   flags = record x.flags {
-    n = Bits.top s.result; z = Bits.is_zero s.result; c = s.carry; v = s.overflow;
+    n = Bits.top s.result;
+    z = Bits.is_zero s.result;
+    c = s.carry;
+    v = s.overflow;
   };
 }
 
@@ -57,7 +60,8 @@ after_pair x p d m =
     let a : Word = val x d in
     let y : Word = val x m in
     let c : Bool = x.flags.c in
-    let shifted : Shift → Here = λ by. let r = Arith.shift by (y.val % 256) a c in put_logical x d r.result r.carry in
+    let shifted : Shift → Here =
+      λ by. let r = Arith.shift by (y.val % 256) a c in put_logical x d r.result r.carry in
     elim p [
       | Assembly.and ↦ put_logical x d (Bits.and a y) c
       | Assembly.eor ↦ put_logical x d (Bits.eor a y) c
@@ -88,16 +92,18 @@ after_byte x o d n =
 
 abbrev pub shift_of : Way → Shift
 shift_of = elim [
-  Assembly.left ↦ Shift.lsl | Assembly.right ↦ Shift.lsr | Assembly.right_signed ↦ Shift.asr
+  | Assembly.left ↦ Shift.lsl
+  | Assembly.right ↦ Shift.lsr
+  | Assembly.right_signed ↦ Shift.asr
 ]
 
 abbrev pub after_shift : Here → Way → (d m : Low) → ℕ → Here
 after_shift x way d m k =
     let r = Arith.shift (shift_of way) k (val x m) x.flags.c in put_logical x d r.result r.carry
 
-abbrev pub after_sum : Here → (subtracts : Bool) → (d n m : Low) → Here
-after_sum x subtracts d n m = put_sum x d
-    (cond subtracts (Arith.add_with_carry (val x n) (Bits.invert (val x m)) true)
+abbrev pub after_sum : Here → (subtracts : Bool) (d n m : Low) → Here
+after_sum x subtracts d n m = put_sum x d (
+    cond subtracts (Arith.add_with_carry (val x n) (Bits.invert (val x m)) true)
       (Arith.add_with_carry (val x n) (val x m) false))
 
 abbrev pub after_framed : Here → Low → Here
@@ -117,28 +123,53 @@ taken x distance = record x { next = Bits.word ((Bits.word (x.pc.val + 4) ⊞ di
 pub get_low : (b : Core) (x : Here) (t : Low) → Regs.get (core_of b x).regs (reg t) ≡ val x t
 unfolding Regs.get
 get_low b x = elim [
-  | Assembly.t0 ↦ refl | Assembly.t1 ↦ refl | Assembly.t2 ↦ refl | Assembly.t3 ↦ refl
-  | Assembly.t4 ↦ refl | Assembly.t5 ↦ refl | Assembly.t6 ↦ refl | Assembly.t7 ↦ refl
+  | Assembly.t0 ↦ refl
+  | Assembly.t1 ↦ refl
+  | Assembly.t2 ↦ refl
+  | Assembly.t3 ↦ refl
+  | Assembly.t4 ↦ refl
+  | Assembly.t5 ↦ refl
+  | Assembly.t6 ↦ refl
+  | Assembly.t7 ↦ refl
 ]
 
 set_low : (b : Core) (x : Here) (t : Low) (v : Word)
     → Regs.set (core_of b x).regs (reg t) v ≡ (core_of b (put x t v)).regs
 unfolding Regs.set
-set_low b x t v = elim t as (λ t. Regs.set (core_of b x).regs (reg t) v ≡ (core_of b (put x t v)).regs) [
-  | Assembly.t0 ↦ refl | Assembly.t1 ↦ refl | Assembly.t2 ↦ refl | Assembly.t3 ↦ refl
-  | Assembly.t4 ↦ refl | Assembly.t5 ↦ refl | Assembly.t6 ↦ refl | Assembly.t7 ↦ refl
-]
+set_low b x t v =
+    elim t as (λ t. Regs.set (core_of b x).regs (reg t) v ≡ (core_of b (put x t v)).regs) [
+      | Assembly.t0 ↦ refl
+      | Assembly.t1 ↦ refl
+      | Assembly.t2 ↦ refl
+      | Assembly.t3 ↦ refl
+      | Assembly.t4 ↦ refl
+      | Assembly.t5 ↦ refl
+      | Assembly.t6 ↦ refl
+      | Assembly.t7 ↦ refl
+    ]
 
 not_pc : (t : Low) → Common.is_pc (reg t) ≡ false
 not_pc = elim [
-  | Assembly.t0 ↦ refl | Assembly.t1 ↦ refl | Assembly.t2 ↦ refl | Assembly.t3 ↦ refl
-  | Assembly.t4 ↦ refl | Assembly.t5 ↦ refl | Assembly.t6 ↦ refl | Assembly.t7 ↦ refl
+  | Assembly.t0 ↦ refl
+  | Assembly.t1 ↦ refl
+  | Assembly.t2 ↦ refl
+  | Assembly.t3 ↦ refl
+  | Assembly.t4 ↦ refl
+  | Assembly.t5 ↦ refl
+  | Assembly.t6 ↦ refl
+  | Assembly.t7 ↦ refl
 ]
 
 not_sp : (t : Low) → Common.is_sp (reg t) ≡ false
 not_sp = elim [
-  | Assembly.t0 ↦ refl | Assembly.t1 ↦ refl | Assembly.t2 ↦ refl | Assembly.t3 ↦ refl
-  | Assembly.t4 ↦ refl | Assembly.t5 ↦ refl | Assembly.t6 ↦ refl | Assembly.t7 ↦ refl
+  | Assembly.t0 ↦ refl
+  | Assembly.t1 ↦ refl
+  | Assembly.t2 ↦ refl
+  | Assembly.t3 ↦ refl
+  | Assembly.t4 ↦ refl
+  | Assembly.t5 ↦ refl
+  | Assembly.t6 ↦ refl
+  | Assembly.t7 ↦ refl
 ]
 
 abbrev pub Effect : Places → Implementation → Core → Instr → Here → World → Here → World → Type 0
@@ -147,17 +178,20 @@ Effect places i b instr x w y v =
 
 mod _ (places : Places) (i : Implementation) (b : Core) (w : World) (x : Here) where
   pub sum_effect : (subtracts : Bool) (d n m : Low)
-      → Effect places i b (sum_instr subtracts (reg d) (reg n) (reg m)) x w
-        (after_sum x subtracts d n m) w
-  unfolding Run.run serve Prog.bind Integer.alu Integer.logical Integer.arithmetic Common.operand Arith.shift
+      → Effect places i b
+          (sum_instr subtracts (reg d) (reg n) (reg m))
+          x w
+          (after_sum x subtracts d n m)
+          w
+  unfolding Run.run serve Prog.bind Integer.alu Integer.logical Integer.arithmetic Common.operand
+      Arith.shift
   sum_effect true d n m = simp (get_low b x, set_low b x, not_pc, not_sp)
   sum_effect false d n m = simp (get_low b x, set_low b x, not_pc, not_sp)
 
   pub pair_effect : (p : Pair) (d m : Low)
       → Effect places i b (pair_instr p (reg d) (reg m)) x w (after_pair x p d m) w
-  unfolding
-      Run.run serve Prog.bind Integer.alu Integer.logical Integer.arithmetic Integer.move Integer.test
-      Integer.multiply Common.operand Arith.shift
+  unfolding Run.run serve Prog.bind Integer.alu Integer.logical Integer.arithmetic Integer.move
+      Integer.test Integer.multiply Common.operand Arith.shift
   pair_effect Assembly.and d m = simp (get_low b x, set_low b x, not_pc, not_sp)
   pair_effect Assembly.eor d m = simp (get_low b x, set_low b x, not_pc, not_sp)
   pair_effect Assembly.lsl d m = simp (get_low b x, set_low b x, not_pc, not_sp)
@@ -175,91 +209,113 @@ mod _ (places : Places) (i : Implementation) (b : Core) (w : World) (x : Here) w
 
   pub byte_effect : (o : Byte_op) (d : Low) (n : ℕ)
       → Effect places i b (byte_instr o (reg d) n) x w (after_byte x o d n) w
-  unfolding
-      Run.run serve Prog.bind Integer.alu Integer.logical Integer.arithmetic Integer.move Integer.test
-      Common.operand
+  unfolding Run.run serve Prog.bind Integer.alu Integer.logical Integer.arithmetic Integer.move
+      Integer.test Common.operand
   byte_effect Assembly.move_byte d n = simp (get_low b x, set_low b x, not_pc, not_sp)
   byte_effect Assembly.compare_byte d n = simp (get_low b x, set_low b x, not_pc, not_sp)
   byte_effect Assembly.add_byte d n = simp (get_low b x, set_low b x, not_pc, not_sp)
   byte_effect Assembly.sub_byte d n = simp (get_low b x, set_low b x, not_pc, not_sp)
 
   pub shift_effect : (way : Way) (d m : Low) (k : ℕ)
-      → Effect places i b (shift_instr way (reg d) (reg m) k) x w
-        (after_shift x way d m k) w
+      → Effect places i b (shift_instr way (reg d) (reg m) k) x w (after_shift x way d m k) w
   unfolding Run.run serve Prog.bind Integer.move Common.operand
   shift_effect way d m k = simp (get_low b x, set_low b x, not_pc, not_sp)
 
 -- ## Memory
 
-mod _ {places : Places} {i : Implementation} {b : Core} (ground : Ground i b.system b.regs places) (x : Here) where
+mod _ {places : Places} {i : Implementation} {b : Core} (ground : Ground i b.system b.regs places)
+    (x : Here) where
   -- At any register `n`, which holds `p`.
   pub read_effect : (size : Size) (t : Low) (n : Reg) (p : Word) (k : ℕ) (w : World)
       → Regs.get (core_of b x).regs n ≡ p
       → covers places.ram (p ⊞ Bits.word k).val (bytes_of size) ≡ true
       → ((k : ℕ) → w.bytes k < 256)
-      → Effect places i b (near_instr true size (reg t) n k) x w
-        (put x t (Bits.word (read_number w.bytes (p ⊞ Bits.word k).val (bytes_of size)))) w
+      → Effect places i b
+          (near_instr true size (reg t) n k)
+          x w
+          (put x t (Bits.word (read_number w.bytes (p ⊞ Bits.word k).val (bytes_of size))))
+          w
   unfolding Run.run Transfer.load Transfer.locate serve Prog.bind
   read_effect Size.word t n p k w is inside small =
-      rw (is, not_pc t) (goes_on places (reads {b = b} ground x (p ⊞ Bits.word k) w inside small) (rw (set_low b x t)))
+      rw (is, not_pc t)
+        (goes_on places (reads {b = b} ground x (p ⊞ Bits.word k) w inside small)
+          (rw (set_low b x t)))
   read_effect Size.half t n p k w is inside small =
-      rw (is, not_pc t) (goes_on places (reads_half {b = b} ground x (p ⊞ Bits.word k) w inside small) (rw (set_low b x t)))
+      rw (is, not_pc t)
+        (goes_on places (reads_half {b = b} ground x (p ⊞ Bits.word k) w inside small)
+          (rw (set_low b x t)))
   read_effect Size.byte t n p k w is inside small =
-      rw (is, not_pc t) (goes_on places (reads_byte {b = b} ground x (p ⊞ Bits.word k) w inside small) (rw (set_low b x t)))
+      rw (is, not_pc t)
+        (goes_on places (reads_byte {b = b} ground x (p ⊞ Bits.word k) w inside small)
+          (rw (set_low b x t)))
 
   pub write_effect : (size : Size) (t : Low) (n : Reg) (p : Word) (k : ℕ) (w : World)
       → Regs.get (core_of b x).regs n ≡ p
       → covers places.ram (p ⊞ Bits.word k).val (bytes_of size) ≡ true
-      → Effect places i b (near_instr false size (reg t) n k) x w x
-        (record w { bytes = write_number w.bytes (p ⊞ Bits.word k).val (bytes_of size) (val x t).val })
+      → Effect places i b (near_instr false size (reg t) n k) x w x (record w {
+        bytes = write_number w.bytes (p ⊞ Bits.word k).val (bytes_of size) (val x t).val;
+      })
   unfolding Run.run Transfer.store Transfer.locate serve Prog.bind
   write_effect Size.word t n p k w is inside =
-      rw (is, get_low b x t) (goes_on places (writes {b = b} ground x (p ⊞ Bits.word k) (val x t).val w inside (Bits.val-lt {n = 32} (val x t))) refl)
+      rw (is, get_low b x t)
+        (goes_on places
+          (writes {b = b} ground x (p ⊞ Bits.word k) (val x t).val w inside
+            (Bits.val-lt {n = 32} (val x t)))
+          refl)
   write_effect Size.half t n p k w is inside =
-      rw (is, get_low b x t) (goes_on places (writes_half {b = b} ground x (p ⊞ Bits.word k) (val x t).val w inside) refl)
+      rw (is, get_low b x t)
+        (goes_on places (writes_half {b = b} ground x (p ⊞ Bits.word k) (val x t).val w inside)
+          refl)
   write_effect Size.byte t n p k w is inside =
-      rw (is, get_low b x t) (goes_on places (writes_byte {b = b} ground x (p ⊞ Bits.word k) (val x t).val w inside) refl)
+      rw (is, get_low b x t)
+        (goes_on places (writes_byte {b = b} ground x (p ⊞ Bits.word k) (val x t).val w inside)
+          refl)
 
 -- ## The rest
 
-halves : (p : ℕ) → (p % 2 ^ 64 / 2 ^ 0 % 2 ^ 32 ≡ p % 2 ^ 32) × (p % 2 ^ 64 / 2 ^ 32 % 2 ^ 32 ≡ p / 2 ^ 32 % 2 ^ 32)
+halves : (p : ℕ)
+    → (p % 2 ^ 64 / 2 ^ 0 % 2 ^ 32 ≡ p % 2 ^ 32)
+      × (p % 2 ^ 64 / 2 ^ 32 % 2 ^ 32 ≡ p / 2 ^ 32 % 2 ^ 32)
 halves p = (omega, omega)
 
 mod _ (places : Places) (i : Implementation) (b : Core) (w : World) (x : Here) where
-  pub framed_effect : (d : Low)
-      → Effect places i b (framed_instr (reg d)) x w
-        (after_framed x d) w
-  unfolding
-      Run.run serve Prog.bind Integer.alu Integer.logical Integer.arithmetic Common.operand Arith.shift Regs.get
-      Regs.get_general
+  pub framed_effect : (d : Low) → Effect places i b (framed_instr (reg d)) x w (after_framed x d) w
+  unfolding Run.run serve Prog.bind Integer.alu Integer.logical Integer.arithmetic Common.operand
+      Arith.shift Regs.get Regs.get_general
   framed_effect d = simp (get_low b x, set_low b x, not_pc, not_sp)
 
-  pub sized_effect : (d : Low)
-      → Effect places i b (sized_instr (reg d)) x w
-        (after_sized x d) w
-  unfolding
-      Run.run serve Prog.bind Integer.test Common.operand Arith.shift Regs.get Regs.get_general
+  pub sized_effect : (d : Low) → Effect places i b (sized_instr (reg d)) x w (after_sized x d) w
+  unfolding Run.run serve Prog.bind Integer.test Common.operand Arith.shift Regs.get
+      Regs.get_general
   sized_effect d = simp (get_low b x, set_low b x, not_pc, not_sp)
 
-  pub product_effect : (d : Low)
-      → Effect places i b (product_instr d) x w (after_product x d) w
-  unfolding
-      Run.run serve Prog.bind Integer.multiply_long Regs.get Bits.slice Bits.of
-      Int.to_bits Int.mul Int.unsigned
+  pub product_effect : (d : Low) → Effect places i b (product_instr d) x w (after_product x d) w
+  unfolding Run.run serve Prog.bind Integer.multiply_long Regs.get Bits.slice Bits.of Int.to_bits
+      Int.mul Int.unsigned
   product_effect d =
       let p : ℕ = (val x d).val * (val x (next d)).val in
-      let low : Bits.slice (Int.to_bits 64 (Int.nat p)) 0 32 ≡ Bits.word p = Bits.ext (halves p).0 in
-      let high : Bits.slice (Int.to_bits 64 (Int.nat p)) 32 32 ≡ Bits.word (p / 2 ^ 32) = Bits.ext (halves p).1 in
+      let low : Bits.slice (Int.to_bits 64 (Int.nat p)) 0 32 ≡ Bits.word p =
+        Bits.ext (halves p).0 in
+      let high : Bits.slice (Int.to_bits 64 (Int.nat p)) 32 32 ≡ Bits.word (p / 2 ^ 32) =
+        Bits.ext (halves p).1 in
       rw (get_low b x d, get_low b x (next d), low, high, set_low b x (next d) (Bits.word p),
-          set_low b (put x (next d) (Bits.word p)) d (Bits.word (p / 2 ^ 32)))
+        set_low b (put x (next d) (Bits.word p)) d (Bits.word (p / 2 ^ 32)))
 
   pub branch_effect : (c : Cond) (distance : Word)
-      → Effect places i b (Instr.branch c distance) x w
-        (cond (Common.holds c x.flags) (taken x distance) x) w
+      → Effect places i b
+          (Instr.branch c distance)
+          x w
+          (cond (Common.holds c x.flags) (taken x distance) x)
+          w
   unfolding Run.run serve Prog.bind Transfer.branch Regs.get
   branch_effect c distance = by_test (Common.holds c x.flags) refl
     where
-      by_test : (t : Bool) → Common.holds c x.flags ≡ t
-          → Effect places i b (Instr.branch c distance) x w (cond (Common.holds c x.flags) (taken x distance) x) w
+      by_test : (t : Bool)
+          → Common.holds c x.flags ≡ t
+          → Effect places i b
+              (Instr.branch c distance)
+              x w
+              (cond (Common.holds c x.flags) (taken x distance) x)
+              w
       by_test true e = rw e refl
       by_test false e = rw e refl

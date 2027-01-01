@@ -38,11 +38,10 @@ rounded n = (n + 3) / 4 * 4
 -- The homes and where they end. There are none if a type has no layout.
 abbrev pub lay_out : Context → (start : ℕ) → List Ty → Option (List Home × ℕ)
 lay_out context start [] = some ([], start)
-lay_out context start (ty ∷ rest) =
-    bind (concrete context ty) λ own.
+lay_out context start (ty ∷ rest) = bind (concrete context ty) λ own.
     bind (layout_of context.declarations own) λ layout.
-    bind (lay_out context (rounded (start + layout.size)) rest) λ (homes, end).
-    some (record { offset = start; type = own; layout = layout } ∷ homes, end)
+      bind (lay_out context (rounded (start + layout.size)) rest)
+        λ (homes, end). some (record { offset = start; type = own; layout = layout } ∷ homes, end)
 
 mod _ (context : Context) where
   pub record Placed (start end : ℕ) (types : List Ty) (x : ℕ) (home : Home) : Type 0 where
@@ -55,7 +54,8 @@ mod _ (context : Context) where
 
   pub record Planned (start : ℕ) (types : List Ty) (plan : List Home × ℕ) : Type 0 where
     pub goes_up : start ≤ plan.1
-    pub each : (x : ℕ) (home : Home) → get_elem? plan.0 x ≡ some home → Placed start plan.1 types x home
+    pub each :
+        (x : ℕ) (home : Home) → get_elem? plan.0 x ≡ some home → Placed start plan.1 types x home
     pub in_order : (x y : ℕ) (one other : Home)
         → x < y
         → get_elem? plan.0 x ≡ some one
@@ -73,18 +73,33 @@ mod _ (context : Context) where
   placed start (ty ∷ rest) plan is =
       let (own, own_is, more) = bind_found (concrete context ty) _ is in
       let (layout, laid, more) = bind_found (layout_of context.declarations own) _ more in
-      let ((homes, end), others, same) = bind_found (lay_out context (rounded (start + layout.size)) rest) _ more in
+      let ((homes, end), others, same) =
+        bind_found (lay_out context (rounded (start + layout.size)) rest) _ more in
       let later = placed (rounded (start + layout.size)) rest (homes, end) others in
       let first : Home = record { offset = start; type = own; layout = layout } in
-      let after : start + layout.size ≤ end = omega (later.goes_up) in
+      let after : start + layout.size ≤ end = omega later.goes_up in
       subst (Planned start (ty ∷ rest)) (some-injective _ _ same) (record {
         goes_up = omega after;
         each = elim [
-          | zero ↦ λ home found. subst (Placed start end (ty ∷ rest) 0) (some-injective _ _ found)
-            (record { type = ty; typed = refl; own = own_is; laid = laid; low = omega; high = after })
+          | zero ↦ λ home found.
+              subst (Placed start end (ty ∷ rest) 0) (some-injective _ _ found) (record {
+                type = ty;
+                typed = refl;
+                own = own_is;
+                laid = laid;
+                low = omega;
+                high = after;
+              })
           | suc x ↦ λ home found.
               let it = later.each x home found in
-              record { type = it.type; typed = it.typed; own = it.own; laid = it.laid; low = omega (it.low); high = it.high }
+              record {
+                type = it.type;
+                typed = it.typed;
+                own = it.own;
+                laid = it.laid;
+                low = omega it.low;
+                high = it.high;
+              }
         ];
         in_order = elim [
           | zero ↦ elim [
@@ -112,6 +127,8 @@ pub has_still : {bytes changed : ℕ → ℕ} {at : ℕ} {layout : Layout} {valu
     → HasValue bytes at layout value
     → HasValue changed at layout value
 has_still same has = record {
-  nans = has.nans; encoded = has.encoded; is = has.is;
+  nans = has.nans;
+  encoded = has.encoded;
+  is = has.is;
   shown = λ i n p small is. same i small ∙ has.shown i n p small is;
 }

@@ -1,0 +1,91 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- A function that the compiler takes, to see that it gives code and what code that is.
+from Prim.Native.Nat use ℕ, ◌+◌
+from RattleDenotation.Context use Context
+from RattleLanguage.Options use bind
+use RattleLanguage.Syntax
+from RattleLanguage.Syntax use Body, Operand, Rvalue, Statement, Ty, wrapping, ◌⨾◌
+from RattleLanguage.Target use Target, bits32, little_endian
+from ThumbLowering.Compile use body_code
+from ThumbLowering.Homes use lay_out
+from ThumbLowering.Ops use Op, halves
+from ThumbLowering.Walking use bytes_in
+from std.Bool use false
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use refl, ◌≡◌
+
+-- 32-bit pointers, no operating system, and atomics up to a word.
+abbrev pub cortex_m : Target
+cortex_m = record {
+  pointer_size = bits32;
+  pointer_align = 4;
+  int_max_align = 8;
+  are_powers = (2, 3, refl, refl);
+  endianness = little_endian;
+  max_atomic_size = 4;
+  has_fetch = λ _ _. false;
+  page_size = 4096;
+  has_system_calls = false;
+  has_mapping = false;
+  has_threads = false;
+  has_thread_locals = false;
+}
+
+abbrev context : Context
+context = record {
+  declarations = record {
+    target = cortex_m;
+    limits = record { max_type_depth = 64 };
+    types = λ _. none;
+    impls = λ _. none;
+    any_trait = 0;
+    thread_locals = λ _. none;
+  };
+  environment = [];
+}
+
+abbrev word : Ty
+word = Ty.int RattleLanguage.Syntax.u32
+
+abbrev written : (at : ℕ) → List Op → List ℕ
+written at [] = []
+written at (op ∷ rest) = halves at op ++ written (at + bytes_in op) rest
+
+-- fn sum(n: u32) -> u32 { let mut total = 0; while n != 0 { total += n; n -= 1; } total }, which wraps.
+abbrev pub types : List Ty
+types = [ word, word, Ty.bool ]
+
+abbrev pub sum : Body
+sum =
+    Statement.assign 1 (Rvalue.operand (Operand.constant word 0))
+    ⨾ Statement.block (
+        Statement.loop (
+          Statement.assign 2
+            (Rvalue.binary RattleLanguage.Syntax.eq word (Operand.copy 0) (Operand.constant word 0))
+          ⨾ Statement.cond (Operand.copy 2) (Statement.exit 1 ⨾ Body.skip) Body.skip
+          ⨾ Statement.assign 1 (
+              Rvalue.binary (RattleLanguage.Syntax.add wrapping) word (Operand.copy 1)
+                (Operand.copy 0))
+          ⨾ Statement.assign 0 (
+              Rvalue.binary (RattleLanguage.Syntax.sub wrapping) word (Operand.copy 0)
+                (Operand.constant word 1))
+          ⨾ Body.skip)
+        ⨾ Body.skip)
+    ⨾ Statement.return (Operand.copy 1)
+    ⨾ Body.skip
+
+-- Its code at address 0, 106 bytes as halfwords, when it leaves for address 256 once it has a result.
+pub code_at_zero : Option (List ℕ)
+code_at_zero = bind (lay_out context 0 (word ∷ types)) λ (homes, _).
+    bind (body_code context homes sum) λ piece.
+      some (written 0 (piece.ops 0 (record { exits = λ _. 0; finish = 256; aborts = λ _. 0 })))
+
+pub sum_code :
+    code_at_zero ≡ some [ 0x2008, 0x4458, 0x2100, 0x6001, 0x200c, 0x4458, 0x2104, 0x4459, 0x6809,
+      0x2200, 0x1a89, 0x424a, 0x4151, 0x7001, 0x200c, 0x4458, 0x7800, 0x2800, 0xd101, 0xf000,
+      0xb804, 0xf000, 0xb816, 0xf000, 0xb800, 0x2008, 0x4458, 0x2108, 0x4459, 0x6809, 0x2204,
+      0x445a, 0x6812, 0x1889, 0x6001, 0x2004, 0x4458, 0x2104, 0x4459, 0x6809, 0x2201, 0x1a89,
+      0x6001, 0xf7ff, 0xbfd7, 0x2000, 0x4458, 0x2108, 0x4459, 0x6809, 0x6001, 0xf000, 0xb84b ]
+unfolding code_at_zero
+sum_code = refl

@@ -26,9 +26,11 @@ and_false false = refl
 
 pub outside : (f : ℕ → ℕ) (a n v o : ℕ) → (o < a) ⊎ (a + n ≤ o) → write_number f a n v o ≡ f o
 outside f a n v o (inl low) =
-    ap (λ b. cond (b && ltb o (a + n)) (v / 256 ^ (o - a) % 256) (f o)) ((leb-eq-false_iff a o).1 low)
+    ap (λ b. cond (b && ltb o (a + n)) (v / 256 ^ (o - a) % 256) (f o))
+      ((leb-eq-false_iff a o).1 low)
 outside f a n v o (inr high) =
-    ap (λ b. cond (leb a o && b) (v / 256 ^ (o - a) % 256) (f o)) ((ltb-eq-false_iff o (a + n)).1 high)
+    ap (λ b. cond (leb a o && b) (v / 256 ^ (o - a) % 256) (f o))
+      ((ltb-eq-false_iff o (a + n)).1 high)
     ∙ ap (λ b. cond b (v / 256 ^ (o - a) % 256) (f o)) (and_false (leb a o))
 
 after : (a k : ℕ) → a + 1 + k ≡ a + suc k
@@ -37,32 +39,47 @@ after a k = omega
 start : (a : ℕ) → a + 0 ≡ a
 start a = omega
 
-pub same_read : {f g : ℕ → ℕ} (a b n : ℕ) → ((i : ℕ) → i < n → f (a + i) ≡ g (b + i)) → read_number f a n ≡ read_number g b n
+pub same_read : {f g : ℕ → ℕ} (a b n : ℕ)
+    → ((i : ℕ) → i < n → f (a + i) ≡ g (b + i))
+    → read_number f a n ≡ read_number g b n
 same_read a b zero _ = refl
-same_read {f} {g} a b (suc n) each =
-    λ i. (ap f (sym (start a)) ∙ each 0 omega ∙ ap g (start b)) i
-      + 256 * same_read {f = f} {g = g} (a + 1) (b + 1) n
-        (λ k small. ap f (after a k) ∙ each (suc k) omega ∙ ap g (sym (after b k))) i
+same_read {f} {g} a b (suc n) each = λ i.
+    (ap f (sym (start a)) ∙ each 0 omega ∙ ap g (start b)) i
+    + 256
+      * same_read {f = f} {g = g} (a + 1) (b + 1) n
+          (λ k small. ap f (after a k) ∙ each (suc k) omega ∙ ap g (sym (after b k))) i
 
-pub read_apart : (f : ℕ → ℕ) (a n v o m : ℕ) → Apart a n o m → read_number (write_number f a n v) o m ≡ read_number f o m
+pub read_apart : (f : ℕ → ℕ) (a n v o m : ℕ)
+    → Apart a n o m
+    → read_number (write_number f a n v) o m ≡ read_number f o m
 read_apart f a n v o m (inl below) =
-    same_read {f = write_number f a n v} {g = f} o o m λ i small. outside f a n v (o + i) (inr omega)
+    same_read {f = write_number f a n v} {g = f} o o m
+      λ i small. outside f a n v (o + i) (inr omega)
 read_apart f a n v o m (inr above) =
-    same_read {f = write_number f a n v} {g = f} o o m λ i small. outside f a n v (o + i) (inl omega)
+    same_read {f = write_number f a n v} {g = f} o o m
+      λ i small. outside f a n v (o + i) (inl omega)
 
 pub read_back : (f : ℕ → ℕ) (a v : ℕ) → v < 2 ^ 32 → read_number (write_number f a 4 v) a 4 ≡ v
 read_back f a v small =
-    (λ i. byte 0 a omega omega i + 256 * (byte 1 (a + 1) omega omega i
-      + 256 * (byte 2 (a + 1 + 1) omega omega i + 256 * (byte 3 (a + 1 + 1 + 1) omega omega i + 256 * 0))))
+    (λ i.
+      byte 0 a omega omega i
+      + 256
+        * (byte 1 (a + 1) omega omega i
+            + 256
+              * (byte 2 (a + 1 + 1) omega omega i
+                  + 256 * (byte 3 (a + 1 + 1 + 1) omega omega i + 256 * 0))))
     ∙ omega
   where
     by : (i o : ℕ) → o ≡ a + i → o - a ≡ i
     by i o is = omega
-    byte : (i o : ℕ) → i < 4 → o ≡ a + i → write_number f a 4 v o ≡ v / 256 ^ i % 256
-    byte i o less is =
-        (λ j. cond ((leb-eq-true_iff a o).1 omega j && (ltb-eq-true_iff o (a + 4)).1 omega j) (v / 256 ^ (by i o is j) % 256) (f o))
 
-pub stays_small : (f : ℕ → ℕ) (a n v : ℕ) → ((k : ℕ) → f k < 256) → (o : ℕ) → write_number f a n v o < 256
+    byte : (i o : ℕ) → i < 4 → o ≡ a + i → write_number f a 4 v o ≡ v / 256 ^ i % 256
+    byte i o less is = λ j.
+        cond ((leb-eq-true_iff a o).1 omega j && (ltb-eq-true_iff o (a + 4)).1 omega j)
+          (v / 256 ^ (by i o is j) % 256) (f o)
+
+pub stays_small :
+    (f : ℕ → ℕ) (a n v : ℕ) → ((k : ℕ) → f k < 256) → (o : ℕ) → write_number f a n v o < 256
 stays_small f a n v small o = by_test (leb a o && ltb o (a + n))
   where
     by_test : (t : Bool) → cond t (v / 256 ^ (o - a) % 256) (f o) < 256
@@ -78,15 +95,21 @@ moved_test c a b = by_test (leb a b) refl
     by_test false e = (leb-eq-false_iff _ _).1 (omega ((leb-eq-false_iff a b).0 e)) ∙ sym e
 
 -- A store in a part of memory that starts at `c`.
-pub shifted : (f g : ℕ → ℕ) (c o n v a : ℕ) → f (c + a) ≡ g a → write_number f (c + o) n v (c + a) ≡ write_number g o n v a
+pub shifted : (f g : ℕ → ℕ) (c o n v a : ℕ)
+    → f (c + a) ≡ g a
+    → write_number f (c + o) n v (c + a) ≡ write_number g o n v a
 shifted f g c o n v a is =
     λ i. cond (moved_test c o a i && later i) (v / 256 ^ (distance i) % 256) (is i)
   where
     later : ltb (c + a) (c + o + n) ≡ ltb a (o + n)
-    later = ap (λ p. leb p (c + o + n)) (sym (after' c a)) ∙ ap (leb (c + suc a)) omega ∙ moved_test c (suc a) (o + n)
+    later =
+        ap (λ p. leb p (c + o + n)) (sym (after' c a))
+        ∙ ap (leb (c + suc a)) omega
+        ∙ moved_test c (suc a) (o + n)
       where
         after' : (c a : ℕ) → c + suc a ≡ suc (c + a)
         after' c a = omega
+
     distance : c + a - (c + o) ≡ a - o
     distance = omega
 
@@ -95,7 +118,9 @@ read_small f a zero small = omega
 read_small f a (suc n) small = omega (small a, read_small f (a + 1) n small, pow-suc 256 n)
 
 -- One byte of a number that was read.
-pub byte_of_read : (f : ℕ → ℕ) (a n i : ℕ) → ((k : ℕ) → f k < 256) → i < n
+pub byte_of_read : (f : ℕ → ℕ) (a n i : ℕ)
+    → ((k : ℕ) → f k < 256)
+    → i < n
     → read_number f a n / 256 ^ i % 256 ≡ f (a + i)
 byte_of_read f a zero i small never = absurd (omega never)
 byte_of_read f a (suc n) zero small _ = omega (small a) ∙ ap f (sym (start a))
@@ -107,8 +132,8 @@ byte_of_read f a (suc n) (suc i) small less =
     ∙ ap f (after a i)
 
 pub inside : (f : ℕ → ℕ) (a n v i : ℕ) → i < n → write_number f a n v (a + i) ≡ v / 256 ^ i % 256
-inside f a n v i less =
-    λ j. cond ((leb-eq-true_iff a (a + i)).1 omega j && (ltb-eq-true_iff (a + i) (a + n)).1 omega j)
+inside f a n v i less = λ j.
+    cond ((leb-eq-true_iff a (a + i)).1 omega j && (ltb-eq-true_iff (a + i) (a + n)).1 omega j)
       (v / 256 ^ (same j) % 256) (f (a + i))
   where
     same : a + i - a ≡ i

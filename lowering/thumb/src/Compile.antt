@@ -3,12 +3,11 @@
 -- compile yet, and never anything wrong.
 from Prim.Native.Nat use suc, zero, ℕ, ◌+◌
 from RattleDenotation.Context use Context
-use RattleLanguage.Syntax
-from RattleLanguage.Syntax use AbortKind, Body, Statement, Ty, seq
 from RattleLanguage.Options use bind
+from RattleLanguage.Syntax use AbortKind, Body, Statement, Ty, seq
 use ThumbLowering.Assembly
 from ThumbLowering.Branching use test_to
-from ThumbLowering.Commands use Command, code_of
+from ThumbLowering.Commands use code_of
 from ThumbLowering.Evaluating use code
 from ThumbLowering.Homes use Home, at_home
 from ThumbLowering.Ops use Op, jump
@@ -16,7 +15,6 @@ from ThumbLowering.Putting use put
 from ThumbLowering.Reading use operand_number
 from ThumbLowering.Straight use straight
 from ThumbLowering.Walking use all_bytes, bytes_joined
-from ThumbLowering.Wides use Wide
 from native.List use get_elem?
 from std.List use List, [], ◌++◌, ◌∷◌
 from std.Option use Option, none, some
@@ -51,8 +49,9 @@ abbrev pub both : Piece → Piece → Piece
 both first second = record {
   size = first.size + second.size;
   ops = λ at labels. first.ops at labels ++ second.ops (at + first.size) labels;
-  sized = λ at labels. bytes_joined (first.ops at labels) (second.ops (at + first.size) labels)
-    ∙ λ j. first.sized at labels j + second.sized (at + first.size) labels j;
+  sized = λ at labels.
+      bytes_joined (first.ops at labels) (second.ops (at + first.size) labels) ∙ λ j.
+      first.sized at labels j + second.sized (at + first.size) labels j;
 }
 
 abbrev pub blocked : Piece → Piece
@@ -67,8 +66,9 @@ abbrev pub looped : Piece → Piece
 looped inner = record {
   size = inner.size + 4;
   ops = λ at labels. inner.ops at (inside at labels) ++ [ jump at ];
-  sized = λ at labels. bytes_joined (inner.ops at (inside at labels)) [ jump at ]
-    ∙ ap (λ n. n + 4) (inner.sized at (inside at labels));
+  sized = λ at labels.
+      bytes_joined (inner.ops at (inside at labels)) [ jump at ]
+      ∙ ap (λ n. n + 4) (inner.sized at (inside at labels));
 }
 
 -- A test, the code for true and a jump past the code for false.
@@ -79,38 +79,43 @@ tested test on_true on_false =
     record {
       size = head + (middle + on_false.size);
       ops = λ at labels.
-        (test ++ test_to (at + head + middle))
-        ++ ((on_true.ops (at + head) labels ++ [ jump (at + head + middle + on_false.size) ])
-          ++ on_false.ops (at + head + middle) labels);
-      sized = λ at labels.
-        bytes_joined (test ++ test_to (at + head + middle)) _
-        ∙ (λ j. bytes_joined test (test_to (at + head + middle)) j
-          + (bytes_joined (on_true.ops (at + head) labels ++ [ jump (at + head + middle + on_false.size) ])
-              (on_false.ops (at + head + middle) labels)
-            ∙ λ j. (bytes_joined (on_true.ops (at + head) labels) [ jump (at + head + middle + on_false.size) ]
-                ∙ ap (λ n. n + 4) (on_true.sized (at + head) labels)) j
-              + on_false.sized (at + head + middle) labels j) j);
+          (test ++ test_to (at + head + middle))
+          ++ ((on_true.ops (at + head) labels ++ [ jump (at + head + middle + on_false.size) ])
+              ++ on_false.ops (at + head + middle) labels);
+      sized = λ at labels. bytes_joined (test ++ test_to (at + head + middle)) _ ∙ λ j.
+          bytes_joined test (test_to (at + head + middle)) j
+          + (bytes_joined
+                  (on_true.ops (at + head) labels ++ [ jump (at + head + middle + on_false.size) ])
+                  (on_false.ops (at + head + middle) labels)
+                ∙ λ j.
+                    (bytes_joined (on_true.ops (at + head) labels)
+                          [ jump (at + head + middle + on_false.size) ]
+                        ∙ ap (λ n. n + 4) (on_true.sized (at + head) labels))
+                      j
+                    + on_false.sized (at + head + middle) labels j)
+              j;
     }
 
 mod _ (context : Context) (homes : List Home) where
   abbrev mutual
     pub statement_code : Statement → Option Piece
     statement_code (Statement.cond o on_true on_false) =
-        bind (operand_number context homes o) λ (ty, w).
-        bind (body_code on_true) λ one.
-        bind (body_code on_false) λ other.
-        elim ty [ Ty.bool ↦ some (tested (code Assembly.t0 w.low) one other) | _ ↦ none ]
+        bind (operand_number context homes o) λ (ty, w). bind (body_code on_true) λ one.
+          bind (body_code on_false) λ other. elim ty [
+            | Ty.bool ↦ some (tested (code Assembly.t0 w.low) one other)
+            | _ ↦ none
+          ]
     statement_code (Statement.block body) = bind (body_code body) λ inner. some (blocked inner)
     statement_code (Statement.loop body) = bind (body_code body) λ inner. some (looped inner)
     statement_code (Statement.exit depth) = some (going λ labels. labels.exits depth)
-    statement_code (Statement.return o) =
-        bind (get_elem? homes 0) λ home.
-        bind (put context homes home.type home.layout.size (at_home home) o) λ c.
-        some (both (fixed (code_of c)) (going λ labels. labels.finish))
+    statement_code (Statement.return o) = bind (get_elem? homes 0) λ home.
+        bind (put context homes home.type home.layout.size (at_home home) o)
+          λ c. some (both (fixed (code_of c)) (going λ labels. labels.finish))
     statement_code (Statement.abort kind) = some (going λ labels. labels.aborts kind)
     statement_code Statement.unreachable = some nothing_at_all
     statement_code statement = bind (straight context homes statement) λ c. some (fixed (code_of c))
 
     pub body_code : Body → Option Piece
     body_code Body.skip = some nothing_at_all
-    body_code (seq first rest) = bind (statement_code first) λ one. bind (body_code rest) λ others. some (both one others)
+    body_code (seq first rest) =
+        bind (statement_code first) λ one. bind (body_code rest) λ others. some (both one others)

@@ -1,11 +1,11 @@
 -- SPDX-License-Identifier: Apache-2.0
 -- Finding an encoding's row in the decoder's tables when only some of its bits are known.
-from Prim.Native.Nat use ℕ, bit_and, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
 use ArmM.Decode.Rows
 from ArmM.Decode.Rows use Context, Row, first_of
+from Prim.Native.Nat use bit_and, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
 from native.Bits use
-    bit_and-div-two-pow, bit_and-mod-two-pow, bit_and-two-pow-sub-one, bit_and-zero, bit_and_assoc, bit_and_comm,
-    bit_and-bit_or_distrib_left, bit_and_left_comm, bit_or-eq-add, two-pow-pos
+    bit_and-bit_or_distrib_left, bit_and-div-two-pow, bit_and-mod-two-pow, bit_and-two-pow-sub-one,
+    bit_and-zero, bit_and_assoc, bit_and_comm, bit_and_left_comm, bit_or-eq-add, two-pow-pos
 from native.Bool use eqb, eqb-eq-false_iff, eqb-eq-true_iff
 from native.Nat use div-add-mod', mul-div_cancel, mul-mod_left
 from std.Bool use Bool, cond, false, true, true≢false, ◌&&◌
@@ -25,7 +25,8 @@ abbrev may_fit : Known → Row → Bool
 may_fit known row = eqb (bit_and known.value row.mask) (bit_and row.value known.mask)
 
 abbrev settles : Known → Row → Bool
-settles known row = eqb (bit_and known.mask row.mask) row.mask && eqb (bit_and known.value row.mask) row.value
+settles known row =
+    eqb (bit_and known.mask row.mask) row.mask && eqb (bit_and known.value row.mask) row.value
 
 -- The first row that fits every encoding with the known bits, if they are enough to tell.
 unfoldable pub row_of : Known → List Row → Option Row
@@ -55,13 +56,12 @@ not_fits : (known : Known) (row : Row) (w : ℕ)
     → may_fit known row ≡ false
     → Rows.fits row w ≡ false
 unfolding Rows.fits
-not_fits known row w shows is =
-    (eqb-eq-false_iff _ _).1 λ fits. (eqb-eq-false_iff _ _).0 is (
-      ap (λ v. bit_and v row.mask) (sym shows)
-      ∙ bit_and_assoc w known.mask row.mask
-      ∙ ap (bit_and w) (bit_and_comm known.mask row.mask)
-      ∙ sym (bit_and_assoc w row.mask known.mask)
-      ∙ ap (λ v. bit_and v known.mask) fits)
+not_fits known row w shows is = (eqb-eq-false_iff _ _).1 λ fits. (eqb-eq-false_iff _ _).0 is (
+    ap (λ v. bit_and v row.mask) (sym shows)
+    ∙ bit_and_assoc w known.mask row.mask
+    ∙ ap (bit_and w) (bit_and_comm known.mask row.mask)
+    ∙ sym (bit_and_assoc w row.mask known.mask)
+    ∙ ap (λ v. bit_and v known.mask) fits)
 
 pub decodes : (known : Known) (rows : List Row) (row : Row) (c : Context) (w : ℕ)
     → Shows known w
@@ -83,7 +83,8 @@ decodes known (r ∷ rest) row c w shows is =
         ∙ ap (λ o. elim o [ some x ↦ x.meaning c w | none ↦ row.meaning c w ]) found
     by_fit true false _ _ found _ = absurd (none-ne-some _ found)
     by_fit false _ cannot _ found later =
-        ap (λ b. cond b (r.meaning c w) (first_of rest c w)) (not_fits known r w shows cannot) ∙ later found
+        ap (λ b. cond b (r.meaning c w) (first_of rest c w)) (not_fits known r w shows cannot)
+        ∙ later found
 
 -- The `j` bits from bit `k` up, as a mask picks them.
 pub picked : (k j w : ℕ) → bit_and w ((2 ^ j - 1) * 2 ^ k) ≡ w / 2 ^ k % 2 ^ j * 2 ^ k
@@ -94,12 +95,16 @@ picked k j w =
   where
     m : ℕ
     m = 2 ^ j - 1
+
     high : bit_and w (m * 2 ^ k) / 2 ^ k ≡ w / 2 ^ k % 2 ^ j
-    high = bit_and-div-two-pow k w (m * 2 ^ k)
+    high =
+        bit_and-div-two-pow k w (m * 2 ^ k)
         ∙ ap (bit_and (w / 2 ^ k)) (mul-div_cancel m (two-pow-pos k))
         ∙ bit_and-two-pow-sub-one j (w / 2 ^ k)
+
     low : bit_and w (m * 2 ^ k) % 2 ^ k ≡ 0
-    low = bit_and-mod-two-pow k w (m * 2 ^ k)
+    low =
+        bit_and-mod-two-pow k w (m * 2 ^ k)
         ∙ ap (bit_and (w % 2 ^ k)) (mul-mod_left m (2 ^ k))
         ∙ bit_and-zero (w % 2 ^ k)
 

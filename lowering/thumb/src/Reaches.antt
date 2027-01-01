@@ -21,7 +21,8 @@ pub data End (A : Type 0) : Type 0 where
   faulted : End A  -- undefined behavior, so what compiled code does is not our concern
   aborted : AbortKind → End A
 
-pub data Reaches (target : Target) {A : Type 0} : Memory → Tree (Op ⊕ Call) A → Memory → End A → Type 0 where
+pub data Reaches (target : Target) {A : Type 0}
+    : Memory → Tree (Op ⊕ Call) A → Memory → End A → Type 0 where
   ends : {m : Memory} {t : Tree (Op ⊕ Call) A} {a : A}
       → root t ≡ ret a
       → Reaches target m t m (returned a)
@@ -29,19 +30,22 @@ pub data Reaches (target : Target) {A : Type 0} : Memory → Tree (Op ⊕ Call) 
   aborts : {m : Memory} {t : Tree (Op ⊕ Call) A} {kind : AbortKind} {next : ⊥ → Tree (Op ⊕ Call) A}
       → root t ≡ op (inl (abort kind)) next
       → Reaches target m t m (aborted kind)
-  chooses : {m m' : Memory} {t : Tree (Op ⊕ Call) A} {end : End A} {arity : Arity}
+  chooses :
+      {m m' : Memory} {t : Tree (Op ⊕ Call) A} {end : End A} {arity : Arity}
       {next : Choice arity → Tree (Op ⊕ Call) A}
       → root t ≡ choose arity next
-      → (choice : Choice arity)
-      → Reaches target m (next choice) m' end
+      → (choice : Choice arity) → Reaches target m (next choice) m' end
       → Reaches target m t m' end
-  remembers : {m middle m' : Memory} {t : Tree (Op ⊕ Call) A} {end : End A} {o : MemoryOp}
-      {next : MemoryAnswer o → Tree (Op ⊕ Call) A} {choice : MemoryChoice o} {answer : MemoryAnswer o}
+  remembers :
+      {m middle m' : Memory} {t : Tree (Op ⊕ Call) A} {end : End A} {o : MemoryOp}
+      {next : MemoryAnswer o → Tree (Op ⊕ Call) A} {choice : MemoryChoice o}
+      {answer : MemoryAnswer o}
       → root t ≡ op (inl (on_memory o)) next
       → perform_memory target o choice m ≡ done (answer, middle)
       → Reaches target middle (next answer) m' end
       → Reaches target m t m' end
-  misuses : {m : Memory} {t : Tree (Op ⊕ Call) A} {o : MemoryOp}
+  misuses :
+      {m : Memory} {t : Tree (Op ⊕ Call) A} {o : MemoryOp}
       {next : MemoryAnswer o → Tree (Op ⊕ Call) A} {choice : MemoryChoice o}
       → root t ≡ op (inl (on_memory o)) next
       → perform_memory target o choice m ≡ undefined

@@ -1,13 +1,13 @@
 -- SPDX-License-Identifier: Apache-2.0
 -- What answers a processor that is alone: memory, and devices that answer as they like. A device
 -- register is used by one access each time, so the list of what was touched is what can be observed.
-from Prim.Native.Nat use ℕ, ◌+◌
 use ArmM.Machine.Prog
 from ArmM.Machine.Prog use Prog, ask, done, ends
 from ArmM.Machine.Request use Access, Request
 use ArmM.Machine.Sem
 from ArmM.Machine.Sem use Implementation, Sem, went
 from ArmM.State.Core use Core
+from Prim.Native.Nat use ℕ, ◌+◌
 from ThumbLowering.Bytes use read_number, write_number
 from native.Bool use leb
 from std.Bool use Bool, cond, true, ◌&&◌
@@ -45,13 +45,16 @@ abbrev pub then : {A B : Type 0} → Ran A → (A → World → Ran B) → Ran B
 then none next = none
 then (some (a, w)) next = next a w
 
-along : {A B C : Type 0} {f : A → World → Ran C} {g : A → World → Ran B} {h : B → World → Ran C} (r : Ran A)
+along :
+    {A B C : Type 0} {f : A → World → Ran C} {g : A → World → Ran B} {h : B → World → Ran C}
+    (r : Ran A)
     → ((a : A) (w : World) → f a w ≡ then (g a w) h)
     → then r f ≡ then (then r g) h
 along none each = refl
 along (some (a, w)) each = each a w
 
-through : {A B C : Type 0} {f : A → World → Ran B} {g : A → World → Ran C} {b : Ran B} {c : Ran C}
+through :
+    {A B C : Type 0} {f : A → World → Ran B} {g : A → World → Ran C} {b : Ran B} {c : Ran C}
     (r : Ran A)
     → ((a : A) (w : World) → f a w ≡ b → g a w ≡ c)
     → ¬ (none ≡ b)
@@ -64,11 +67,9 @@ module _ (places : Places) where
   abbrev pub read : Access → World → Ran (Option ℕ)
   read x w =
       let at : ℕ = x.address.val in
-      cond (covers places.code at x.size)
-        (some (some (read_number w.bytes at x.size), w))
-        (cond (covers places.ram at x.size)
-          (some (some (read_number w.bytes at x.size), w))
-          (cond (covers places.devices at x.size)
+      cond (covers places.code at x.size) (some (some (read_number w.bytes at x.size), w)) (
+        cond (covers places.ram at x.size) (some (some (read_number w.bytes at x.size), w)) (
+          cond (covers places.devices at x.size)
             (let v : ℕ = places.answers w.touched at x.size in
               some (some v, record w { touched = took at x.size v ∷ w.touched }))
             none))
@@ -79,8 +80,7 @@ module _ (places : Places) where
       cond (covers places.ram at x.size)
         (some (true, record w { bytes = write_number w.bytes at x.size v }))
         (cond (covers places.devices at x.size)
-          (some (true, record w { touched = gave at x.size v ∷ w.touched }))
-          none)
+          (some (true, record w { touched = gave at x.size v ∷ w.touched })) none)
 
   -- A program's run to its end. There is none if it faults, if the architecture promises nothing, or
   -- if it asks for anything but a read or a write at the places above.
@@ -109,18 +109,23 @@ module _ (places : Places) where
       serve-bind p f w ∙ ap (λ o. then o λ a. serve (f a)) first ∙ second
 
   -- A tried program that goes well.
-  tried : {A : Type 0} (i : Implementation) (s : Core) (p : Prog (A × Core)) (w : World) (a : A) (t : Core) (v : World)
+  tried :
+      {A : Type 0} (i : Implementation) (s : Core) (p : Prog (A × Core)) (w : World) (a : A)
+      (t : Core) (v : World)
       → serve p w ≡ some ((a, t), v)
       → serve (Sem.attempt (λ _ _. p) i s) w ≡ some ((went a, record t { before = s.before }), v)
   unfolding serve Sem.attempt
   tried i s (done _) w a t v is =
       ap (λ o. then o λ r u. some ((went r.0, record r.1 { before = s.before }), u)) is
   tried i s (ends _) w a t v is = absurd (none-ne-some _ is)
-  tried i s (ask (Request.read x) k) w a t v is = through (read x w) (λ b w. tried i s (k b) w a t v) (none-ne-some _) is
-  tried i s (ask (Request.write x u) k) w a t v is = through (write x u w) (λ b w. tried i s (k b) w a t v) (none-ne-some _) is
+  tried i s (ask (Request.read x) k) w a t v is =
+      through (read x w) (λ b w. tried i s (k b) w a t v) (none-ne-some _) is
+  tried i s (ask (Request.write x u) k) w a t v is =
+      through (write x u w) (λ b w. tried i s (k b) w a t v) (none-ne-some _) is
   tried i s (ask _ _) w a t v is = absurd (none-ne-some _ is)
 
-  pub tries : {A : Type 0} (m : Sem A) (i : Implementation) (s : Core) {w v : World} {a : A} {t : Core}
+  pub tries :
+      {A : Type 0} (m : Sem A) (i : Implementation) (s : Core) {w v : World} {a : A} {t : Core}
       → serve (m i (record s { before = s.regs })) w ≡ some ((a, t), v)
       → serve (Sem.attempt m i s) w ≡ some ((went a, record t { before = s.before }), v)
   unfolding Sem.attempt
