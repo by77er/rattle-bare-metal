@@ -29,13 +29,15 @@ from std.Bool use Bool, cond, false, true
 from std.List use List, [], ◌++◌, ◌∷◌
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
--- From its highest byte down.
+-- From its highest byte down, in as many instructions for every number.
+abbrev pub long_constant : Low → ℕ → List Op
+long_constant t n = [ byte Assembly.move_byte t (n / 2 ^ 24), shift Assembly.left t t 7,
+    byte Assembly.add_byte t (n / 2 ^ 16 % 256), shift Assembly.left t t 7,
+    byte Assembly.add_byte t (n / 2 ^ 8 % 256), shift Assembly.left t t 7,
+    byte Assembly.add_byte t (n % 256) ]
+
 abbrev pub constant : Low → ℕ → List Op
-constant t n =
-    cond (ltb n 256) [ byte Assembly.move_byte t n ] [ byte Assembly.move_byte t (n / 2 ^ 24),
-        shift Assembly.left t t 7, byte Assembly.add_byte t (n / 2 ^ 16 % 256),
-        shift Assembly.left t t 7, byte Assembly.add_byte t (n / 2 ^ 8 % 256),
-        shift Assembly.left t t 7, byte Assembly.add_byte t (n % 256) ]
+constant t n = cond (ltb n 256) [ byte Assembly.move_byte t n ] (long_constant t n)
 
 abbrev pub code : Low → Term → List Op
 code t (Terms.number n) = constant t (n % 2 ^ 32)
@@ -60,22 +62,18 @@ quiet_byte o t n = record { plain = tt; needs = λ _ _. tt; same = λ _ _. refl 
 abbrev quiet_shift : (t : Low) → Quiet (shift Assembly.left t t 7)
 quiet_shift t = record { plain = tt; needs = λ _ _. tt; same = λ _ _. refl }
 
-quiet_constant : (t : Low) (n : ℕ) → AllQuiet (constant t n)
+pub quiet_long : (t : Low) (n : ℕ) → AllQuiet (long_constant t n)
+quiet_long t n = (quiet_byte _ t _, (quiet_shift t, (quiet_byte _ t _, (quiet_shift t,
+    (quiet_byte _ t _, (quiet_shift t, (quiet_byte _ t _, tt)))))))
+
+pub quiet_constant : (t : Low) (n : ℕ) → AllQuiet (constant t n)
 quiet_constant t n = by_test (ltb n 256)
   where
-    by_test : (b : Bool)
-        → AllQuiet (
-            cond b
-              [ byte Assembly.move_byte t n ]
-              [ byte Assembly.move_byte t (n / 2 ^ 24), shift Assembly.left t t 7,
-                byte Assembly.add_byte t (n / 2 ^ 16 % 256), shift Assembly.left t t 7,
-                byte Assembly.add_byte t (n / 2 ^ 8 % 256), shift Assembly.left t t 7,
-                byte Assembly.add_byte t (n % 256) ])
+    by_test : (b : Bool) → AllQuiet (cond b [ byte Assembly.move_byte t n ] (long_constant t n))
     by_test true = (quiet_byte _ t _, tt)
-    by_test false = (quiet_byte _ t _, (quiet_shift t, (quiet_byte _ t _, (quiet_shift t,
-        (quiet_byte _ t _, (quiet_shift t, (quiet_byte _ t _, tt)))))))
+    by_test false = quiet_long t n
 
-abbrev quiet_framed : (d : Low) → Quiet (framed d)
+abbrev pub quiet_framed : (d : Low) → Quiet (framed d)
 quiet_framed d = record { plain = tt; needs = λ _ _. tt; same = λ _ _. refl }
 
 abbrev quiet_sum : (s : Bool) (d n m : Low) → Quiet (sum s d n m)
@@ -164,29 +162,25 @@ moves t x n small = record {
   above = put_upper (past false x) t (Bits.word n);
 }
 
-makes_constant : (t : Low) (x : Here) (n : ℕ) → n < 2 ^ 32 → Computed x (turns (constant t n) x) t n
+pub makes_long :
+    (t : Low) (x : Here) (n : ℕ) → n < 2 ^ 32 → Computed x (turns (long_constant t n) x) t n
+makes_long t x n small =
+    let first = moves t x (n / 2 ^ 24) omega in
+    let second = grows t _ (n / 2 ^ 24) (n / 2 ^ 16 % 256) first.is omega omega in
+    let third = grows t _ _ (n / 2 ^ 8 % 256) second.is omega omega in
+    let fourth = grows t _ _ (n % 256) third.is omega omega in
+    subst (Computed x _ t) omega
+      (after_another first (after_another second (after_another third fourth)))
+
+pub makes_constant :
+    (t : Low) (x : Here) (n : ℕ) → n < 2 ^ 32 → Computed x (turns (constant t n) x) t n
 makes_constant t x n small = by_test (ltb n 256) refl
   where
     by_test : (b : Bool)
         → ltb n 256 ≡ b
-        → Computed x
-            (turns
-              (cond b
-                [ byte Assembly.move_byte t n ]
-                [ byte Assembly.move_byte t (n / 2 ^ 24), shift Assembly.left t t 7,
-                  byte Assembly.add_byte t (n / 2 ^ 16 % 256), shift Assembly.left t t 7,
-                  byte Assembly.add_byte t (n / 2 ^ 8 % 256), shift Assembly.left t t 7,
-                  byte Assembly.add_byte t (n % 256) ])
-              x)
-            t n
+        → Computed x (turns (cond b [ byte Assembly.move_byte t n ] (long_constant t n)) x) t n
     by_test true e = moves t x n ((ltb-eq-true_iff _ _).0 e)
-    by_test false e =
-        let first = moves t x (n / 2 ^ 24) omega in
-        let second = grows t _ (n / 2 ^ 24) (n / 2 ^ 16 % 256) first.is omega omega in
-        let third = grows t _ _ (n / 2 ^ 8 % 256) second.is omega omega in
-        let fourth = grows t _ _ (n % 256) third.is omega omega in
-        subst (Computed x _ t) omega
-          (after_another first (after_another second (after_another third fourth)))
+    by_test false e = makes_long t x n small
 
 mod _ {i : Implementation} {places : Places} {b : Core} {image : ℕ → ℕ}
     (ground : Ground i b.system b.regs places) (w : World) (loaded : Loaded places image w) where

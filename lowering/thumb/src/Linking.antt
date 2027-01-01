@@ -1,0 +1,183 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Laying out the code of a program's functions one after another, so that each call finds its callee.
+from Prim.Native.Nat use ℕ, ◌+◌
+from RattleLanguage.Options use any, bind, traverse
+from RattleLanguage.Proofs.Bytes use same_type_iff
+from RattleLanguage.Proofs.Options use bind_found
+from RattleLanguage.Syntax use AbortKind, Function, FunctionId
+from RattleLanguage.Types use Concrete, Declarations, from_args, to_args, witness_of
+from RattleLanguage.Value use Callee, same_callee
+from ThumbLowering.Compile use Labels, Piece, function_code
+from ThumbLowering.Instances use Found, Instance, instance_found, instance_of
+from ThumbLowering.Ops use Op, halves
+from ThumbLowering.States use outermost
+from ThumbLowering.Walking use Ready, bytes_in, ready_apart
+from ThumbLowering.World use Places
+from std.Bool use Bool, cond, false, true, true≢false, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- Instructions as halfwords.
+abbrev pub written : (at : ℕ) → List Op → List ℕ
+written at [] = []
+written at (op ∷ rest) = halves at op ++ written (at + bytes_in op) rest
+
+-- One function of the program, and its code.
+pub record Part : Type 0 where
+  pub callee : Callee
+  pub piece : Piece
+
+-- Where a function's code starts, when the first part's does at `at`.
+abbrev pub place : (at : ℕ) → List Part → Callee → ℕ
+place at [] callee = at
+place at (part ∷ rest) callee =
+    cond (same_callee callee part.callee) at (place (at + part.piece.size) rest callee)
+
+abbrev pub all_ops : (at : ℕ) → Labels → List Part → List Op
+all_ops at labels [] = []
+all_ops at labels (part ∷ rest) =
+    part.piece.ops at labels ++ all_ops (at + part.piece.size) labels rest
+
+args_back : (l : List Concrete) → from_args (to_args l) ≡ l
+args_back [] = refl
+args_back (first ∷ rest) = λ i. first ∷ args_back rest i
+
+abbrev callee_from : Concrete → Callee
+callee_from (witness_of id arguments) = record { id = id; generic_args = from_args arguments }
+callee_from _ = record { id = 0; generic_args = [] }
+
+pub callees_equal : (a b : Callee) → same_callee a b ≡ true → a ≡ b
+callees_equal a b same =
+    (λ i. record { id = a.id; generic_args = sym (args_back a.generic_args) i })
+    ∙ ap callee_from (
+        (same_type_iff (witness_of a.id (to_args a.generic_args))
+            (witness_of b.id (to_args b.generic_args))).0
+          same)
+    ∙ λ i. record { id = b.id; generic_args = args_back b.generic_args i }
+
+mod _ (declarations : Declarations) (functions : FunctionId → Option Function)
+    (callees : List Callee) where
+  -- The functions that calls may name.
+  abbrev pub linked : Callee → Option Instance
+  linked callee =
+      cond (any (same_callee callee) callees) (instance_of declarations functions callee) none
+
+  abbrev pub part_of : Callee → Option Part
+  part_of callee = bind (instance_of declarations functions callee) λ it.
+      bind (function_code declarations linked it)
+        λ piece. some (record { callee = callee; piece = piece })
+
+  abbrev pub parts : Option (List Part)
+  parts = traverse part_of callees
+
+  mod _ (places : Places) (image : ℕ → ℕ) (labels : Labels) where
+    abbrev Lies : Callee → Instance → (at : ℕ) → Type 0
+    Lies callee it at =
+        (piece : Piece) × (function_code declarations linked it ≡ some piece)
+        × Ready places image at (piece.ops at labels)
+
+    finds : (names : List Callee) (them : List Part) (at : ℕ) (callee : Callee) (it : Instance)
+        → traverse part_of names ≡ some them
+        → any (same_callee callee) names ≡ true
+        → instance_of declarations functions callee ≡ some it
+        → Ready places image at (all_ops at labels them)
+        → Lies callee it (place at them callee)
+    finds [] them at callee it _ never _ _ = absurd (true≢false (sym never))
+    finds (name ∷ names) them at callee it compiled among found ready =
+        let (part, part_is, more) = bind_found (part_of name) _ compiled in
+        let (rest, rest_is, same) = bind_found (traverse part_of names) _ more in
+        subst (λ ps. Lies callee it (place at ps callee)) (some-injective _ _ same)
+          (by_name part rest part_is
+            (λ at among ready. finds names rest at callee it rest_is among found ready)
+            (subst (λ ps. Ready places image at (all_ops at labels ps))
+              (sym (some-injective _ _ same)) ready))
+      where
+        by_name : (part : Part) (rest : List Part)
+            → part_of name ≡ some part
+            → ((at : ℕ)
+                → any (same_callee callee) names ≡ true
+                → Ready places image at (all_ops at labels rest)
+                → Lies callee it (place at rest callee))
+            → Ready places image at (all_ops at labels (part ∷ rest))
+            → Lies callee it (place at (part ∷ rest) callee)
+        by_name part rest part_is later ready =
+            let (own, own_is, more) =
+              bind_found (instance_of declarations functions name) _ part_is in
+            let (piece, piece_is, same) =
+              bind_found (function_code declarations linked own) _ more in
+            let part_same : record { callee = name; piece = piece } ≡ part =
+              some-injective _ _ same in
+            let (here, others) =
+              ready_apart places image at (part.piece.ops at labels)
+                (all_ops (at + part.piece.size) labels rest) ready in
+            by_case own piece own_is piece_is part_same here
+              (subst (λ n. Ready places image (at + n) (all_ops (at + part.piece.size) labels rest))
+                (part.piece.sized at labels) others)
+              (same_callee callee name) refl
+          where
+            by_case : (own : Instance) (piece : Piece)
+                → instance_of declarations functions name ≡ some own
+                → function_code declarations linked own ≡ some piece
+                → record { callee = name; piece = piece } ≡ part
+                → Ready places image at (part.piece.ops at labels)
+                → Ready places image
+                    (at + part.piece.size)
+                    (all_ops (at + part.piece.size) labels rest)
+                → (b : Bool) → same_callee callee name ≡ b
+                → Lies callee it (place at (part ∷ rest) callee)
+            by_case own piece own_is piece_is part_same here others true is =
+                let whose : own ≡ it = some-injective _ _ (
+                  sym own_is
+                  ∙ ap (instance_of declarations functions) (sym (callees_equal callee name is))
+                  ∙ found) in
+                let first_is : same_callee callee part.callee ≡ true =
+                  ap (λ (p : Part). same_callee callee p.callee) (sym part_same) ∙ is in
+                subst (Lies callee it)
+                  (sym (ap (λ b. cond b at (place (at + part.piece.size) rest callee)) first_is))
+                  (piece, ap (function_code declarations linked) (sym whose) ∙ piece_is,
+                    subst (λ (p : Part). Ready places image at (p.piece.ops at labels))
+                      (sym part_same) here)
+            by_case own piece own_is piece_is part_same here others false is =
+                let first_is : same_callee callee part.callee ≡ false =
+                  ap (λ (p : Part). same_callee callee p.callee) (sym part_same) ∙ is in
+                subst (Lies callee it)
+                  (sym (ap (λ b. cond b at (place (at + part.piece.size) rest callee)) first_is))
+                  (later (at + part.piece.size)
+                    (ap (λ b. b || any (same_callee callee) names) (sym is) ∙ among) others)
+
+  -- The program's code from `start` on, as the numbers that lie there. Aborts go to `stops`.
+  abbrev pub code_at : (start : ℕ) (stops : AbortKind → ℕ) → Option (List ℕ)
+  code_at start stops =
+      bind parts
+        λ them. some (written start (all_ops start (outermost stops (place start them)) them))
+
+  abbrev pub starts_at : (start : ℕ) → Callee → Option ℕ
+  starts_at start callee = bind parts λ them. some (place start them callee)
+
+  -- Each function that a call may name has its code where the call goes.
+  pub lies_there :
+      (places : Places) (image : ℕ → ℕ) (start : ℕ) (stops : AbortKind → ℕ) (them : List Part)
+      → parts ≡ some them
+      → Ready places image start (all_ops start (outermost stops (place start them)) them)
+      → (callee : Callee) (it : Instance) → linked callee ≡ some it
+      → Found declarations functions callee it
+        × ((piece : Piece) × (function_code declarations linked it ≡ some piece)
+            × Ready places image
+                (place start them callee)
+                (piece.ops (place start them callee) (outermost stops (place start them))))
+  lies_there places image start stops them compiled ready callee it =
+      by_name (any (same_callee callee) callees) refl
+    where
+      by_name : (b : Bool)
+          → any (same_callee callee) callees ≡ b
+          → cond b (instance_of declarations functions callee) none ≡ some it
+          → Found declarations functions callee it
+            × Lies places image
+                (outermost stops (place start them))
+                callee it
+                (place start them callee)
+      by_name false _ never = absurd (none-ne-some _ never)
+      by_name true among found = (instance_found declarations functions callee it found,
+          finds places image (outermost stops (place start them)) callees them start callee it
+            compiled among found ready)

@@ -1,0 +1,231 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- The code that goes from one frame to another: whether there is room, where to return to, moving R11,
+-- and the way back.
+use ArmM.Arith
+use ArmM.Base.Bits
+from ArmM.Base.Bits use Word
+use ArmM.Exec.Common
+from ArmM.Machine.Sem use Implementation
+from ArmM.State.Core use Core
+from ArmM.Syntax.Instr use Cond, Size
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌
+use ThumbLowering.Assembly
+from ThumbLowering.Branching use skips
+from ThumbLowering.Bytes use read_number, write_number
+from ThumbLowering.Commands use stores, with_bytes
+from ThumbLowering.Computing use Computed, word_borrow, word_sum
+from ThumbLowering.Effects use val
+from ThumbLowering.Evaluating use
+    by_turns, code, constant, evaluates, long_constant, makes_constant, makes_long, quiet_constant,
+    quiet_long
+from ThumbLowering.Ground use Ground, Here
+from ThumbLowering.Ops use
+    Coded, Loaded, Op, does, halves, jump, leave, lift, near, sized, skip, slot, slot_at
+from ThumbLowering.Reaching use covered
+from ThumbLowering.Registers use Upper, put_same, put_upper, upper
+from ThumbLowering.Steps use past
+use ThumbLowering.Terms
+from ThumbLowering.Terms use value
+from ThumbLowering.Walking use
+    Comes, Leads, Ready, all_bytes, arriving, bytes_joined, goes_both, goes_past, holding, in_turn,
+    one_step, ready_apart
+from ThumbLowering.World use Places, World, covers
+from native.Bool use leb, leb-eq-false_iff
+from std.Bool use Bool, cond, false, not, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- The registers that no piece of code changes, for the frame at `n`.
+abbrev pub at_frame : Upper → ℕ → Upper
+at_frame u n = record u { g11 = Bits.word n }
+
+-- R11 goes up by `n`, modulo 2 ^ 32.
+abbrev pub moving : ℕ → List Op
+moving n = constant Assembly.t0 n ++ [ lift Assembly.t0 ]
+
+-- On if a frame can end `n` bytes after the start of this one, and otherwise to `over`.
+abbrev pub checking : (n over : ℕ) → List Op
+checking n over = code Assembly.t0 (Terms.frame n) ++ [ sized Assembly.t0, skip Cond.cc, jump over ]
+
+-- The address `back` goes to the start of the frame that is `n` bytes after this one.
+abbrev pub marking : (n back : ℕ) → List Op
+marking n back =
+    code Assembly.t0 (Terms.frame n)
+    ++ (long_constant Assembly.t1 back ++ [ near false Size.word Assembly.t1 Assembly.t0 0 ])
+
+-- To the address at the start of this frame.
+abbrev pub leaving : List Op
+leaving = [ slot true Assembly.t0 0, leave Assembly.t0 ]
+
+sum_is : (a c : Word) (n to : ℕ)
+    → c.val ≡ n
+    → (a.val + n) % 2 ^ 32 ≡ to
+    → (Arith.add_with_carry a c false).result ≡ Bits.word to
+sum_is a c n to c_is is =
+    Bits.ext
+      (word_sum a c ∙ ap (λ m. (a.val + m) % 2 ^ 32) c_is ∙ omega is ∙ sym (Bits.val-of 32 to))
+
+mod _ {i : Implementation} {places : Places} {b : Core} {image : ℕ → ℕ}
+    (ground : Ground i b.system b.regs places) where
+  pub moves_frame : (n to : ℕ) (x : Here) (w : World)
+      → Loaded places image w
+      → Ready places image x.pc.val (moving n)
+      → n < 2 ^ 32
+      → (x.general.g11.val + n) % 2 ^ 32 ≡ to
+      → Comes i places b x w (x.pc.val + all_bytes (moving n)) λ y. upper y ≡ at_frame (upper x) to
+  moves_frame n to x w loaded ready small is =
+      in_turn {image = image} (constant Assembly.t0 n) [ lift Assembly.t0 ] x
+        (λ y. Computed x y Assembly.t0 n) _ ready
+        (λ ready.
+          by_turns {b = b} ground w loaded (constant Assembly.t0 n) x _ (quiet_constant _ n) ready
+            (makes_constant _ x n small))
+        λ y made (coded, fits, _). record {
+          steps = 1;
+          y = (does (lift Assembly.t0) y w).0;
+          goes = one_step {b = b} ground (lift Assembly.t0) y w loaded coded fits tt;
+          there = goes_past {b = b} {image = image} ground (lift Assembly.t0) y w tt coded ∙ omega;
+          holds =
+              (λ j. record (upper y) {
+                g11 =
+                    sum_is y.general.g11 (val y Assembly.t0) n to made.is
+                      (ap (λ (u : Upper). (u.g11.val + n) % 2 ^ 32) made.above ∙ is) j;
+              })
+              ∙ ap (λ u. at_frame u to) made.above;
+        }
+
+  -- R9 has the limit of the room for frames.
+  pub checks_room : (n over base : ℕ) (x : Here) (w : World)
+      → x.general.g11.val ≡ base
+      → Loaded places image w
+      → Ready places image x.pc.val (checking n over)
+      → base + n < 2 ^ 32
+      → ((base + n < x.general.g9.val)
+          × Comes i places b x w (x.pc.val + all_bytes (checking n over)) λ y. upper y ≡ upper x)
+        ⊎ Comes i places b x w over λ y. upper y ≡ upper x
+  unfolding Common.holds
+  checks_room n over base x w based loaded ready small =
+      let (front, (coded, fits, rest)) =
+        ready_apart places image x.pc.val (code Assembly.t0 (Terms.frame n)) _ ready in
+      let it =
+        evaluates {b = b} ground w loaded base (Terms.frame n) Assembly.t0 x omega front tt based in
+      let y : Here = it.y in
+      let z : Here = (does (sized Assembly.t0) y w).0 in
+      let coded : Coded places image y.pc.val (halves y.pc.val (sized Assembly.t0)) =
+        subst (λ k. Coded places image k (halves k (sized Assembly.t0))) (sym it.there) coded in
+      let at : z.pc.val ≡ x.pc.val + all_bytes (code Assembly.t0 (Terms.frame n)) + 2 =
+        goes_past {b = b} {image = image} ground (sized Assembly.t0) y w tt coded
+        ∙ omega it.there in
+      let goes = one_step {b = b} ground (sized Assembly.t0) y w loaded coded tt tt in
+      let flag : z.flags.c ≡ leb x.general.g9.val (base + n) =
+        word_borrow (val y Assembly.t0) y.general.g9
+        ∙ (λ j. leb (it.holds.above j).g9.val (it.holds.is j))
+        ∙ ap (leb x.general.g9.val) omega in
+      let go : (t : Bool)
+          → leb x.general.g9.val (base + n) ≡ t
+          → Comes i places b x w (cond (not t) (z.pc.val + 6) over) λ y. upper y ≡ upper x =
+        λ t is.
+          let last =
+            skips {b = b} ground Cond.cc (not t) over z w loaded
+              (subst (λ k. Ready places image k [ skip Cond.cc, jump over ]) (sym at) rest)
+              (ap not (flag ∙ is)) in
+          record {
+            steps = it.steps + 1 + suc last.steps;
+            y = last.y;
+            goes = goes_both i places b (goes_both i places b it.goes goes) last.goes;
+            there = last.there;
+            holds = last.above ∙ it.holds.above;
+          } in
+      by_size (leb x.general.g9.val (base + n)) refl at go
+    where
+      by_size : (t : Bool)
+          → leb x.general.g9.val (base + n) ≡ t
+          → {m : ℕ} → m ≡ x.pc.val + all_bytes (code Assembly.t0 (Terms.frame n)) + 2
+          → ((t : Bool)
+              → leb x.general.g9.val (base + n) ≡ t
+              → Comes i places b x w (cond (not t) (m + 6) over) λ y. upper y ≡ upper x)
+          → ((base + n < x.general.g9.val)
+              × Comes i places b x w
+                  (x.pc.val + all_bytes (checking n over))
+                  λ y. upper y ≡ upper x)
+            ⊎ Comes i places b x w over λ y. upper y ≡ upper x
+      by_size true is at go = inr (go true is)
+      by_size false is at go = inl (omega ((leb-eq-false_iff _ _).0 is),
+          arriving
+            (omega (at,
+              bytes_joined (code Assembly.t0 (Terms.frame n))
+                [ sized Assembly.t0, skip Cond.cc, jump over ]))
+            (go false is))
+
+  -- The way back. The word at the start of the frame is an even address.
+  pub returns : (back base : ℕ) (x : Here) (w : World)
+      → x.general.g11.val ≡ base
+      → Loaded places image w
+      → Ready places image x.pc.val leaving
+      → covers places.ram base 4 ≡ true
+      → read_number w.bytes base 4 ≡ back
+      → back % 2 ≡ 0
+      → back < 2 ^ 32
+      → Comes i places b x w back λ y. upper y ≡ upper x
+  unfolding Bits.◌⊞◌
+  returns back base x w based loaded (coded, fits, (coded', fits', _)) inside is even small =
+      let at : (slot_at x 0).val ≡ base =
+        ap (λ n. (Bits.word (x.general.g11.val + n)).val) (Bits.val-of-small 32 0 omega)
+        ∙ ap (λ n. (Bits.word n).val) omega
+        ∙ Bits.val-of-small 32 x.general.g11.val (Bits.val-lt {n = 32} x.general.g11)
+        ∙ based in
+      let load : Op = slot true Assembly.t0 0 in
+      let y : Here = (does load x w).0 in
+      let y_at : y.pc.val ≡ x.pc.val + 4 =
+        goes_past {b = b} {image = image} ground load x w tt coded in
+      let first =
+        one_step {b = b} ground load x w loaded coded fits
+          (ap (λ n. covers places.ram n 4) at ∙ inside) in
+      let has : (val y Assembly.t0).val ≡ back =
+        ap (λ (v : Word). v.val) (put_same (past true x) Assembly.t0 _)
+        ∙ ap (λ n. (Bits.word (read_number w.bytes n 4)).val) at
+        ∙ ap (λ n. (Bits.word n).val) is
+        ∙ Bits.val-of-small 32 back small in
+      record {
+        steps = 2;
+        y = (does (leave Assembly.t0) y w).0;
+        goes = goes_both i places b first (
+            one_step {b = b} ground (leave Assembly.t0) y w loaded
+              (subst (λ n. Coded places image n (halves n (leave Assembly.t0))) (sym y_at) coded')
+              tt tt);
+        there =
+            ap (λ n. (Bits.word (n / 2 * 2)).val) has
+            ∙ ap (λ n. (Bits.word n).val) (omega even)
+            ∙ Bits.val-of-small 32 back small;
+        holds = put_upper (past true x) Assembly.t0 _;
+      }
+
+  pub marks : (n back base : ℕ) (x : Here) (w : World)
+      → x.general.g11.val ≡ base
+      → Loaded places image w
+      → Ready places image x.pc.val (marking n back)
+      → back < 2 ^ 32
+      → covers places.ram (base + n) 4 ≡ true
+      → Leads i places b x w
+          (x.pc.val + all_bytes (marking n back))
+          (with_bytes w (write_number w.bytes (base + n) 4 back))
+          λ y. upper y ≡ upper x
+  marks n back base x w based loaded ready small inside =
+      let a : ℕ = base + n in
+      in_turn {image = image} (code Assembly.t0 (Terms.frame n)) _ x
+        (λ y. Computed x y Assembly.t0 (value base w.bytes (Terms.frame n))) _ ready
+        (λ ready.
+          evaluates {b = b} ground w loaded base (Terms.frame n) Assembly.t0 x omega ready tt based)
+        λ y to_made ready.
+          in_turn {image = image} (long_constant Assembly.t1 back)
+            [ near false Size.word Assembly.t1 Assembly.t0 0 ] y
+            (λ z. Computed y z Assembly.t1 back) _ ready
+            (λ ready.
+              by_turns {b = b} ground w loaded (long_constant Assembly.t1 back) y _
+                (quiet_long _ back) ready (makes_long _ y back small))
+            λ z made ready.
+              holding (λ _ same. ap upper same ∙ made.above ∙ to_made.above)
+                (stores {b = b} ground Size.word Assembly.t1 Assembly.t0 0 z w a back loaded ready
+                  (omega (ap (λ (v : Word). v.val) (made.below Assembly.t0 omega) ∙ to_made.is,
+                    (covered places.ram a 4 inside).1, ground.ram_fits))
+                  made.is inside)

@@ -1,0 +1,214 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- A call's arguments go straight to their homes in the next frame, and its result comes from there.
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from RattleDenotation.Context use Context, concrete
+from RattleDenotation.Expressions use Locals, read
+from RattleLanguage.Bytes use Bytes
+from RattleLanguage.Layout use layout_of
+from RattleLanguage.Options use bind, traverse
+from RattleLanguage.Proofs.Options use bind_found
+from RattleLanguage.Syntax use Local, Operand, Ty
+from RattleLanguage.Target use little_endian
+from RattleLanguage.Types use Declarations
+from RattleLanguage.Value use Value
+from ThumbLowering.Commands use CanRun, Command, Roomy, after, nothing, ◌⨾◌
+from ThumbLowering.Copies use Steady
+from ThumbLowering.Homes use HasValue, Home, at_home, end_of_home, has_still, lay_out, rounded
+from ThumbLowering.Matching use Setting, plan
+from ThumbLowering.Putting use put, put_right
+from ThumbLowering.Reaching use covered, covering
+from ThumbLowering.Reading use Shows, is_read
+from ThumbLowering.World use covers
+from native.List use get_elem?
+from std.Bool use Bool, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, ◌∙◌, ◌≡◌
+
+-- A home of the frame that starts so many bytes after this one.
+abbrev pub beyond : ℕ → Home → Home
+beyond by home = record home { offset = by + home.offset }
+
+abbrev pub pass : Context → List Home → (by : ℕ) → List Home → List Operand → Option Command
+pass context homes by _ [] = some nothing
+pass context homes by [] (_ ∷ _) = none
+pass context homes by (home ∷ rest) (o ∷ others) =
+    bind (put context homes home.type home.layout.size (at_home (beyond by home)) o)
+      λ c. bind (pass context homes by rest others) λ cs. some (c ⨾ cs)
+
+-- Homes one after another.
+abbrev pub Rising : Declarations → (from to : ℕ) → List Home → Type 0
+Rising declarations from to [] = from ≤ to
+Rising declarations from to (home ∷ rest) =
+    (from ≤ home.offset)
+    × (layout_of declarations home.type ≡ some home.layout)
+    × Rising declarations (end_of_home home) to rest
+
+lower : (declarations : Declarations) (from other to : ℕ) (homes : List Home)
+    → from ≤ other
+    → Rising declarations other to homes
+    → Rising declarations from to homes
+lower declarations from other to [] less rising = omega (less, rising)
+lower declarations from other to (home ∷ rest) less (low, laid, rising) =
+    (omega (less, low), laid, rising)
+
+goes_up : (declarations : Declarations) (from to : ℕ) (homes : List Home)
+    → Rising declarations from to homes
+    → from ≤ to
+goes_up declarations from to [] up = up
+goes_up declarations from to (home ∷ rest) (low, _, rising) =
+    omega (low, goes_up declarations (end_of_home home) to rest rising)
+
+pub rises : (context : Context) (start : ℕ) (types : List Ty) (homes : List Home) (end : ℕ)
+    → lay_out context start types ≡ some (homes, end)
+    → Rising context.declarations start end homes
+rises context start [] homes end is =
+    subst (λ (p : List Home × ℕ). Rising context.declarations start p.1 p.0) (some-injective _ _ is)
+      omega
+rises context start (ty ∷ rest) homes end is =
+    let (own, own_is, more) = bind_found (concrete context ty) _ is in
+    let (layout, laid, more) = bind_found (layout_of context.declarations own) _ more in
+    let ((others, last), others_are, same) =
+      bind_found (lay_out context (rounded (start + layout.size)) rest) _ more in
+    subst (λ (p : List Home × ℕ). Rising context.declarations start p.1 p.0)
+      (some-injective _ _ same) (omega, laid,
+        lower context.declarations _ _ last others omega
+          (rises context (rounded (start + layout.size)) rest others last others_are))
+
+mod _ (s : Setting) (little : s.context.declarations.target.endianness ≡ little_endian) (by : ℕ)
+    (past : s.extent ≤ by) where
+  -- All that a passed value needs, once the callee knows that it has the right type.
+  abbrev pub Given : (ℕ → ℕ) → List Home → List Value → Type 0
+  Given bytes homes values =
+      (j : ℕ) (home : Home) (v : Value) (nans : ℕ) (encoded : Bytes)
+      → get_elem? homes j ≡ some home
+      → get_elem? values j ≡ some v
+      → home.layout.encode nans v ≡ some encoded
+      → HasValue bytes (s.base + by + home.offset) home.layout v
+
+  pub record Passed (from to : ℕ) (homes : List Home) (values : List Value) (bytes : ℕ → ℕ)
+      (c : Command) : Type 0 where
+    pub roomy : Roomy c
+    pub can : CanRun s.base s.places c bytes
+    pub small : (k : ℕ) → after s.base c bytes k < 256
+    pub kept : (o : ℕ)
+        → (o < s.base + by + from) ⊎ (s.base + by + to ≤ o)
+        → after s.base c bytes o ≡ bytes o
+    pub given : Given (after s.base c bytes) homes values
+
+  still_shows : {bytes changed : ℕ → ℕ} {locals : Locals}
+      → ((k : ℕ) → changed k < 256)
+      → ((o : ℕ) → o < s.base + by → changed o ≡ bytes o)
+      → Shows s little (λ _. true) bytes locals
+      → Shows s little (λ _. true) changed locals
+  still_shows {bytes} {changed} small kept shows = record {
+    small = small;
+    shown = λ x home v used home_is given.
+        has_still {bytes = bytes} {changed = changed}
+          (λ i less.
+            kept (s.base + home.offset + i)
+              (omega (less, ((plan s).each (suc x) home home_is).high, past)))
+          (shows.shown x home v used home_is given);
+  }
+
+  pub there : (home : Home) (b length : ℕ) (bytes : ℕ → ℕ)
+      → covers s.places.ram (s.base + by + home.offset) home.layout.size ≡ true
+      → Steady s.base s.places
+          (at_home (beyond by home))
+          (s.base + by + home.offset)
+          home.layout.size b length bytes
+  there home b length bytes inside = record {
+    inside = λ _. inside;
+    few = λ i. omega;
+    is = λ changed i _ _ less. (omega ((covered s.places.ram _ _ inside).1, s.low), tt);
+  }
+
+  any_used : {bytes : ℕ → ℕ} {locals : Locals} (used : Local → Bool)
+      → Shows s little (λ _. true) bytes locals
+      → Shows s little used bytes locals
+  any_used used shows = record {
+    small = shows.small;
+    shown = λ x home v _. shows.shown x home v refl;
+  }
+
+  pub passes :
+      {locals : Locals} (homes : List Home) (arguments : List Operand) (values : List Value)
+      (c : Command) (from to : ℕ) (bytes : ℕ → ℕ)
+      → pass s.context s.homes by homes arguments ≡ some c
+      → traverse (read s.context locals) arguments ≡ some values
+      → Rising s.context.declarations from to homes
+      → s.places.ram.start ≤ s.base + by
+      → s.base + by + to ≤ s.places.ram.end
+      → Shows s little (λ _. true) bytes locals
+      → Passed from to homes values bytes c
+  passes homes [] values c from to bytes compiled given rising low high shows =
+      subst (λ c. Passed from to homes values bytes c) (some-injective _ _ compiled)
+        (subst (λ vs. Passed from to homes vs bytes nothing) (some-injective _ _ given)
+          (record {
+            roomy = tt;
+            can = tt;
+            small = shows.small;
+            kept = λ _ _. refl;
+            given = λ _ _ _ _ _ _ never. absurd (none-ne-some _ never);
+          }))
+  passes [] (o ∷ others) values c from to bytes never given rising low high shows =
+      absurd (none-ne-some _ never)
+  passes {locals} (home ∷ rest) (o ∷ others) values c from to bytes compiled given
+        (after_it, laid, rising) low high shows =
+      let (one, one_is, more) =
+        bind_found (put s.context s.homes home.type home.layout.size (at_home (beyond by home)) o) _
+          compiled in
+      let (cs, cs_are, same) = bind_found (pass s.context s.homes by rest others) _ more in
+      let (v, v_is, more) = bind_found (read s.context locals o) _ given in
+      let (vs, vs_are, same_values) = bind_found (traverse (read s.context locals) others) _ more in
+      let upto : end_of_home home ≤ to = goes_up s.context.declarations _ to rest rising in
+      let a : ℕ = s.base + by + home.offset in
+      let inside : covers s.places.ram a home.layout.size ≡ true =
+        covering s.places.ram a home.layout.size (omega low) (omega (upto, high)) in
+      let puts =
+        put_right s little {bytes = bytes} {locals = locals} home.type home.layout
+          (at_home (beyond by home)) a o one v laid one_is (any_used (is_read o) shows) v_is
+          (there home a home.layout.size bytes inside)
+          λ x another used home_is _ _.
+            inr (omega (((plan s).each (suc x) another home_is).high, past)) in
+      let middle : ℕ → ℕ = after s.base one bytes in
+      let next =
+        passes {locals = locals} rest others vs cs (end_of_home home) to middle cs_are vs_are rising
+          low high
+          (still_shows {bytes = bytes} {changed = middle} {locals = locals} puts.small
+            (λ o before. puts.kept o (inl omega)) shows) in
+      subst (λ c. Passed from to (home ∷ rest) values bytes c) (some-injective _ _ same)
+        (subst (λ vs. Passed from to (home ∷ rest) vs bytes (one ⨾ cs))
+          (some-injective _ _ same_values)
+          (record {
+            roomy = (puts.roomy, next.roomy);
+            can = (puts.can, next.can);
+            small = next.small;
+            kept = λ o out.
+                next.kept o (elim out [
+                  | inl before ↦ inl (omega (before, after_it))
+                  | inr beyond ↦ inr beyond
+                ])
+                ∙ puts.kept o (elim out [
+                  | inl before ↦ inl (omega (before, after_it))
+                  | inr beyond ↦ inr (omega (beyond, upto))
+                ]);
+            given = elim [
+              | zero ↦ λ other w nans encoded home_is w_is is.
+                  let alike : home ≡ other = some-injective _ _ home_is in
+                  let same_value : v ≡ w = some-injective _ _ w_is in
+                  subst
+                    (λ (h : Home).
+                      HasValue (after s.base cs middle) (s.base + by + h.offset) h.layout w)
+                    alike
+                    (subst (λ w. HasValue (after s.base cs middle) a home.layout w) same_value
+                      (has_still {bytes = middle} {changed = after s.base cs middle}
+                        (λ i less. next.kept (a + i) (inl omega))
+                        (puts.shows nans encoded (
+                          ap (λ (h : Home). h.layout.encode nans v) alike
+                          ∙ ap (other.layout.encode nans) same_value
+                          ∙ is))))
+              | suc j ↦ next.given j
+            ];
+          }))

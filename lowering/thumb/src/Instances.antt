@@ -1,0 +1,103 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- The functions of a program as they are compiled: one copy for each choice of generic arguments.
+from Prim.Native.Nat use ℕ
+from RattleDenotation.Context use Context
+from RattleDenotation.Denotation use can_start
+from RattleDenotation.Expressions use Locals, callee_too_deep, read_callee
+from RattleDenotation.Tables use late_method
+from RattleLanguage.Options use bind, is_some, only_if
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
+from RattleLanguage.Syntax use
+    Function, FunctionId, FunctionRef, Local, Operand, Statement, function, known, local_types,
+    method
+from RattleLanguage.Types use Declarations, Environment, instantiate
+from RattleLanguage.Value use Callee
+from ThumbLowering.Homes use Home, lay_out, rounded
+from ThumbLowering.Matching use homes_from
+from std.Bool use Bool, cond, false, true
+from std.List use List, ◌∷◌
+from std.Option use Option, none, none-ne-some, some
+from std.Path use refl, subst, ◌≡◌
+
+-- One copy of a function.
+pub record Instance : Type 0 where
+  pub function : Function
+  pub environment : Environment
+  pub homes : List Home
+  pub extent : ℕ  -- where its homes end
+
+-- How much its frame takes.
+abbrev pub whole : Instance → ℕ
+whole it = rounded it.extent
+
+mod _ (declarations : Declarations) where
+  abbrev pub context_in : Instance → Context
+  context_in it = record { declarations = declarations; environment = it.environment }
+
+  abbrev pub instance_of : (functions : FunctionId → Option Function) → Callee → Option Instance
+  instance_of functions callee = bind (functions callee.id) λ f.
+      bind (instantiate declarations f.generics callee.generic_args) λ environment.
+        let context : Context = record { declarations = declarations; environment = environment } in
+        bind (lay_out context homes_from (f.result ∷ local_types f)) λ (homes, extent).
+          only_if (can_start context f)
+            (record { function = f; environment = environment; homes = homes; extent = extent })
+
+  pub record Found (functions : FunctionId → Option Function) (callee : Callee) (it : Instance)
+      : Type 0 where
+    pub named : functions callee.id ≡ some it.function
+    pub instantiated :
+        instantiate declarations it.function.generics callee.generic_args ≡ some it.environment
+    pub planned :
+        lay_out (context_in it) homes_from (it.function.result ∷ local_types it.function)
+        ≡ some (it.homes, it.extent)
+    pub starts : can_start (context_in it) it.function ≡ true
+
+  pub instance_found : (functions : FunctionId → Option Function) (callee : Callee) (it : Instance)
+      → instance_of functions callee ≡ some it
+      → Found functions callee it
+  instance_found functions callee it is =
+      let (f, named, more) = bind_found (functions callee.id) _ is in
+      let (environment, instantiated, more) =
+        bind_found (instantiate declarations f.generics callee.generic_args) _ more in
+      let context : Context = record { declarations = declarations; environment = environment } in
+      let ((homes, extent), planned, more) =
+        bind_found (lay_out context homes_from (f.result ∷ local_types f)) _ more in
+      let (starts, same) = only_if_found (can_start context f) _ more in
+      subst (Found functions callee) same
+        (record { named = named; instantiated = instantiated; planned = planned; starts = starts })
+
+-- The function that is called, where this is known without running anything.
+abbrev pub static_callee : Context → FunctionRef → Option Callee
+static_callee context (function id arguments) =
+    read_callee context (λ _. none) (function id arguments)
+static_callee context (method (known i) trait index arguments) =
+    cond (callee_too_deep context (λ _. none) (method (known i) trait index arguments)) none
+      (read_callee context (λ _. none) (method (known i) trait index arguments))
+static_callee _ _ = none
+
+pub static_right : (context : Context) (locals : Locals) (name : FunctionRef) (callee : Callee)
+    → static_callee context name ≡ some callee
+    → (callee_too_deep context locals name ≡ false)
+      × (read_callee context locals name ≡ some callee)
+static_right context locals (function id arguments) callee is = (refl, is)
+static_right context locals (method (known i) trait index arguments) callee is =
+    by_depth (callee_too_deep context locals (method (known i) trait index arguments)) refl is
+  where
+    by_depth : (deep : Bool)
+        → callee_too_deep context locals (method (known i) trait index arguments) ≡ deep
+        → cond deep none (read_callee context locals (method (known i) trait index arguments))
+          ≡ some callee
+        → (callee_too_deep context locals (method (known i) trait index arguments) ≡ false)
+          × (read_callee context locals (method (known i) trait index arguments) ≡ some callee)
+    by_depth true _ never = absurd (none-ne-some _ never)
+    by_depth false shallow is = (shallow, is)
+static_right context locals _ callee never = absurd (none-ne-some _ never)
+
+pub never_late_call :
+    (context : Context) (x : Local) (name : FunctionRef) (arguments : List Operand)
+    (callee : Callee)
+    → static_callee context name ≡ some callee
+    → is_some (late_method (Statement.call x name arguments)) ≡ false
+never_late_call context x (function id _) arguments callee is = refl
+never_late_call context x (method (known _) _ _ _) arguments callee is = refl
+never_late_call context x _ arguments callee never = absurd (none-ne-some _ never)

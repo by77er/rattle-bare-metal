@@ -20,9 +20,9 @@ The split follows Rattle's own [bootstrap backend](https://github.com/anthropics
 
 ## The theorem
 
-For a MIR body, a processor of the Arm model at the start of its code, and memory that holds what MIR's memory and locals hold:
+For the first call of a MIR program, a processor of the Arm model at the start of that function's code, and memory that holds its arguments and what MIR's memory holds:
 
-> 1. **Safe.** For every number `n`, either the processor makes `n` steps without going wrong, or its run gets to an end that MIR can get to as well: past the code, at the target of an `exit`, returned with MIR's value, or at the place for MIR's kind of abort. Memory then holds what MIR's memory and locals hold. At every step and at an end, the device accesses made so far are the first ones of a run that MIR has, in order.
+> 1. **Safe.** For every number `n`, either the processor makes `n` steps without going wrong, or its run gets to an end that MIR can get to as well: returned with MIR's value, or at the place for MIR's kind of abort. When it has returned, memory holds what MIR's memory holds. At every step and at an end, the device accesses made so far are the first ones of a run that MIR has, in order.
 > 2. **Ends with MIR.** If the processor's run gets to no end, MIR has a run that never ends.
 >
 > Or else MIR itself can fault, which a verified program can't.
@@ -30,7 +30,8 @@ For a MIR body, a processor of the Arm model at the start of its code, and memor
 - **The processor is the whole model,** `ArmM.Step.step`. It fetches halfwords from memory, decodes them and checks every access. The statement mentions no abstract assembly language.
 - **It never faults and never does what the architecture leaves open.** Both would end the model's run, and the theorem says that the run goes on.
 - **Endless programs are covered.** Most firmware never returns. Then the first part holds for every `n`, so the processor goes on for ever without going wrong, and what it has touched is at every point the start of what MIR may touch.
-- **Termination is kept.** The second part is what Rattle's own compiler proves for x86-64, for one thread: an endless run of the code is an endless run of the MIR. The proof goes from one start of a loop to the next. Between the two, the processor makes a step or more and MIR passes a node or more, so neither can go on for ever without the other.
+- **Termination is kept.** The second part is what Rattle's own compiler proves for x86-64, for one thread: an endless run of the code is an endless run of the MIR. The proof goes from one start of a loop or a function to the next. Between the two, the processor makes a step or more and MIR passes a node or more, so neither can go on for ever without the other.
+- **Running out of room is an abort.** MIR lets any call fail for lack of room, with `stack_overflow`, because it doesn't say how big a frame is. The code does that exactly when the next frame doesn't fit.
 - **The direction is the right one.** What the processor does, MIR can do. So what was proved of the MIR holds of the chip, as far as the model is right.
 
 ## What can be observed
@@ -65,11 +66,15 @@ Either way an address that exists is below 2^32, because the blocks of MIR's mem
 | Thing | Where it lives |
 |---|---|
 | A local | in the frame, as the bytes of its type's layout, at a fixed offset from R11 |
+| A frame | the return address, then the result, the arguments and the other locals |
+| The room for frames | grows upwards, and R9 holds its end |
 | MIR's memory | where MIR says: a block has the same addresses on the chip |
 | Scratch | R0 to R7, never across two statements |
 | SP | not used by compiled code, so it stays ready for interrupts |
 | An abort | a jump to one address for each kind |
 
+- **A call:** the caller checks that the next frame ends below R9, writes the arguments into their homes in that frame, and the return address before them. It adds its own frame's size to R11 and jumps. The function leaves its result in its home and jumps back. The caller then takes R11 back and copies the result.
+- A frame is smaller than 16 MB, and the room for frames ends 32 MB or more below the top of the address space, so that no sum of addresses wraps round.
 - Locals in memory make the slow part of the code. Keeping them in registers is a later pass, and doesn't change the theorem.
 - No access is checked at run time. Verified MIR makes no wrong one, and the theorem says nothing where MIR faults.
 - All code is Thumb for the Main Extension (Armv7-M, Armv8-M Mainline). Cortex-M0 and M23 lack some of the encodings.
@@ -80,7 +85,7 @@ The aim is all of MIR that a bare chip can run, on both Arm cores. Each step com
 
 1. **Bodies without calls:** integers, `bool`s and pointers, loads and stores, conditions, blocks, loops, `exit`, `return` and aborts. Done.
 2. **Device registers,** one load or store each, and the list of them in the theorem. Done.
-3. **Functions:** calls, arguments, results, frames and the check for room, and generic functions by copies.
+3. **Functions:** calls, arguments, results, frames and the check for room, and generic functions by copies. Done.
 4. **The chip's premises:** that the RP2350 with its memory map and devices meets what the theorem asks of a processor (`Ground`) and of its devices (`Fitted`).
 5. **The rest of the values:** structs, enums and arrays, which are bytes too, the other operators, `switch`, storage on the stack, statics and tables, calls through pointers and `dyn`, and 128-bit integers and vectors as routines.
 6. **Whole programs:** the claim of Rattle's verdict, `IsVerified`, carried to the chip.

@@ -13,7 +13,7 @@ from ThumbLowering.Copies use Keeps, Steady
 from ThumbLowering.Homes use
     HasValue, Home, Planned, at_home, end_of_home, has_still, lay_out, placed
 from ThumbLowering.Reaching use covered, covering
-from ThumbLowering.World use Places, covers
+from ThumbLowering.World use Area, Places, covers
 from native.Bool use eqb, eqb-eq-false_iff, eqb-eq-true_iff
 from native.List use get_elem?
 from std.Bool use Bool, cond, false, true
@@ -22,6 +22,10 @@ from std.Logic use inl, inr, ◌⊎◌
 from std.Option use some, some-injective
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
+-- The first word of a frame says where to return to. Then come the homes.
+abbrev pub homes_from : ℕ
+homes_from = 4
+
 -- A body's own surroundings. The home of its result comes before those of its locals.
 pub record Setting : Type 0 where
   pub context : Context
@@ -29,15 +33,28 @@ pub record Setting : Type 0 where
   pub result : Ty
   pub homes : List Home
   pub extent : ℕ
-  pub planned : lay_out context 0 (result ∷ types) ≡ some (homes, extent)
+  pub planned : lay_out context homes_from (result ∷ types) ≡ some (homes, extent)
   pub base : ℕ
   pub places : Places
-  pub room : covers places.ram base extent ≡ true
+  pub whole : ℕ  -- how much its frame takes
+  pub fits : extent ≤ whole
+  pub stack : Area  -- the room for frames
+  pub in_ram : (places.ram.start ≤ stack.start) × (stack.end ≤ places.ram.end)
+  pub room : covers stack base whole ≡ true
+  -- What MIR has as its own memory, in this frame or in those before it.
+  pub lent : ℕ → Bool
+  pub own : (k : ℕ) → base ≤ k → k < base + extent → lent k ≡ false
+  pub free : (k : ℕ) → base + whole ≤ k → lent k ≡ false
+  pub before : ℕ → ℕ  -- the bytes of the frames before it
   pub low : places.ram.end ≤ 2 ^ 32
 
 mod _ (s : Setting) where
   abbrev pub Taken : ℕ → Type 0
-  Taken at = (s.base ≤ at) × (at < s.base + s.extent)
+  Taken at = (s.stack.start ≤ at) × (at < s.stack.end) × (s.lent at ≡ false)
+
+  -- No body writes to the frames before its own, nor where it returns to.
+  abbrev pub Before : (ℕ → ℕ) → Type 0
+  Before bytes = (k : ℕ) → Taken k → k < s.base + homes_from → bytes k ≡ s.before k
 
   -- `zero` is the result, and local `x` is `suc x`.
   abbrev pub IsHome : ℕ → Home → Type 0
@@ -50,18 +67,32 @@ mod _ (s : Setting) where
         → locals x ≡ some v
         → HasValue bytes (s.base + home.offset) home.layout v
     pub holds : Holds s.places.ram Taken blocks bytes
+    pub below : Before bytes
 
-  pub plan : Planned s.context 0 (s.result ∷ s.types) (s.homes, s.extent)
-  plan = placed s.context 0 (s.result ∷ s.types) (s.homes, s.extent) s.planned
+  pub plan : Planned s.context homes_from (s.result ∷ s.types) (s.homes, s.extent)
+  plan = placed s.context homes_from (s.result ∷ s.types) (s.homes, s.extent) s.planned
 
   -- The bytes of a home are where the compiled code may use them.
   pub within : (x : ℕ) (home : Home)
       → IsHome x home
       → covers s.places.ram (s.base + home.offset) home.layout.size ≡ true
   within x home is =
-      let (low, high) = covered s.places.ram s.base s.extent s.room in
+      let (low, high) = covered s.stack s.base s.whole s.room in
+      let (start, end) = s.in_ram in
       let it = plan.each x home is in
-      covering s.places.ram (s.base + home.offset) home.layout.size omega (omega (it.high, high))
+      covering s.places.ram (s.base + home.offset) home.layout.size (omega (low, start))
+        (omega (it.high, high, end, s.fits))
+
+  pub taken : (x : ℕ) (home : Home) (o : ℕ)
+      → IsHome x home
+      → s.base + home.offset ≤ o
+      → o < s.base + home.offset + home.layout.size
+      → Taken o
+  taken x home o is from to =
+      let (low, high) = covered s.stack s.base s.whole s.room in
+      let it = plan.each x home is in
+      (omega (low, from), omega (to, it.high, high, s.fits),
+        s.own o (omega from) (omega (to, it.high)))
 
   pub home_apart : (x y : ℕ) (one other : Home)
       → ¬ (x ≡ y)
@@ -107,8 +138,11 @@ mod _ (s : Setting) where
             → (o < s.base + home.offset) ⊎ (s.base + home.offset + home.layout.size ≤ o)
         by_order o free (inl before) _ = inl before
         by_order o free _ (inr past) = inr past
-        by_order o free (inr low) (inl high) =
-            absurd (free (omega low, omega (high, (plan.each x home is).high)))
+        by_order o free (inr low) (inl high) = absurd (free (taken x home o is low high))
+
+    still_before : Before changed
+    still_before k is_taken low =
+        kept k (inl (omega (low, (plan.each x home is).low))) ∙ matches.below k is_taken low
 
     -- The result's own home has no local in it.
     pub gave_result : x ≡ zero → Matches changed locals blocks
@@ -117,6 +151,7 @@ mod _ (s : Setting) where
       shown =
           λ y other v other_is has. others y other v (λ same. omega (same, zero_is)) other_is has;
       holds = still_holds;
+      below = still_before;
     }
 
     pub assigned : (target : Local) (v : Value)
@@ -127,6 +162,7 @@ mod _ (s : Setting) where
       small = small;
       shown = λ y other w other_is given. by_local y other w other_is (eqb y target) refl given;
       holds = still_holds;
+      below = still_before;
     }
       where
         by_local : (y : Local) (other : Home) (w : Value)

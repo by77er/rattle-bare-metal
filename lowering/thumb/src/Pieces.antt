@@ -1,0 +1,534 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Each piece of compiled code does what MIR does, wherever it lies and whatever follows it.
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌^◌
+from Prim.Native.String use String
+from RattleDenotation.Context use as_bool
+from RattleDenotation.Denotation use
+    Flow, aborting, after_block, after_iteration, and_then, exiting, normally, or_fault, returning,
+    run_body, run_statement
+from RattleDenotation.Expressions use Locals, read
+from RattleDenotation.Operations use Call, Op
+from RattleLanguage.Options use bind
+from RattleLanguage.Syntax use AbortKind, Body, Intrinsic, Local, Operand, Rvalue, Statement, Ty
+from RattleLanguage.Value use Value, bool
+from RattleMachine.Thread use Caller, Computation
+from RattleTrees.Node use fault, ret, ◌⊕◌
+from RattleTrees.Proofs.Tree use again, bind_assoc, iterate_unfold, pure-bind, root-node
+from RattleTrees.Tree use Tree, iterate, pure, root, step, ◌>>=◌
+use ThumbLowering.Assembly
+from ThumbLowering.Branching use Jumped, jumps, test_to, tests
+from ThumbLowering.Commands use Command, after, after_loaded, code_of, runs, with_bytes
+from ThumbLowering.Compile use
+    Labels, Piece, blocked, both, fixed, going, inside, looped, nothing_at_all, tested
+from ThumbLowering.Evaluating use code, evaluates
+from ThumbLowering.Ground use Here
+from ThumbLowering.Homes use HasValue, Home, at_home
+from ThumbLowering.Instances use Instance
+from ThumbLowering.Matching use IsHome, Setting, gave_result, home_apart, home_steady, plan
+from ThumbLowering.Operands use AtHand
+use ThumbLowering.Ops
+from ThumbLowering.Ops use jump
+use ThumbLowering.Paths
+from ThumbLowering.Paths use
+    Gets, Stage, at_abort, at_fault, at_result, chosen, faults-bind, gets_at_once, touches_nothing,
+    with_memory
+from ThumbLowering.Putting use Elsewhere, put, put_right
+from ThumbLowering.Reaches use begins, returned
+from ThumbLowering.Reading use is_read, operand_number, operand_right
+from ThumbLowering.States use
+    Followed, Frame, Next, Running, Same, Usual, after_nodes, at_loop, body_piece, ended, framed,
+    further, later, round, setting, stopped, target, wrong
+from ThumbLowering.Straight use shows_all, straight
+from ThumbLowering.Threads use aborts_within, faults_within, goes_into, only_inside
+from ThumbLowering.Touching use register_code, touches_right
+from ThumbLowering.Transfers use straight_right
+from ThumbLowering.Walking use Ready, all_bytes, bytes_joined, goes_both, ready_apart, stays
+from ThumbLowering.Wides use Wide
+from ThumbLowering.World use World
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ (g : Running) (first : Instance) (top : Frame g first) (home : ℕ) (it : Instance)
+    (fr : Frame g it) where
+  abbrev pub s : Setting
+  s = setting g it fr
+
+  abbrev pub Flows : Type 0
+  Flows = Tree (Op ⊕ Call) Flow
+
+  abbrev pub On : (least : ℕ) → Computation → List Caller → Stage → Here → World → Type 0
+  On = Next g first top home
+
+  abbrev pub Has : Locals → Stage → Here → World → Type 0
+  Has = Same g it fr
+
+  abbrev pub Then : Labels → (past : ℕ) (k : Flow → Computation) → List Caller → Type 0
+  Then = Followed g first top home it fr
+
+  -- What MIR does before it returns `a`, and then the rest.
+  pub before :
+      {A : Type 0} {least : ℕ} {t : Tree (Op ⊕ Call) A} {cs : List Caller} {m m' : Stage} {a : A}
+      {x : Here} {w : World} (k : A → Computation)
+      → Gets (target g) g.chip m t m' (returned a)
+      → On least (k a) cs m' x w
+      → On least (t >>= k) cs m x w
+  before k is next = let (_, path) = goes_into k is in after_nodes g first top home path next
+
+  -- A piece of code is right if it does what MIR does, wherever it lies and whatever follows it.
+  abbrev pub Right : Piece → (Locals → Flows) → Type 0
+  Right piece tree =
+      (labels : Labels) (k : Flow → Computation) (cs : List Caller) (locals : Locals) (m : Stage)
+      (x : Here) (w : World)
+      → Usual g labels
+      → Ready g.places g.image x.pc.val (piece.ops x.pc.val labels)
+      → Has locals m x w
+      → Then labels (x.pc.val + piece.size) k cs
+      → On 1 (tree locals >>= k) cs m x w
+
+  pub nothing_right : Right nothing_at_all λ locals. pure (normally locals)
+  nothing_right labels k cs locals m x w _ ready same followed =
+      before k (gets_at_once (at_result (root-node (ret (normally locals)))))
+        (followed (normally locals) m x w (omega, same))
+
+  pub both_right : (one other : Piece) (first rest : Locals → Flows)
+      → Right one first
+      → Right other rest
+      → Right (both one other) λ locals. first locals >>= and_then rest
+  both_right one other first rest first_right rest_right labels k cs locals m x w stopping ready
+        same followed =
+      subst (λ t. On 1 t cs m x w) (sym (bind_assoc (first locals) (and_then rest) k))
+        (first_right labels (λ flow. and_then rest flow >>= k) cs locals m x w stopping ready_one
+          same by_flow)
+    where
+      here : ℕ
+      here = x.pc.val + one.size
+
+      ready_one : Ready g.places g.image x.pc.val (one.ops x.pc.val labels)
+      ready_one = (ready_apart g.places g.image x.pc.val (one.ops x.pc.val labels) _ ready).0
+
+      ready_other : Ready g.places g.image here (other.ops here labels)
+      ready_other =
+          subst (λ n. Ready g.places g.image n (other.ops here labels))
+            (ap (λ n. x.pc.val + n) (one.sized x.pc.val labels))
+            (ready_apart g.places g.image x.pc.val (one.ops x.pc.val labels) _ ready).1
+
+      by_flow : Then labels here (λ flow. and_then rest flow >>= k) cs
+      by_flow (normally now) m y v (there, now_same) =
+          rest_right labels k cs now m y v stopping
+            (subst (λ n. Ready g.places g.image n (other.ops n labels)) (sym there) ready_other)
+            now_same
+            (subst (λ past. Then labels past k cs) {x = x.pc.val + (one.size + other.size)}
+              (omega there) followed)
+      by_flow (exiting depth now) m y v arrived =
+          subst (λ t. On 0 t cs m y v) (sym (pure-bind _ k))
+            (followed (exiting depth now) m y v arrived)
+      by_flow (returning value) m y v arrived =
+          subst (λ t. On 0 t cs m y v) (sym (pure-bind _ k))
+            (followed (returning value) m y v arrived)
+
+  sooner : {t : Computation} {cs : List Caller} {m : Stage} {x : Here} {w : World}
+      → On 1 t cs m x w
+      → On 0 t cs m x w
+  sooner = later g first top home 0 0 (stays g.i g.places g.b) omega
+
+  pub block_right : (inner : Piece) (tree : Locals → Flows)
+      → Right inner tree
+      → Right (blocked inner) λ locals. tree locals >>= λ flow. pure (after_block flow)
+  block_right inner tree inner_right labels k cs locals m x w stopping ready same followed =
+      subst (λ t. On 1 t cs m x w)
+        (sym (bind_assoc (tree locals) (λ flow. pure (after_block flow)) k))
+        (inner_right (inside (x.pc.val + inner.size) labels) (λ flow. pure (after_block flow) >>= k)
+          cs locals m x w stopping ready same by_flow)
+    where
+      by_flow :
+          Then
+            (inside (x.pc.val + inner.size) labels)
+            (x.pc.val + inner.size)
+            (λ flow. pure (after_block flow) >>= k)
+            cs
+      by_flow (normally now) m y v arrived =
+          subst (λ t. On 1 t cs m y v) (sym (pure-bind _ k)) (followed (normally now) m y v arrived)
+      by_flow (exiting zero now) m y v arrived =
+          subst (λ t. On 0 t cs m y v) (sym (pure-bind _ k))
+            (sooner (followed (normally now) m y v arrived))
+      by_flow (exiting (suc depth) now) m y v arrived =
+          subst (λ t. On 0 t cs m y v) (sym (pure-bind _ k))
+            (followed (exiting depth now) m y v arrived)
+      by_flow (returning value) m y v arrived =
+          subst (λ t. On 0 t cs m y v) (sym (pure-bind _ k))
+            (followed (returning value) m y v arrived)
+
+  -- A jump changes nothing that MIR has.
+  after_jump : {locals : Locals} {m : Stage} {x : Here} {w : World} {to : ℕ}
+      → Has locals m x w
+      → (jumped : Jumped g.i g.places g.b x w to) → Has locals m jumped.y w
+  after_jump same jumped = record {
+    upper_is = jumped.above ∙ same.upper_is;
+    loaded = same.loaded;
+    matches = same.matches;
+    seen_is = same.seen_is;
+    answers_are = same.answers_are;
+  }
+
+  pub exit_right :
+      (depth : ℕ) → Right (going λ labels. labels.exits depth) λ locals. pure (exiting depth locals)
+  exit_right depth labels k cs locals m x w stopping ready same followed =
+      let jumped = jumps {b = g.b} g.ground (labels.exits depth) x w same.loaded ready in
+      before k (gets_at_once (at_result (root-node (ret (exiting depth locals))))) (
+        later g first top home 1 (suc jumped.steps) jumped.goes omega
+          (followed (exiting depth locals) m jumped.y w (jumped.there, after_jump same jumped)))
+
+  pub abort_right :
+      (kind : AbortKind) → Right (going λ labels. labels.aborts kind) λ _. aborting kind
+  abort_right kind labels k cs locals m x w (aborts_are, _) ready same followed =
+      let jumped = jumps {b = g.b} g.ground (labels.aborts kind) x w same.loaded ready in
+      ended (stopped (record {
+        steps = suc jumped.steps;
+        y = jumped.y;
+        v = w;
+        goes = jumped.goes;
+        kind = kind;
+        stage = m;
+        reaches = aborts_within k (gets_at_once (at_abort (root-node _)));
+        there = jumped.there ∙ aborts_are kind;
+        seen_is = same.seen_is;
+      }))
+
+  -- One round of a loop, from its start.
+  pub goes_round :
+      (body : Body) (inner : Piece) (labels : Labels) (k : Flow → Computation) (cs : List Caller)
+      (now : Locals) (m : Stage) (y : Here) (v : World)
+      → body_piece g it body ≡ some inner
+      → Right inner (run_body s.context s.types body)
+      → Usual g labels
+      → Ready g.places g.image y.pc.val ((looped inner).ops y.pc.val labels)
+      → Has now m y v
+      → Then labels (y.pc.val + (looped inner).size) k cs
+      → On 1 (round s.context s.types body now >>= k) cs m y v
+  goes_round body inner labels k cs now m y v compiled inner_right stopping ready same followed =
+      subst (λ t. On 1 t cs m y v) opened
+        (inner_right (inside at labels) onward cs now m y v stopping ready_inner same by_flow)
+    where
+      at : ℕ
+      at = y.pc.val
+
+      tree : Locals → Flows
+      tree = run_body s.context s.types body
+
+      turn : Locals → Tree (Op ⊕ Call) (Locals ⊎ Flow)
+      turn current = tree current >>= λ flow. pure (after_iteration flow)
+
+      onward : Flow → Computation
+      onward flow = again turn (after_iteration flow) >>= k
+
+      opened : (tree now >>= onward) ≡ (iterate turn now >>= k)
+      opened = sym (
+          ap (λ t. t >>= k)
+            (iterate_unfold turn now
+              ∙ bind_assoc (tree now) (λ flow. pure (after_iteration flow)) (again turn)
+              ∙ ap (λ g. tree now >>= g) λ j flow. pure-bind (after_iteration flow) (again turn) j)
+          ∙ bind_assoc (tree now) (λ flow. again turn (after_iteration flow)) k)
+
+      ready_inner : Ready g.places g.image at (inner.ops at (inside at labels))
+      ready_inner =
+          (ready_apart g.places g.image at (inner.ops at (inside at labels)) [ jump at ] ready).0
+
+      ready_back : Ready g.places g.image (at + inner.size) [ jump at ]
+      ready_back =
+          subst (λ n. Ready g.places g.image n [ jump at ])
+            (ap (λ n. at + n) (inner.sized at (inside at labels)))
+            (ready_apart g.places g.image at (inner.ops at (inside at labels)) [ jump at ] ready).1
+
+      -- Back at the start, which MIR notes with a node of its own.
+      back : (next : Locals) (m : Stage) (z : Here) (v : World)
+          → z.pc.val ≡ at
+          → Has next m z v
+          → On 0 (step (iterate turn next) >>= k) cs m z v
+      back next m z v there same =
+          further 0 0 omega (stays g.i g.places g.b)
+            (only_inside (
+              chosen {next = λ _. iterate turn next >>= k}
+                (begins {target = target g} k (root-node _)) (zero, omega) Paths.stays))
+            (at_loop it fr body inner labels k next compiled stopping
+              (subst (λ n. Ready g.places g.image n ((looped inner).ops n labels)) (sym there)
+                ready)
+              same (subst (λ n. Then labels (n + (looped inner).size) k cs) (sym there) followed))
+
+      by_flow : Then (inside at labels) (at + inner.size) onward cs
+      by_flow (normally next) m z v (there, same) =
+          let jumped =
+            jumps {b = g.b} g.ground at z v same.loaded
+              (subst (λ n. Ready g.places g.image n [ jump at ]) (sym there) ready_back) in
+          later g first top home 1 (suc jumped.steps) jumped.goes omega
+            (back next m jumped.y v jumped.there (after_jump same jumped))
+      by_flow (exiting zero next) m z v (there, same) = back next m z v there same
+      by_flow (exiting (suc depth) next) m z v arrived =
+          subst (λ t. On 0 t cs m z v) (sym (pure-bind _ k))
+            (followed (exiting depth next) m z v arrived)
+      by_flow (returning value) m z v arrived =
+          subst (λ t. On 0 t cs m z v) (sym (pure-bind _ k))
+            (followed (returning value) m z v arrived)
+
+  pub straight_piece : (statement : Statement) (c : Command)
+      → straight s.context s.homes statement ≡ some c
+      → Right (fixed (code_of c)) (run_statement s.context s.types statement)
+  straight_piece statement c compiled labels k cs locals m x w stopping ready same followed =
+      elim (straight_right s g.little {bytes = w.bytes} {locals = locals} {blocks = m.memory}
+        statement c compiled same.matches) [
+          | inl (_, is) ↦ ended (wrong (faults_within k (touches_nothing m.touched is)))
+          | inr did ↦
+              let it =
+                runs {b = g.b} {image = g.image} g.ground fr.base c x w did.roomy same.loaded ready
+                  did.can (framed g it fr x same.upper_is) in
+              before k (touches_nothing m.touched did.reaches) (
+                later g first top home 1 it.steps it.goes omega (
+                  followed (normally did.locals) (with_memory m did.new_blocks) it.y
+                    (with_bytes w (after fr.base c w.bytes)) (it.there,
+                      record {
+                        upper_is = it.holds ∙ same.upper_is;
+                        loaded = after_loaded {b = g.b} g.ground fr.base c w same.loaded did.can;
+                        matches = did.matches;
+                        seen_is = same.seen_is;
+                        answers_are = same.answers_are;
+                      })))
+        ]
+
+  pub register_right : (x : Local) (name : String) (operands : List Operand) (ops : List Ops.Op)
+      → register_code s.context s.homes x name operands ≡ some ops
+      → Right (fixed ops) (
+          run_statement s.context s.types
+            (Statement.assign x (Rvalue.intrinsic (Intrinsic.system_call name) operands)))
+  register_right x name operands ops compiled labels k cs locals m x' w stopping ready same
+        followed =
+      elim (touches_right s g.little {b = g.b} {image = g.image} g.ground g.chip g.answers g.fitted
+        x name operands ops {locals = locals} {m = m} {here = x'} {w = w} compiled same.seen_is
+        same.answers_are same.loaded (framed g it fr x' same.upper_is) same.matches ready) [
+          | inl (_, is) ↦ ended (wrong (faults_within k is))
+          | inr made ↦ before k made.gets (
+              later g first top home 1 made.steps made.goes omega (
+                followed (normally made.locals) made.stage made.y made.v (made.there,
+                  record {
+                    upper_is = made.upper_is ∙ same.upper_is;
+                    loaded = made.loaded;
+                    matches = made.matches;
+                    seen_is = made.seen_is;
+                    answers_are = made.answers_are;
+                  })))
+        ]
+
+  pub return_right : (o : Operand) (its : Home) (c : Command)
+      → IsHome s 0 its
+      → put s.context s.homes its.type its.layout.size (at_home its) o ≡ some c
+      → Right
+          (both (fixed (code_of c)) (going λ labels. labels.finish))
+          (run_statement s.context s.types (Statement.return o))
+  return_right o its c home_is compiled labels k cs locals m x w stopping ready same followed =
+      by_value (read s.context locals o) refl
+    where
+      elsewhere : Elsewhere s g.little o (fr.base + its.offset) its.layout.size
+      elsewhere y another used another_is filled _ =
+          elim (home_apart s 0 (suc y) its another (λ same. omega same) home_is another_is) [
+            | inl lower ↦ inl (omega lower)
+            | inr past ↦ inr (omega past)
+          ]
+
+      alike : (other : Home) → IsHome s 0 other → its ≡ other
+      alike other other_is = some-injective its other (sym home_is ∙ other_is)
+
+      by_value : (found : Option Value)
+          → read s.context locals o ≡ found
+          → On 1 (run_statement s.context s.types (Statement.return o) locals >>= k) cs m x w
+      by_value none given = ended (
+          wrong {m' = m} (
+            faults_within k (
+              gets_at_once (at_fault (
+                ap (λ o. root (or_fault (bind o λ value. some (returning value)))) given
+                ∙ root-node fault)))))
+      by_value (some value) given =
+          let puts =
+            put_right s g.little {bytes = w.bytes} {locals = locals} its.type its.layout
+              (at_home its) (fr.base + its.offset) o c value ((plan s).each 0 its home_is).laid
+              compiled (shows_all s g.little (is_read o) same.matches) given
+              (home_steady s 0 its (fr.base + its.offset) its.layout.size w.bytes home_is)
+              elsewhere in
+          let (ready_c, ready_jump) = ready_apart g.places g.image x.pc.val (code_of c) _ ready in
+          let it =
+            runs {b = g.b} {image = g.image} g.ground fr.base c x w puts.roomy same.loaded ready_c
+              puts.can (framed g it fr x same.upper_is) in
+          let v : World = with_bytes w (after fr.base c w.bytes) in
+          let loaded = after_loaded {b = g.b} g.ground fr.base c w same.loaded puts.can in
+          let jumped = jumps {b = g.b} g.ground labels.finish it.y v loaded (
+            subst (λ n. Ready g.places g.image n [ jump labels.finish ]) (sym it.there)
+              ready_jump) in
+          let gave =
+            gave_result s {blocks = m.memory} same.matches (after fr.base c w.bytes) puts.small 0
+              its home_is puts.kept refl in
+          before k
+            (gets_at_once (at_result (
+                ap (λ o. root (or_fault (bind o λ value. some (returning value)))) given
+                ∙ root-node (ret (returning value)))))
+            (later g first top home 1 (it.steps + suc jumped.steps)
+              (goes_both g.i g.places g.b it.goes jumped.goes) omega
+              (followed (returning value) m jumped.y v (jumped.there,
+                record {
+                  upper_is = jumped.above ∙ it.holds ∙ same.upper_is;
+                  loaded = loaded;
+                  holds = gave.holds;
+                  below = gave.below;
+                  seen_is = same.seen_is;
+                  answers_are = same.answers_are;
+                  result = λ other nans encoded other_is is.
+                      subst
+                        (λ (h : Home).
+                          HasValue (after fr.base c w.bytes) (fr.base + h.offset) h.layout value)
+                        (alike other other_is)
+                        (puts.shows nans encoded (
+                          ap (λ (h : Home). h.layout.encode nans value) (alike other other_is)
+                          ∙ is));
+                })))
+
+  pub test_right :
+      (o : Operand) (wide : Wide) (one other : Piece) (on_true on_false : Locals → Flows)
+      → operand_number s.context s.homes o ≡ some (Ty.bool, wide)
+      → Right one on_true
+      → Right other on_false
+      → Right (tested (code Assembly.t0 wide.low) one other) λ locals.
+        or_fault (bind (read s.context locals o) as_bool) >>= λ holds.
+        cond holds (on_true locals) (on_false locals)
+  test_right o wide one other on_true on_false compiled one_right other_right labels k cs locals m x
+        w stopping ready same followed =
+      by_value (read s.context locals o) refl
+    where
+      test : List Ops.Op
+      test = code Assembly.t0 wide.low
+
+      head : ℕ
+      head = x.pc.val + (all_bytes test + 8)
+
+      middle : ℕ
+      middle = head + (one.size + 4)
+
+      past : ℕ
+      past = x.pc.val + (all_bytes test + 8 + (one.size + 4 + other.size))
+
+      picked : Bool → Flows
+      picked holds = cond holds (on_true locals) (on_false locals)
+
+      tree : Flows
+      tree = or_fault (bind (read s.context locals o) as_bool) >>= picked
+
+      front : Ready g.places g.image x.pc.val (test ++ test_to middle)
+      front = (ready_apart g.places g.image x.pc.val (test ++ test_to middle) _ ready).0
+
+      back :
+          Ready g.places g.image head
+            ((one.ops head labels ++ [ jump (middle + other.size) ]) ++ other.ops middle labels)
+      back =
+          subst
+            (λ n.
+              Ready g.places g.image n (
+                (one.ops head labels ++ [ jump (middle + other.size) ]) ++ other.ops middle labels))
+            (ap (λ n. x.pc.val + n) (bytes_joined test (test_to middle)))
+            (ready_apart g.places g.image x.pc.val (test ++ test_to middle) _ ready).1
+
+      -- The code for true, and the jump over the code for false.
+      parts :
+          Ready g.places g.image head (one.ops head labels)
+          × Ready g.places g.image (head + one.size) [ jump (middle + other.size) ]
+          × Ready g.places g.image middle (other.ops middle labels)
+      parts =
+          let (upper_part, lower_part) =
+            ready_apart g.places g.image head
+              (one.ops head labels ++ [ jump (middle + other.size) ]) (other.ops middle labels)
+              back in
+          let (code, leave) =
+            ready_apart g.places g.image head (one.ops head labels) [ jump (middle + other.size) ]
+              upper_part in
+          (code,
+            subst (λ n. Ready g.places g.image n [ jump (middle + other.size) ])
+              (ap (λ n. head + n) (one.sized head labels)) leave,
+            subst (λ n. Ready g.places g.image n (other.ops middle labels))
+              (omega (bytes_joined (one.ops head labels) [ jump (middle + other.size) ],
+                one.sized head labels))
+              lower_part)
+
+      branch : (c : Bool) (z : Here)
+          → z.pc.val ≡ cond c head middle
+          → Has locals m z w
+          → On 1 (picked c >>= k) cs m z w
+      branch true z there same =
+          one_right labels k cs locals m z w stopping
+            (subst (λ n. Ready g.places g.image n (one.ops n labels)) (sym there) parts.0) same
+            after_one
+        where
+          after_one : Then labels (z.pc.val + one.size) k cs
+          after_one (normally now) m' y v (arrived, now_same) =
+              let jumped = jumps {b = g.b} g.ground (middle + other.size) y v now_same.loaded (
+                subst (λ n. Ready g.places g.image n [ jump (middle + other.size) ])
+                  (omega (arrived, there)) parts.1) in
+              later g first top home 1 (suc jumped.steps) jumped.goes omega (
+                followed (normally now) m' jumped.y v
+                  (jumped.there ∙ omega, after_jump now_same jumped))
+          after_one (exiting depth now) m' y v arrived = followed (exiting depth now) m' y v arrived
+          after_one (returning value) m' y v arrived = followed (returning value) m' y v arrived
+      branch false z there same =
+          other_right labels k cs locals m z w stopping
+            (subst (λ n. Ready g.places g.image n (other.ops n labels)) (sym there) parts.2) same
+            (subst (λ past. Then labels past k cs) {x = past} (omega there) followed)
+
+      low_bit : (c : Bool) (low high : ℕ) → low + 2 ^ 32 * high ≡ cond c 1 0 → low ≡ cond c 1 0
+      low_bit true low high is = omega is
+      low_bit false low high is = omega is
+
+      after_test : (c : Bool) (y : Here)
+          → y.pc.val ≡ x.pc.val + all_bytes test
+          → cond c (y.pc.val + 8) middle ≡ cond c head middle
+      after_test true y there = omega there
+      after_test false y there = refl
+
+      tested_as : (c : Bool)
+          → AtHand (target g) fr.base g.places w.bytes Ty.bool wide (bool c)
+          → On 1 (picked c >>= k) cs m x w
+      tested_as c at_hand =
+          let (ready_test, ready_branch) =
+            ready_apart g.places g.image x.pc.val test (test_to middle) front in
+          let it =
+            evaluates {b = g.b} g.ground w same.loaded fr.base wide.low Assembly.t0 x
+              (omega at_hand.light.low.deep) ready_test at_hand.light.low.reads
+              (framed g it fr x same.upper_is) in
+          let jumped =
+            tests {b = g.b} g.ground c middle it.y w same.loaded
+              (subst (λ n. Ready g.places g.image n (test_to middle)) (sym it.there) ready_branch)
+              (it.holds.is ∙ low_bit c _ _ at_hand.is) in
+          later g first top home 1 (it.steps + suc jumped.steps)
+            (goes_both g.i g.places g.b it.goes jumped.goes) omega
+            (branch c jumped.y (jumped.there ∙ after_test c it.y it.there) (record {
+              upper_is = jumped.above ∙ it.holds.above ∙ same.upper_is;
+              loaded = same.loaded;
+              matches = same.matches;
+              seen_is = same.seen_is;
+              answers_are = same.answers_are;
+            }))
+
+      by_value :
+          (found : Option Value) → read s.context locals o ≡ found → On 1 (tree >>= k) cs m x w
+      by_value none given = ended (
+          wrong {m' = m} (
+            faults_within k (
+              faults-bind picked (
+                gets_at_once (at_fault
+                  (ap (λ o. root (or_fault (bind o as_bool))) given ∙ root-node fault))))))
+      by_value (some v) given =
+          let at_hand =
+            operand_right s g.little {bytes = w.bytes} {locals = locals} o Ty.bool wide v
+              (shows_all s g.little (is_read o) same.matches) compiled given in
+          let (c, v_is) = at_hand.shape in
+          subst (λ t. On 1 (t >>= k) cs m x w)
+            (sym (
+              ap (λ o. or_fault (bind o as_bool) >>= picked) (given ∙ ap some v_is)
+              ∙ pure-bind c picked))
+            (tested_as c
+              (subst (AtHand (target g) fr.base g.places w.bytes Ty.bool wide) v_is at_hand))

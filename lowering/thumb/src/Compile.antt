@@ -1,31 +1,43 @@
 -- SPDX-License-Identifier: Apache-2.0
--- The compiler: from the body of a MIR function to instructions. It gives `none` for what it can't
+-- The compiler: from a MIR function to instructions. It gives `none` for what it can't
 -- compile yet, and never anything wrong.
-from Prim.Native.Nat use suc, zero, ℕ, ◌+◌
+from ArmM.Syntax.Instr use Cond, Size
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌^◌
 from RattleDenotation.Context use Context
-from RattleLanguage.Options use bind
-from RattleLanguage.Syntax use AbortKind, Body, Intrinsic, Rvalue, Statement, Ty, seq
+from RattleLanguage.Options use bind, only_if
+from RattleLanguage.Syntax use
+    AbortKind, Body, Intrinsic, Local, Operand, Rvalue, Statement, Ty, seq
+from RattleLanguage.Types use Declarations, same_type
+from RattleLanguage.Value use Callee
 use ThumbLowering.Assembly
 from ThumbLowering.Branching use test_to
-from ThumbLowering.Commands use code_of
-from ThumbLowering.Evaluating use code
+from ThumbLowering.Commands use Command, code_of
+from ThumbLowering.Copies use copy
+from ThumbLowering.Evaluating use code, long_constant
+from ThumbLowering.Frames use checking, leaving, marking, moving
 from ThumbLowering.Homes use Home, at_home
-from ThumbLowering.Ops use Op, jump
+from ThumbLowering.Instances use Instance, context_in, static_callee, whole
+from ThumbLowering.Ops use Op, jump, near, sized, skip
+from ThumbLowering.Passing use beyond, pass
 from ThumbLowering.Putting use put
 from ThumbLowering.Reading use operand_number
 from ThumbLowering.Straight use straight
+use ThumbLowering.Terms
 from ThumbLowering.Touching use register_code
 from ThumbLowering.Walking use all_bytes, bytes_joined
+from native.Bool use ltb
 from native.List use get_elem?
+from std.Bool use false, ◌&&◌
 from std.List use List, [], ◌++◌, ◌∷◌
 from std.Option use Option, none, some
-from std.Path use ap, refl, ◌∙◌, ◌≡◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
 
 -- Where control goes when it leaves a piece of code other than at its end.
 pub record Labels : Type 0 where
   pub exits : (depth : ℕ) → ℕ  -- for an `exit`, from the innermost block or loop out
   pub finish : ℕ  -- once the result is in its home
   pub aborts : AbortKind → ℕ
+  pub entry : Callee → ℕ  -- where a function's code starts
 
 -- The labels inside one more block or loop, which an `exit` leaves for `to`.
 abbrev pub inside : (to : ℕ) → Labels → Labels
@@ -97,7 +109,75 @@ tested test on_true on_false =
               j;
     }
 
-mod _ (context : Context) (homes : List Home) where
+-- ## Calls
+
+pub checking_sized : (n over : ℕ) → all_bytes (checking n over) ≡ all_bytes (checking n 0)
+checking_sized n over =
+    bytes_joined (code Assembly.t0 (Terms.frame n)) [ sized Assembly.t0, skip Cond.cc, jump over ]
+    ∙ sym (
+        bytes_joined (code Assembly.t0 (Terms.frame n)) [ sized Assembly.t0, skip Cond.cc, jump 0 ])
+
+pub marking_sized : (n back : ℕ) → all_bytes (marking n back) ≡ all_bytes (marking n 0)
+marking_sized n back =
+    bytes_joined (code Assembly.t0 (Terms.frame n))
+      (long_constant Assembly.t1 back ++ [ near false Size.word Assembly.t1 Assembly.t0 0 ])
+    ∙ sym (
+        bytes_joined (code Assembly.t0 (Terms.frame n))
+          (long_constant Assembly.t1 0 ++ [ near false Size.word Assembly.t1 Assembly.t0 0 ]))
+
+-- Whether the next frame has room, where it ends `n` bytes after the start of this one.
+abbrev pub checked : (n : ℕ) → Piece
+checked n = record {
+  size = all_bytes (checking n 0);
+  ops = λ _ labels. checking n (labels.aborts AbortKind.stack_overflow);
+  sized = λ _ labels. checking_sized n (labels.aborts AbortKind.stack_overflow);
+}
+
+-- Into a function whose frame starts `by` bytes after this one. It comes back to what follows.
+abbrev pub crossing : (by : ℕ) → Callee → Piece
+crossing by callee =
+    let size : ℕ = all_bytes (marking by 0) + (all_bytes (moving by) + 4) in
+    record {
+      size = size;
+      ops = λ at labels. marking by (at + size) ++ (moving by ++ [ jump (labels.entry callee) ]);
+      sized = λ at labels.
+          bytes_joined (marking by (at + size)) (moving by ++ [ jump (labels.entry callee) ]) ∙ λ j.
+          marking_sized by (at + size) j
+          + bytes_joined (moving by) [ jump (labels.entry callee) ] j;
+    }
+
+-- Back to this frame, and the result from the other one.
+abbrev pub coming_back : (by : ℕ) → Command → Piece
+coming_back by c = fixed (moving (2 ^ 32 - by) ++ code_of c)
+
+abbrev pub most : ℕ
+most = 2 ^ 24
+
+-- A function's body, and the way back.
+abbrev pub finished : Piece → Piece
+finished body =
+    let own : ℕ → Labels → Labels =
+      λ at labels. record labels { exits = λ _. 0; finish = at + body.size } in
+    record {
+      size = body.size + all_bytes leaving;
+      ops = λ at labels. body.ops at (own at labels) ++ leaving;
+      sized = λ at labels.
+          bytes_joined (body.ops at (own at labels)) leaving
+          ∙ ap (λ n. n + all_bytes leaving) (body.sized at (own at labels));
+    }
+
+mod _ (context : Context) (homes : List Home) (by : ℕ) (linked : Callee → Option Instance) where
+  abbrev pub called : (x : Local) → Callee → Instance → List Operand → List Home → Option Piece
+  called x callee it arguments [] = none
+  called x callee it arguments (result ∷ rest) = bind (get_elem? homes (suc x)) λ home.
+      bind (pass context homes by rest arguments) λ c.
+        only_if (same_type result.type home.type && ltb by most && ltb (whole it) most) (
+          both (checked (by + whole it)) (
+            both (fixed (code_of c)) (
+              both (crossing by callee) (
+                coming_back by
+                  (copy home.layout.size (at_home home) (at_home (beyond by result)))))))
+
   abbrev mutual
     pub statement_code : Statement → Option Piece
     statement_code (Statement.assign x (Rvalue.intrinsic (Intrinsic.system_call name) operands)) =
@@ -108,6 +188,9 @@ mod _ (context : Context) (homes : List Home) where
             | Ty.bool ↦ some (tested (code Assembly.t0 w.low) one other)
             | _ ↦ none
           ]
+    statement_code (Statement.call x name arguments) =
+        bind (static_callee context name)
+          λ callee. bind (linked callee) λ it. called x callee it arguments it.homes
     statement_code (Statement.block body) = bind (body_code body) λ inner. some (blocked inner)
     statement_code (Statement.loop body) = bind (body_code body) λ inner. some (looped inner)
     statement_code (Statement.exit depth) = some (going λ labels. labels.exits depth)
@@ -122,3 +205,10 @@ mod _ (context : Context) (homes : List Home) where
     body_code Body.skip = some nothing_at_all
     body_code (seq first rest) =
         bind (statement_code first) λ one. bind (body_code rest) λ others. some (both one others)
+
+-- The code of one function of a program.
+abbrev pub function_code :
+    Declarations → (linked : Callee → Option Instance) → Instance → Option Piece
+function_code declarations linked it =
+    bind (body_code (context_in declarations it) it.homes (whole it) linked it.function.body)
+      λ body. some (finished body)

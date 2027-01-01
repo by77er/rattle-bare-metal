@@ -499,6 +499,49 @@ sized_means = elim [
   | t7 ↦ refl
 ]
 
+-- ## To another frame, and to an address in a register
+
+abbrev pub lift_code : Low → ℕ
+lift_code d = 0x4483 + number d * 8
+
+abbrev pub leave_code : Low → ℕ
+leave_code d = 0x4687 + number d * 8
+
+-- Adds to the frame's address.
+abbrev pub lift_instr : Reg → Instr
+lift_instr d = Instr.alu Alu.add false frame frame (Operand.shifted d Shift.lsl 0)
+
+-- Goes to an address.
+abbrev pub leave_instr : Reg → Instr
+leave_instr d = Instr.move false false Reg.pc (Operand.shifted d Shift.lsl 0)
+
+pub lift_means : (d : Low) → meaning false (lift_code d) ≡ Decoded.instruction (lift_instr (reg d))
+unfolding Narrow.decode Rows.first_of Rows.fits Reg.named
+lift_means = elim [
+  | t0 ↦ refl
+  | t1 ↦ refl
+  | t2 ↦ refl
+  | t3 ↦ refl
+  | t4 ↦ refl
+  | t5 ↦ refl
+  | t6 ↦ refl
+  | t7 ↦ refl
+]
+
+pub leave_means :
+    (d : Low) → meaning false (leave_code d) ≡ Decoded.instruction (leave_instr (reg d))
+unfolding Narrow.decode Rows.first_of Rows.fits Reg.named
+leave_means = elim [
+  | t0 ↦ refl
+  | t1 ↦ refl
+  | t2 ↦ refl
+  | t3 ↦ refl
+  | t4 ↦ refl
+  | t5 ↦ refl
+  | t6 ↦ refl
+  | t7 ↦ refl
+]
+
 -- ## The 64-bit product of two neighbours, whose low word goes to the second
 
 abbrev pub next : Low → Low

@@ -74,7 +74,8 @@ unfolding Arith.add_with_carry Bits.of Bits.invert
 word_difference a b = omega (Bits.val-lt {n = 32} b)
 
 -- A carry out of a difference says that it isn't negative.
-word_borrow : (a b : Word) → (Arith.add_with_carry a (Bits.invert b) true).carry ≡ leb b.val a.val
+pub word_borrow :
+    (a b : Word) → (Arith.add_with_carry a (Bits.invert b) true).carry ≡ leb b.val a.val
 unfolding Arith.add_with_carry Bits.of Bits.invert
 word_borrow a b = by_test (leb b.val a.val) refl
   where

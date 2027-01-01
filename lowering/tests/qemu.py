@@ -1,26 +1,30 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""Compile random MIR bodies with the proved compiler, run them on QEMU's Cortex-M33, and compare with
-an interpreter of MIR that is written here on its own.
+"""Compile random MIR programs with the proved compiler, run them on QEMU's Cortex-M33, and compare
+with an interpreter of MIR that is written here on its own.
 
-    qemu.py [BODIES] [SEED]
+    qemu.py [PROGRAMS] [SEED]
 
 ANTT_HOME is Rattle's `antt` folder, as for check.sh, which has to have run once. It needs `antt`,
-clang, lld and qemu-system-arm. What is compared: where the code ends, its result, every local and
-memory. Half the bodies are for 32-bit pointers, and half for 64-bit ones. Calls of the platform use
-memory as if it were registers, since the code is the same for both.
+clang, lld and qemu-system-arm. A program has up to four functions, which call each other and
+themselves, and a generic one in a copy for each type. What is compared: where the run ends, its
+result, every local of the first function, and memory. Nothing outside the room for frames may change.
+Half the programs are for 32-bit pointers, and half for 64-bit ones. Some have little room, and have to
+stop where they run out of it. Calls of the platform use memory as if it were registers, since the code
+is the same for both.
 """
 import json, os, pathlib, random, re, subprocess, sys, tempfile
 
 HERE = pathlib.Path(__file__).resolve().parent
-COUNT = int(sys.argv[1]) if len(sys.argv) > 1 else 60
-assert COUNT <= 120  # that fit below the frame
+COUNT = int(sys.argv[1]) if len(sys.argv) > 1 else 40
+assert COUNT <= 60  # that fit below the frames
 SEED = int(sys.argv[2]) if len(sys.argv) > 2 else 1
-LABELS, CODE, SLOT, FRAME_AT, FRAME, BUFFER_AT, BUFFER = 0x1000f000, 0x10010000, 0x4000, 0x10200100, 256, 0x10201000, 64
+LABELS, CODE, SLOT, FRAME_AT, FRAME, ROOM, BUFFER_AT, BUFFER = 0x1000f000, 0x10010000, 0x8000, 0x10200100, 256, 0x4000, 0x10210000, 64
 INTS = ['u8', 'i8', 'u16', 'i16', 'u32', 'i32', 'u64', 'i64']
 ABORTS = ['user_abort', 'stack_overflow', 'heap_overflow', 'type_overflow', 'table_overflow']
 MATH = ['add', 'sub', 'mul', 'bit_and', 'bit_or', 'bit_xor']
 TESTS = ['eq', 'ne', 'lt', 'le', 'gt', 'ge']
+MOST = 4000  # statements in one run
 r = random.Random(SEED)
 
 
@@ -35,13 +39,27 @@ class Exit(Exception): pass
 class Return(Exception): pass
 class Abort(Exception): pass
 class Fault(Exception): pass
+class Long(Exception): pass
 
 
 class Run:
-    def __init__(self, case):
-        self.types, self.locals, self.memory, self.word = case['types'], list(case['locals']), bytearray(case['buffer']), case['word']
+    """One call. `whole` has the size of each function's frame, and `left` the room after this one's."""
+    def __init__(self, program, name, values, left, whole):
+        f, generic = program['functions'][name[0]], name[1]
+        self.program, self.left, self.whole = program, left, whole
+        self.types = [generic if t == 'T' else t for t in f['parameters'] + f['variables']]
+        self.locals = list(values) + [None] * len(f['variables'])
+        self.code, self.memory, self.word = f['body'], program['memory'], program['word']
 
-    def read(self, o): return self.locals[o[1]] if o[0] == 'copy' else o[2]
+    def result(self):
+        try: self.body(self.code)
+        except Return as e: return e.args[0]
+        raise Fault
+
+    def read(self, o):
+        n = self.locals[o[1]] if o[0] == 'copy' else o[2]
+        if n is None: raise Fault
+        return n
     def type_of(self, o): return self.types[o[1]] if o[0] == 'copy' else o[1]
 
     def compute(self, op, mode, a, b):
@@ -59,7 +77,7 @@ class Run:
         return wrapped
 
     def place(self, p):
-        at = self.locals[p[1]] - BUFFER_AT
+        at = self.read(('copy', p[1])) - BUFFER_AT
         if not p[3] and (at % size(p[2], self.word)): raise Fault
         if at < 0 or at + size(p[2], self.word) > BUFFER: raise Fault
         return at
@@ -69,8 +87,15 @@ class Run:
 
     def statement(self, s):
         kind = s[0]
+        self.program['steps'] += 1
+        if self.program['steps'] > MOST: raise Long
         if kind == 'set': self.locals[s[1]] = self.read(s[2])
         elif kind == 'op': self.locals[s[1]] = self.compute(*s[2:])
+        elif kind == 'call':
+            values, left = [self.read(o) for o in s[3]], self.left - self.whole[s[2]]
+            self.program['calls'] += 1
+            if left <= 0: raise Abort(1)
+            self.locals[s[1]] = Run(self.program, s[2], values, left, self.whole).result()
         elif kind == 'load': at = self.place(s[2]); self.locals[s[1]] = int.from_bytes(self.memory[at:at + size(s[2][2], self.word)], 'little')
         elif kind == 'store': at, n = self.place(s[1]), size(s[1][2], self.word); self.memory[at:at + n] = self.read(s[2]).to_bytes(n, 'little')
         elif kind == 'peek':
@@ -95,47 +120,76 @@ class Run:
         elif kind == 'abort': raise Abort(s[1])
 
 
-# ## Random bodies
+def finish(case, whole, left):
+    case.update(memory=bytearray(case['buffer']), steps=0, calls=0)
+    run = Run(case, (0, None), case['arguments'], left, whole)
+    try: end = dict(label=0, value=run.result())
+    except Abort as e: end = dict(label=1 + e.args[0], value=None)
+    return dict(end, locals=run.locals, memory=case['memory'])
+
+
+# ## Random programs
 
 def value(ty):
     n = bits(ty)
     return r.choice([0, 1, (1 << n) - 1, 1 << (n - 1), (1 << (n - 1)) - 1, r.getrandbits(n), r.getrandbits(n), r.getrandbits(min(n, 7))]) % (1 << n)
 
 
-def make(word):
-    """Locals: some of each type, four pointers into the buffer, and a counter and a test for each loop."""
-    types = [r.choice(INTS) for _ in range(7)] + ['bool', 'bool']
-    start = [value(t) for t in types]
-    pointers = len(types)
-    types += ['ptr'] * 4; start += [BUFFER_AT + 8 * r.randrange(8) for _ in range(3)] + [BUFFER_AT + r.randrange(BUFFER - 8)]
-    counters = len(types)
-    types += ['u32', 'bool'] * 3; start += [0] * 6
-    loops = [0]
-    own = range(pointers)
+POINTERS = 2  # of each function, the last of which may be unaligned
+
+
+def signature():
+    """First how deep calls may still go, then pointers, and then the rest."""
+    return dict(parameters=['u32'] + ['ptr'] * POINTERS + [r.choice(INTS + ['bool']) for _ in range(r.randrange(1, 5))], result=r.choice(INTS + ['bool']))
+
+
+def fill(f, functions, word):
+    """A body: each local that is no parameter gets a value at once. Each loop has a counter and a test."""
+    given = f['parameters']
+    variables = [r.choice(INTS) for _ in range(4)] + ['bool', 'bool']
+    counters = len(given) + len(variables)
+    types = given + variables + ['u32', 'bool'] * 2 + ['bool', 'u32']
+    test, deeper = len(types) - 2, len(types) - 1
+    own = list(range(1 + POINTERS, counters))
+    result, loops = f['result'], [0]
 
     def operand(ty):
+        if ty == 'ptr': return ('copy', r.randrange(1, 1 + POINTERS))
         have = [x for x in own if types[x] == ty]
         return ('copy', r.choice(have)) if have and r.random() < .75 else ('constant', ty, value(ty))
 
     def place():
-        ty = r.choice(INTS)
-        if r.random() < .4: return ('deref', pointers + 3, ty, True)
-        return ('deref', pointers + r.randrange(3), ty, False)
+        unaligned = r.random() < .4
+        return ('deref', POINTERS if unaligned else r.randrange(1, POINTERS), r.choice(INTS), unaligned)
 
     def leave(around):
         k = r.random()
         if around and k < .7: return ('exit', r.randrange(len(around)))
         return ('return', operand(result)) if k < .95 else ('abort', r.randrange(5))
 
+    def call():
+        if r.random() < .3:
+            x = r.choice(own); t = types[x]
+            return [('call', x, (len(functions), t), [operand('bool'), operand(t), operand(t)])]
+        k = r.randrange(len(functions)); g = functions[k]
+        have = [x for x in own if types[x] == g['result']]
+        if not have: return []
+        # Aligned pointers for aligned parameters, and how deep to go last.
+        pointers = [('copy', r.randrange(1, POINTERS)) for _ in range(POINTERS - 1)] + [operand('ptr')]
+        return [('op', test, 'ne', '', ('copy', 0), ('constant', 'u32', 0)), ('if', ('copy', test), [
+            ('op', deeper, 'sub', 'wrapping', ('copy', 0), ('constant', 'u32', 1)),
+            ('call', r.choice(have), (k, None), [('copy', deeper)] + pointers + [operand(t) for t in g['parameters'][1 + POINTERS:]])], [])]
+
     def one(depth, around):
         k = r.random()
         if k < .1: x = r.choice(own); return [('set', x, operand(types[x]))]
+        if k < .25: return call()
         if k < .45:
             x = r.choice([x for x in own if types[x] != 'bool']); ty = types[x]
             return [('op', x, r.choice(MATH), 'strict' if r.random() < .1 else 'wrapping', operand(ty), operand(ty))]
         if k < .6:
             x = r.choice([x for x in own if types[x] == 'bool'])
-            if r.random() < .1: return [('op', x, r.choice(TESTS), '', ('copy', pointers + r.randrange(4)), ('copy', pointers + r.randrange(4)))]
+            if r.random() < .1: return [('op', x, r.choice(TESTS), '', operand('ptr'), operand('ptr'))]
             if r.random() < .2: return [('op', x, r.choice(MATH[3:] + TESTS), '', operand('bool'), operand('bool'))]
             ty = r.choice(INTS); return [('op', x, r.choice(TESTS), '', operand(ty), operand(ty))]
         if k < .67:
@@ -155,101 +209,137 @@ def make(word):
             yes, no = some(depth - 1, around), some(depth - 1, around)
             if r.random() < .5: r.choice([yes, no]).append(leave(around))
             return [('if', operand('bool'), yes, no)]
-        if k < .92 or loops[0] == 3: return [('block', some(depth - 1, ['block'] + around))]
+        if k < .92 or loops[0] == 2: return [('block', some(depth - 1, ['block'] + around))]
         i = counters + 2 * loops[0]; loops[0] += 1
-        return [('set', i, ('constant', 'u32', r.randrange(1, 6))), ('block', [('loop', [
+        return [('set', i, ('constant', 'u32', r.randrange(1, 5))), ('block', [('loop', [
             ('op', i + 1, 'eq', '', ('copy', i), ('constant', 'u32', 0)), ('if', ('copy', i + 1), [('exit', 1)], []),
             ('op', i, 'sub', 'wrapping', ('copy', i), ('constant', 'u32', 1))] + some(depth - 1, ['loop', 'block'] + around))])]
 
-    def some(depth, around): return [s for _ in range(r.randrange(1, 6)) for s in one(depth, around)]
+    def some(depth, around): return [s for _ in range(r.randrange(1, 5)) for s in one(depth, around)]
 
-    result = r.choice(INTS)
-    body = [s for _ in range(3) for s in some(3, [])] + [('return', operand(result))]
-    return dict(types=types, locals=start, result=result, body=body, word=word, buffer=bytes(r.getrandbits(8) for _ in range(BUFFER)))
-
-
-def finish(case):
-    run = Run(case)
-    try: run.body(case['body'])
-    except Return as e: return dict(label=0, value=e.args[0], locals=run.locals, memory=run.memory)
-    except Abort as e: return dict(label=1 + e.args[0], value=None, locals=run.locals, memory=run.memory)
+    first = [('set', x, ('constant', types[x], value(types[x]))) for x in range(len(given), counters)]
+    f['variables'] = types[len(given):]
+    f['body'] = first + [s for _ in range(2) for s in some(2, [])] + [('return', operand(result))]
 
 
-# `sum` of Examples.antt, which adds up the numbers to 1000.
-SUM = dict(types=['u32', 'u32', 'bool'], locals=[1000, 7, 1], result='u32', word=4, buffer=bytes(BUFFER), body=[
-    ('set', 1, ('constant', 'u32', 0)),
-    ('block', [('loop', [
-        ('op', 2, 'eq', '', ('copy', 0), ('constant', 'u32', 0)), ('if', ('copy', 2), [('exit', 1)], []),
-        ('op', 1, 'add', 'wrapping', ('copy', 1), ('copy', 0)), ('op', 0, 'sub', 'wrapping', ('copy', 0), ('constant', 'u32', 1))])]),
-    ('return', ('copy', 1))])
-SUM['after'] = finish(SUM)
-assert SUM['after']['value'] == 500500
+# fn pick<T>(first: bool, a: T, b: T) -> T { let mut c = b; if first { c = a; } c }
+PICK = dict(parameters=['bool', 'T', 'T'], result='T', variables=['T'], body=[
+    ('set', 3, ('copy', 2)), ('if', ('copy', 0), [('set', 3, ('copy', 1))], []), ('return', ('copy', 3))])
 
-cases = [SUM]
+
+def make(word):
+    functions = [signature() for _ in range(r.randrange(1, 4))]
+    for f in functions: fill(f, functions, word)
+    given = functions[0]['parameters']
+    arguments = [r.randrange(5)] + [BUFFER_AT + 8 * r.randrange(8) for _ in range(POINTERS - 1)] + [BUFFER_AT + r.randrange(BUFFER - 8)]
+    arguments += [value(t) for t in given[1 + POINTERS:]]
+    names = [(k, None) for k in range(len(functions))] + [(len(functions), t) for t in INTS + ['bool']]
+    return dict(functions=functions + [PICK], arguments=arguments, word=word, buffer=bytes(r.getrandbits(8) for _ in range(BUFFER)), names=names)
+
+
+# `fibonacci` of Examples.antt.
+def minus(x, n): return ('op', x, 'sub', 'wrapping', ('copy', 0), ('constant', 'u32', n))
+FIBONACCI = dict(arguments=[12], word=4, buffer=bytes(BUFFER), names=[(0, None)], functions=[dict(parameters=['u32'], result='u32', variables=['bool', 'u32', 'u32'], body=[
+    ('op', 1, 'lt', '', ('copy', 0), ('constant', 'u32', 2)), ('if', ('copy', 1), [('return', ('copy', 0))], []),
+    minus(2, 1), ('call', 2, (0, None), [('copy', 2)]), minus(3, 2), ('call', 3, (0, None), [('copy', 3)]),
+    ('op', 2, 'add', 'wrapping', ('copy', 2), ('copy', 3)), ('return', ('copy', 2))])])
+
+nowhere = dict.fromkeys([(k, t) for k in range(5) for t in [None, 'bool'] + INTS], 0)
+assert finish(FIBONACCI, nowhere, 1)['value'] == 144
+cases = [FIBONACCI]
 while len(cases) < COUNT:
     case = make(4 if len(cases) % 2 == 0 else 8)
-    try: case['after'] = finish(case)
-    except Fault: continue  # the theorem says nothing of these
+    try: finish(case, nowhere, 1)
+    except (Fault, Long): continue  # the theorem says nothing of faults
+    if case['calls'] < r.randrange(4): continue
     cases.append(case)
 
 
 # ## The same, for AnTT
 
-def ty(t): return 'Ty.bool' if t == 'bool' else 'raw_pointer' if t == 'ptr' else f'(Ty.int RattleLanguage.Syntax.{t})'
+def ty(t): return 'Ty.bool' if t == 'bool' else 'raw_pointer' if t == 'ptr' else '(Ty.generic 0)' if t == 'T' else f'(Ty.int RattleLanguage.Syntax.{t})'
 def operand(o): return f'(Operand.copy {o[1]})' if o[0] == 'copy' else f'(Operand.constant {ty(o[1])} {o[2]})'
 def place(p): return ('(unaligned %s)' if p[3] else '%s') % f'(Place.deref (Operand.copy {p[1]}) {ty(p[2])})'
-def body(b): return '(' + ' ⨾ '.join([statement(s) for s in b] + ['Body.skip']) + ')'
+def body(b, types): return '(' + ' ⨾ '.join([statement(s, types) for s in b] + ['Body.skip']) + ')'
+def listed(l): return '[ ' + ', '.join(l) + ' ]' if l else '[]'
+TERMS = INTS + ['bool']
 
 
-def statement(s):
+def statement(s, types):
     kind = s[0]
     if kind == 'set': return f'assign {s[1]} (Rvalue.operand {operand(s[2])})'
     if kind == 'op':
         op = f'(RattleLanguage.Syntax.{s[2]} {s[3]})' if s[2] in MATH[:3] else f'RattleLanguage.Syntax.{s[2]}'
-        o = s[4]; t = case['types'][o[1]] if o[0] == 'copy' else o[1]
+        o = s[4]; t = types[o[1]] if o[0] == 'copy' else o[1]
         return f'assign {s[1]} (binary {op} {ty(t)} {operand(s[4])} {operand(s[5])})'
+    if kind == 'call':
+        generic = f'[ known {TERMS.index(s[2][1])} ]' if s[2][1] else '[]'
+        return f'Statement.call {s[1]} (RattleLanguage.Syntax.function {s[2][0]} {generic}) [ {", ".join(map(operand, s[3]))} ]'
     if kind == 'load': return f'assign {s[1]} (load {place(s[2])})'
     if kind == 'store': return f'Statement.store {place(s[1])} {operand(s[2])}'
     if kind in ('peek', 'poke'):
         name = f'{"read" if kind == "peek" else "write"}_register_{8 * s[2]}'
         return f'assign {s[1]} (Rvalue.intrinsic (RattleLanguage.Syntax.system_call "{name}") [ {", ".join(map(operand, s[3:]))} ])'
-    if kind == 'if': return f'Statement.cond {operand(s[1])} {body(s[2])} {body(s[3])}'
-    if kind in ('block', 'loop'): return f'Statement.{kind} {body(s[1])}'
+    if kind == 'if': return f'Statement.cond {operand(s[1])} {body(s[2], types)} {body(s[3], types)}'
+    if kind in ('block', 'loop'): return f'Statement.{kind} {body(s[1], types)}'
     if kind == 'exit': return f'Statement.exit {s[1]}'
     if kind == 'return': return f'Statement.return {operand(s[1])}'
     return f'Statement.abort {ABORTS[s[1]]}'
 
 
+def function(f):
+    generic = 'T' in f['parameters']
+    terms = '[]' if generic else '[ ' + ', '.join(f'type_term {ty(t)}' for t in TERMS) + ' ]'
+    return f"""record {{
+  generics = record {{ parameter_count = {int(generic)}; terms = {terms} }};
+  parameters = [ {', '.join(map(ty, f['parameters']))} ]; result = {ty(f['result'])};
+  variables = [ {', '.join(map(ty, f['variables']))} ];
+  body = {body(f['body'], f['parameters'] + f['variables'])};
+}}"""
+
+
+def callee(name): return f'(record {{ id = {name[0]}; generic_args = {f"[ scalar {ty(name[1])} ]" if name[1] else "[]"} }})'
+
+
 text = '''from Prim.Native.Nat use ℕ, ◌+◌
 from RattleDenotation.Context use Context
-from RattleLanguage.Options use bind
+from RattleLanguage.Options use bind, traverse
 use RattleLanguage.Syntax
-from RattleLanguage.Syntax use Body, Operand, Place, Statement, Ty, assign, binary, load, raw_pointer, strict, unaligned, wrapping, ◌⨾◌,
+from RattleLanguage.Syntax use Body, Function, FunctionId, Operand, Place, Statement, Ty, assign, binary, known, load, raw_pointer, strict, type_term, unaligned, wrapping, ◌⨾◌,
     heap_overflow, stack_overflow, table_overflow, type_overflow, user_abort
 from RattleLanguage.Syntax use AbortKind, Rvalue
 from RattleLanguage.Target use Target, bits64
-from ThumbLowering.Compile use body_code
-from ThumbLowering.Examples use context, cortex_m, written
-from ThumbLowering.Homes use Home, lay_out
-from std.List use List, [], map, ◌∷◌
+from RattleLanguage.Types use scalar
+from RattleLanguage.Value use Callee
+from ThumbLowering.Examples use context, cortex_m
+from ThumbLowering.Homes use Home
+from ThumbLowering.Instances use Instance, instance_of, whole
+from ThumbLowering.Linking use code_at, starts_at
+from native.List use get_elem?
+from std.List use List, [], map, ◌++◌, ◌∷◌
 from std.Option use Option, none, some
 
 abbrev wide : Context
 wide = record context { declarations = record context.declarations { target = record cortex_m { pointer_size = bits64 } } }
 
-abbrev stop : (labels : ℕ) → AbortKind → ℕ
-stop labels = elim [ user_abort ↦ labels + 16 | stack_overflow ↦ labels + 32 | heap_overflow ↦ labels + 48 | type_overflow ↦ labels + 64 | table_overflow ↦ labels + 80 ]
+abbrev stop : AbortKind → ℕ
+stop = elim [ user_abort ↦ %d | stack_overflow ↦ %d | heap_overflow ↦ %d | type_overflow ↦ %d | table_overflow ↦ %d ]
 
-abbrev made : Context → (at : ℕ) → Ty → List Ty → Body → Option (List ℕ × List ℕ)
-made own at result types body =
-    bind (lay_out own 0 (result ∷ types)) λ (homes, _).
-    bind (body_code own homes body) λ piece.
-    some (map (λ (h : Home). h.offset) homes, written at (piece.ops at (record { exits = λ _. 0; finish = %d; aborts = stop %d })))
+-- Where the first function starts, the size of each frame, the first function's homes, and the code.
+abbrev made : Context → (at : ℕ) → (FunctionId → Option Function) → Callee → List Callee → Option (List ℕ)
+made own at functions first names =
+    bind (code_at own.declarations functions names at stop) λ code.
+    bind (starts_at own.declarations functions names at first) λ start.
+    bind (traverse (instance_of own.declarations functions) names) λ them.
+    bind (instance_of own.declarations functions first) λ it.
+    some (start ∷ map whole them ++ map (λ (h : Home). h.offset) it.homes ++ code)
 
-''' % (LABELS, LABELS)
+''' % tuple(LABELS + 16 * k for k in range(1, 6))
 for n, case in enumerate(cases):
-    text += f"abbrev case{n} : Option (List ℕ × List ℕ)\ncase{n} = made {'context' if case['word'] == 4 else 'wide'} {CODE + n * SLOT} {ty(case['result'])} [ {', '.join(map(ty, case['types']))} ]\n    {body(case['body'])}\n\n"
-text += 'pub cases : List (Option (List ℕ × List ℕ))\ncases = [ ' + ', '.join(f'case{n}' for n in range(COUNT)) + ' ]\n'
+    for k, f in enumerate(case['functions']): text += f'abbrev f{n}_{k} : Function\nf{n}_{k} = {function(f)}\n\n'
+    text += f"abbrev g{n} : FunctionId → Option Function\ng{n} = get_elem? {listed([f'f{n}_{k}' for k in range(len(case['functions']))])}\n\n"
+    text += f"abbrev case{n} : Option (List ℕ)\ncase{n} = made {'context' if case['word'] == 4 else 'wide'} {CODE + n * SLOT} g{n} {callee((0, None))} {listed([callee(c) for c in case['names']])}\n\n"
+text += 'pub cases : List (Option (List ℕ))\ncases = [ ' + ', '.join(f'case{n}' for n in range(COUNT)) + ' ]\n'
 
 
 def call(*a, **k):
@@ -268,22 +358,32 @@ with tempfile.TemporaryDirectory(delete=not os.environ.get('KEEP')) as d:
     (d / 'src/Lib.antt').write_text('pub mod Bodies\n')
     (d / 'src/Bodies.antt').write_text(text)
     out = call(os.environ.get('ANTT', 'antt'), 'nf', '--whole', 'src/Bodies.antt', 'cases', cwd=d)
-    compiled = []
-    for part in re.split(r'\bsome\b', out)[1:]:
-        numbers = [[int(x) for x in re.findall(r'\d+', half)] for half in part.split('[]')[:2]]
-        compiled.append(numbers)
-    if len(compiled) != COUNT: sys.exit(f'{COUNT - len(compiled)} bodies have no code')
-    code = bytearray()
-    for n, (case, (homes, halfwords)) in enumerate(zip(cases, compiled)):
-        assert 2 * len(halfwords) <= SLOT and len(homes) == 1 + len(case['types'])
-        code += b'\0' * (n * SLOT - len(code)) + b''.join(h.to_bytes(2, 'little') for h in halfwords)
-        frame = bytearray(FRAME)
-        for t, v, at in zip(case['types'], case['locals'], homes[1:]): frame[at:at + size(t, case['word'])] = v.to_bytes(size(t, case['word']), 'little')
-        case['frame'] = frame
-    (d / 'code.bin').write_bytes(code)
+    made = [[int(x) for x in re.findall(r'\d+', part)] for part in re.split(r'\bsome\b', out)[1:]]
+    if len(made) != COUNT: sys.exit(f'{COUNT - len(made)} programs have no code')
+    image, halfwords = bytearray(), 0
+    for n, (case, numbers) in enumerate(zip(cases, made)):
+        names, main = case['names'], case['functions'][0]
+        case['types'] = main['parameters'] + main['variables']
+        case['start'], numbers = numbers[0], numbers[1:]
+        whole, numbers = dict(zip(names, numbers)), numbers[len(names):]
+        case['homes'], code = numbers[:1 + len(case['types'])], numbers[1 + len(case['types']):]
+        assert 2 * len(code) <= SLOT and whole[0, None] <= FRAME
+        halfwords += len(code)
+        image += b'\0' * (n * SLOT - len(image)) + b''.join(h.to_bytes(2, 'little') for h in code)
+        # A frame has to end before the limit, so the last byte of the room is never used.
+        case['room'] = ROOM if n % 3 < 2 else whole[0, None] + sum(r.choices(list(whole.values()), k=r.randrange(1, 4))) + r.choice([0, 0, 1, 1, 50])
+        frame = bytearray(r.getrandbits(8) for _ in range(FRAME))
+        frame[:4] = LABELS.to_bytes(4, 'little')
+        for t, v, at in zip(case['types'], case['arguments'], case['homes'][1:]): frame[at:at + size(t, case['word'])] = v.to_bytes(size(t, case['word']), 'little')
+        case['frame'] = frame[:whole[0, None]] + bytes(FRAME - whole[0, None])
+        case['main'] = whole[0, None]
+        case['after'] = finish(case, whole, case['room'] - whole[0, None])
+    (d / 'code.bin').write_bytes(image)
     rows = lambda name, key, n: f'static const unsigned char {name}[][{n}] = {{' + ','.join('{' + ','.join(map(str, c[key])) + '}' for c in cases) + '};\n'
+    row = lambda name, numbers: f'static const unsigned {name}[] = {{{",".join(map(str, numbers))}}};\n'
     (d / 'cases.h').write_text(f'#define COUNT {COUNT}\n#define FRAME {FRAME}\n#define BUFFER {BUFFER}\n#define FRAME_AT {FRAME_AT}\n#define BUFFER_AT {BUFFER_AT}\n'
-                               f'static const unsigned code_at[] = {{{",".join(str(CODE + n * SLOT) for n in range(COUNT))}}};\n' + rows('frames', 'frame', FRAME) + rows('buffers', 'buffer', BUFFER))
+                               + row('code_at', (c['start'] for c in cases)) + row('room', (c['room'] for c in cases)) + row('own', (c['main'] for c in cases))
+                               + rows('frames', 'frame', FRAME) + rows('buffers', 'buffer', BUFFER))
     (d / 'code.S').write_text('.section .cases, "ax"\n.incbin "code.bin"\n')
     call('clang', '--target=thumbv8m.main-none-eabi', '-mcpu=cortex-m33', '-mfloat-abi=soft', '-O1', '-ffreestanding', '-nostdlib', '-fuse-ld=lld', '-I', '.', '-T', HERE / 'image.ld',
          HERE / 'start.S', HERE / 'main.c', 'code.S', '-o', 'image.elf', cwd=d)
@@ -291,17 +391,19 @@ with tempfile.TemporaryDirectory(delete=not os.environ.get('KEEP')) as d:
                        stdin=subprocess.DEVNULL, capture_output=True, text=True)
     lines = (q.stdout + q.stderr).split('\n')
     bad = 0
-    for n, (case, (homes, halfwords)) in enumerate(zip(cases, compiled)):
+    for n, case in enumerate(cases):
         got, after = lines[n].split() if n < len(lines) else [], case['after']
-        if len(got) != 3: print(f'case {n}: QEMU said {" ".join(got)!r}'); bad += 1; break
-        frame, memory = bytes.fromhex(got[1]), bytes.fromhex(got[2])
-        have = [int.from_bytes(frame[at:at + size(t, case['word'])], 'little') for t, at in zip([case['result']] + case['types'], homes)]
+        if len(got) != 4: print(f'case {n}: QEMU said {" ".join(got)!r}'); bad += 1; break
+        frame, memory = bytes.fromhex(got[2]), bytes.fromhex(got[3])
+        have = [int.from_bytes(frame[at:at + size(t, case['word'])], 'little') for t, at in zip([case['functions'][0]['result']] + case['types'], case['homes'])]
         wrong = []
         if int(got[0], 16) != after['label']: wrong.append(f'left for label {int(got[0], 16)}, not {after["label"]}')
+        if int(got[1], 16): wrong.append('wrote outside its room')
         if after['value'] is not None and have[0] != after['value']: wrong.append(f'result {have[0]:#x}, not {after["value"]:#x}')
-        wrong += [f'local {x} {a:#x}, not {b:#x}' for x, (a, b) in enumerate(zip(have[1:], after['locals'])) if a != b]
+        wrong += [f'local {x} {a:#x}, not {b:#x}' for x, (a, b) in enumerate(zip(have[1:], after['locals'])) if b is not None and a != b]
         if memory != after['memory']: wrong.append('memory')
         if wrong: bad += 1; print(f'case {n} (pointers of {case["word"]} bytes): ' + '; '.join(wrong))
     ends = [c['after']['label'] for c in cases]
-    print(f'{COUNT} bodies, {sum(len(h) for _, h in compiled) * 2} bytes of code, {sum(e == 0 for e in ends)} returned and {sum(e > 0 for e in ends)} aborted: {bad or "none"} different')
+    print(f'{COUNT} programs, {halfwords * 2} bytes of code, {sum(c["calls"] for c in cases)} calls; {sum(e == 0 for e in ends)} returned, '
+          f'{sum(e == 2 for e in ends)} ran out of room and {sum(e not in (0, 2) for e in ends)} aborted: {bad or "none"} different')
     sys.exit(bad > 0)

@@ -19,8 +19,8 @@ from ArmM.Syntax.Reg use Reg
 from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌
 use ThumbLowering.Assembly
 from ThumbLowering.Assembly use
-    Byte_op, Low, Pair, Way, byte_instr, bytes_of, framed_instr, near_instr, next, pair_instr,
-    product_instr, reg, shift_instr, sized_instr, sum_instr
+    Byte_op, Low, Pair, Way, byte_instr, bytes_of, framed_instr, leave_instr, lift_instr,
+    near_instr, next, pair_instr, product_instr, reg, shift_instr, sized_instr, sum_instr
 from ThumbLowering.Bytes use read_number, write_number
 from ThumbLowering.Ground use Ground, Here, core_of
 from ThumbLowering.Reaching use
@@ -113,6 +113,14 @@ after_framed x d = put x d (Arith.add_with_carry (val x d) x.general.g11 false).
 
 abbrev pub after_sized : Here → Low → Here
 after_sized x d = summed x (Arith.add_with_carry (val x d) (Bits.invert x.general.g9) true)
+
+abbrev pub after_lift : Here → Low → Here
+after_lift x d = record x {
+  general = record x.general { g11 = (Arith.add_with_carry x.general.g11 (val x d) false).result };
+}
+
+abbrev pub after_leave : Here → Low → Here
+after_leave x d = record x { next = Bits.word ((val x d).val / 2 * 2) }
 
 abbrev pub after_product : Here → Low → Here
 after_product x d =
@@ -340,6 +348,15 @@ mod _ (places : Places) (i : Implementation) (b : Core) (w : World) (x : Here) w
   unfolding Run.run serve Prog.bind Integer.test Common.operand Arith.shift Regs.get
       Regs.get_general
   sized_effect d = simp (get_low b x, set_low b x, not_pc, not_sp)
+
+  pub lift_effect : (d : Low) → Effect places i b (lift_instr (reg d)) x w (after_lift x d) w
+  unfolding Run.run serve Prog.bind Integer.alu Integer.logical Integer.arithmetic Common.operand
+      Arith.shift Regs.get Regs.get_general Regs.set Regs.set_general
+  lift_effect d = simp (get_low b x, not_pc, not_sp)
+
+  pub leave_effect : (d : Low) → Effect places i b (leave_instr (reg d)) x w (after_leave x d) w
+  unfolding Run.run serve Prog.bind Integer.move Common.operand Arith.shift
+  leave_effect d = simp (get_low b x, not_pc, not_sp)
 
   pub product_effect : (d : Low) → Effect places i b (product_instr d) x w (after_product x d) w
   unfolding Run.run serve Prog.bind Integer.multiply_long Regs.get Bits.slice Bits.of Int.to_bits

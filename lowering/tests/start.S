@@ -1,6 +1,6 @@
 @ SPDX-License-Identifier: Apache-2.0
-@ Runs compiled bodies on a Cortex-M33 for qemu.py. Every case starts like the theorem says: R11 at its
-@ frame and nothing else promised. The labels that it may leave for lie at fixed addresses.
+@ Runs compiled programs on a Cortex-M33 for qemu.py. Each starts like the theorem says: R11 at its
+@ first frame, R9 at the limit of the room for frames, and nothing else promised. The labels that it may leave for lie at fixed addresses.
     .syntax unified
     .thumb
     .section .vectors, "a"
@@ -26,14 +26,15 @@ broken:                         @ any fault
 fault: .asciz "fault\n"
     .align 2
 
-@ unsigned run(code, frame): which label it left for.
+@ unsigned run(code, frame, limit): which label it left for.
     .globl run
     .thumb_func
 run:
     push {r4-r11, lr}
-    ldr r2, =saved
-    str sp, [r2]
+    ldr r3, =saved
+    str sp, [r3]
     mov r11, r1
+    mov r9, r2
     orr r12, r0, #1
     ldr r1, =0xdeadbeef         @ nothing may depend on what scratch registers held
     mov r0, r1
@@ -44,7 +45,6 @@ run:
     mov r6, r1
     mov r7, r1
     mov r8, r1
-    mov r9, r1
     mov r10, r1
     bx r12
 back:

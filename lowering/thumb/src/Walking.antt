@@ -10,7 +10,7 @@ use ThumbLowering.Assembly
 from ThumbLowering.Ground use Ground, Here, core_of
 from ThumbLowering.Ops use
     Coded, Fits, Loaded, Needs, Op, byte, device, does, effect, encoding, framed, halves, is_wide,
-    jump, near, op_steps, pair, product, shift, sized, skip, slot, sum
+    jump, leave, lift, near, op_steps, pair, product, shift, sized, skip, slot, sum
 from ThumbLowering.Reaching use covered
 from ThumbLowering.Steps use past
 from ThumbLowering.World use
@@ -47,7 +47,7 @@ bytes_joined (op ∷ a) b = ap (λ n. bytes_in op + n) (bytes_joined a b) ∙ om
 
 -- An instruction that goes on to the next.
 abbrev pub Plain : Op → Type 0
-Plain op = elim op [ skip _ ↦ ⊥ | jump _ ↦ ⊥ | _ ↦ Unit ]
+Plain op = elim op [ leave _ ↦ ⊥ | skip _ ↦ ⊥ | jump _ ↦ ⊥ | _ ↦ Unit ]
 
 next_kept : (op : Op) (x : Here) (w : World) → Plain op → (effect op x w).0.next ≡ x.next
 next_kept (pair Assembly.and d m) x w _ = refl
@@ -65,6 +65,8 @@ next_kept (device false size t n) x w _ = refl
 next_kept (framed d) x w _ = refl
 next_kept (sized d) x w _ = refl
 next_kept (product d) x w _ = refl
+next_kept (lift d) x w _ = refl
+next_kept (leave d) x w never = absurd never
 next_kept (skip c) x w never = absurd never
 next_kept (jump to) x w never = absurd never
 

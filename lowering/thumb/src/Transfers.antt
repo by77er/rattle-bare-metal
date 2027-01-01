@@ -1,6 +1,6 @@
 -- SPDX-License-Identifier: Apache-2.0
 -- Loads and stores of MIR, as commands.
-from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
 from RattleDenotation.Context use Action, performs, with_layout
 from RattleDenotation.Denotation use
     Flow, choose_nans, finish_with, normally, or_fault, run_action, run_statement
@@ -617,9 +617,25 @@ mod _ (s : Setting) (little : s.context.declarations.target.endianness ≡ littl
                                     less))
                                 (matches.shown x home u home_is has);
                           holds = it.still (after s.base c bytes) puts.kept shown;
+                          below = λ k is_taken low.
+                              puts.kept k (
+                                not_there k is_taken (compare k p.address)
+                                  (compare k (p.address + layout.size)))
+                              ∙ matches.below k is_taken low;
                         };
                       })
                         where
+                          not_there : (k : ℕ)
+                              → Taken s k
+                              → (k < p.address) ⊎ (p.address ≤ k)
+                              → (k < p.address + layout.size) ⊎ (p.address + layout.size ≤ k)
+                              → (k < p.address) ⊎ (p.address + layout.size ≤ k)
+                          not_there k is_taken (inl before) _ = inl before
+                          not_there k is_taken _ (inr past) = inr past
+                          not_there k is_taken (inr low) (inl high) =
+                              let (_, _, free) = it.reach (k - p.address) omega in
+                              absurd (free (subst (Taken s) omega is_taken))
+
                           beside : (a m i : ℕ)
                               → (0 < layout.size) ⊎ (layout.size ≤ 0)
                               → (0 < layout.size → 0 < m → Apart p.address layout.size a m)

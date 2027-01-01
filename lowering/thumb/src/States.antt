@@ -1,0 +1,382 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- A compiled program on a processor: what the chip has of MIR's state at each point, and what it means
+-- that the two go on together.
+use ArmM.Base.Bits
+from ArmM.Machine.Sem use Implementation
+from ArmM.State.Core use Core
+from BarePlatform.Calls use Chip
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleDenotation.Context use Context, concrete, has_type
+from RattleDenotation.Denotation use Flow, after_iteration, exiting, normally, returning, run_body
+from RattleDenotation.Expressions use Locals
+from RattleDenotation.Operations use Call, Op, call
+from RattleDenotation.Program use Program, enter
+from RattleLanguage.Bytes use Bytes
+from RattleLanguage.Syntax use AbortKind, Body, Ty, local_types
+from RattleLanguage.Target use Target, little_endian
+from RattleLanguage.Types use Concrete
+from RattleLanguage.Value use Callee, Value
+from RattleMachine.Thread use Caller, Computation
+from RattleTrees.Node use ◌⊕◌
+from RattleTrees.Tree use Tree, iterate, pure, ◌>>=◌
+from ThumbLowering.Blocks use Holds
+from ThumbLowering.Bytes use read_number
+from ThumbLowering.Compile use Labels, Piece, body_code, function_code, looped
+from ThumbLowering.Devices use Fitted, seen
+from ThumbLowering.Frames use at_frame
+from ThumbLowering.Ground use Ground, Here
+from ThumbLowering.Homes use HasValue, Home, lay_out
+from ThumbLowering.Instances use Found, Instance, context_in, whole
+from ThumbLowering.Matching use Before, IsHome, Matches, Setting, Taken, homes_from
+from ThumbLowering.Ops use Loaded
+from ThumbLowering.Paths use Stage
+from ThumbLowering.Reaches use aborted, faulted, returned
+from ThumbLowering.Reaching use covered
+from ThumbLowering.Registers use Upper, upper
+from ThumbLowering.Threads use Finishes, Moves, moves_both, then_finishes
+from ThumbLowering.Walking use Goes, Ready, goes_both
+from ThumbLowering.World use Area, Places, Touch, World, covers
+from native.List use get_elem?
+from std.Bool use Bool, false, true
+from std.List use List, ◌∷◌
+from std.Option use Option, some
+from std.Path use ap, subst, ◌∙◌, ◌≡◌
+
+-- The labels of a whole program. Those of a function's own body are added inside it.
+abbrev pub outermost : (aborts : AbortKind → ℕ) (entry : Callee → ℕ) → Labels
+outermost aborts entry = record { exits = λ _. 0; finish = 0; aborts = aborts; entry = entry }
+
+-- A program whose code lies in the memory of a processor that runs it alone.
+pub record Running : Type 0 where
+  pub program : Program
+  pub little : program.declarations.target.endianness ≡ little_endian
+  pub i : Implementation
+  pub b : Core  -- for all that compiled code never changes
+  pub places : Places
+  pub image : ℕ → ℕ
+  pub ground : Ground i b.system b.regs places
+  pub chip : Chip
+  pub answers : List Touch → (address size : ℕ) → ℕ
+  pub fitted : Fitted chip places answers
+  pub stack : Area  -- the room for frames
+  pub in_ram : (places.ram.start ≤ stack.start) × (stack.end ≤ places.ram.end)
+  pub low : stack.end + 2 ^ 25 ≤ 2 ^ 32  -- so that no sum of addresses in a frame wraps round
+  pub above : Upper
+  pub limit : above.g9.val ≡ stack.end
+  pub stops : AbortKind → ℕ
+  pub linked : Callee → Option Instance
+  pub entry : Callee → ℕ
+  pub lies : (callee : Callee) (it : Instance)
+      → linked callee ≡ some it
+      → Found program.declarations program.functions callee it
+        × ((piece : Piece) × (function_code program.declarations linked it ≡ some piece)
+            × Ready places image (entry callee) (piece.ops (entry callee) (outermost stops entry)))
+
+-- One call that a run is in: the frame of this copy of a function.
+pub record Frame (g : Running) (it : Instance) : Type 0 where
+  pub planned :
+      lay_out
+        (context_in g.program.declarations it)
+        homes_from
+        (it.function.result ∷ local_types it.function)
+      ≡ some (it.homes, it.extent)
+  pub base : ℕ
+  pub room : covers g.stack base (whole it) ≡ true
+  pub lent : ℕ → Bool
+  pub own : (k : ℕ) → base ≤ k → k < base + it.extent → lent k ≡ false
+  pub free : (k : ℕ) → base + whole it ≤ k → lent k ≡ false
+  pub before : ℕ → ℕ
+
+abbrev pub setting : (g : Running) (it : Instance) → Frame g it → Setting
+setting g it fr = record {
+  context = context_in g.program.declarations it;
+  types = local_types it.function;
+  result = it.function.result;
+  homes = it.homes;
+  extent = it.extent;
+  planned = fr.planned;
+  base = fr.base;
+  places = g.places;
+  whole = whole it;
+  fits = omega;
+  stack = g.stack;
+  in_ram = g.in_ram;
+  room = fr.room;
+  lent = fr.lent;
+  own = fr.own;
+  free = fr.free;
+  before = fr.before;
+  low = g.ground.ram_fits;
+}
+
+-- A loop, from the locals that a round starts with.
+abbrev pub round : Context → List Ty → Body → Locals → Tree (Op ⊕ Call) Flow
+round context types body =
+    iterate λ current. run_body context types body current >>= λ flow. pure (after_iteration flow)
+
+mod _ (g : Running) where
+  abbrev pub target : Target
+  target = g.program.declarations.target
+
+  abbrev pub context_at : Instance → Context
+  context_at = context_in g.program.declarations
+
+  abbrev pub body_piece : Instance → Body → Option Piece
+  body_piece it = body_code (context_at it) it.homes (whole it) g.linked
+
+  abbrev pub Steps : ℕ → Here → World → Here → World → Type 0
+  Steps = Goes g.i g.places g.b
+
+  abbrev pub Laid : Piece → Labels → Here → Type 0
+  Laid piece labels x = Ready g.places g.image x.pc.val (piece.ops x.pc.val labels)
+
+  -- Where aborts and calls go is the same in the whole program.
+  abbrev pub Usual : Labels → Type 0
+  Usual labels =
+      ((kind : AbortKind) → labels.aborts kind ≡ g.stops kind)
+      × ((callee : Callee) → labels.entry callee ≡ g.entry callee)
+
+  mod _ (it : Instance) (fr : Frame g it) where
+    abbrev here : Setting
+    here = setting g it fr
+
+    -- The chip has what MIR has.
+    pub record Same (locals : Locals) (m : Stage) (x : Here) (w : World) : Type 0 where
+      pub upper_is : upper x ≡ at_frame g.above fr.base
+      pub loaded : Loaded g.places g.image w
+      pub matches : Matches here w.bytes locals m.memory
+      pub seen_is : m.touched ≡ seen w.touched  -- in the same order
+      pub answers_are : w.answers ≡ g.answers
+
+    -- The result is in its home, if its type has bytes for it.
+    pub record Gave (value : Value) (m : Stage) (x : Here) (w : World) : Type 0 where
+      pub upper_is : upper x ≡ at_frame g.above fr.base
+      pub loaded : Loaded g.places g.image w
+      pub holds : Holds g.places.ram (Taken here) m.memory w.bytes
+      pub below : Before here w.bytes
+      pub seen_is : m.touched ≡ seen w.touched
+      pub answers_are : w.answers ≡ g.answers
+      pub result : (home : Home) (nans : ℕ) (encoded : Bytes)
+          → IsHome here 0 home
+          → home.layout.encode nans value ≡ some encoded
+          → HasValue w.bytes (fr.base + home.offset) home.layout value
+
+    -- Where control is, by how it leaves a piece of code that ends at `past`.
+    abbrev pub Arrived : Labels → (past : ℕ) → Flow → Stage → Here → World → Type 0
+    Arrived labels past flow m x w = elim flow [
+      | normally locals ↦ (x.pc.val ≡ past) × Same locals m x w
+      | exiting depth locals ↦ (x.pc.val ≡ labels.exits depth) × Same locals m x w
+      | returning value ↦ (x.pc.val ≡ labels.finish) × Gave value m x w
+    ]
+
+    -- Control is at the start of this function, with its arguments in their homes, and `back` is
+    -- where to return to.
+    pub record Entered (arguments : List Value) (back : ℕ) (m : Stage) (x : Here) (w : World)
+        : Type 0 where
+      pub upper_is : upper x ≡ at_frame g.above fr.base
+      pub loaded : Loaded g.places g.image w
+      pub holds : Holds g.places.ram (Taken here) m.memory w.bytes
+      pub below : Before here w.bytes
+      pub seen_is : m.touched ≡ seen w.touched
+      pub answers_are : w.answers ≡ g.answers
+      pub back_is : read_number w.bytes fr.base 4 ≡ back
+      pub even : back % 2 ≡ 0
+      pub small : back < 2 ^ 32
+      pub given : (j : ℕ) (home : Home) (v : Value) (nans : ℕ) (encoded : Bytes)
+          → IsHome here (suc j) home
+          → get_elem? arguments j ≡ some v
+          → home.layout.encode nans v ≡ some encoded
+          → HasValue w.bytes (fr.base + home.offset) home.layout v
+
+    -- It has returned.
+    pub record Returned (value : Value) (back : ℕ) (m : Stage) (x : Here) (w : World) : Type 0 where
+      pub there : x.pc.val ≡ back
+      pub typed : has_type (context_at it) value it.function.result ≡ true
+      pub gave : Gave value m x w
+
+  abbrev pub Path :
+      ℕ → Stage → Computation → List Caller → Stage → Computation → List Caller → Type 0
+  Path = Moves g.program g.chip
+
+  -- How many steps are still to be made before the next round of a loop, once control has left a
+  -- piece of code. It leaves by a jump, except at its end.
+  abbrev pub due : Flow → ℕ
+  due = elim [ normally _ ↦ 1 | _ ↦ 0 ]
+
+  -- `first` is the program's first call, and `home` is where that one returns to.
+  mod _ (first : Instance) (top : Frame g first) (home : ℕ) where
+    -- The first function has returned, and so can MIR's.
+    pub record Done (t : Computation) (cs : List Caller) (m : Stage) (x : Here) (w : World)
+        : Type 0 where
+      pub steps : ℕ
+      pub y : Here
+      pub v : World
+      pub goes : Steps steps x w y v
+      pub value : Value
+      pub stage : Stage
+      pub reaches : Finishes g.program g.chip m t cs stage (returned value)
+      pub arrived : Returned first top value home stage y v
+
+    pub record Stopped (t : Computation) (cs : List Caller) (m : Stage) (x : Here) (w : World)
+        : Type 0 where
+      pub steps : ℕ
+      pub y : Here
+      pub v : World
+      pub goes : Steps steps x w y v
+      pub kind : AbortKind
+      pub stage : Stage
+      pub reaches : Finishes g.program g.chip m t cs stage (aborted kind)
+      pub there : y.pc.val ≡ g.stops kind
+      pub seen_is : stage.touched ≡ seen v.touched
+
+    pub data Ended (t : Computation) (cs : List Caller) (m : Stage) (x : Here) (w : World)
+        : Type 0 where
+      wrong : {m' : Stage} → Finishes g.program g.chip m t cs m' faulted → Ended t cs m x w
+      done : Done t cs m x w → Ended t cs m x w
+      stopped : Stopped t cs m x w → Ended t cs m x w
+
+    mutual
+      -- From here the run ends, or it gets to the start of a loop or a function after `least` steps or
+      -- more, while MIR goes through one node or more.
+      pub data Next : (least : ℕ) → Computation → List Caller → Stage → Here → World → Type 0 where
+        ended : {least : ℕ} {t : Computation} {cs : List Caller} {m : Stage} {x : Here} {w : World}
+            → Ended t cs m x w
+            → Next least t cs m x w
+        further :
+            {least : ℕ} {t u : Computation} {cs ds : List Caller} {m m' : Stage} {x y : Here}
+            {w v : World} (steps nodes : ℕ)
+            → least ≤ steps
+            → Steps steps x w y v
+            → Path (suc nodes) m t cs m' u ds
+            → At_head u ds m' y v
+            → Next least t cs m x w
+
+      -- The processor is at such a start with what MIR has there, and the code around it is right as
+      -- well.
+      pub data At_head : Computation → List Caller → Stage → Here → World → Type 0 where
+        at_loop :
+            {m : Stage} {y : Here} {v : World} {cs : List Caller} (it : Instance) (fr : Frame g it)
+            (body : Body) (inner : Piece) (labels : Labels) (k : Flow → Computation) (now : Locals)
+            → body_piece it body ≡ some inner
+            → Usual labels
+            → Laid (looped inner) labels y
+            → Same it fr now m y v
+            → ((flow : Flow) (m : Stage) (z : Here) (v : World)
+                → Arrived it fr labels (y.pc.val + (looped inner).size) flow m z v
+                → Next (due flow) (k flow) cs m z v)
+            → At_head (round (context_at it) (local_types it.function) body now >>= k) cs m y v
+        at_entry :
+            {m : Stage} {y : Here} {v : World} {cs : List Caller} (it : Instance) (fr : Frame g it)
+            (callee : Callee) (arguments : List Value) (result : Concrete) (next : Caller)
+            (back : ℕ)
+            → g.linked callee ≡ some it
+            → y.pc.val ≡ g.entry callee
+            → concrete (context_at it) it.function.result ≡ some result
+            → Entered it fr arguments back m y v
+            → ((value : Value) (m : Stage) (z : Here) (v : World)
+                → Returned it fr value back m z v
+                → Next 0 (next value) cs m z v)
+            → At_head (enter g.program (call callee arguments result)) (next ∷ cs) m y v
+
+    -- What follows a piece of code, however control leaves it.
+    abbrev pub Followed : (it : Instance)
+        → Frame g it
+        → Labels
+        → (past : ℕ) (k : Flow → Computation) → List Caller
+        → Type 0
+    Followed it fr labels past k cs =
+        (flow : Flow) (m : Stage) (y : Here) (v : World)
+        → Arrived it fr labels past flow m y v
+        → Next (due flow) (k flow) cs m y v
+
+    -- ## Steps in front
+
+    pub ended_later :
+        {t : Computation} {cs : List Caller} {m : Stage} {x y : Here} {w v : World} (steps : ℕ)
+        → Steps steps x w y v
+        → Ended t cs m y v
+        → Ended t cs m x w
+    ended_later steps goes (wrong is) = wrong is
+    ended_later steps goes (done l) = done (record {
+      steps = steps + l.steps;
+      y = l.y;
+      v = l.v;
+      goes = goes_both g.i g.places g.b goes l.goes;
+      value = l.value;
+      stage = l.stage;
+      reaches = l.reaches;
+      arrived = l.arrived;
+    })
+    ended_later steps goes (stopped l) = stopped (record {
+      steps = steps + l.steps;
+      y = l.y;
+      v = l.v;
+      goes = goes_both g.i g.places g.b goes l.goes;
+      kind = l.kind;
+      stage = l.stage;
+      reaches = l.reaches;
+      there = l.there;
+      seen_is = l.seen_is;
+    })
+
+    pub later :
+        {least : ℕ} {t : Computation} {cs : List Caller} {m : Stage} {x y : Here} {w v : World}
+        (more steps : ℕ)
+        → Steps steps x w y v
+        → more ≤ steps + least
+        → Next least t cs m y v
+        → Next more t cs m x w
+    later more steps goes less (ended e) = ended (ended_later steps goes e)
+    later more steps goes less (further others nodes enough rest path head) =
+        further (steps + others) nodes (omega (less, enough)) (goes_both g.i g.places g.b goes rest)
+          path head
+
+    -- ## Nodes in front
+
+    pub ended_after :
+        {n : ℕ} {t u : Computation} {cs ds : List Caller} {m m' : Stage} {x : Here} {w : World}
+        → Path n m t cs m' u ds
+        → Ended u ds m' x w
+        → Ended t cs m x w
+    ended_after path (wrong is) = wrong (then_finishes path is)
+    ended_after path (done l) = done (record {
+      steps = l.steps;
+      y = l.y;
+      v = l.v;
+      goes = l.goes;
+      value = l.value;
+      stage = l.stage;
+      reaches = then_finishes path l.reaches;
+      arrived = l.arrived;
+    })
+    ended_after path (stopped l) = stopped (record {
+      steps = l.steps;
+      y = l.y;
+      v = l.v;
+      goes = l.goes;
+      kind = l.kind;
+      stage = l.stage;
+      reaches = then_finishes path l.reaches;
+      there = l.there;
+      seen_is = l.seen_is;
+    })
+
+    pub after_nodes :
+        {least n : ℕ} {t u : Computation} {cs ds : List Caller} {m m' : Stage} {x : Here}
+        {w : World}
+        → Path n m t cs m' u ds
+        → Next least u ds m' x w
+        → Next least t cs m x w
+    after_nodes path (ended e) = ended (ended_after path e)
+    after_nodes {n = n} {t} {cs = cs} {m = m} path
+          (further {u = u'} {ds = ds'} {m' = m''} steps nodes enough goes more head) =
+        further steps (n + nodes) enough goes
+          (subst (λ k. Path k m t cs m'' u' ds') {x = n + suc nodes} omega (moves_both path more))
+          head
+
+mod _ (g : Running) (it : Instance) (fr : Frame g it) where
+  -- R11 has the address of the frame.
+  pub framed : (x : Here) → upper x ≡ at_frame g.above fr.base → x.general.g11.val ≡ fr.base
+  framed x is =
+      ap (λ (u : Upper). u.g11.val) is
+      ∙ Bits.val-of-small 32 fr.base (omega ((covered g.stack fr.base (whole it) fr.room).1, g.low))

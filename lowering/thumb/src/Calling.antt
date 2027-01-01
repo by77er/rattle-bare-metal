@@ -1,0 +1,796 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- A call of another function: into its frame, and back with its result.
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleDenotation.Context use concrete
+from RattleDenotation.Denotation use Flow, aborting, finish_with, normally, or_fault, run_statement
+from RattleDenotation.Expressions use Locals, read
+from RattleDenotation.Operations use call, for_frame, reserve
+from RattleDenotation.Program use enter, tree_for
+from RattleLanguage.Layout use layout_of
+from RattleLanguage.Layout.Scalars use Layout
+from RattleLanguage.Options use bind, traverse
+from RattleLanguage.Proofs.Bytes use same_type_iff
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
+from RattleLanguage.Syntax use AbortKind, FunctionRef, Local, Operand, Statement, local_types
+from RattleLanguage.Types use Concrete, same_type
+from RattleLanguage.Value use Callee, Value
+from RattleMachine.Thread use Caller, Computation
+from RattleMemory.Memory use Memory
+from RattleTrees.Node use fault, op
+from RattleTrees.Proofs.Tree use pure-bind, root-node
+from RattleTrees.Tree use pure, root, trigger, ◌>>=◌
+from ThumbLowering.Blocks use Holds, untouched
+from ThumbLowering.Branching use Jumped, jumps
+from ThumbLowering.Bytes use compare, outside, read_back, write_number
+from ThumbLowering.Commands use
+    CanRun, Command, Roomy, after, after_loaded, code_of, runs, still_loaded, with_bytes
+from ThumbLowering.Compile use
+    Labels, Piece, both, called, checked, checking_sized, coming_back, crossing, fixed,
+    marking_sized, most, statement_code
+from ThumbLowering.Copies use Copied, Steady, copy, copying
+from ThumbLowering.Frames use at_frame, checking, checks_room, marking, marks, moves_frame, moving
+from ThumbLowering.Ground use Here
+from ThumbLowering.Homes use Home, Placed, at_home, end_of_home, has_still, lay_out
+from ThumbLowering.Instances use Found, Instance, static_callee, static_right, whole
+from ThumbLowering.Matching use
+    IsHome, Matches, Setting, Taken, home_steady, homes_from, plan, taken, within
+from ThumbLowering.Ops use Fits, Loaded, jump
+use ThumbLowering.Passing
+from ThumbLowering.Passing use Passed, Rising, beyond, pass, passes, rises
+from ThumbLowering.Paths use
+    Stage, at_fault, faults-bind, gets_at_once, touches_nothing, with_memory
+from ThumbLowering.Pieces use Flows, Has, On, Right, Then, before
+from ThumbLowering.Putting use PutsValue
+from ThumbLowering.Reaches use begins
+from ThumbLowering.Reaching use covered, covering
+from ThumbLowering.Registers use Upper, upper
+from ThumbLowering.States use
+    Entered, Frame, Gave, Path, Returned, Running, Usual, at_entry, context_at, ended, framed,
+    further, later, setting, stopped, target, wrong
+from ThumbLowering.Straight use Agrees, finishes, shows_all
+use ThumbLowering.Threads
+from ThumbLowering.Threads use faults_within, halts_at_once, no_room, then_finishes
+from ThumbLowering.Walking use
+    Comes, Goes, Leads, Ready, all_bytes, bytes_joined, goes_both, ready_apart
+from ThumbLowering.World use Places, World, covers
+from native.Bool use ltb, ltb-eq-true_iff
+from native.List use get_elem?
+from std.Bool use Bool, cond, false, true, true≢false, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## What a call's compiled pieces say
+
+-- The whole code of a call.
+abbrev pub way : (by next : ℕ) → Callee → Command → (to from : Home) → Piece
+way by next callee c to from = both (checked (by + next)) (
+    both (fixed (code_of c)) (
+      both (crossing by callee)
+        (coming_back by (copy to.layout.size (at_home to) (at_home (beyond by from))))))
+
+pub record Site (g : Running) (it : Instance) (x : Local) (name : FunctionRef)
+    (arguments : List Operand) (piece : Piece) : Type 0 where
+  pub callee : Callee
+  pub other : Instance
+  pub callee_is : static_callee (context_at g it) name ≡ some callee
+  pub linked_is : g.linked callee ≡ some other
+  pub from : Home  -- of the result
+  pub others : List Home
+  pub homes_are : other.homes ≡ from ∷ others
+  pub to : Home
+  pub to_is : get_elem? it.homes (suc x) ≡ some to
+  pub c : Command
+  pub c_is : pass (context_at g it) it.homes (whole it) others arguments ≡ some c
+  pub alike : from.type ≡ to.type
+  pub small : whole it < most
+  pub small' : whole other < most
+  pub is : way (whole it) (whole other) callee c to from ≡ piece
+
+both_hold : (a b : Bool) → (a && b) ≡ true → (a ≡ true) × (b ≡ true)
+both_hold true _ is = (refl, is)
+both_hold false _ is = absurd (true≢false (sym is))
+
+pub site :
+    (g : Running) (it : Instance) (x : Local) (name : FunctionRef) (arguments : List Operand)
+    (piece : Piece)
+    → statement_code
+        (context_at g it)
+        it.homes
+        (whole it)
+        g.linked
+        (Statement.call x name arguments)
+      ≡ some piece
+    → Site g it x name arguments piece
+site g it x name arguments piece compiled =
+    let (callee, callee_is, more) = bind_found (static_callee (context_at g it) name) _ compiled in
+    let (other, linked_is, more) = bind_found (g.linked callee) _ more in
+    by_homes callee other callee_is linked_is other.homes refl more
+  where
+    by_homes : (callee : Callee) (other : Instance)
+        → static_callee (context_at g it) name ≡ some callee
+        → g.linked callee ≡ some other
+        → (homes : List Home) → other.homes ≡ homes
+        → called (context_at g it) it.homes (whole it) g.linked x callee other arguments homes
+          ≡ some piece
+        → Site g it x name arguments piece
+    by_homes callee other callee_is linked_is [] _ never = absurd (none-ne-some _ never)
+    by_homes callee other callee_is linked_is (from ∷ others) homes_are more =
+        let (to, to_is, more) = bind_found (get_elem? it.homes (suc x)) _ more in
+        let (c, c_is, more) =
+          bind_found (pass (context_at g it) it.homes (whole it) others arguments) _ more in
+        let (holds, is) =
+          only_if_found
+            (same_type from.type to.type && ltb (whole it) most && ltb (whole other) most) _ more in
+        let (front, small') =
+          both_hold (same_type from.type to.type && ltb (whole it) most) _ holds in
+        let (same, small) = both_hold (same_type from.type to.type) _ front in
+        record {
+          callee = callee;
+          other = other;
+          callee_is = callee_is;
+          linked_is = linked_is;
+          from = from;
+          others = others;
+          homes_are = homes_are;
+          to = to;
+          to_is = to_is;
+          c = c;
+          c_is = c_is;
+          alike = (same_type_iff from.type to.type).0 same;
+          small = (ltb-eq-true_iff _ _).0 small;
+          small' = (ltb-eq-true_iff _ _).0 small';
+          is = is;
+        }
+
+ready_both : (places : Places) (image : ℕ → ℕ) (one other : Piece) (at : ℕ) (labels : Labels)
+    → Ready places image at ((both one other).ops at labels)
+    → Ready places image at (one.ops at labels)
+      × Ready places image (at + one.size) (other.ops (at + one.size) labels)
+ready_both places image one other at labels ready =
+    let (first, second) = ready_apart places image at (one.ops at labels) _ ready in
+    (first,
+      subst (λ n. Ready places image n (other.ops (at + one.size) labels))
+        (ap (λ n. at + n) (one.sized at labels)) second)
+
+mod _ (g : Running) (first : Instance) (top : Frame g first) (home : ℕ) (it : Instance)
+    (fr : Frame g it) where
+  abbrev s : Setting
+  s = setting g it fr
+
+  -- ## MIR's side
+
+  mod _ (x : Local) (name : FunctionRef) (arguments : List Operand) (locals : Locals)
+      (k : Flow → Computation) where
+    abbrev finish : Value → Flows g first top home it fr
+    finish = finish_with s.context s.types locals x
+
+    abbrev after_result : Callee → List Value → Concrete → Flows g first top home it fr
+    after_result callee values result = trigger (inr (call callee values result)) >>= finish
+
+    abbrev after_values : Callee → List Value → Flows g first top home it fr
+    after_values callee values =
+        or_fault (bind (get_elem? s.types x) (concrete s.context)) >>= after_result callee values
+
+    abbrev after_callee : Callee → Flows g first top home it fr
+    after_callee callee =
+        or_fault (traverse (read s.context locals) arguments) >>= after_values callee
+
+    statement_is : (callee : Callee)
+        → static_callee s.context name ≡ some callee
+        → run_statement s.context s.types (Statement.call x name arguments) locals
+          ≡ after_callee callee
+    statement_is callee is =
+        let (shallow, found) = static_right s.context locals name callee is in
+        (λ j.
+          cond (shallow j) (aborting AbortKind.type_overflow) (or_fault (found j)) >>= after_callee)
+        ∙ pure-bind callee after_callee
+
+    values_are : (callee : Callee) (values : List Value) (to : Home)
+        → traverse (read s.context locals) arguments ≡ some values
+        → IsHome s (suc x) to
+        → after_callee callee ≡ after_result callee values to.type
+    values_are callee values to given to_is =
+        let it = (plan s).each (suc x) to to_is in
+        ap (λ o. or_fault o >>= after_values callee) given
+        ∙ pure-bind values (after_values callee)
+        ∙ ap (λ o. or_fault o >>= after_result callee values)
+            (ap (λ o. bind o (concrete s.context)) it.typed ∙ it.own)
+        ∙ pure-bind to.type (after_result callee values)
+
+    -- What the caller does with the result.
+    abbrev resumed : Caller
+    resumed value = (pure value >>= finish) >>= k
+
+    calls_it : (callee : Callee) (values : List Value) (result : Concrete)
+        → root (after_result callee values result >>= k)
+          ≡ op (inr (call callee values result)) resumed
+    calls_it callee values result =
+        begins {target = target g} k (begins {target = target g} finish (root-node _))
+
+  -- A function first asks for room.
+  asks_for_room : (callee : Callee) (other : Instance) (values : List Value) (result : Concrete)
+      → g.program.functions callee.id ≡ some other.function
+      → (next : Unit {0} → Computation) × (root (enter g.program (call callee values result))
+          ≡ op (inl (reserve for_frame)) next)
+  asks_for_room callee other values result named =
+      (_, ap (λ o. root (tree_for g.program o (call callee values result))) named ∙ root-node _)
+
+  -- ## The chip's side
+
+  -- What the callee gets: its frame right after this one.
+  abbrev next_frame : (other : Instance) (bytes : ℕ → ℕ)
+      → lay_out (context_at g other) homes_from (other.function.result ∷ local_types other.function)
+        ≡ some (other.homes, other.extent)
+      → fr.base + whole it + whole other ≤ g.stack.end
+      → Frame g other
+  next_frame other bytes planned fits = record {
+    planned = planned;
+    base = fr.base + whole it;
+    room =
+        covering g.stack (fr.base + whole it) (whole other)
+          (omega (covered g.stack fr.base (whole it) fr.room)) (omega fits);
+    lent = fr.lent;
+    own = λ k low _. fr.free k low;
+    free = λ k far. fr.free k omega;
+    before = bytes;
+  }
+
+  some_frame : homes_from ≤ it.extent
+  some_frame = (plan s).goes_up
+
+  -- The caller's memory once more, after a call that left its frame alone.
+  again_matches : {bytes changed : ℕ → ℕ} {locals : Locals} {blocks blocks' : Memory}
+      → Matches s bytes locals blocks
+      → ((k : ℕ) → changed k < 256)
+      → ((k : ℕ) → Taken s k → k < fr.base + whole it → changed k ≡ bytes k)
+      → Holds g.places.ram (Taken s) blocks' changed
+      → Matches s changed locals blocks'
+  again_matches {bytes} {changed} matches small kept holds = record {
+    small = small;
+    shown = λ x home v home_is is.
+        has_still {bytes = bytes} {changed = changed}
+          (λ i less.
+            kept (fr.base + home.offset + i) (taken s (suc x) home _ home_is omega omega)
+              (omega (((plan s).each (suc x) home home_is).high, less)))
+          (matches.shown x home v home_is is);
+    holds = holds;
+    below =
+        λ k is_taken low. kept k is_taken (omega (low, some_frame)) ∙ matches.below k is_taken low;
+  }
+
+  -- The caller's side after a return: back to its frame, and the result to its home.
+  comes_back :
+      (x : Local) (name : FunctionRef) (arguments : List Operand) (piece : Piece)
+      (o : Site g it x name arguments piece) (fr' : Frame g o.other)
+      → fr'.base ≡ fr.base + whole it
+      → (labels : Labels) (k : Flow → Computation) (cs : List Caller) (locals : Locals)
+        (past back : ℕ)
+      → ((y : Here)
+          → y.pc.val ≡ back
+          → Ready g.places g.image y.pc.val (
+              moving (2 ^ 32 - whole it)
+              ++ code_of
+                  (copy o.to.layout.size (at_home o.to) (at_home (beyond (whole it) o.from)))))
+      → back
+          + all_bytes (
+              moving (2 ^ 32 - whole it)
+              ++ code_of
+                  (copy o.to.layout.size (at_home o.to) (at_home (beyond (whole it) o.from))))
+        ≡ past
+      → Then g first top home it fr labels past k cs
+      → (value : Value) (m : Stage) (y : Here) (v : World) → y.pc.val ≡ back
+      → Gave g o.other fr' value m y v
+      → Matches s v.bytes locals m.memory
+      → On g first top home it fr 0 (resumed x name arguments locals k value) cs m y v
+  comes_back x name arguments piece o fr' base_is labels k cs locals past back ready past_is
+        followed value m y v at gave matches =
+      subst (λ t. On g first top home it fr 0 (t >>= k) cs m y v)
+        (sym (pure-bind value (finish x name arguments locals k)))
+        (by_result (
+          finishes s g.little {bytes = v.bytes} {locals = locals} {blocks = m.memory} x o.to value c
+            o.to_is matches puts))
+    where
+      n : ℕ
+      n = 2 ^ 32 - whole it
+
+      c : Command
+      c = copy o.to.layout.size (at_home o.to) (at_home (beyond (whole it) o.from))
+
+      puts : PutsValue s g.little (fr.base + o.to.offset) o.to.layout value v.bytes c
+      puts = record {
+        roomy = copied.0;
+        can = copied.1;
+        kept = copied.2.kept;
+        small = copied.2.small;
+        shows = λ nans encoded is.
+            let has =
+              gave.result o.from nans encoded from_is
+                (ap (λ (l : Layout). l.encode nans value) alike ∙ is) in
+            record {
+              nans = has.nans;
+              encoded = has.encoded;
+              is = ap (λ (l : Layout). l.encode has.nans value) (sym alike) ∙ has.is;
+              shown = λ i w p less same.
+                  copied.2.same i less
+                  ∙ ap v.bytes (ap (λ p. p + o.from.offset + i) (sym base_is))
+                  ∙ has.shown i w p
+                      (subst (λ q. i < q) (ap (λ (l : Layout). l.size) (sym alike)) less) same;
+            };
+      }
+        where
+          size : ℕ
+          size = o.to.layout.size
+
+          from_is : IsHome (setting g o.other fr') 0 o.from
+          from_is = ap (λ l. get_elem? l 0) o.homes_are
+
+          it_from :
+              Placed
+                (context_at g o.other)
+                homes_from o.other.extent
+                (o.other.function.result ∷ local_types o.other.function)
+                0 o.from
+          it_from = (plan (setting g o.other fr')).each 0 o.from from_is
+
+          it_to : Placed s.context homes_from s.extent (s.result ∷ s.types) (suc x) o.to
+          it_to = (plan s).each (suc x) o.to o.to_is
+
+          alike : o.from.layout ≡ o.to.layout
+          alike =
+              some-injective _ _
+                (sym it_from.laid ∙ ap (layout_of g.program.declarations) o.alike ∙ it_to.laid)
+
+          a : ℕ
+          a = fr.base + o.to.offset
+
+          b : ℕ
+          b = fr.base + whole it + o.from.offset
+
+          steady_from :
+              Steady s.base s.places (at_home (beyond (whole it) o.from)) b size a size v.bytes
+          steady_from =
+              subst
+                (λ n.
+                  Steady s.base s.places (at_home (beyond (whole it) o.from)) b n a size v.bytes)
+                (ap (λ (l : Layout). l.size) alike)
+                (Passing.there s g.little (whole it) omega o.from a size v.bytes (
+                  ap (λ p. covers g.places.ram (p + o.from.offset) o.from.layout.size) (sym base_is)
+                  ∙ within (setting g o.other fr') 0 o.from from_is))
+
+          copied :
+              Roomy c
+              × CanRun s.base s.places c v.bytes
+              × Copied s.base s.places a b size size v.bytes (after s.base c v.bytes)
+          copied =
+              copying s.base s.places (at_home o.to) (at_home (beyond (whole it) o.from)) a b size
+                v.bytes (home_steady s (suc x) o.to a size v.bytes o.to_is) steady_from
+                (λ _. inl (omega it_to.high))
+                (shows_all s g.little {bytes = v.bytes} {locals = locals} {blocks = m.memory}
+                  (λ _. true) matches).small
+
+      by_result :
+          Agrees s g.little (finish x name arguments locals k value) c v.bytes m.memory
+          → On g first top home it fr 0 (finish x name arguments locals k value >>= k) cs m y v
+      by_result (inl (_, is)) = ended (wrong (faults_within k (touches_nothing m.touched is)))
+      by_result (inr did) =
+          let (ready_move, ready_copy) =
+            ready_apart g.places g.image y.pc.val (moving n) (code_of c) (ready y at) in
+          let moved =
+            moves_frame {b = g.b} g.ground n fr.base y v gave.loaded ready_move (omega some_frame) (
+              ap (λ p. (p + n) % 2 ^ 32) (framed g o.other fr' y gave.upper_is ∙ base_is)
+              ∙ omega (o.small, (covered g.stack fr.base (whole it) fr.room).1, g.low)) in
+          let at_home' : upper moved.y ≡ at_frame g.above fr.base =
+            moved.holds ∙ ap (λ u. at_frame u fr.base) gave.upper_is in
+          let ran =
+            runs {b = g.b} {image = g.image} g.ground fr.base c moved.y v did.roomy gave.loaded
+              (subst (λ p. Ready g.places g.image p (code_of c)) (sym moved.there) ready_copy)
+              did.can (framed g it fr moved.y at_home') in
+          before g first top home it fr k (touches_nothing m.touched did.reaches) (
+            later g first top home 0 (moved.steps + ran.steps)
+              (goes_both g.i g.places g.b moved.goes ran.goes) omega
+              (followed (normally did.locals) (with_memory m did.new_blocks) ran.y
+                (with_bytes v (after fr.base c v.bytes))
+                (ran.there
+                    ∙ (λ j. moved.there j + all_bytes (code_of c))
+                    ∙ omega (at, past_is, bytes_joined (moving n) (code_of c)),
+                  record {
+                    upper_is = ran.holds ∙ at_home';
+                    loaded = after_loaded {b = g.b} g.ground fr.base c v gave.loaded did.can;
+                    matches = did.matches;
+                    seen_is = gave.seen_is;
+                    answers_are = gave.answers_are;
+                  })))
+
+  -- Into the other function, once its arguments have values.
+  crosses :
+      (x : Local) (name : FunctionRef) (arguments : List Operand) (piece : Piece)
+      (o : Site g it x name arguments piece) (labels : Labels) (k : Flow → Computation)
+      (cs : List Caller) (locals : Locals) (m : Stage) (x' : Here) (w : World) (values : List Value)
+      → Usual g labels
+      → Ready g.places g.image x'.pc.val
+          ((way (whole it) (whole o.other) o.callee o.c o.to o.from).ops x'.pc.val labels)
+      → Has g first top home it fr locals m x' w
+      → Then g first top home it fr labels
+          (x'.pc.val + (way (whole it) (whole o.other) o.callee o.c o.to o.from).size)
+          k cs
+      → traverse (read s.context locals) arguments ≡ some values
+      → On g first top home it fr 1
+          (after_result x name arguments locals k o.callee values o.to.type >>= k)
+          cs m x' w
+  crosses x name arguments piece o labels k cs locals m x' w values (aborts_are, entry_is) ready
+        same followed given =
+      by_room (
+        checks_room {b = g.b} g.ground n over fr.base x' w at_base same.loaded ready_check
+          (omega (o.small, o.small', (covered g.stack fr.base (whole it) fr.room).1, g.low)))
+    where
+      n : ℕ
+      n = whole it + whole o.other
+
+      over : ℕ
+      over = labels.aborts AbortKind.stack_overflow
+
+      p1 : ℕ
+      p1 = x'.pc.val + all_bytes (checking n 0)
+
+      p2 : ℕ
+      p2 = p1 + all_bytes (code_of o.c)
+
+      back : ℕ
+      back = p2 + (crossing (whole it) o.callee).size
+
+      returns_by : Command
+      returns_by = copy o.to.layout.size (at_home o.to) (at_home (beyond (whole it) o.from))
+
+      parts :
+          Ready g.places g.image x'.pc.val (checking n over)
+          × Ready g.places g.image p1 (code_of o.c)
+          × Ready g.places g.image p2
+              (marking (whole it) back ++ (moving (whole it) ++ [ jump (labels.entry o.callee) ]))
+          × Ready g.places g.image back (moving (2 ^ 32 - whole it) ++ code_of returns_by)
+      parts =
+          let third : Piece =
+            both (crossing (whole it) o.callee) (coming_back (whole it) returns_by) in
+          let second : Piece = both (fixed (code_of o.c)) third in
+          let (one, more) = ready_both g.places g.image (checked n) second x'.pc.val labels ready in
+          let (two, more) =
+            ready_both g.places g.image (fixed (code_of o.c)) third p1 labels more in
+          let (three, four) =
+            ready_both g.places g.image (crossing (whole it) o.callee)
+              (coming_back (whole it) returns_by) p2 labels more in
+          (one, two, three, four)
+
+      ready_check : Ready g.places g.image x'.pc.val (checking n over)
+      ready_check = parts.0
+
+      at_base : x'.general.g11.val ≡ fr.base
+      at_base = framed g it fr x' same.upper_is
+
+      found : Found g.program.declarations g.program.functions o.callee o.other
+      found = (g.lies o.callee o.other o.linked_is).0
+
+      entering :
+          Path g 1 m
+            (after_result x name arguments locals k o.callee values o.to.type >>= k)
+            cs m
+            (enter g.program (call o.callee values o.to.type))
+            (resumed x name arguments locals k ∷ cs)
+      entering =
+          Threads.enters (calls_it x name arguments locals k o.callee values o.to.type)
+            Threads.stays
+
+      by_room :
+          ((fr.base + n < x'.general.g9.val)
+              × Comes g.i g.places g.b x' w
+                  (x'.pc.val + all_bytes (checking n over))
+                  λ y. upper y ≡ upper x')
+            ⊎ Comes g.i g.places g.b x' w over (λ y. upper y ≡ upper x')
+          → On g first top home it fr 1
+              (after_result x name arguments locals k o.callee values o.to.type >>= k)
+              cs m x' w
+      by_room (inr it') = ended (stopped (record {
+        steps = it'.steps;
+        y = it'.y;
+        v = w;
+        goes = it'.goes;
+        kind = AbortKind.stack_overflow;
+        stage = m;
+        reaches = then_finishes entering (
+            halts_at_once
+              (no_room (asks_for_room o.callee o.other values o.to.type found.named).1));
+        there = it'.there ∙ aborts_are AbortKind.stack_overflow;
+        seen_is = same.seen_is;
+      }))
+      by_room (inl (fits, checked_it)) = further steps 0 omega goes entering (
+          at_entry o.other fr' o.callee values o.to.type (resumed x name arguments locals k) back
+            o.linked_is (jumped.there ∙ entry_is o.callee) result_is entered handler)
+        where
+          base : ℕ
+          base = fr.base + whole it
+
+          limit_is : x'.general.g9.val ≡ g.stack.end
+          limit_is = ap (λ (u : Upper). u.g9.val) same.upper_is ∙ g.limit
+
+          room : base + whole o.other ≤ g.stack.end
+          room = omega (fits, limit_is)
+
+          fr0 : Frame g o.other
+          fr0 = next_frame o.other w.bytes found.planned room
+
+          in_stack : (g.stack.start ≤ fr.base) × (fr.base + whole it ≤ g.stack.end)
+          in_stack = covered g.stack fr.base (whole it) fr.room
+
+          one : Here
+          one = checked_it.y
+
+          one_at : one.pc.val ≡ p1
+          one_at = checked_it.there ∙ ap (λ n. x'.pc.val + n) (checking_sized n over)
+
+          one_upper : upper one ≡ at_frame g.above fr.base
+          one_upper = checked_it.holds ∙ same.upper_is
+
+          ordered : Rising g.program.declarations (end_of_home o.from) o.other.extent o.others
+          ordered =
+              let it = subst (Rising g.program.declarations homes_from o.other.extent) o.homes_are (
+                rises (context_at g o.other) homes_from
+                  (o.other.function.result ∷ local_types o.other.function) o.other.homes
+                  o.other.extent found.planned) in
+              it.2
+
+          passed :
+              Passed s g.little
+                (whole it)
+                omega
+                (end_of_home o.from)
+                o.other.extent o.others values w.bytes o.c
+          passed =
+              passes s g.little (whole it) omega {locals = locals} o.others arguments values o.c
+                (end_of_home o.from) o.other.extent w.bytes o.c_is given ordered
+                (omega (in_stack, g.in_ram)) (omega (room, g.in_ram))
+                (shows_all s g.little {bytes = w.bytes} {locals = locals} {blocks = m.memory}
+                  (λ _. true) same.matches)
+
+          bytes2 : ℕ → ℕ
+          bytes2 = after fr.base o.c w.bytes
+
+          w2 : World
+          w2 = with_bytes w bytes2
+
+          loaded2 : Loaded g.places g.image w2
+          loaded2 = after_loaded {b = g.b} g.ground fr.base o.c w same.loaded passed.can
+
+          ran :
+              Leads g.i g.places g.b one w
+                (one.pc.val + all_bytes (code_of o.c))
+                w2
+                λ y. upper y ≡ upper one
+          ran =
+              runs {b = g.b} {image = g.image} g.ground fr.base o.c one w passed.roomy same.loaded
+                (subst (λ p. Ready g.places g.image p (code_of o.c)) (sym one_at) parts.1)
+                passed.can (framed g it fr one one_upper)
+
+          two : Here
+          two = ran.y
+
+          two_at : two.pc.val ≡ p2
+          two_at = ran.there ∙ ap (λ p. p + all_bytes (code_of o.c)) one_at
+
+          two_upper : upper two ≡ at_frame g.above fr.base
+          two_upper = ran.holds ∙ one_upper
+
+          leaving :
+              Ready g.places g.image p2 (marking (whole it) back)
+              × Ready g.places g.image (p2 + all_bytes (marking (whole it) 0)) (moving (whole it))
+              × Ready g.places g.image
+                  (p2 + all_bytes (marking (whole it) 0) + all_bytes (moving (whole it)))
+                  [ jump (labels.entry o.callee) ]
+          leaving =
+              let (mark, more) =
+                ready_apart g.places g.image p2 (marking (whole it) back)
+                  (moving (whole it) ++ [ jump (labels.entry o.callee) ]) parts.2 in
+              let (move, leave) =
+                ready_apart g.places g.image (p2 + all_bytes (marking (whole it) 0))
+                  (moving (whole it)) [ jump (labels.entry o.callee) ]
+                  (subst
+                    (λ n.
+                      Ready g.places g.image (p2 + n)
+                        (moving (whole it) ++ [ jump (labels.entry o.callee) ]))
+                    (marking_sized (whole it) back) more) in
+              (mark, move, leave)
+
+          jump_fits :
+              Fits
+                (p2 + all_bytes (marking (whole it) 0) + all_bytes (moving (whole it)))
+                (jump (labels.entry o.callee))
+          jump_fits = leaving.2.1
+
+          back_small : back < 2 ^ 32
+          back_small = let (_, _, _, _, _, small) = jump_fits in omega small
+
+          back_even : back % 2 ≡ 0
+          back_even = let (_, _, _, even, _, _) = jump_fits in omega even
+
+          slot_inside : covers g.places.ram base 4 ≡ true
+          slot_inside =
+              covering g.places.ram base 4 (omega (in_stack, g.in_ram))
+                (omega (room, g.in_ram, (plan (setting g o.other fr0)).goes_up))
+
+          bytes3 : ℕ → ℕ
+          bytes3 = write_number bytes2 base 4 back
+
+          w3 : World
+          w3 = with_bytes w bytes3
+
+          marked :
+              Leads g.i g.places g.b two w2
+                (two.pc.val + all_bytes (marking (whole it) back))
+                w3
+                λ y. upper y ≡ upper two
+          marked =
+              marks {b = g.b} g.ground (whole it) back fr.base two w2 (framed g it fr two two_upper)
+                loaded2
+                (subst (λ p. Ready g.places g.image p (marking (whole it) back)) (sym two_at)
+                  leaving.0)
+                back_small slot_inside
+
+          loaded3 : Loaded g.places g.image w3
+          loaded3 = still_loaded {b = g.b} g.ground {w = w2} base 4 back slot_inside loaded2
+
+          three : Here
+          three = marked.y
+
+          three_at : three.pc.val ≡ p2 + all_bytes (marking (whole it) 0)
+          three_at = marked.there ∙ λ j. two_at j + marking_sized (whole it) back j
+
+          three_upper : upper three ≡ at_frame g.above fr.base
+          three_upper = marked.holds ∙ two_upper
+
+          moved :
+              Comes g.i g.places g.b three w3
+                (three.pc.val + all_bytes (moving (whole it)))
+                λ y. upper y ≡ at_frame (upper three) base
+          moved =
+              moves_frame {b = g.b} g.ground (whole it) base three w3 loaded3
+                (subst (λ p. Ready g.places g.image p (moving (whole it))) (sym three_at) leaving.1)
+                (omega o.small)
+                (ap (λ p. (p + whole it) % 2 ^ 32) (framed g it fr three three_upper)
+                  ∙ omega (in_stack, g.low))
+
+          four : Here
+          four = moved.y
+
+          jumped : Jumped g.i g.places g.b four w3 (labels.entry o.callee)
+          jumped = jumps {b = g.b} g.ground (labels.entry o.callee) four w3 loaded3 (
+              subst (λ p. Ready g.places g.image p [ jump (labels.entry o.callee) ])
+                (sym (moved.there ∙ ap (λ p. p + all_bytes (moving (whole it))) three_at))
+                leaving.2)
+
+          steps : ℕ
+          steps = checked_it.steps + ran.steps + marked.steps + moved.steps + suc jumped.steps
+
+          goes : Goes g.i g.places g.b steps x' w jumped.y w3
+          goes =
+              goes_both g.i g.places g.b
+                (goes_both g.i g.places g.b
+                  (goes_both g.i g.places g.b (goes_both g.i g.places g.b checked_it.goes ran.goes)
+                    marked.goes)
+                  moved.goes)
+                jumped.goes
+
+          fr' : Frame g o.other
+          fr' = next_frame o.other bytes3 found.planned room
+
+          -- This frame, and all before it, are as they were.
+          kept : (k : ℕ) → k < base → bytes3 k ≡ w.bytes k
+          kept k low = outside bytes2 base 4 back k (inl low) ∙ passed.kept k (inl (omega low))
+
+          entered : Entered g o.other fr' values back m jumped.y w3
+          entered = record {
+            upper_is = jumped.above ∙ moved.holds ∙ ap (λ u. at_frame u base) three_upper;
+            loaded = loaded3;
+            holds =
+                untouched g.places.ram (Taken s) {blocks = m.memory} {bytes = w.bytes} bytes3
+                  same.matches.holds λ o' outside_it. elsewhere o' outside_it (compare o' base);
+            below = λ _ _ _. refl;
+            seen_is = same.seen_is;
+            answers_are = same.answers_are;
+            back_is = read_back bytes2 base back back_small;
+            even = back_even;
+            small = back_small;
+            given = λ j other v nans encoded other_is v_is is.
+                let low = ((plan (setting g o.other fr')).each (suc j) other other_is).low in
+                has_still {bytes = bytes2} {changed = bytes3}
+                  (λ i _. outside bytes2 base 4 back (base + other.offset + i) (inr (omega low)))
+                  (passed.given j other v nans encoded
+                    (ap (λ l. get_elem? l (suc j)) (sym o.homes_are) ∙ other_is) v_is is);
+          }
+            where
+              elsewhere :
+                  (o' : ℕ) → ¬ (Taken s o') → (o' < base) ⊎ (base ≤ o') → bytes3 o' ≡ w.bytes o'
+              elsewhere o' _ (inl low) = kept o' low
+              elsewhere o' outside_it (inr high) = by_end (compare o' (base + o.other.extent))
+                where
+                  by_end :
+                      (o' < base + o.other.extent) ⊎ (base + o.other.extent ≤ o')
+                      → bytes3 o' ≡ w.bytes o'
+                  by_end (inl low) =
+                      absurd
+                        (outside_it (omega (high, in_stack), omega (low, room), fr.free o' high))
+                  by_end (inr past) =
+                      outside bytes2 base 4 back o'
+                        (inr (omega (past, (plan (setting g o.other fr0)).goes_up)))
+                      ∙ passed.kept o' (inr past)
+
+          result_is : concrete (context_at g o.other) o.other.function.result ≡ some o.to.type
+          result_is =
+              let from_is : IsHome (setting g o.other fr') 0 o.from =
+                ap (λ l. get_elem? l 0) o.homes_are in
+              let it = (plan (setting g o.other fr')).each 0 o.from from_is in
+              ap (concrete (context_at g o.other)) (some-injective _ _ it.typed)
+              ∙ it.own
+              ∙ ap some o.alike
+
+          handler : (value : Value) (m : Stage) (z : Here) (v : World)
+              → Returned g o.other fr' value back m z v
+              → On g first top home it fr 0 (resumed x name arguments locals k value) cs m z v
+          handler value m' z v it' =
+              comes_back x name arguments piece o fr' refl labels k cs locals
+                (x'.pc.val + (way (whole it) (whole o.other) o.callee o.c o.to o.from).size) back
+                (λ y at.
+                  subst
+                    (λ p.
+                      Ready g.places g.image p (moving (2 ^ 32 - whole it) ++ code_of returns_by))
+                    (sym at) parts.3)
+                omega followed value m' z v it'.there it'.gave
+                (again_matches {bytes = w.bytes} {changed = v.bytes} same.matches
+                  it'.gave.loaded.small
+                  (λ k' is_taken low. it'.gave.below k' is_taken (omega low) ∙ kept k' low)
+                  it'.gave.holds)
+
+  pub call_right : (x : Local) (name : FunctionRef) (arguments : List Operand) (piece : Piece)
+      → statement_code s.context s.homes (whole it) g.linked (Statement.call x name arguments)
+        ≡ some piece
+      → Right g first top home it fr piece
+          (run_statement s.context s.types (Statement.call x name arguments))
+  call_right x name arguments piece compiled =
+      let o = site g it x name arguments piece compiled in
+      subst
+        (λ p.
+          Right g first top home it fr p
+            (run_statement s.context s.types (Statement.call x name arguments)))
+        o.is
+        λ labels k cs locals m x' w usual ready same followed.
+          by_values o labels k cs locals m x' w usual ready same followed
+            (traverse (read s.context locals) arguments) refl
+    where
+      by_values :
+          (o : Site g it x name arguments piece) (labels : Labels) (k : Flow → Computation)
+          (cs : List Caller) (locals : Locals) (m : Stage) (x' : Here) (w : World)
+          → Usual g labels
+          → Ready g.places g.image x'.pc.val
+              ((way (whole it) (whole o.other) o.callee o.c o.to o.from).ops x'.pc.val labels)
+          → Has g first top home it fr locals m x' w
+          → Then g first top home it fr labels
+              (x'.pc.val + (way (whole it) (whole o.other) o.callee o.c o.to o.from).size)
+              k cs
+          → (values : Option (List Value)) → traverse (read s.context locals) arguments ≡ values
+          → On g first top home it fr 1
+              (run_statement s.context s.types (Statement.call x name arguments) locals >>= k)
+              cs m x' w
+      by_values o labels k cs locals m x' w usual ready same followed none given =
+          subst (λ t. On g first top home it fr 1 (t >>= k) cs m x' w)
+            (sym (statement_is x name arguments locals k o.callee o.callee_is))
+            (ended (
+              wrong {m' = m} (
+                faults_within k (
+                  faults-bind (after_values x name arguments locals k o.callee) (
+                    gets_at_once (at_fault
+                      (ap (λ o. root (or_fault o)) given ∙ root-node fault)))))))
+      by_values o labels k cs locals m x' w usual ready same followed (some values) given =
+          subst (λ t. On g first top home it fr 1 (t >>= k) cs m x' w)
+            (sym (
+              statement_is x name arguments locals k o.callee o.callee_is
+              ∙ values_are x name arguments locals k o.callee values o.to given o.to_is))
+            (crosses x name arguments piece o labels k cs locals m x' w values usual ready same
+              followed given)

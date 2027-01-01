@@ -1,0 +1,158 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Runs of a program on one thread, with its calls and returns, as Rattle's machine has them.
+--
+-- A thread is at a point of a function's tree, and has a caller for each call that it is in. Between
+-- calls a run is as in `Paths`.
+from BarePlatform.Calls use Chip
+from Prim.Native.Nat use suc, ℕ, ◌+◌
+from RattleDenotation.Operations use Call, Invocation, Op, Room, for_frame, reserve
+from RattleDenotation.Program use Program, enter
+from RattleLanguage.Syntax use AbortKind, stack_overflow
+from RattleLanguage.Target use Target
+from RattleLanguage.Value use Value
+from RattleMachine.Thread use Caller, Computation
+from RattleTrees.Node use op, ret, ◌⊕◌
+from RattleTrees.Tree use Tree, root, ◌>>=◌
+from ThumbLowering.Paths use Ends_as, Gets, Passes, Stage, aborts-bind, faults-bind, passes_into
+from ThumbLowering.Reaches use End, aborted, faulted, returned
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr
+from std.Path use subst, ◌≡◌
+
+mod _ (program : Program) (chip : Chip) where
+  abbrev goes_by : ℕ → Stage → Computation → Stage → Computation → Type 0
+  goes_by = Passes program.declarations.target chip
+
+  -- A path through so many nodes, and calls and returns count as well.
+  pub data Moves
+      : ℕ → Stage → Computation → List Caller → Stage → Computation → List Caller → Type 0 where
+    stays : {m : Stage} {t : Computation} {cs : List Caller} → Moves 0 m t cs m t cs
+    inside : {n k : ℕ} {m middle m' : Stage} {t u v : Computation} {cs ds : List Caller}
+        → goes_by n m t middle u
+        → Moves k middle u cs m' v ds
+        → Moves (n + k) m t cs m' v ds
+    -- Room for a frame or for tables, which may also be lacking.
+    reserves :
+        {k : ℕ} {m m' : Stage} {t v : Computation} {cs ds : List Caller} {room : Room}
+        {next : Unit {0} → Computation}
+        → root t ≡ op (inl (reserve room)) next
+        → Moves k m (next tt) cs m' v ds
+        → Moves (suc k) m t cs m' v ds
+    enters :
+        {k : ℕ} {m m' : Stage} {t v : Computation} {cs ds : List Caller} {invocation : Invocation}
+        {next : Caller}
+        → root t ≡ op (inr invocation) next
+        → Moves k m (enter program invocation) (next ∷ cs) m' v ds
+        → Moves (suc k) m t cs m' v ds
+    leaves :
+        {k : ℕ} {m m' : Stage} {t v : Computation} {cs ds : List Caller} {value : Value}
+        {caller : Caller}
+        → root t ≡ ret value
+        → Moves k m (caller value) cs m' v ds
+        → Moves (suc k) m t (caller ∷ cs) m' v ds
+
+  -- Where the whole run ends.
+  pub data Halts (m : Stage) (t : Computation) : List Caller → End Value → Type 0 where
+    at_result : {value : Value} → root t ≡ ret value → Halts m t [] (returned value)
+    at_fault : {cs : List Caller}
+        → Ends_as program.declarations.target chip m t faulted
+        → Halts m t cs faulted
+    at_abort : {cs : List Caller} {kind : AbortKind}
+        → Ends_as program.declarations.target chip m t (aborted kind)
+        → Halts m t cs (aborted kind)
+    no_room : {cs : List Caller} {next : Unit {0} → Computation}
+        → root t ≡ op (inl (reserve for_frame)) next
+        → Halts m t cs (aborted stack_overflow)
+
+  pub record Finishes (m : Stage) (t : Computation) (cs : List Caller) (m' : Stage)
+      (end : End Value) : Type 0 where
+    pub nodes : ℕ
+    pub last : Computation
+    pub callers : List Caller
+    pub path : Moves nodes m t cs m' last callers
+    pub at_end : Halts m' last callers end
+
+  -- A run that never ends: from each point it goes on to another by at least one node.
+  pub record Endless (m : Stage) (t : Computation) (cs : List Caller) : Type 0 where
+    pub stage : ℕ → Stage
+    pub rest : ℕ → Computation
+    pub callers : ℕ → List Caller
+    pub nodes : ℕ → ℕ
+    pub starts : (stage 0 ≡ m) × (rest 0 ≡ t) × (callers 0 ≡ cs)
+    pub goes_on : (k : ℕ)
+        → Moves
+            (suc (nodes k))
+            (stage k)
+            (rest k)
+            (callers k)
+            (stage (suc k))
+            (rest (suc k))
+            (callers (suc k))
+
+mod _ {program : Program} {chip : Chip} where
+  abbrev target : Target
+  target = program.declarations.target
+
+  as_many : {n k : ℕ} {m m' : Stage} {t v : Computation} {cs ds : List Caller}
+      → n ≡ k
+      → Moves program chip n m t cs m' v ds
+      → Moves program chip k m t cs m' v ds
+  as_many {m = m} {m'} {t} {v} {cs} {ds} = subst λ n. Moves program chip n m t cs m' v ds
+
+  pub moves_both : {n k : ℕ} {m middle m' : Stage} {t u v : Computation} {cs ds es : List Caller}
+      → Moves program chip n m t cs middle u ds
+      → Moves program chip k middle u ds m' v es
+      → Moves program chip (n + k) m t cs m' v es
+  moves_both stays rest = as_many omega rest
+  moves_both (inside path more) rest = as_many omega (inside path (moves_both more rest))
+  moves_both (reserves is more) rest = as_many omega (reserves is (moves_both more rest))
+  moves_both (enters is more) rest = as_many omega (enters is (moves_both more rest))
+  moves_both (leaves is more) rest = as_many omega (leaves is (moves_both more rest))
+
+  pub only_inside : {n : ℕ} {m m' : Stage} {t u : Computation} {cs : List Caller}
+      → Passes target chip n m t m' u
+      → Moves program chip n m t cs m' u cs
+  only_inside path = as_many omega (inside path stays)
+
+  pub then_finishes :
+      {n : ℕ} {m middle m' : Stage} {t u : Computation} {cs ds : List Caller} {end : End Value}
+      → Moves program chip n m t cs middle u ds
+      → Finishes program chip middle u ds m' end
+      → Finishes program chip m t cs m' end
+  then_finishes path it = record {
+    nodes = _;
+    last = it.last;
+    callers = it.callers;
+    path = moves_both path it.path;
+    at_end = it.at_end;
+  }
+
+  pub halts_at_once : {m : Stage} {t : Computation} {cs : List Caller} {end : End Value}
+      → Halts program chip m t cs end
+      → Finishes program chip m t cs m end
+  halts_at_once at_end = record { nodes = 0; last = _; callers = _; path = stays; at_end = at_end }
+
+  -- A fault or an abort in any part of a function ends the whole run.
+  pub faults_within :
+      {A : Type 0} {m m' : Stage} {t : Tree (Op ⊕ Call) A} {cs : List Caller} (k : A → Computation)
+      → Gets target chip m t m' faulted
+      → Finishes program chip m (t >>= k) cs m' faulted
+  faults_within k is =
+      let it = faults-bind k is in
+      then_finishes (only_inside it.path) (halts_at_once (at_fault it.at_end))
+
+  pub aborts_within :
+      {A : Type 0} {m m' : Stage} {t : Tree (Op ⊕ Call) A} {cs : List Caller} {kind : AbortKind}
+      (k : A → Computation)
+      → Gets target chip m t m' (aborted kind)
+      → Finishes program chip m (t >>= k) cs m' (aborted kind)
+  aborts_within k is =
+      let it = aborts-bind k is in
+      then_finishes (only_inside it.path) (halts_at_once (at_abort it.at_end))
+
+  pub goes_into :
+      {A : Type 0} {m m' : Stage} {t : Tree (Op ⊕ Call) A} {a : A} {cs : List Caller}
+      (k : A → Computation)
+      → Gets target chip m t m' (returned a)
+      → (n : ℕ) × Moves program chip n m (t >>= k) cs m' (k a) cs
+  goes_into k is = let (n, path) = passes_into k is in (n, only_inside path)

@@ -20,7 +20,7 @@ from ThumbLowering.Bytes use Apart, compare
 from ThumbLowering.Commands use CanRun, Command, Roomy, after, nothing
 from ThumbLowering.Copies use Keeps, Steady, copy, copying
 from ThumbLowering.Homes use HasValue, Home, at_home, has_still
-from ThumbLowering.Matching use IsHome, Setting, Taken, home_steady, plan
+from ThumbLowering.Matching use IsHome, Setting, Taken, home_steady, plan, taken
 from ThumbLowering.Numbers use
     Span, length_of, numeric, of_scalar, shown_read, value_number, value_size
 from ThumbLowering.Operands use Shape
@@ -158,11 +158,11 @@ mod _ (s : Setting) (little : s.context.declarations.target.endianness ≡ littl
       by_order (compare n (s.base + home.offset + home.layout.size))
         (compare (s.base + home.offset) (n + size))
     where
-      taken : (o : ℕ)
+      is_taken : (o : ℕ)
           → s.base + home.offset ≤ o
           → o < s.base + home.offset + home.layout.size
           → Taken s o
-      taken o from_it to_it = (omega from_it, omega (to_it, ((plan s).each x home home_is).high))
+      is_taken o from_it to_it = taken s x home o home_is from_it to_it
 
       by_order :
           (n < s.base + home.offset + home.layout.size)
@@ -176,9 +176,10 @@ mod _ (s : Setting) (little : s.context.declarations.target.endianness ≡ littl
           by_start : (n < s.base + home.offset) ⊎ (s.base + home.offset ≤ n) → ⊥
           by_start (inl before) =
               let (_, _, free) = reach (s.base + home.offset - n) omega in
-              free (subst (Taken s) omega (taken (s.base + home.offset) omega omega))
+              free (subst (Taken s) omega (is_taken (s.base + home.offset) omega omega))
           by_start (inr past) =
-              let (_, _, free) = reach 0 omega in free (subst (Taken s) omega (taken n past first))
+              let (_, _, free) = reach 0 omega in
+              free (subst (Taken s) omega (is_taken n past first))
 
   pub numeric_size : (c : Concrete) (layout : Layout) (span : Span)
       → numeric target c ≡ some span
