@@ -101,14 +101,14 @@ settled noise s = go s.arriving
             timeout =
                 s.timeout
                 || eqb (noise % 2) 1
-                  && not (eqb (Port.count s.received) 0)
+                  && not (eqb (Words.count s.received) 0)
                   && elim s.work [ Work.rests ↦ true | _ ↦ false ];
           }
           | some (w, n) ↦
               cond
                 (eqb n 0 || eqb (noise % 2) 1)
                 (cond
-                  (leb 8 (Port.count s.received))
+                  (leb 8 (Words.count s.received))
                   (record s { arriving = none; overrun = true })
                   (record s {
                     arriving = none;
@@ -124,7 +124,7 @@ settled noise s = go s.arriving
             → Kin s (
                 cond b
                   (cond
-                    (leb 8 (Port.count s.received))
+                    (leb 8 (Words.count s.received))
                     (record s { arriving = none; overrun = true })
                     (record s {
                       arriving = none;
@@ -132,7 +132,7 @@ settled noise s = go s.arriving
                       timeout = s.timeout && eqb (noise / 2 % 2) 1;
                     }))
                   (record s { arriving = some (w, n - 1) }))
-        now_or_later true = comes (leb 8 (Port.count s.received)) w (eqb (noise / 2 % 2) 1)
+        now_or_later true = comes (leb 8 (Words.count s.received)) w (eqb (noise / 2 % 2) 1)
         now_or_later false = record { settings = refl; work = refl; to_send = refl }
 
 talks_too : {high late : Bool} {n : ℕ} {s : Port} (t : Port)
@@ -1020,7 +1020,7 @@ module _ (high late : Bool) (n : ℕ) where
                   (sym (shows_it high late n p s.ear c.talks))
                   (learns high late n _ _ _ _ s.ear s.written h g.knows c.moves);
           }
-  kept h (Move.gives w) s t g e = go (ltb (Port.count s.port.to_send) Port.depth) e
+  kept h (Move.gives w) s t g e = go (ltb (Words.count s.port.to_send) Port.depth) e
     where
       x : Waiting
       x = record { word = w; since = s.port.time }
@@ -1054,7 +1054,7 @@ module _ (high late : Bool) (n : ℕ) where
             | [] ↦ none
             | _ ∷ rest ↦ some (record s.port {
               received = rest;
-              timeout = s.port.timeout && (not (eqb (Port.count rest) 0) || eqb (noise % 2) 1);
+              timeout = s.port.timeout && (not (eqb (Words.count rest) 0) || eqb (noise % 2) 1);
             })
           ]) [ none ↦ none | some p ↦ some (record s { port = p }) ])
             ≡ some t

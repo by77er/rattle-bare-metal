@@ -5,6 +5,7 @@ use ArmM.Base.List
 from ArmM.Machine.Request use Access, MemoryType, Purpose
 use ArmM.World.Device
 from ArmM.World.Device use Device, Reply, Requester, Transfer
+use Peripherals.DwI2c.Port as I2cPort
 from Peripherals.Pl022.Frame use Line
 use Peripherals.Pl022.Port
 from Peripherals.Pl022.Port use Wires
@@ -38,6 +39,8 @@ use RP2350Devices.Pins
 from RP2350Devices.Pins use Pins, Signal
 use RP2350Devices.Pll
 use RP2350Devices.Registers.Dma as DmaRegisters
+use RP2350Devices.Registers.I2c as I2cRegisters
+from RP2350Devices.Registers.I2c use I2c
 use RP2350Devices.Registers.Pio as PioRegisters
 from RP2350Devices.Registers.Pio use Gates
 use RP2350Devices.Registers.Pwm as PwmRegisters
@@ -78,6 +81,8 @@ pub record Devices : Type 0 where
   pub pwm_gates : PwmRegisters.Gates
   pub spi0 : Spi
   pub spi1 : Spi
+  pub i2c0 : I2c
+  pub i2c1 : I2c
 
 abbrev pub initial : Devices
 initial = record {
@@ -97,6 +102,8 @@ initial = record {
   pwm_gates = PwmRegisters.shut;
   spi0 = SpiRegisters.fresh;
   spi1 = SpiRegisters.fresh;
+  i2c0 = I2cRegisters.fresh;
+  i2c1 = I2cRegisters.fresh;
 }
 
 -- ## Resets
@@ -134,6 +141,8 @@ restart d = record d {
   pwm_gates = held Name.pwm d.pwm_gates PwmRegisters.shut;
   spi0 = held Name.spi0 d.spi0 SpiRegisters.fresh;
   spi1 = held Name.spi1 d.spi1 SpiRegisters.fresh;
+  i2c0 = held Name.i2c0 d.i2c0 I2cRegisters.fresh;
+  i2c1 = held Name.i2c1 d.i2c1 I2cRegisters.fresh;
 }
   where
     held : {A : Type 0} → Name → (now fresh : A) → A
@@ -214,9 +223,25 @@ spi_signal s k = cond (eqb (k % 4) 0) listens (elim s.port [
       | Line.unsure ↦ Signal.unknown
     ]
 
+-- I2C takes the pins in pairs in turn: first the data line of I2C0, then its clock line.
+abbrev pub serves_i2c : (number : ℕ) (is_clock : Bool) (function pin : ℕ) → Bool
+serves_i2c u c f k = eqb f 3 && eqb (k % 4) (2 * u + flag c 1)
+
+abbrev pub i2c : Devices → ℕ → I2c
+i2c d u = cond (eqb u 0) d.i2c0 d.i2c1
+
+-- It pulls a line low or lets it go.
+unfoldable pub i2c_signal : I2c → (pin : ℕ) → Signal
+i2c_signal s k = elim s.port [
+  | none ↦ Signal.unknown
+  | some p ↦
+      let o : I2cPort.Output = I2cPort.output p in
+      Signal.drives false (cond (eqb (k % 2) 1) o.pulls_clock o.pulls_line)
+]
+
 -- What each device asks of a pin.
 unfoldable pub signals : Devices → Sio → (function pin : ℕ) → Signal
-unfolding pio_signal pwm_signal spi_signal
+unfolding pio_signal pwm_signal spi_signal i2c_signal
 signals d sio f k =
     cond (eqb f 5) (Signal.drives (List.has sio.outputs k) (List.has sio.enables k)) (
       cond (eqb f 31) listens (
@@ -226,8 +251,9 @@ signals d sio f k =
               cond (serves_uart u ask_to_send f k) (Signal.drives (Uart.rts (uart d u)) true)
                 (cond (eqb f 2 || eqb (k % 4) 3) listens Signal.unknown)))
           (cond (leb 6 f && leb f 8) (pio_signal d.pios (f - 6) k) (
-            cond (eqb f 4) (pwm_signal d.pwm k)
-              (cond (eqb f 1) (spi_signal (spi d (k / 8 % 2)) k) Signal.unknown)))))
+            cond (eqb f 4) (pwm_signal d.pwm k) (
+              cond (eqb f 1) (spi_signal (spi d (k / 8 % 2)) k)
+                (cond (eqb f 3) (i2c_signal (i2c d (k / 2 % 2)) k) Signal.unknown))))))
 
 -- What a pin of the chip shows.
 unfoldable pub shows : World Devices → (pin : ℕ) → Pins.Level
@@ -244,7 +270,7 @@ pub data Place : Type 0 where
   pio0 pio1 pio2 : Place
   dma : Place
   pwm : Place
-  spi0 spi1 : Place
+  i2c0 i2c1 spi0 spi1 : Place
   missing : Place  -- not modelled
 
 unfoldable pub place : (address : ℕ) → Place
@@ -267,9 +293,11 @@ place a =
                                 cond (eqb b 0x14100) Place.pio2 (
                                   cond (eqb b 0x14000) Place.dma (
                                     cond (eqb b 0x1002a) Place.pwm (
-                                      cond (eqb b 0x10020) Place.spi0 (
-                                        cond (eqb b 0x10022) Place.spi1
-                                          Place.missing))))))))))))))))))
+                                      cond (eqb b 0x10024) Place.i2c0 (
+                                        cond (eqb b 0x10026) Place.i2c1 (
+                                          cond (eqb b 0x10020) Place.spi0 (
+                                            cond (eqb b 0x10022) Place.spi1
+                                              Place.missing))))))))))))))))))))
 
 -- The reset that a place has to have left before it can be used.
 abbrev needs : Place → Option Name
@@ -287,6 +315,8 @@ needs = elim [
   | Place.pio2 ↦ some Name.pio2
   | Place.dma ↦ some Name.dma
   | Place.pwm ↦ some Name.pwm
+  | Place.i2c0 ↦ some Name.i2c0
+  | Place.i2c1 ↦ some Name.i2c1
   | Place.spi0 ↦ some Name.spi0
   | Place.spi1 ↦ some Name.spi1
   | _ ↦ none
@@ -419,6 +449,42 @@ spi_asks u d = elim (spi d u).port [
   | some p ↦ SpiRegisters.asks (spi d u).beside p
 ]
 
+-- ## I2C
+
+-- Its clock is clk_sys. Lines without a pin may be anything.
+abbrev i2c_noise : Devices → (number : ℕ) → ℕ
+i2c_noise d u = d.pins.noise / 2 ^ (2048 + 64 * u) % 2 ^ 64
+
+abbrev with_i2c : Devices → (number : ℕ) → I2c → Devices
+with_i2c d u x = cond (eqb u 0) (record d { i2c0 = x }) (record d { i2c1 = x })
+
+abbrev i2c_cycle : (number : ℕ) → Sio → Devices → I2c
+i2c_cycle u sio d =
+    let line : Bool → ℕ → Bool = λ c i.
+      elim (Pins.gathered (signals d sio) d.pins (serves_i2c u c)) [
+        | none ↦ List.has (i2c_noise d u) i
+        | some b ↦ b
+      ] in
+    let s : I2c = i2c d u in
+    record s {
+      port = elim s.port [
+        | none ↦ none
+        | some p ↦
+            I2cPort.step
+              (record {
+                noise = i2c_noise d u;
+                what = I2cPort.What.passes (line true 61) (line false 62);
+              })
+              p
+      ];
+    }
+
+abbrev i2c_asks : (number : ℕ) → Devices → Bool
+i2c_asks u d = elim (i2c d u).port [
+  | none ↦ List.has (i2c_noise d u) 60
+  | some p ↦ I2cRegisters.asks (i2c d u).beside p
+]
+
 -- ## The DMA
 
 -- What a channel has to do with the device that paces it: the level it needs to hear it, how much the
@@ -475,7 +541,25 @@ offer n d =
                     0;
               reads = reads;
             })
-          (record { level = 0; amount = cond (leb 32 n && ltb n 44) 0 64; reads = false })))
+          (cond (leb 44 n && ltb n 48)
+            (let u : ℕ = n / 2 % 2 in
+              let reads : Bool = eqb (n % 2) 1 in
+              let name : Name = cond (eqb u 0) Name.i2c0 Name.i2c1 in
+              let s : I2c = i2c d u in
+              record {
+                level = 2;
+                amount =
+                    cond (Resets.is_ready name d.resets)
+                      (elim s.port [
+                        | none ↦ 64
+                        | some p ↦
+                            cond reads (I2cRegisters.holds s.beside p)
+                              (I2cRegisters.room s.beside p)
+                      ])
+                      0;
+                reads = reads;
+              })
+            (record { level = 0; amount = cond (leb 32 n && ltb n 44) 0 64; reads = false }))))
 
 abbrev dma_noise : Devices → ℕ
 dma_noise d = d.pins.noise / 2 ^ 448 % 2 ^ 576
@@ -641,6 +725,8 @@ module _ (crystal_hertz : ℕ) where
           (Face.reads (PwmRegisters.face (pwm_noise d)) o (d.pwm_gates, d.pwm))
     | Place.spi0 ↦ of_spi 0
     | Place.spi1 ↦ of_spi 1
+    | Place.i2c0 ↦ of_i2c 0
+    | Place.i2c1 ↦ of_i2c 1
     | Place.missing ↦ none
   ]
     where
@@ -658,6 +744,14 @@ module _ (crystal_hertz : ℕ) where
         | some p ↦
             reading (λ r. with_spi d u (record { port = some r.1; beside = r.0 }))
               (Face.reads (SpiRegisters.face (spi_noise d u)) o ((spi d u).beside, p))
+      ]
+
+      of_i2c : ℕ → Read Devices
+      of_i2c u = elim (i2c d u).port [
+        | none ↦ none
+        | some p ↦
+            reading (λ r. with_i2c d u (record { port = some r.1; beside = r.0 }))
+              (Face.reads (I2cRegisters.face (i2c_noise d u)) o ((i2c d u).beside, p))
       ]
 
   -- No write may take the source from a clock that is in use.
@@ -705,6 +799,8 @@ module _ (crystal_hertz : ℕ) where
           (Face.writes (PwmRegisters.face (pwm_noise d)) w o v (d.pwm_gates, d.pwm))
     | Place.spi0 ↦ of_spi 0
     | Place.spi1 ↦ of_spi 1
+    | Place.i2c0 ↦ of_i2c 0
+    | Place.i2c1 ↦ of_i2c 1
     | Place.missing ↦ none
   ]
     where
@@ -722,6 +818,14 @@ module _ (crystal_hertz : ℕ) where
         | some p ↦
             writing (λ r. with_spi d u (record { port = some r.1; beside = r.0 }))
               (Face.writes (SpiRegisters.face (spi_noise d u)) w o v ((spi d u).beside, p))
+      ]
+
+      of_i2c : ℕ → Write Devices
+      of_i2c u = elim (i2c d u).port [
+        | none ↦ none
+        | some p ↦
+            writing (λ r. with_i2c d u (record { port = some r.1; beside = r.0 }))
+              (Face.writes (I2cRegisters.face (i2c_noise d u)) w o v ((i2c d u).beside, p))
       ]
 
   -- Registers of the DMA that want a higher level. Nothing is known of one that has gone astray.
@@ -817,6 +921,8 @@ module _ (crystal_hertz : ℕ) where
           pwm = cond (ready Name.pwm d) (pwm_cycle d) d.pwm;
           spi0 = cond (ready Name.spi0 d && serial_passes d) (spi_cycle 0 s.sio d) d.spi0;
           spi1 = cond (ready Name.spi1 d && serial_passes d) (spi_cycle 1 s.sio d) d.spi1;
+          i2c0 = cond (ready Name.i2c0 d) (i2c_cycle 0 s.sio d) d.i2c0;
+          i2c1 = cond (ready Name.i2c1 d) (i2c_cycle 1 s.sio d) d.i2c1;
         };
         -- The pins of USB and of the flash, which come after these, may show anything.
         sio = record (Sio.tick true s.sio) {
@@ -902,6 +1008,8 @@ module _ (crystal_hertz : ℕ) where
       + flag (spi_asks 1 d) (2 ^ 32)
       + flag (Uart.asks d.uart0) (2 ^ 33)
       + flag (Uart.asks d.uart1) (2 ^ 34)
+      + flag (i2c_asks 0 d) (2 ^ 36)
+      + flag (i2c_asks 1 d) (2 ^ 37)
       + flag (Pll.asks d.clocks.pll_sys) (2 ^ 42)
       + flag (Pll.asks d.clocks.pll_usb) (2 ^ 43)
 

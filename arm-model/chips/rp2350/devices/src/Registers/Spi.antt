@@ -3,7 +3,7 @@
 from Peripherals.Pl022.Frame use Format
 use Peripherals.Pl022.Port
 from Peripherals.Pl022.Port use Input, Order, Port, Settings, What
-from Peripherals.Words use bit, field, flag
+from Peripherals.Words use bit, count, field, flag
 from Prim.Native.Nat use bit_and, ℕ, ◌%◌, ◌+◌, ◌-◌
 from RP2350.Registers use Way
 use RP2350Devices.Block
@@ -49,10 +49,10 @@ with_switches w s = record s { loops = bit w 0; enabled = bit w 1; slave = bit w
 
 unfoldable pub status : Port → ℕ
 status s =
-    flag (eqb (Port.count s.to_send) 0) 1
-    + flag (ltb (Port.count s.to_send) Port.depth) 2
-    + flag (not (eqb (Port.count s.received) 0)) 4
-    + flag (leb Port.depth (Port.count s.received)) 8
+    flag (eqb (count s.to_send) 0) 1
+    + flag (ltb (count s.to_send) Port.depth) 2
+    + flag (not (eqb (count s.received) 0)) 4
+    + flag (leb Port.depth (count s.received)) 8
     + flag (Port.is_busy s) 16
 
 abbrev pub masked : Beside → Port → ℕ
@@ -65,10 +65,10 @@ asks b s = not (eqb (masked b s) 0)
 
 -- How much room there is, and how many words came, as far as DMACR lets it ask.
 abbrev pub room : Beside → Port → ℕ
-room b s = cond (s.settings.enabled && bit b.requests 1) (Port.depth - Port.count s.to_send) 0
+room b s = cond (s.settings.enabled && bit b.requests 1) (Port.depth - count s.to_send) 0
 
 abbrev pub holds : Beside → Port → ℕ
-holds b s = cond (s.settings.enabled && bit b.requests 0) (Port.count s.received) 0
+holds b s = cond (s.settings.enabled && bit b.requests 0) (count s.received) 0
 
 -- ## Reading and writing
 

@@ -1,0 +1,163 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- What the master and the slave share: settings, two queues of sixteen entries, and the events that they
+-- raise.
+from Peripherals.DwI2c.Wire use Times
+use Peripherals.Words
+from Prim.Native.Nat use ℕ, ◌+◌
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+
+pub record Settings : Type 0 where
+  pub master : Bool
+  pub slave : Bool
+  pub fast : Bool  -- which counts are used
+  pub wide_target : Bool  -- ten bits
+  pub wide_own : Bool
+  pub restarts : Bool  -- a master may begin again without a STOP
+  pub only_addressed : Bool  -- a slave tells of a STOP only then
+  pub late_empty : Bool  -- the queue isn't called empty while its last command is at work
+  pub holds_full : Bool  -- the bus waits while the received bytes have no room
+  pub target : ℕ
+  pub special : Bool  -- a general call, or
+  pub start_byte : Bool
+  pub own : ℕ
+  pub slow_high : ℕ
+  pub slow_low : ℕ
+  pub fast_high : ℕ
+  pub fast_low : ℕ
+  pub hold : ℕ
+  pub hold_in : ℕ
+  pub spikes : ℕ
+  pub setup : ℕ
+  pub refuses : Bool  -- a slave takes no data
+  pub answers_all : Bool  -- a slave answers a general call
+
+abbrev pub count_high : Settings → ℕ
+count_high c = cond c.fast c.fast_high c.slow_high
+
+abbrev pub count_low : Settings → ℕ
+count_low c = cond c.fast c.fast_low c.slow_low
+
+-- By table 1105 and 12.2.14.1.
+abbrev pub times : Settings → Times
+times c = record {
+  low = count_low c + 1;
+  high = count_high c + c.spikes + 7;
+  start = count_high c;
+  again = cond c.fast c.fast_high c.slow_low;
+  stop = count_high c;
+  free = count_low c;
+  hold = cond (eqb c.hold 0) 1 c.hold;
+  spikes = c.spikes;
+}
+
+-- What the manual asks of the counts of a master.
+abbrev pub sound : Settings → Bool
+sound c =
+    ltb (c.spikes + 7) (count_low c)
+    && ltb (c.spikes + 5) (count_high c)
+    && leb (c.hold + 1) (count_low c)
+    && leb (count_high c) 65525
+    && eqb c.hold_in 0
+
+pub record Command : Type 0 where
+  pub value : ℕ
+  pub read : Bool
+  pub stop : Bool
+  pub again : Bool
+
+pub record Byte : Type 0 where
+  pub value : ℕ
+  pub first : Bool  -- after an address
+
+pub record Block : Type 0 where
+  pub settings : Settings
+  pub enabled : Bool
+  pub blocked : Bool  -- a master begins with no command
+  pub queue : List Command
+  pub received : List Byte
+  pub arriving : Option Byte  -- a byte on its way to the queue
+  pub events : ℕ  -- those that stay until they are cleared, as a mask
+  pub causes : ℕ  -- of a transmit abort, as a mask
+  pub flushed : ℕ  -- commands that the last abort has dropped
+
+abbrev pub depth : ℕ
+depth = 16
+
+-- ## Events
+
+abbrev pub underflow : ℕ
+underflow = 1
+
+abbrev pub overflow : ℕ
+overflow = 2
+
+abbrev pub full : ℕ
+full = 4
+
+abbrev pub command_lost : ℕ
+command_lost = 8
+
+abbrev pub empty : ℕ
+empty = 0x10
+
+abbrev pub wanted : ℕ
+wanted = 0x20  -- a slave is asked for data
+
+abbrev pub aborted : ℕ
+aborted = 0x40
+
+abbrev pub sent : ℕ
+sent = 0x80  -- a slave's last byte went out
+
+abbrev pub active : ℕ
+active = 0x100
+
+abbrev pub stopped : ℕ
+stopped = 0x200
+
+abbrev pub started : ℕ
+started = 0x400
+
+abbrev pub called : ℕ
+called = 0x800  -- by a general call
+
+abbrev pub restarted : ℕ
+restarted = 0x1000
+
+abbrev pub tell : (event : ℕ) → Block → Block
+tell e b = record b { events = Words.put b.events e }
+
+abbrev pub is_flushed : Block → Bool
+is_flushed b = Words.bit b.events 6
+
+-- A transmit abort empties both queues, and they stay so until it is cleared.
+abbrev pub abort : (causes : ℕ) → Block → Block
+abort why b = record b {
+  queue = [];
+  received = [];
+  arriving = none;
+  events = Words.put b.events aborted;
+  causes = Words.put b.causes why;
+  flushed = Words.count b.queue;
+}
+
+-- ## Received bytes
+
+abbrev pub has_room : Block → Bool
+has_room b = ltb (Words.count b.received) depth
+
+-- The byte on its way comes to the queue, where it is lost if there is no room.
+unfoldable pub settle : Block → Block
+settle b = elim b.arriving [
+  | none ↦ b
+  | some x ↦
+      cond (not b.enabled || is_flushed b) (record b { arriving = none })
+        (cond (has_room b) (record b { arriving = none; received = b.received ++ [ x ] })
+          (cond b.settings.holds_full b (record (tell overflow b) { arriving = none })))
+]
+
+abbrev pub nothing_arrives : Block → Bool
+nothing_arrives b = elim b.arriving [ none ↦ true | some _ ↦ false ]

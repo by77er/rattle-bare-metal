@@ -3,6 +3,7 @@
 from Prim.Native.Nat use bit_and, bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌^◌
 from native.Bool use eqb
 from std.Bool use Bool, cond
+from std.List use List, [], ◌∷◌
 from std.Option use Option, none
 
 abbrev pub only_if : {A : Type 0} → Bool → Option A → Option A
@@ -10,6 +11,9 @@ only_if b x = cond b x none
 
 abbrev pub clear : (mask bits : ℕ) → ℕ
 clear mask bits = bit_xor mask (bit_and mask bits)
+
+abbrev pub put : (mask bits : ℕ) → ℕ
+put mask bits = bit_xor (clear mask bits) bits
 
 abbrev pub flag : Bool → (weight : ℕ) → ℕ
 flag b w = cond b w 0
@@ -25,6 +29,10 @@ field w l n = w / 2 ^ l % 2 ^ n
 
 abbrev pub bit : (word number : ℕ) → Bool
 bit w n = eqb (field w n 1) 1
+
+unfoldable pub count : {A : Type 0} → List A → ℕ
+count [] = 0
+count (_ ∷ rest) = count rest + 1
 
 -- A word of 32 bits turned towards its upper end, where what leaves it comes back at the lower one.
 abbrev pub turned : (word by : ℕ) → ℕ

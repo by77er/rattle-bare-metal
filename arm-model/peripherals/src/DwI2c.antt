@@ -1,0 +1,8 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- The DesignWare I2C controller, DW_apb_i2c, as a master and as a slave.
+pub mod Wire
+pub mod Block
+pub mod Master
+pub mod Slave
+pub mod Port
+pub mod Heard

@@ -1,0 +1,223 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- The two lines of an I2C bus: what is seen of them through the filters, and how a master moves them.
+--
+-- Everyone pulls a line low or lets it go, and it is high while nobody pulls. A step is a cycle of the
+-- block's clock. What a master does is a row of symbols: a bit, a second START, or a STOP. Each begins
+-- while the clock line is low, where the data line moves.
+use Peripherals.Words
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌
+from native.Bool use eqb, leb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.Option use Option, none, some
+
+-- ## What is seen
+
+-- A line, through two flip-flops and a counter that drops what is shorter than `spikes` cycles.
+pub record Filter : Type 0 where
+  pub seen : Bool
+  pub differs : ℕ  -- for how long the line has been different
+
+abbrev pub same : Bool → Bool → Bool
+same a b = cond a b (not b)
+
+unfoldable pub filtered : (spikes : ℕ) (level : Bool) → Filter → Filter
+filtered n x f =
+    cond (same x f.seen) (record f { differs = 0 })
+      (cond (leb (n + 1) f.differs) (record { seen = x; differs = 0 })
+        (record f { differs = f.differs + 1 }))
+
+pub record Bus : Type 0 where
+  pub clock : Filter
+  pub line : Filter
+  pub busy : Bool  -- there was a START, and neither a STOP since nor a long time of calm
+  pub calm : ℕ  -- for how long both lines have been high
+  -- What the last cycle brought.
+  pub rose : Bool  -- the clock line
+  pub fell : Bool
+  pub started : Bool
+  pub stopped : Bool
+
+-- The bus is idle again after `idle` cycles with both lines high.
+unfoldable pub watch : (spikes idle : ℕ) (clock line : Bool) → Bus → Bus
+unfolding filtered
+watch n idle c d b =
+    let c' : Filter = filtered n c b.clock in
+    let d' : Filter = filtered n d b.line in
+    let high : Bool = b.clock.seen && c'.seen in
+    let calm : ℕ = cond (c'.seen && d'.seen) (b.calm + 1) 0 in
+    let started : Bool = high && b.line.seen && not d'.seen in
+    let stopped : Bool = high && not b.line.seen && d'.seen in
+    record {
+      clock = c';
+      line = d';
+      busy = started || b.busy && not stopped && not (leb idle calm);
+      calm = calm;
+      rose = c'.seen && not b.clock.seen;
+      fell = b.clock.seen && not c'.seen;
+      started = started;
+      stopped = stopped;
+    }
+
+abbrev free_line : Filter
+free_line = record { seen = true; differs = 0 }
+
+abbrev pub free_bus : Bus
+free_bus = record {
+  clock = free_line;
+  line = free_line;
+  busy = false;
+  calm = 0;
+  rose = false;
+  fell = false;
+  started = false;
+  stopped = false;
+}
+
+-- ## What a master does
+
+pub data Symbol : Type 0 where
+  send : Bool → Symbol
+  hear : Symbol  -- a bit that the other side sends
+  again : Symbol  -- a START without a STOP before it
+  finish : Symbol  -- a STOP
+
+-- In cycles.
+pub record Times : Type 0 where
+  pub low : ℕ  -- of the clock line
+  pub high : ℕ
+  pub start : ℕ  -- from a START to the clock's fall
+  pub again : ℕ  -- from the clock's rise to a second START
+  pub stop : ℕ  -- from the clock's rise to a STOP
+  pub free : ℕ  -- from a STOP to a START
+  pub hold : ℕ  -- from the clock's fall to a change of the data line
+  pub spikes : ℕ
+
+pub data Phase : Type 0 where
+  rests : Phase
+  starts : (left : ℕ) → Phase
+  -- The clock line is pulled, and for as long as no symbol is given.
+  low : (next : Option Symbol) (since : ℕ) (moved : Bool) → Phase
+  -- It is free, and others may still pull it.
+  rises : Symbol → Phase
+  high : (s : Symbol) (left : ℕ) (zero one : Bool) → Phase  -- with what the data line showed
+
+pub data News : Type 0 where
+  nothing : News
+  begun : News  -- a START, and the clock line is low now
+  got : Bool → News  -- what the data line showed during a bit, and the clock line is low now
+  over : News  -- a STOP
+  beaten : News  -- another master sent a 0 against a 1, and the lines are free now
+
+pub record Lead : Type 0 where
+  pub phase : Phase
+  pub pulls_line : Bool
+  pub news : News
+
+abbrev pub at_rest : Lead
+at_rest = record { phase = Phase.rests; pulls_line = false; news = News.nothing }
+
+abbrev pub pulls_clock : Lead → Bool
+pulls_clock x = elim x.phase [ Phase.low _ _ _ ↦ true | _ ↦ false ]
+
+-- Whether the data line is pulled for a symbol while the clock line is low.
+abbrev pub pulls_for : Symbol → Bool
+pulls_for s = elim s [
+  | Symbol.send b ↦ not b
+  | Symbol.hear ↦ false
+  | Symbol.again ↦ false
+  | Symbol.finish ↦ true
+]
+
+pub record Given : Type 0 where
+  pub begin : Bool  -- a START is wanted
+  pub wanted : Option Symbol  -- the next one
+  -- Left open: whether to go on where only a least time is known, and what a bit is that changed.
+  pub go : Bool
+  pub pick : Bool
+
+abbrev falls : News → Lead → Lead
+falls n x = record x { phase = Phase.low none 0 false; news = n }
+
+abbrev stays : Phase → Lead → Lead
+stays p x = record x { phase = p; news = News.nothing }
+
+-- Whether a 0 on the data line takes the bus away.
+abbrev claims : Symbol → Bool
+claims s = elim s [ Symbol.send b ↦ b | _ ↦ false ]
+
+-- A bit is over.
+abbrev ends_bit : (claims bit : Bool) → Lead → Lead
+ends_bit c v x =
+    cond (c && not v) (record { phase = Phase.rests; pulls_line = false; news = News.beaten })
+      (falls (News.got v) x)
+
+-- The clock line has been seen high for long enough.
+abbrev high_is_over :
+    (times : Times) → Given → Bus → Symbol → Phase → (bit : Bool) → Lead → Option Lead
+high_is_over t g b s p v x =
+    let over : Option Lead = some (ends_bit (claims s) v x) in
+    elim s [
+      | Symbol.send _ ↦ over
+      | Symbol.hear ↦ over
+      | Symbol.again ↦
+          cond g.go
+            (Words.only_if b.line.seen (
+              some
+                (record { phase = Phase.starts t.start; pulls_line = true; news = News.nothing })))
+            (some (stays p x))
+      | Symbol.finish ↦ some (
+          cond g.go (record { phase = Phase.rests; pulls_line = false; news = News.over })
+            (stays p x))
+    ]
+
+-- Cycle `n` with the clock line low.
+abbrev pub held : (times : Times) → Given → (n : ℕ) (moved : Bool) → Option Symbol → Lead → Lead
+held t g n moved next x = elim next [
+  | none ↦ stays (Phase.low none n false) x
+  | some s ↦
+      cond moved
+        (stays
+          (cond (eqb n t.low || leb t.low n && g.go) (Phase.rises s) (Phase.low (some s) n true)) x)
+        (cond (leb t.hold n)
+          (record {
+            phase = Phase.low (some s) n true;
+            pulls_line = pulls_for s;
+            news = News.nothing;
+          })
+          (stays (Phase.low (some s) n false) x))
+]
+
+-- A second START needs the data line, and nobody else may pull the clock line before it or before a STOP.
+-- The bus is as it is seen after this cycle.
+unfoldable pub lead : Times → Given → Bus → Lead → Option Lead
+lead t g b x = elim x.phase [
+  | Phase.rests ↦ some (
+      cond (g.begin && not b.busy && leb t.free b.calm && g.go)
+        (record { phase = Phase.starts t.start; pulls_line = true; news = News.nothing })
+        (stays Phase.rests x))
+  | Phase.starts n ↦
+      some
+        (cond (not b.clock.seen || leb n 1) (falls News.begun x) (stays (Phase.starts (n - 1)) x))
+  | Phase.low next since moved ↦
+      some (held t g (since + 1) moved (elim next [ none ↦ g.wanted | some s ↦ some s ]) x)
+  | Phase.rises s ↦ some (
+      stays
+        (cond b.clock.seen
+          (Phase.high s
+            (elim s [
+              | Symbol.again ↦ t.again
+              | Symbol.finish ↦ t.stop
+              | _ ↦ t.high - (t.spikes + 2)
+            ])
+            (not b.line.seen) b.line.seen)
+          (Phase.rises s))
+        x)
+  | Phase.high s n zero one ↦
+      let zero' : Bool = zero || not b.line.seen in
+      let one' : Bool = one || b.line.seen in
+      let v : Bool = cond (zero' && one') g.pick one' in
+      let over : Option Lead = some (ends_bit (claims s) v x) in
+      cond (not b.clock.seen) (elim s [ Symbol.again ↦ none | Symbol.finish ↦ none | _ ↦ over ])
+        (cond (leb n 1) (high_is_over t g b s (Phase.high s n zero' one') v x)
+          (some (stays (Phase.high s (n - 1) zero' one') x)))
+]

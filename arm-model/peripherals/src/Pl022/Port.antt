@@ -101,10 +101,6 @@ initial = record {
   still = 0;
 }
 
-unfoldable pub count : {A : Type 0} → List A → ℕ
-count [] = 0
-count (_ ∷ rest) = count rest + 1
-
 abbrev pub depth : ℕ
 depth = 8
 
@@ -113,7 +109,7 @@ depth = 8
 -- A word that comes while the queue is full is lost. The timeout may end with a new word.
 abbrev arrive : (noise word : ℕ) → Port → Port
 arrive noise w s =
-    cond (leb depth (count s.received)) (record s { arriving = none; overrun = true })
+    cond (leb depth (Words.count s.received)) (record s { arriving = none; overrun = true })
       (record s {
         arriving = none;
         received = s.received ++ [ w ];
@@ -128,7 +124,7 @@ settle noise s = elim s.arriving [
     timeout =
         s.timeout
         || eqb (noise % 2) 1
-          && not (eqb (count s.received) 0)
+          && not (eqb (Words.count s.received) 0)
           && elim s.work [ Work.rests ↦ true | _ ↦ false ];
   }
   | some (w, n) ↦
@@ -376,14 +372,14 @@ obey noise o s = elim o [
       Words.only_if (not s.settings.enabled || is_idle s)
         (some (record s { settings = record s.settings { enabled = false } }))
   | Order.give w ↦
-      Words.only_if (ltb (count s.to_send) depth)
+      Words.only_if (ltb (Words.count s.to_send) depth)
         (some (record s { to_send = s.to_send ++ [ record { word = w; since = s.time } ] }))
   | Order.take_one ↦ elim s.received [
     | [] ↦ none
     -- Whether an empty queue ends the timeout isn't said.
     | _ ∷ rest ↦ some (record s {
       received = rest;
-      timeout = s.timeout && (not (eqb (count rest) 0) || eqb (noise % 2) 1);
+      timeout = s.timeout && (not (eqb (Words.count rest) 0) || eqb (noise % 2) 1);
     })
   ]
   | Order.forget a b ↦
@@ -447,11 +443,11 @@ abbrev pub raised : Port → ℕ
 raised s =
     Words.flag s.overrun 1
     + Words.flag s.timeout 2
-    + Words.flag (leb 4 (count s.received)) 4
-    + Words.flag (leb (count s.to_send) 4) 8
+    + Words.flag (leb 4 (Words.count s.received)) 4
+    + Words.flag (leb (Words.count s.to_send) 4) 8
 
 abbrev pub is_busy : Port → Bool
-is_busy s = not (eqb (count s.to_send) 0) || elim s.work [ Work.rests ↦ false | _ ↦ true ]
+is_busy s = not (eqb (Words.count s.to_send) 0) || elim s.work [ Work.rests ↦ false | _ ↦ true ]
 
 -- ## The machine
 

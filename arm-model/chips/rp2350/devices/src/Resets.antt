@@ -17,7 +17,9 @@ pub record Resets : Type 0 where
   pub ready : ℕ  -- comes by itself
 
 pub data Name : Type 0 where
-  dma io_bank pads pio0 pio1 pio2 pll_sys pll_usb pwm spi0 spi1 timer0 timer1 uart0 uart1 : Name
+  dma i2c0 i2c1 io_bank pads pio0 pio1 pio2 pll_sys pll_usb pwm spi0 spi1 timer0 timer1 uart0
+        uart1 :
+      Name
 
 abbrev pub number : Name → ℕ
 number = elim [
@@ -30,6 +32,8 @@ number = elim [
   | pll_sys ↦ 14
   | pll_usb ↦ 15
   | pwm ↦ 16
+  | i2c0 ↦ 4
+  | i2c1 ↦ 5
   | spi0 ↦ 18
   | spi1 ↦ 19
   | timer0 ↦ 23

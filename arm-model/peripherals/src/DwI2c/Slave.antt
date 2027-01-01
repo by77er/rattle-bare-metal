@@ -1,0 +1,254 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- A slave: it follows the lines as `Wire` sees them, answers to its address, and may hold the clock
+-- line while it waits for the program.
+use Peripherals.DwI2c.Block
+from Peripherals.DwI2c.Block use Block, Settings
+from Peripherals.DwI2c.Wire use Bus
+use Peripherals.Words
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌
+from native.Bool use eqb, leb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use [], ◌∷◌
+from std.Option use Option, none, some
+
+pub data Next : Type 0 where
+  second : Next  -- the other half of an address
+  to_take : Next
+  to_send : Next
+
+pub data Work : Type 0 where
+  sleeps : Work  -- until a START
+  hears : (bits got : ℕ) (second : Bool) → Work  -- an address
+  answers : Next → Work  -- it pulls the data line for an answer
+  takes : (bits got : ℕ) (first : Bool) → Work
+  stuck : (got : ℕ) (first : Bool) → Work  -- a byte has no room, and the clock line is pulled
+  asks : Work  -- it needs a byte to send, and the clock line is pulled
+  -- The clock line is pulled for a few cycles more, with the first bit of a byte, or an answer, on
+  -- the data line.
+  settles : (left : ℕ) → Option ℕ → Work
+  gives : (bits byte : ℕ) → Work
+  answered : (refused : Bool) → Work
+  quits : Work  -- it was switched off, and lets go when that disturbs nobody
+
+pub record Slave : Type 0 where
+  pub work : Work
+  pub chosen : Bool  -- by its own address, since the last START that wasn't a second one
+  pub wide : Bool  -- and by all ten bits of it
+  pub got_data : Bool
+  pub pulls_clock : Bool
+  pub pulls_line : Bool
+  pub due : Option (Bool × ℕ)  -- what the data line becomes, and when
+
+abbrev pub initial : Slave
+initial = record {
+  work = Work.sleeps;
+  chosen = false;
+  wide = false;
+  got_data = false;
+  pulls_clock = false;
+  pulls_line = false;
+  due = none;
+}
+
+abbrev Both : Type 0
+Both = Block × Slave
+
+-- The data line changes `hold` cycles after the clock line fell, which was seen later than it was, or
+-- up to two cycles later than that.
+abbrev line : (slack : ℕ) (pulls : Bool) → Settings → Slave → Slave
+line slack p c s = record s { due = some (p, c.hold - (c.spikes + 2) + slack % 3) }
+
+abbrev sleep : Slave → Slave
+sleep s = record s { work = Work.sleeps; pulls_clock = false }
+
+-- ## At the clock's fall
+
+-- The eight bits of an address: what it does with them, and whether it answers.
+abbrev address : (got : ℕ) (half : Bool) → Block → Slave → Option (Both × Next)
+address got half b s =
+    let c : Settings = b.settings in
+    let upper : ℕ = 0xf0 + c.own / 256 * 2 in
+    cond half
+      (Words.only_if (eqb got (c.own % 256))
+        (some ((b, record s { chosen = true; wide = true }), Next.to_take)))
+      (cond (eqb got 0)
+        (Words.only_if c.answers_all (some ((Block.tell Block.called b, s), Next.to_take)))
+        (cond c.wide_own
+          (cond (eqb got upper) (some ((b, s), Next.second))
+            (Words.only_if (eqb got (upper + 1) && s.wide) (some ((b, s), Next.to_send))))
+          (Words.only_if (eqb (got / 2) (c.own % 128)) (
+            some ((b, record s { chosen = true }),
+              cond (eqb (got % 2) 1) Next.to_send Next.to_take)))))
+
+abbrev bit_of : (byte number : ℕ) → Bool
+bit_of v k = Words.bit v (7 - k)
+
+-- A byte is needed. For the first one of a transfer, what is in the queue is too old.
+unfoldable need : (slack : ℕ) (first : Bool) → Block → Slave → Both
+need slack first b s =
+    let ask : Block → Both = λ b. (Block.tell Block.wanted b,
+      line slack false b.settings (record s { work = Work.asks; pulls_clock = true })) in
+    elim b.queue [
+      | [] ↦ ask b
+      | d ∷ rest ↦ cond first (ask (Block.abort 0x2000 b)) (
+          cond d.read (ask (Block.abort 0x8000 b)) (record b { queue = rest },
+            line slack (not (bit_of d.value 0)) b.settings
+              (record s { work = Work.gives 0 d.value })))
+    ]
+
+-- Its own answer to a byte of data.
+abbrev keep : (got : ℕ) (first : Bool) → Block → Block
+keep got first b = record b { arriving = some (record { value = got; first = first }) }
+
+unfoldable fall : (slack : ℕ) → Block → Slave → Both
+unfolding need
+fall slack b s =
+    let c : Settings = b.settings in
+    let answer : Next → Both → Both =
+      λ n r. (r.0, line slack true c (record r.1 { work = Work.answers n })) in
+    elim s.work [
+      | Work.hears k got half ↦
+          cond (eqb k 8)
+            (elim (address got half b s) [ none ↦ (b, sleep s) | some (r, n) ↦ answer n r ]) (b, s)
+      | Work.answers n ↦ elim n [
+        | Next.second ↦ (b, line slack false c (record s { work = Work.hears 0 0 true }))
+        | Next.to_take ↦
+            (b, line slack false c (record s { work = Work.takes 0 0 (not s.got_data) }))
+        | Next.to_send ↦ need slack true b s
+      ]
+      | Work.takes k got first ↦
+          cond (not (eqb k 8)) (b, s)
+            (cond c.refuses (b, sleep (record s { got_data = true }))
+              (cond (c.holds_full && not (Block.has_room b))
+                (b, record s { work = Work.stuck got first; pulls_clock = true; got_data = true })
+                (answer Next.to_take (keep got first b, record s { got_data = true }))))
+      | Work.gives k v ↦
+          cond (eqb k 8) (b, s) (b,
+              line slack (leb k 6 && not (bit_of v (k + 1))) c
+                (record s { work = Work.gives (k + 1) v }))
+      | Work.answered refused ↦
+          cond refused
+            (elim b.queue [
+              | [] ↦ (Block.tell Block.sent b, sleep s)
+              | _ ∷ _ ↦ (Block.abort 0x2000 (Block.tell Block.sent b), sleep s)
+            ])
+            (need slack false b s)
+      | _ ↦ (b, s)
+    ]
+
+-- ## At the clock's rise
+
+unfoldable rise : (level : Bool) → Block → Slave → Both
+rise x b s =
+    let add : ℕ → ℕ = λ got. 2 * got + Words.flag x 1 in
+    elim s.work [
+      | Work.hears k got half ↦ (b, record s { work = Work.hears (k + 1) (add got) half })
+      | Work.takes k got first ↦ (b, record s { work = Work.takes (k + 1) (add got) first })
+      | Work.gives k v ↦
+          cond (eqb k 8) (b, record s { work = Work.answered x })
+            (cond (bit_of v k && not x)
+              (Block.abort 0x5000 b, sleep (record s { pulls_line = false; due = none })) (b, s))
+      | _ ↦ (b, s)
+    ]
+
+-- ## While it pulls the clock line
+
+unfoldable wait : Block → Slave → Both
+wait b s =
+    let setup : ℕ = b.settings.setup - 1 in
+    elim s.work [
+      | Work.stuck got first ↦
+          cond (Block.has_room b && Block.nothing_arrives b) (keep got first b,
+              record s { work = Work.settles setup none; pulls_line = true; due = none })
+            (b, s)
+      | Work.asks ↦ elim b.queue [
+        | [] ↦ (b, s)
+        | d ∷ rest ↦
+            cond d.read (Block.abort 0x8000 b, s) (record b { queue = rest },
+                record s {
+                  work = Work.settles setup (some d.value);
+                  pulls_line = not (bit_of d.value 0);
+                  due = none;
+                })
+      ]
+      | Work.settles n v ↦
+          cond (leb n 1) (b,
+              record s {
+                work = elim v [ none ↦ Work.answers Next.to_take | some x ↦ Work.gives 0 x ];
+                pulls_clock = false;
+              })
+            (b, record s { work = Work.settles (n - 1) v })
+      | _ ↦ (b, s)
+    ]
+
+-- ## A cycle
+
+-- The data line may change only while the clock line is low, and only then may the slave begin to pull
+-- that. Otherwise the master is too fast for its settings.
+abbrev in_time : (clock : Bool) (before after : Slave) → Option Slave
+in_time high s t =
+    Words.only_if
+      (not high
+        || cond s.pulls_clock true (not t.pulls_clock)
+          && cond s.pulls_line t.pulls_line (not t.pulls_line))
+      (some t)
+
+abbrev moves : Slave → Slave
+moves s = elim s.due [
+  | none ↦ s
+  | some (p, n) ↦
+      cond (eqb n 0) (record s { pulls_line = p; due = none }) (record s { due = some (p, n - 1) })
+]
+
+abbrev lets_go : Slave → Slave
+lets_go s = record (sleep s) { pulls_line = false; due = none }
+
+-- `choice` is left open, and `clock` is the line itself.
+unfoldable pub serve : (choice : ℕ) (clock : Bool) → Bus → Block → Slave → Option Both
+unfolding fall rise wait
+serve choice clock u b s =
+    let after : Both → Option Both =
+      λ r. elim (in_time clock s (moves r.1)) [ none ↦ none | some t ↦ some (r.0, t) ] in
+    let quits : Bool = elim s.work [ Work.quits ↦ true | _ ↦ false ] in
+    cond u.stopped (some (b, record (lets_go s) { chosen = false; wide = false; got_data = false }))
+      (cond quits
+        (some (b, cond (not clock && not u.clock.seen && eqb (choice % 2) 1) (lets_go s) s))
+        (cond u.started
+          (some (cond s.chosen (Block.tell Block.restarted b) b,
+            record (lets_go s) { work = Work.hears 0 0 false; chosen = false; got_data = false }))
+          (cond u.fell (after (fall (choice / 2) b s))
+            (cond u.rose (after (rise u.line.seen b s)) (after (wait b s))))))
+
+abbrev pub is_idle : Slave → Bool
+is_idle s = elim s.work [
+  | Work.sleeps ↦ not s.pulls_line && elim s.due [ none ↦ true | some _ ↦ false ]
+  | _ ↦ false
+]
+
+abbrev pub works : Slave → Bool
+works s = elim s.work [
+  | Work.gives _ _ ↦ true
+  | Work.settles _ v ↦ elim v [ none ↦ false | some _ ↦ true ]
+  | _ ↦ false
+]
+
+-- Whether it is being sent an address or data.
+abbrev pub is_taking : Slave → Bool
+is_taking s = elim s.work [
+  | Work.hears _ _ _ ↦ true
+  | Work.takes _ _ _ ↦ true
+  | Work.stuck _ _ ↦ true
+  | Work.answers n ↦ elim n [ Next.to_send ↦ false | _ ↦ true ]
+  | _ ↦ false
+]
+
+-- Whether switching it off loses data: that is sure once a byte came, and no byte is under way
+-- without an address.
+abbrev pub loses : (choice : Bool) → Slave → Bool
+loses x s =
+    s.got_data
+    || x && elim s.work [
+      | Work.takes _ _ _ ↦ true
+      | Work.answers n ↦ elim n [ Next.to_take ↦ true | _ ↦ false ]
+      | _ ↦ false
+    ]

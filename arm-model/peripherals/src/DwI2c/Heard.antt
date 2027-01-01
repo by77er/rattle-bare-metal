@@ -1,0 +1,1010 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- What a master puts on the bus is heard. An ear on the two lines, which only knows the rules of the
+-- bus, hears each START, bit and STOP that the master makes, in order, and nothing else. This holds for
+-- all sound times, while the other side answers, stretches the clock and changes the data line, as the
+-- rules let a slave do.
+use Peripherals.DwI2c.Wire
+from Peripherals.DwI2c.Wire use Bus, Filter, Given, Lead, News, Phase, Symbol, Times
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from native.Bool use eqb, eqb-eq-true_iff, leb, leb-eq-false_iff, leb-eq-true_iff
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## The ear
+
+pub data Sound : Type 0 where
+  start : Sound
+  bit : Bool → Sound
+  stop : Sound
+
+-- The lines as they were, and the bit that it took when the clock line rose.
+pub record Ear : Type 0 where
+  pub clock : Bool
+  pub line : Bool
+  pub taken : Option Bool
+  pub heard : List Sound
+
+abbrev pub add : Option Sound → List Sound → List Sound
+add x l = elim x [ none ↦ l | some a ↦ l ++ [ a ] ]
+
+abbrev pub as_bit : Option Bool → Option Sound
+as_bit x = elim x [ none ↦ none | some b ↦ some (bit b) ]
+
+-- A change of the data line under a high clock line is a START or a STOP. Otherwise, a bit ends when
+-- the clock line falls.
+unfoldable pub hears : (clock line : Bool) → Ear → Ear
+hears true d e =
+    cond e.clock
+      (cond (Wire.same d e.line) e (record {
+        clock = true;
+        line = d;
+        taken = none;
+        heard = add (some (cond d stop start)) e.heard;
+      }))
+      (record { clock = true; line = d; taken = some d; heard = e.heard })
+hears false d e = record {
+  clock = false;
+  line = d;
+  taken = none;
+  heard = cond e.clock (add (as_bit e.taken) e.heard) e.heard;
+}
+
+-- ## A master, a slave and the ear
+
+pub record World : Type 0 where
+  pub lead : Lead
+  pub bus : Bus
+  pub other : Bool  -- whether the other side lets the data line go
+  pub ear : Ear
+  pub said : List Sound  -- what the master has done
+
+pub record Input : Type 0 where
+  pub given : Given
+  pub clock : Bool  -- what the other side lets go
+  pub line : Bool
+
+abbrev is_bit : Phase → Bool
+is_bit p = elim p [
+  | Phase.rests ↦ false
+  | Phase.starts _ ↦ false
+  | Phase.low _ _ _ ↦ true
+  | Phase.rises s ↦ elim s [ Symbol.finish ↦ false | _ ↦ true ]
+  | Phase.high s _ _ _ ↦ elim s [ Symbol.finish ↦ false | _ ↦ true ]
+]
+
+-- The rules for a slave. It pulls the clock line only when that is low already, leaves the data line
+-- alone while the clock line is high, and doesn't pull it then around a START or a STOP.
+pub record Fair (clock : Bool) (i : Input) (w : World) : Type 0 where
+  pub stretches : w.ear.clock ≡ true → Wire.pulls_clock w.lead ≡ false → i.clock ≡ true
+  pub still : w.ear.clock ≡ true → clock ≡ true → i.line ≡ w.other
+  pub away : clock ≡ true → is_bit w.lead.phase ≡ false → i.line ≡ true
+
+-- What the master did in a cycle.
+abbrev told : Phase → Lead → Option Sound
+told p l = elim l.phase [
+  | Phase.rests ↦ elim p [ Phase.high _ _ _ _ ↦ some stop | _ ↦ none ]
+  | Phase.starts _ ↦ elim p [ Phase.starts _ ↦ none | _ ↦ some start ]
+  | Phase.low _ _ _ ↦ elim p [
+    | Phase.high s _ _ _ ↦ elim s [
+      | Symbol.send b ↦ some (bit b)
+      | _ ↦ elim l.news [ News.got v ↦ some (bit v) | _ ↦ none ]
+    ]
+    | _ ↦ none
+  ]
+  | _ ↦ none
+]
+
+abbrev pin_clock : Input → World → Bool
+pin_clock i w = not (Wire.pulls_clock w.lead) && i.clock
+
+abbrev pin_line : Input → World → Bool
+pin_line i w = not w.lead.pulls_line && i.line
+
+-- One cycle, in which no other master wins the bus.
+pub record Goes (t : Times) (idle : ℕ) (i : Input) (w w' : World) : Type 0 where
+  pub fair : Fair (pin_clock i w) i w
+  pub bus : w'.bus ≡ Wire.watch t.spikes idle (pin_clock i w) (pin_line i w) w.bus
+  pub leads :
+      Wire.lead t i.given (Wire.watch t.spikes idle (pin_clock i w) (pin_line i w) w.bus) w.lead
+      ≡ some w'.lead
+  pub unbeaten : w'.lead.news ≡ News.beaten → ⊥
+  pub other : w'.other ≡ i.line
+  pub ear : w'.ear ≡ hears (pin_clock i w) (pin_line i w) w.ear
+  pub said : w'.said ≡ add (told w.lead.phase w'.lead) w.said
+
+pub data Run (t : Times) (idle : ℕ) : World → World → Type 0 where
+  done : (w : World) → Run t idle w w
+  then : (i : Input) (w w' w'' : World) → Goes t idle i w w' → Run t idle w' w'' → Run t idle w w''
+
+-- ## The filters
+
+some_is : {A : Type 0} {x y : A} → some x ≡ some y → x ≡ y
+some_is e = cc only e
+
+-- A line that has been at `x` for `k` cycles at least, or is seen so already.
+pub Close : Bool → ℕ → Filter → Type 0
+Close x k f = (f.seen ≡ x) ⊎ (k ≤ f.differs)
+
+closer :
+    (n : ℕ) (x : Bool) (k : ℕ) (f : Filter) → Close x k f → Close x (k + 1) (Wire.filtered n x f)
+unfolding Close Wire.filtered
+closer n x k f = go x f.seen f.differs
+  where
+    go : (x s : Bool) (d : ℕ)
+        → Close x k (record { seen = s; differs = d })
+        → Close x (k + 1) (Wire.filtered n x (record { seen = s; differs = d }))
+    go true true d _ = inl refl
+    go false false d _ = inl refl
+    go true false d (inl e) = absurd (cc only e)
+    go false true d (inl e) = absurd (cc only e)
+    go true false d (inr h) = late (leb (n + 1) d)
+      where
+        late : (b : Bool)
+            → Close true (k + 1) (
+                cond b
+                  (record { seen = true; differs = 0 })
+                  (record { seen = false; differs = d + 1 }))
+        late true = inl refl
+        late false = inr omega
+    go false true d (inr h) = late (leb (n + 1) d)
+      where
+        late : (b : Bool)
+            → Close false (k + 1) (
+                cond b
+                  (record { seen = false; differs = 0 })
+                  (record { seen = true; differs = d + 1 }))
+        late true = inl refl
+        late false = inr omega
+
+-- It is seen once that was long enough.
+caught : (n : ℕ) (x : Bool) (f : Filter) → Close x (n + 1) f → (Wire.filtered n x f).seen ≡ x
+unfolding Close Wire.filtered
+caught n x f = go x f.seen f.differs
+  where
+    go : (x s : Bool) (d : ℕ)
+        → Close x (n + 1) (record { seen = s; differs = d })
+        → (Wire.filtered n x (record { seen = s; differs = d })).seen ≡ x
+    go true true d _ = refl
+    go false false d _ = refl
+    go true false d (inl e) = absurd (cc only e)
+    go false true d (inl e) = absurd (cc only e)
+    go true false d (inr h) = rw ((leb-eq-true_iff (n + 1) d).1 h) refl
+    go false true d (inr h) = rw ((leb-eq-true_iff (n + 1) d).1 h) refl
+
+-- The clock line after `k` low cycles.
+pub data Low (n k : ℕ) : Filter → Type 0 where
+  seen : Low n k (record { seen = false; differs = 0 })
+  unseen : (d : ℕ) → k ≤ d → d ≤ n + 1 → Low n k (record { seen = true; differs = d })
+
+lower : (n k : ℕ) (f : Filter) → Low n k f → Low n (k + 1) (Wire.filtered n false f)
+unfolding Wire.filtered
+lower n k _ seen = seen
+lower n k _ (unseen d a b) = go (leb (n + 1) d) refl
+  where
+    go : (x : Bool)
+        → leb (n + 1) d ≡ x
+        → Low n (k + 1) (
+            cond x (record { seen = false; differs = 0 }) (record { seen = true; differs = d + 1 }))
+    go true _ = seen
+    go false e = unseen (d + 1) omega (late ((leb-eq-false_iff (n + 1) d).0 e))
+      where
+        late : d < n + 1 → d + 1 ≤ n + 1
+        late h = omega h
+
+is_low : (n k : ℕ) (f : Filter) → n + 2 ≤ k → Low n k f → f ≡ record { seen = false; differs = 0 }
+is_low n k _ h seen = refl
+is_low n k _ h (unseen d a b) = absurd (omega (h, a, b))
+
+-- ## Where the three are
+
+-- What the data line shows while the clock line is high.
+abbrev shown : Symbol → (other : Bool) → Bool
+shown s o = not (Wire.pulls_for s) && o
+
+pub data Fits (t : Times) : World → Type 0 where
+  calm : (b : Bus) (n : News) (o : Bool) (x : Option Bool) (h s : List Sound)
+      → b.clock.seen ≡ true
+      → h ≡ s
+      → Fits t (record {
+        lead = record { phase = Phase.rests; pulls_line = false; news = n };
+        bus = b;
+        other = o;
+        ear = record { clock = true; line = true; taken = x; heard = h };
+        said = s;
+      })
+  closing : (b : Bus) (n : News) (o : Bool) (x : Option Bool) (h s : List Sound)
+      → b.clock.seen ≡ true
+      → h ++ [ stop ] ≡ s
+      → Fits t (record {
+        lead = record { phase = Phase.rests; pulls_line = false; news = n };
+        bus = b;
+        other = o;
+        ear = record { clock = true; line = false; taken = x; heard = h };
+        said = s;
+      })
+  opening : (k : ℕ) (b : Bus) (n : News) (o : Bool) (x : Option Bool) (h s : List Sound)
+      → b.clock.seen ≡ true
+      → h ++ [ start ] ≡ s
+      → Fits t (record {
+        lead = record { phase = Phase.starts k; pulls_line = true; news = n };
+        bus = b;
+        other = o;
+        ear = record { clock = true; line = true; taken = x; heard = h };
+        said = s;
+      })
+  opened : (k : ℕ) (b : Bus) (n : News) (o : Bool) (h s : List Sound)
+      → b.clock.seen ≡ true
+      → h ≡ s
+      → Fits t (record {
+        lead = record { phase = Phase.starts k; pulls_line = true; news = n };
+        bus = b;
+        other = o;
+        ear = record { clock = true; line = false; taken = none; heard = h };
+        said = s;
+      })
+  fallen : (p : Bool) (b : Bus) (n : News) (o d : Bool) (x : Option Bool) (h s : List Sound)
+      → b.clock ≡ record { seen = true; differs = 0 }
+      → add (as_bit x) h ≡ s
+      → Fits t (record {
+        lead = record { phase = Phase.low none 0 false; pulls_line = p; news = n };
+        bus = b;
+        other = o;
+        ear = record { clock = true; line = d; taken = x; heard = h };
+        said = s;
+      })
+  held :
+      (next : Option Symbol) (k : ℕ) (p : Bool) (b : Bus) (n : News) (o d : Bool) (h s : List Sound)
+      → Low t.spikes k b.clock
+      → h ≡ s
+      → Fits t (record {
+        lead = record { phase = Phase.low next k false; pulls_line = p; news = n };
+        bus = b;
+        other = o;
+        ear = record { clock = false; line = d; taken = none; heard = h };
+        said = s;
+      })
+  set : (y : Symbol) (k : ℕ) (b : Bus) (n : News) (o d : Bool) (h s : List Sound)
+      → Low t.spikes k b.clock
+      → h ≡ s
+      → Fits t (record {
+        lead = record {
+          phase = Phase.low (some y) k true;
+          pulls_line = Wire.pulls_for y;
+          news = n;
+        };
+        bus = b;
+        other = o;
+        ear = record { clock = false; line = d; taken = none; heard = h };
+        said = s;
+      })
+  rising : (y : Symbol) (b : Bus) (n : News) (o d : Bool) (h s : List Sound)
+      → b.clock ≡ record { seen = false; differs = 0 }
+      → h ≡ s
+      → Fits t (record {
+        lead = record { phase = Phase.rises y; pulls_line = Wire.pulls_for y; news = n };
+        bus = b;
+        other = o;
+        ear = record { clock = false; line = d; taken = none; heard = h };
+        said = s;
+      })
+  risen : (y : Symbol) (k : ℕ) (b : Bus) (n : News) (o : Bool) (h s : List Sound)
+      → b.clock ≡ record { seen = false; differs = k }
+      → Close (shown y o) k b.line
+      → 1 ≤ k
+      → h ≡ s
+      → Fits t (record {
+        lead = record { phase = Phase.rises y; pulls_line = Wire.pulls_for y; news = n };
+        bus = b;
+        other = o;
+        ear = record { clock = true; line = shown y o; taken = some (shown y o); heard = h };
+        said = s;
+      })
+  up : (y : Symbol) (k : ℕ) (b : Bus) (n : News) (o : Bool) (h s : List Sound)
+      → b.clock.seen ≡ true
+      → b.line.seen ≡ shown y o
+      → h ≡ s
+      → Fits t (record {
+        lead = record {
+          phase = Phase.high y k (not (shown y o)) (shown y o);
+          pulls_line = Wire.pulls_for y;
+          news = n;
+        };
+        bus = b;
+        other = o;
+        ear = record { clock = true; line = shown y o; taken = some (shown y o); heard = h };
+        said = s;
+      })
+
+-- ## Every cycle keeps it
+
+module _ (t : Times) (idle : ℕ) (long : t.spikes + 2 ≤ t.low) where
+  abbrev next_bus : Input → World → Bus
+  next_bus i w = Wire.watch t.spikes idle (pin_clock i w) (pin_line i w) w.bus
+
+  abbrev after : Input → World → Lead → World
+  after i w l = record {
+    lead = l;
+    bus = next_bus i w;
+    other = i.line;
+    ear = hears (pin_clock i w) (pin_line i w) w.ear;
+    said = add (told w.lead.phase l) w.said;
+  }
+
+  Kept : Input → World → Type 0
+  Kept i w =
+      (l : Lead)
+      → Wire.lead t i.given (next_bus i w) w.lead ≡ some l
+      → (l.news ≡ News.beaten → ⊥)
+      → Fits t (after i w l)
+
+  from_lead : (P : Lead → Type 0) (x l : Lead) → some x ≡ some l → P x → P l
+  from_lead P x l e p = subst P (some_is e) p
+
+  stays_seen : (x : Bool) (f : Filter) → f.seen ≡ x → (Wire.filtered t.spikes x f).seen ≡ x
+  unfolding Close
+  stays_seen x f e = caught t.spikes x f (inl e)
+
+  abbrev lets : Given → (clock line : Bool) → Input
+  lets g c a = record { given = g; clock = c; line = a }
+
+  abbrev resting : Bus → News → Bool → Bool → Option Bool → (h s : List Sound) → World
+  resting b n o d x h s = record {
+    lead = record { phase = Phase.rests; pulls_line = false; news = n };
+    bus = b;
+    other = o;
+    ear = record { clock = true; line = d; taken = x; heard = h };
+    said = s;
+  }
+
+  quiet :
+      (g : Given) (c a : Bool) (b : Bus) (n : News) (o d : Bool) (x : Option Bool)
+      (h s : List Sound)
+      → c ≡ true
+      → a ≡ true
+      → b.clock.seen ≡ true
+      → cond d h (h ++ [ stop ]) ≡ s
+      → Kept (lets g c a) (resting b n o d x h s)
+  unfolding Kept Wire.lead Wire.watch hears
+  quiet g false a b n o d x h s c_up _ _ _ l _ _ = absurd (cc only c_up)
+  quiet g true false b n o d x h s _ a_up _ _ l _ _ = absurd (cc only a_up)
+  quiet g true true b n o true x h s _ _ high e l leads _ =
+      from_lead (λ l. Fits t (after (lets g true true) (resting b n o true x h s) l)) _ l leads
+        (go _)
+    where
+      go : (q : Bool)
+          → Fits t (
+              after (lets g true true) (resting b n o true x h s) (
+                cond q
+                  (record { phase = Phase.starts t.start; pulls_line = true; news = News.nothing })
+                  (record { phase = Phase.rests; pulls_line = false; news = News.nothing })))
+      go true = opening _ _ _ _ _ _ _ (stays_seen true b.clock high) (ap (λ l. l ++ [ start ]) e)
+      go false = calm _ _ _ _ _ _ (stays_seen true b.clock high) e
+  quiet g true true b n o false x h s _ _ high e l leads _ =
+      from_lead (λ l. Fits t (after (lets g true true) (resting b n o false x h s) l)) _ l leads
+        (go _)
+    where
+      go : (q : Bool)
+          → Fits t (
+              after (lets g true true) (resting b n o false x h s) (
+                cond q
+                  (record { phase = Phase.starts t.start; pulls_line = true; news = News.nothing })
+                  (record { phase = Phase.rests; pulls_line = false; news = News.nothing })))
+      go true = opening _ _ _ _ _ _ _ (stays_seen true b.clock high) (ap (λ l. l ++ [ start ]) e)
+      go false = calm _ _ _ _ _ _ (stays_seen true b.clock high) e
+
+  high_clock : (f : Filter)
+      → f.seen ≡ true
+      → Wire.filtered t.spikes true f ≡ record { seen = true; differs = 0 }
+  unfolding Wire.filtered
+  high_clock f = go f.seen f.differs
+    where
+      go : (s : Bool) (d : ℕ)
+          → s ≡ true
+          → Wire.filtered t.spikes true (record { seen = s; differs = d })
+            ≡ record { seen = true; differs = 0 }
+      go true d _ = refl
+      go false d e = absurd (cc only e)
+
+  abbrev starting : ℕ → Bus → News → Bool → Bool → Option Bool → (h s : List Sound) → World
+  starting k b n o d x h s = record {
+    lead = record { phase = Phase.starts k; pulls_line = true; news = n };
+    bus = b;
+    other = o;
+    ear = record { clock = true; line = d; taken = x; heard = h };
+    said = s;
+  }
+
+  -- The data line is low, so the ear has heard the START after this cycle.
+  begins :
+      (g : Given) (a : Bool) (k : ℕ) (b : Bus) (n : News) (o d : Bool) (x : Option Bool)
+      (h s : List Sound)
+      → b.clock.seen ≡ true
+      → (d ≡ true × (h ++ [ start ] ≡ s)) ⊎ (d ≡ false × ((x ≡ none) × (h ≡ s)))
+      → Kept (lets g true a) (starting k b n o d x h s)
+  unfolding Kept Wire.lead Wire.watch hears
+  begins g a k b n o true x h s high (inr p) l _ _ = absurd (cc only p.0)
+  begins g a k b n o false x h s high (inl p) l _ _ = absurd (cc only p.0)
+  begins g a k b n o true x h s high (inl (_, e)) l leads _ =
+      from_lead (λ l. Fits t (after (lets g true a) (starting k b n o true x h s) l)) _ l leads
+        (go _)
+    where
+      go : (q : Bool)
+          → Fits t (
+              after (lets g true a) (starting k b n o true x h s) (
+                cond q
+                  (record { phase = Phase.low none 0 false; pulls_line = true; news = News.begun })
+                  (record {
+                    phase = Phase.starts (k - 1);
+                    pulls_line = true;
+                    news = News.nothing;
+                  })))
+      go true = fallen _ _ _ _ _ _ _ _ (high_clock b.clock high) e
+      go false = opened _ _ _ _ _ _ (stays_seen true b.clock high) e
+  begins g a k b n o false (some x) h s high (inr (_, (y, e))) l _ _ = absurd (cc only y)
+  begins g a k b n o false none h s high (inr (_, (_, e))) l leads _ =
+      from_lead (λ l. Fits t (after (lets g true a) (starting k b n o false none h s) l)) _ l leads
+        (go _)
+    where
+      go : (q : Bool)
+          → Fits t (
+              after (lets g true a) (starting k b n o false none h s) (
+                cond q
+                  (record { phase = Phase.low none 0 false; pulls_line = true; news = News.begun })
+                  (record {
+                    phase = Phase.starts (k - 1);
+                    pulls_line = true;
+                    news = News.nothing;
+                  })))
+      go true = fallen _ _ _ _ _ _ _ _ (high_clock b.clock high) e
+      go false = opened _ _ _ _ _ _ (stays_seen true b.clock high) e
+
+  abbrev sinking :
+      Option Symbol
+      → ℕ
+      → (moved p : Bool) → Bus
+      → News
+      → (o c d : Bool) → Option Bool
+      → (h s : List Sound) → World
+  sinking y k m p b n o c d x h s = record {
+    lead = record { phase = Phase.low y k m; pulls_line = p; news = n };
+    bus = b;
+    other = o;
+    ear = record { clock = c; line = d; taken = x; heard = h };
+    said = s;
+  }
+
+  -- While the clock line is low, the data line has not moved yet, or
+  waits :
+      (i : Input) (y : Option Symbol) (k : ℕ) (p : Bool) (b : Bus) (n : News) (o c d : Bool)
+      (x : Option Bool) (h s : List Sound)
+      → Low t.spikes k b.clock
+      → cond c (add (as_bit x) h) h ≡ s
+      → Kept i (sinking y k false p b n o c d x h s)
+  unfolding Kept Wire.lead Wire.watch hears
+  waits i y k p b n o c d x h s low e l leads _ =
+      from_lead (λ l. Fits t (after i w l)) _ l leads (go _)
+    where
+      w : World
+      w = sinking y k false p b n o c d x h s
+
+      go : (z : Option Symbol) → Fits t (after i w (Wire.held t i.given (k + 1) false z w.lead))
+      go none = held _ _ _ _ _ _ _ _ _ (lower t.spikes k b.clock low) e
+      go (some z) = by_time (leb t.hold (k + 1))
+        where
+          by_time : (q : Bool)
+              → Fits t (
+                  after i w (
+                    cond q
+                      (record {
+                        phase = Phase.low (some z) (k + 1) true;
+                        pulls_line = Wire.pulls_for z;
+                        news = News.nothing;
+                      })
+                      (record {
+                        phase = Phase.low (some z) (k + 1) false;
+                        pulls_line = p;
+                        news = News.nothing;
+                      })))
+          by_time true = set _ _ _ _ _ _ _ _ (lower t.spikes k b.clock low) e
+          by_time false = held _ _ _ _ _ _ _ _ _ (lower t.spikes k b.clock low) e
+
+  -- it shows the next symbol.
+  shows : (i : Input) (y : Symbol) (k : ℕ) (b : Bus) (n : News) (o d : Bool) (h s : List Sound)
+      → Low t.spikes k b.clock
+      → h ≡ s
+      → Kept i (sinking (some y) k true (Wire.pulls_for y) b n o false d none h s)
+  unfolding Kept Wire.lead Wire.watch hears
+  shows i y k b n o d h s low e l leads _ =
+      from_lead (λ l. Fits t (after i w l)) _ l leads
+        (go (eqb (k + 1) t.low) (leb t.low (k + 1)) i.given.go refl refl)
+    where
+      w : World
+      w = sinking (some y) k true (Wire.pulls_for y) b n o false d none h s
+
+      over :
+          t.low ≤ k + 1
+          → Fits t (
+              after i w (record {
+                phase = Phase.rises y;
+                pulls_line = Wire.pulls_for y;
+                news = News.nothing;
+              }))
+      over h =
+          rising _ _ _ _ _ _ _ (is_low t.spikes (k + 1) _ omega (lower t.spikes k b.clock low)) e
+
+      go : (q r g : Bool)
+          → eqb (k + 1) t.low ≡ q
+          → leb t.low (k + 1) ≡ r
+          → Fits t (
+              after i w (record {
+                phase = cond (q || r && g) (Phase.rises y) (Phase.low (some y) (k + 1) true);
+                pulls_line = Wire.pulls_for y;
+                news = News.nothing;
+              }))
+      go true r g q_is _ = over (ends ((eqb-eq-true_iff (k + 1) t.low).0 q_is))
+        where
+          ends : k + 1 ≡ t.low → t.low ≤ k + 1
+          ends h = omega h
+      go false true true _ r_is = over ((leb-eq-true_iff t.low (k + 1)).0 r_is)
+      go false true false _ _ = set _ _ _ _ _ _ _ _ (lower t.spikes k b.clock low) e
+      go false false g _ _ = set _ _ _ _ _ _ _ _ (lower t.spikes k b.clock low) e
+
+  abbrev going_up : Symbol → Bus → News → (o c d : Bool) → Option Bool → (h s : List Sound) → World
+  going_up y b n o c d x h s = record {
+    lead = record { phase = Phase.rises y; pulls_line = Wire.pulls_for y; news = n };
+    bus = b;
+    other = o;
+    ear = record { clock = c; line = d; taken = x; heard = h };
+    said = s;
+  }
+
+  -- What the master does then hangs on whether it sees the clock line up.
+  sees : (g : Given) (b : Bus) (y : Symbol) (n : News) (P : Lead → Type 0) (l : Lead)
+      → Wire.lead t g b (record { phase = Phase.rises y; pulls_line = Wire.pulls_for y; news = n })
+        ≡ some l
+      → (b.clock.seen ≡ false
+          → P (record {
+            phase = Phase.rises y;
+            pulls_line = Wire.pulls_for y;
+            news = News.nothing;
+          }))
+      → (b.clock.seen ≡ true
+          → (k : ℕ)
+          → P (record {
+            phase = Phase.high y k (not b.line.seen) b.line.seen;
+            pulls_line = Wire.pulls_for y;
+            news = News.nothing;
+          }))
+      → P l
+  unfolding Wire.lead
+  sees g b y n P l leads waits goes = subst P (some_is leads) (go b.clock.seen refl)
+    where
+      len : ℕ
+      len = elim y [ Symbol.again ↦ t.again | Symbol.finish ↦ t.stop | _ ↦ t.high - (t.spikes + 2) ]
+
+      go : (q : Bool)
+          → b.clock.seen ≡ q
+          → P (record {
+            phase = cond q (Phase.high y len (not b.line.seen) b.line.seen) (Phase.rises y);
+            pulls_line = Wire.pulls_for y;
+            news = News.nothing;
+          })
+      go true e = goes e len
+      go false e = waits e
+
+  -- Somebody still pulls it.
+  stretched :
+      (g : Given) (a : Bool) (y : Symbol) (b : Bus) (n : News) (o d : Bool) (h s : List Sound)
+      → b.clock ≡ record { seen = false; differs = 0 }
+      → h ≡ s
+      → Kept (lets g false a) (going_up y b n o false d none h s)
+  unfolding Kept Wire.watch hears Wire.filtered
+  stretched g a y b n o d h s low e l leads _ =
+      sees g (next_bus (lets g false a) w) y n (λ l. Fits t (after (lets g false a) w l)) l leads
+        (λ _. rising _ _ _ _ _ _ _ still e) λ up _. absurd (no_ (ap (λ f. f.seen) still) up)
+    where
+      w : World
+      w = going_up y b n o false d none h s
+
+      still : Wire.filtered t.spikes false b.clock ≡ record { seen = false; differs = 0 }
+      still = rw low refl
+
+      no_ : {x : Bool} → x ≡ false → x ≡ true → ⊥
+      no_ p q = cc only (p, q)
+
+  -- It has been up for `k` cycles.
+  climbs :
+      (g : Given) (a : Bool) (y : Symbol) (k : ℕ) (b : Bus) (n : News) (o c d : Bool)
+      (x : Option Bool) (h s : List Sound)
+      → b.clock ≡ record { seen = false; differs = k }
+      → Close (shown y a) k b.line
+      → hears true (shown y a) (record { clock = c; line = d; taken = x; heard = h })
+        ≡ record { clock = true; line = shown y a; taken = some (shown y a); heard = h }
+      → h ≡ s
+      → Kept (lets g true a) (going_up y b n o c d x h s)
+  unfolding Kept Wire.watch Wire.filtered Close
+  climbs g a y k b n o c d x h s low near ear e l leads _ =
+      subst (λ q. Fits t (with_ear l q)) (sym ear)
+        (sees g (next_bus (lets g true a) w) y n (λ l. Fits t (with_ear l heard_it)) l leads not_yet
+          now)
+    where
+      w : World
+      w = going_up y b n o c d x h s
+
+      heard_it : Ear
+      heard_it = record { clock = true; line = shown y a; taken = some (shown y a); heard = h }
+
+      with_ear : Lead → Ear → World
+      with_ear l q = record (after (lets g true a) w l) { ear = q }
+
+      clock' : Filter
+      clock' = Wire.filtered t.spikes true b.clock
+
+      turns :
+          clock' ≡ cond
+            (leb (t.spikes + 1) k)
+            (record { seen = true; differs = 0 })
+            (record { seen = false; differs = k + 1 })
+      turns = rw low refl
+
+      not_yet :
+          clock'.seen ≡ false
+          → Fits t (
+              with_ear
+                (record {
+                  phase = Phase.rises y;
+                  pulls_line = Wire.pulls_for y;
+                  news = News.nothing;
+                })
+                heard_it)
+      not_yet q =
+          risen y (k + 1) _ _ a h s (go (leb (t.spikes + 1) k) turns)
+            (closer t.spikes (shown y a) k b.line near) omega e
+        where
+          go : (r : Bool)
+              → clock' ≡ cond r
+                  (record { seen = true; differs = 0 })
+                  (record { seen = false; differs = k + 1 })
+              → clock' ≡ record { seen = false; differs = k + 1 }
+          go false p = p
+          go true p = absurd (clash (ap (λ f. f.seen) p) q)
+            where
+              clash : {x : Bool} → x ≡ true → x ≡ false → ⊥
+              clash p q = cc only (p, q)
+
+      now :
+          clock'.seen ≡ true
+          → (m : ℕ)
+          → Fits t (
+              with_ear
+                (record {
+                  phase =
+                      Phase.high y m
+                        (not (Wire.filtered t.spikes (shown y a) b.line).seen)
+                        (Wire.filtered t.spikes (shown y a) b.line).seen;
+                  pulls_line = Wire.pulls_for y;
+                  news = News.nothing;
+                })
+                heard_it)
+      now q m =
+          subst
+            (λ z. Fits t (
+              with_ear
+                (record {
+                  phase = Phase.high y m (not z) z;
+                  pulls_line = Wire.pulls_for y;
+                  news = News.nothing;
+                })
+                heard_it))
+            (sym line) (up y m _ _ a h s q line e)
+        where
+          enough : (r : Bool)
+              → leb (t.spikes + 1) k ≡ r
+              → clock' ≡ cond r
+                  (record { seen = true; differs = 0 })
+                  (record { seen = false; differs = k + 1 })
+              → t.spikes + 1 ≤ k
+          enough true r _ = (leb-eq-true_iff (t.spikes + 1) k).0 r
+          enough false _ p = absurd (clash (ap (λ f. f.seen) p) q)
+            where
+              clash : {x : Bool} → x ≡ false → x ≡ true → ⊥
+              clash p q = cc only (p, q)
+
+          more :
+              t.spikes + 1 ≤ k
+              → Close (shown y a) k b.line
+              → Close (shown y a) (t.spikes + 1) b.line
+          more _ (inl p) = inl p
+          more le (inr p) = inr omega
+
+          line : (Wire.filtered t.spikes (shown y a) b.line).seen ≡ shown y a
+          line =
+              caught t.spikes (shown y a) b.line
+                (more (enough (leb (t.spikes + 1) k) refl turns) near)
+
+  -- What it does hangs on two bits of what it sees.
+  abbrev seeing : Bus → (c d : Bool) → Bus
+  seeing b c d = record b { clock = record b.clock { seen = c }; line = record b.line { seen = d } }
+
+  by_seen : (g : Given) (b : Bus) (x : Lead) (c d : Bool)
+      → b.clock.seen ≡ c
+      → b.line.seen ≡ d
+      → Wire.lead t g (seeing b c d) x ≡ Wire.lead t g b x
+  by_seen g b x c d p q =
+      subst (λ c. Wire.lead t g (seeing b c d) x ≡ Wire.lead t g b x) p
+        (subst (λ d. Wire.lead t g (seeing b b.clock.seen d) x ≡ Wire.lead t g b x) q refl)
+
+  same_line : (q : Bool) (h : List Sound)
+      → hears true q (record { clock = true; line = q; taken = some q; heard = h })
+        ≡ record { clock = true; line = q; taken = some q; heard = h }
+  unfolding hears
+  same_line true h = refl
+  same_line false h = refl
+
+  abbrev topping : Symbol → ℕ → Bus → News → (o : Bool) (h s : List Sound) → World
+  topping y k b n o h s = record {
+    lead = record {
+      phase = Phase.high y k (not (shown y o)) (shown y o);
+      pulls_line = Wire.pulls_for y;
+      news = n;
+    };
+    bus = b;
+    other = o;
+    ear = record { clock = true; line = shown y o; taken = some (shown y o); heard = h };
+    said = s;
+  }
+
+  either : {X Y : Option Lead} (q : Bool) (P : Type 0) (l : Lead)
+      → cond q X Y ≡ some l
+      → (X ≡ some l → P)
+      → (Y ≡ some l → P)
+      → P
+  either true P l e x y = x e
+  either false P l e x y = y e
+
+  -- Until the symbol is over, the clock line stays up and the data line as it is.
+  abbrev at_top : Given → Symbol → ℕ → Bus → News → (o : Bool) (h s : List Sound) → Lead → World
+  at_top g y k b n o h s l = record (after (lets g true o) (topping y k b n o h s) l) {
+    ear = record { clock = true; line = shown y o; taken = some (shown y o); heard = h };
+  }
+
+  abbrev top_bus : Given → Symbol → ℕ → Bus → News → (o : Bool) (h s : List Sound) → Bus
+  top_bus g y k b n o h s = next_bus (lets g true o) (topping y k b n o h s)
+
+  seen_so : (g : Given) (y : Symbol) (k : ℕ) (b : Bus) (n : News) (o : Bool) (h s : List Sound)
+      → b.clock.seen ≡ true
+      → b.line.seen ≡ shown y o
+      → ((l : Lead)
+          → Wire.lead t g
+              (seeing (top_bus g y k b n o h s) true (shown y o))
+              (topping y k b n o h s).lead
+            ≡ some l
+          → (l.news ≡ News.beaten → ⊥)
+          → Fits t (at_top g y k b n o h s l))
+      → Kept (lets g true o) (topping y k b n o h s)
+  unfolding Kept Wire.watch
+  seen_so g y k b n o h s high line f l leads unbeaten =
+      subst (λ q. Fits t (record (after (lets g true o) (topping y k b n o h s) l) { ear = q }))
+        (sym (same_line (shown y o) h))
+        (f l
+          (by_seen g (top_bus g y k b n o h s) (topping y k b n o h s).lead true (shown y o)
+              (stays_seen true b.clock high) (stays_seen (shown y o) b.line line)
+            ∙ leads)
+          unbeaten)
+
+  tops : (g : Given) (y : Symbol) (k : ℕ) (b : Bus) (n : News) (o : Bool) (h s : List Sound)
+      → b.clock.seen ≡ true
+      → b.line.seen ≡ shown y o
+      → h ≡ s
+      → Kept (lets g true o) (topping y k b n o h s)
+  unfolding Wire.lead Wire.watch
+  tops g (Symbol.send true) k b n true h s high line e =
+      seen_so g _ k b n _ h s high line λ l leads _.
+        either _ _ l leads
+          (λ p.
+            from_lead (λ l. Fits t (at_top g (Symbol.send true) k b n true h s l)) _ l p
+              (fallen _ _ _ _ _ _ _ _ (high_clock b.clock high) (ap (λ l. l ++ [ bit true ]) e)))
+          λ p.
+            from_lead (λ l. Fits t (at_top g (Symbol.send true) k b n true h s l)) _ l p
+              (up (Symbol.send true) _ _ _ true _ _ (stays_seen true b.clock high)
+                (stays_seen true b.line line) e)
+  tops g (Symbol.send true) k b n false h s high line e =
+      seen_so g _ k b n _ h s high line λ l leads unbeaten.
+        either _ _ l leads (λ p. absurd (unbeaten (sym (ap (λ l. l.news) (some_is p)))))
+          λ p.
+            from_lead (λ l. Fits t (at_top g (Symbol.send true) k b n false h s l)) _ l p
+              (up (Symbol.send true) _ _ _ false _ _ (stays_seen true b.clock high)
+                (stays_seen false b.line line) e)
+  tops g (Symbol.send false) k b n o h s high line e =
+      seen_so g _ k b n _ h s high line λ l leads _.
+        either _ _ l leads
+          (λ p.
+            from_lead (λ l. Fits t (at_top g (Symbol.send false) k b n o h s l)) _ l p
+              (fallen _ _ _ _ _ _ _ _ (high_clock b.clock high) (ap (λ l. l ++ [ bit false ]) e)))
+          λ p.
+            from_lead (λ l. Fits t (at_top g (Symbol.send false) k b n o h s l)) _ l p
+              (up (Symbol.send false) _ _ _ o _ _ (stays_seen true b.clock high)
+                (stays_seen false b.line line) e)
+  tops g Symbol.hear k b n true h s high line e = seen_so g _ k b n _ h s high line λ l leads _.
+      either _ _ l leads
+        (λ p.
+          from_lead (λ l. Fits t (at_top g Symbol.hear k b n true h s l)) _ l p
+            (fallen _ _ _ _ _ _ _ _ (high_clock b.clock high) (ap (λ l. l ++ [ bit true ]) e)))
+        λ p.
+          from_lead (λ l. Fits t (at_top g Symbol.hear k b n true h s l)) _ l p
+            (up Symbol.hear _ _ _ true _ _ (stays_seen true b.clock high)
+              (stays_seen true b.line line) e)
+  tops g Symbol.hear k b n false h s high line e = seen_so g _ k b n _ h s high line λ l leads _.
+      either _ _ l leads
+        (λ p.
+          from_lead (λ l. Fits t (at_top g Symbol.hear k b n false h s l)) _ l p
+            (fallen _ _ _ _ _ _ _ _ (high_clock b.clock high) (ap (λ l. l ++ [ bit false ]) e)))
+        λ p.
+          from_lead (λ l. Fits t (at_top g Symbol.hear k b n false h s l)) _ l p
+            (up Symbol.hear _ _ _ false _ _ (stays_seen true b.clock high)
+              (stays_seen false b.line line) e)
+  tops g Symbol.again k b n true h s high line e = seen_so g _ k b n _ h s high line λ l leads _.
+      either
+        {X = cond g.go
+          (some (record { phase = Phase.starts t.start; pulls_line = true; news = News.nothing }))
+          (some (record {
+            phase = Phase.high Symbol.again k false true;
+            pulls_line = false;
+            news = News.nothing;
+          }))}
+        _ _ l leads
+        (λ q.
+          either _ _ l q
+            (λ p.
+              from_lead (λ l. Fits t (at_top g Symbol.again k b n true h s l)) _ l p
+                (opening _ _ _ _ _ _ _ (stays_seen true b.clock high) (ap (λ l. l ++ [ start ]) e)))
+            λ p.
+              from_lead (λ l. Fits t (at_top g Symbol.again k b n true h s l)) _ l p
+                (up Symbol.again _ _ _ true _ _ (stays_seen true b.clock high)
+                  (stays_seen true b.line line) e))
+        λ p.
+          from_lead (λ l. Fits t (at_top g Symbol.again k b n true h s l)) _ l p
+            (up Symbol.again _ _ _ true _ _ (stays_seen true b.clock high)
+              (stays_seen true b.line line) e)
+  tops g Symbol.again k b n false h s high line e = seen_so g _ k b n _ h s high line λ l leads _.
+      either
+        {X = cond g.go none (
+          some (record {
+            phase = Phase.high Symbol.again k true false;
+            pulls_line = false;
+            news = News.nothing;
+          }))}
+        _ _ l leads
+        (λ q.
+          either {X = none} _ _ l q (λ p. absurd (cc only p))
+            λ p.
+              from_lead (λ l. Fits t (at_top g Symbol.again k b n false h s l)) _ l p
+                (up Symbol.again _ _ _ false _ _ (stays_seen true b.clock high)
+                  (stays_seen false b.line line) e))
+        λ p.
+          from_lead (λ l. Fits t (at_top g Symbol.again k b n false h s l)) _ l p
+            (up Symbol.again _ _ _ false _ _ (stays_seen true b.clock high)
+              (stays_seen false b.line line) e)
+  tops g Symbol.finish k b n o h s high line e = seen_so g _ k b n _ h s high line λ l leads _.
+      either _ _ l leads
+        (λ q. from_lead (λ l. Fits t (at_top g Symbol.finish k b n o h s l)) _ l q (by_go g.go))
+        λ p.
+          from_lead (λ l. Fits t (at_top g Symbol.finish k b n o h s l)) _ l p
+            (up Symbol.finish _ _ _ o _ _ (stays_seen true b.clock high)
+              (stays_seen false b.line line) e)
+    where
+      by_go : (q : Bool)
+          → Fits t (
+              at_top g Symbol.finish k b n o h s (
+                cond q
+                  (record { phase = Phase.rests; pulls_line = false; news = News.over })
+                  (record {
+                    phase = Phase.high Symbol.finish k true false;
+                    pulls_line = true;
+                    news = News.nothing;
+                  })))
+      by_go true = closing _ _ _ _ _ _ (stays_seen true b.clock high) (ap (λ l. l ++ [ stop ]) e)
+      by_go false =
+          up Symbol.finish _ _ _ o _ _ (stays_seen true b.clock high) (stays_seen false b.line line)
+            e
+
+  -- ## Together
+
+  kept_by : (i : Input) (w : World) → Fits t w → Fair (pin_clock i w) i w → Kept i w
+  unfolding Close hears
+  kept_by i _ (calm b n o x h s high e) fair =
+      quiet i.given i.clock i.line b n o true x h s up_ (fair.away (ap (λ c. c) up_) refl) high e
+    where
+      up_ : i.clock ≡ true
+      up_ = fair.stretches refl refl
+  kept_by i _ (closing b n o x h s high e) fair =
+      quiet i.given i.clock i.line b n o false x h s (fair.stretches refl refl)
+        (fair.away (fair.stretches refl refl) refl) high e
+  kept_by i _ (opening k b n o x h s high e) fair =
+      subst (λ c. Kept (lets i.given c i.line) (starting k b n o true x h s))
+        (sym (fair.stretches refl refl))
+        (begins i.given i.line k b n o true x h s high (inl (refl, e)))
+  kept_by i _ (opened k b n o h s high e) fair =
+      subst (λ c. Kept (lets i.given c i.line) (starting k b n o false none h s))
+        (sym (fair.stretches refl refl))
+        (begins i.given i.line k b n o false none h s high (inr (refl, (refl, e))))
+  kept_by i _ (fallen p b n o d x h s low e) fair =
+      waits i none 0 p b n o true d x h s (subst (Low t.spikes 0) (sym low) (unseen 0 omega omega))
+        e
+  kept_by i _ (held y k p b n o d h s low e) fair = waits i y k p b n o false d none h s low e
+  kept_by i _ (set y k b n o d h s low e) fair = shows i y k b n o d h s low e
+  kept_by i _ (rising y b n o d h s low e) fair = go i.clock
+    where
+      go : (c : Bool) → Kept (lets i.given c i.line) (going_up y b n o false d none h s)
+      go false = stretched i.given i.line y b n o d h s low e
+      go true = climbs i.given i.line y 0 b n o false d none h s low (inr omega) refl e
+  kept_by i _ (risen y k b n o h s low near _ e) fair =
+      subst (λ c. Kept (lets i.given c i.line) w) (sym up_)
+        (subst (λ a. Kept (lets i.given true a) w) (sym (fair.still refl up_))
+          (climbs i.given o y k b n o true (shown y o) (some (shown y o)) h s low near
+            (same_line (shown y o) h) e))
+    where
+      w : World
+      w = going_up y b n o true (shown y o) (some (shown y o)) h s
+
+      up_ : i.clock ≡ true
+      up_ = fair.stretches refl refl
+  kept_by i _ (up y k b n o h s high line e) fair =
+      subst (λ c. Kept (lets i.given c i.line) (topping y k b n o h s)) (sym up_)
+        (subst (λ a. Kept (lets i.given true a) (topping y k b n o h s)) (sym (fair.still refl up_))
+          (tops i.given y k b n o h s high line e))
+    where
+      up_ : i.clock ≡ true
+      up_ = fair.stretches refl refl
+
+  pub kept : (i : Input) (w w' : World) → Fits t w → Goes t idle i w w' → Fits t w'
+  unfolding Kept
+  kept i w w' f m =
+      subst (λ x. Fits t (record w' { bus = x })) (sym m.bus)
+        (subst (λ x. Fits t (record w' { bus = next_bus i w; other = x })) (sym m.other)
+          (subst (λ x. Fits t (record w' { bus = next_bus i w; other = i.line; ear = x }))
+            (sym m.ear)
+            (subst (λ x. Fits t (record (after i w w'.lead) { said = x })) (sym m.said)
+              (kept_by i w f m.fair w'.lead m.leads m.unbeaten))))
+
+  pub always : (w w' : World) → Fits t w → Run t idle w w' → Fits t w'
+  always w _ f (done _) = f
+  always w w'' f (then i _ w' _ m rest) = always w' w'' (kept i w w' f m) rest
+
+-- ## What follows
+
+-- The ear is one sound behind at most.
+pub heard : (t : Times) (w : World)
+    → Fits t w
+    → (w.ear.heard ≡ w.said) ⊎ ((x : Sound) × (w.ear.heard ++ [ x ] ≡ w.said))
+heard t _ (calm _ _ _ _ _ _ _ e) = inl e
+heard t _ (closing _ _ _ _ _ _ _ e) = inr (stop, e)
+heard t _ (opening _ _ _ _ _ _ _ _ e) = inr (start, e)
+heard t _ (opened _ _ _ _ _ _ _ e) = inl e
+heard t _ (fallen _ _ _ _ _ none _ _ _ e) = inl e
+heard t _ (fallen _ _ _ _ _ (some b) _ _ _ e) = inr (bit b, e)
+heard t _ (held _ _ _ _ _ _ _ _ _ _ e) = inl e
+heard t _ (set _ _ _ _ _ _ _ _ _ e) = inl e
+heard t _ (rising _ _ _ _ _ _ _ _ e) = inl e
+heard t _ (risen _ _ _ _ _ _ _ _ _ _ e) = inl e
+heard t _ (up _ _ _ _ _ _ _ _ _ e) = inl e
+
+-- Before anything happens, with the bus at rest.
+abbrev pub before : World
+before = record {
+  lead = Wire.at_rest;
+  bus = Wire.free_bus;
+  other = true;
+  ear = record { clock = true; line = true; taken = none; heard = [] };
+  said = [];
+}
+
+-- So whatever the master does in any number of cycles, the ear hears just that.
+pub arrives : (t : Times) (idle : ℕ)
+    → t.spikes + 2 ≤ t.low
+    → (w : World) → Run t idle before w
+    → (w.ear.heard ≡ w.said) ⊎ ((x : Sound) × (w.ear.heard ++ [ x ] ≡ w.said))
+arrives t idle long w r = heard t w (always t idle long before w (calm _ _ _ _ _ _ refl refl) r)

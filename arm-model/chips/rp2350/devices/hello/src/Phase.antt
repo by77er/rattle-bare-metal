@@ -19,6 +19,7 @@ use RP2350Devices.Pll
 use RP2350Devices.Registers.Dma as DmaRegisters
 use RP2350Devices.Registers.Pio as PioRegisters
 use RP2350Devices.Registers.Pwm as PwmRegisters
+use RP2350Devices.Registers.I2c as I2cRegisters
 use RP2350Devices.Registers.Spi as SpiRegisters
 use RP2350Devices.Ticks
 use RP2350Devices.Timer
@@ -178,6 +179,8 @@ build m s d = record {
     pwm_gates = PwmRegisters.shut;
     spi0 = SpiRegisters.fresh;
     spi1 = SpiRegisters.fresh;
+    i2c0 = I2cRegisters.fresh;
+    i2c1 = I2cRegisters.fresh;
   };
   ports = Ports.all;
 }

@@ -1,0 +1,296 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- The registers of an I2C block (12.2.17), which is Synopsys' DW_apb_i2c.
+use Peripherals.DwI2c.Block
+from Peripherals.DwI2c.Block use Settings
+use Peripherals.DwI2c.Master
+use Peripherals.DwI2c.Port
+from Peripherals.DwI2c.Port use Input, Order, Port, What
+use Peripherals.DwI2c.Slave
+from Peripherals.Words use bit, count, field, flag
+from Prim.Native.Nat use bit_and, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌
+from RP2350.Registers use Way
+use RP2350Devices.Block as Registers
+from RP2350Devices.Face use Face
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+
+pub record Beside : Type 0 where
+  pub many : ℕ  -- IC_RX_TL
+  pub few : ℕ  -- IC_TX_TL
+  pub mask : ℕ
+  pub requests : ℕ  -- IC_DMA_CR
+  pub few_for_dma : ℕ
+  pub many_for_dma : ℕ
+
+abbrev pub initial : Beside
+initial = record {
+  many = 0;
+  few = 0;
+  mask = 0x8ff;
+  requests = 0;
+  few_for_dma = 0;
+  many_for_dma = 0;
+}
+
+-- The port, of which nothing is known once it has done what isn't defined, until its next reset.
+pub record I2c : Type 0 where
+  pub port : Option Port
+  pub beside : Beside
+
+-- ## Settings as words
+
+abbrev at_least : (least value : ℕ) → ℕ
+at_least n v = cond (ltb v n) n v
+
+abbrev control : Settings → ℕ
+control c =
+    flag c.master 1
+    + cond c.fast 4 2
+    + flag c.wide_own 8
+    + flag c.wide_target 0x10
+    + flag c.restarts 0x20
+    + flag (not c.slave) 0x40
+    + flag c.only_addressed 0x80
+    + flag c.late_empty 0x100
+    + flag c.holds_full 0x200
+
+-- Only the value 1 asks for the standard speed: the other ones that aren't allowed become 2.
+abbrev with_control : ℕ → Settings → Settings
+with_control w c = record c {
+  master = bit w 0;
+  fast = not (eqb (field w 1 2) 1);
+  wide_own = bit w 3;
+  wide_target = bit w 4;
+  restarts = bit w 5;
+  slave = not (bit w 6);
+  only_addressed = bit w 7;
+  late_empty = bit w 8;
+  holds_full = bit w 9;
+}
+
+abbrev target : Settings → ℕ
+target c = c.target + flag c.start_byte 0x400 + flag c.special 0x800
+
+abbrev with_target : ℕ → Settings → Settings
+with_target w c = record c { target = w % 0x400; start_byte = bit w 10; special = bit w 11 }
+
+abbrev holding : Settings → ℕ
+holding c = c.hold + 0x10000 * c.hold_in
+
+abbrev with_holding : ℕ → Settings → Settings
+with_holding w c = record c { hold = w % 0x10000; hold_in = field w 16 8 }
+
+abbrev at_reset : Settings
+at_reset = record {
+  master = true;
+  slave = false;
+  fast = true;
+  wide_target = false;
+  wide_own = false;
+  restarts = true;
+  only_addressed = false;
+  late_empty = false;
+  holds_full = false;
+  target = 0x55;
+  special = false;
+  start_byte = false;
+  own = 0x55;
+  slow_high = 0x28;
+  slow_low = 0x2f;
+  fast_high = 6;
+  fast_low = 0x0d;
+  hold = 1;
+  hold_in = 0;
+  spikes = 7;
+  setup = 0x64;
+  refuses = false;
+  answers_all = true;
+}
+
+abbrev pub fresh : I2c
+fresh = record {
+  port = some (record Port.initial { block = record (Port.initial).block { settings = at_reset } });
+  beside = initial;
+}
+
+-- ## Words that are only read
+
+unfoldable pub status : Port → ℕ
+status s =
+    let to_send : ℕ = cond s.block.enabled (count s.block.queue) 0 in
+    let came : ℕ = count s.block.received in
+    flag (Port.is_busy s) 1
+    + flag (ltb to_send Block.depth) 2
+    + flag (eqb to_send 0) 4
+    + flag (not (eqb came 0)) 8
+    + flag (leb Block.depth came) 0x10
+    + flag (not (Master.is_idle s.master)) 0x20
+    + flag (not (Slave.is_idle s.slave)) 0x40
+
+abbrev pub masked : Beside → Port → ℕ
+masked b s = bit_and (Port.raised b.many b.few s) b.mask
+
+abbrev pub asks : Beside → Port → Bool
+asks b s = not (eqb (masked b s) 0)
+
+abbrev switches : Port → ℕ
+switches s = flag s.block.enabled 1 + flag (Master.ends s.master) 2 + flag s.block.blocked 4
+
+-- ## For the DMA
+
+-- How many commands or bytes it asks for. Whether it asks while the block is off isn't said, and it
+-- doesn't here.
+abbrev pub room : Beside → Port → ℕ
+room b s = cond (s.block.enabled && bit b.requests 1) (b.few_for_dma + 1 - count s.block.queue) 0
+
+abbrev pub holds : Beside → Port → ℕ
+holds b s = cond (s.block.enabled && bit b.requests 0) (count s.block.received - b.many_for_dma) 0
+
+-- ## Reading and writing
+
+-- All that a program can clear.
+abbrev clearable : ℕ
+clearable = 0x1feb
+
+-- Most of the registers that clear an event don't say what they give.
+unfoldable pub read : (noise offset : ℕ) → Beside → Port → Option (ℕ × List Order)
+unfolding status
+read noise o b s = Registers.at o [
+  (0x00, gives (control c)),
+  (0x04, gives (target c)),
+  (0x08, gives c.own),
+  -- What an empty queue gives isn't said.
+  (0x10,
+      some
+        (elim s.block.received [
+          | [] ↦ noise % 0x100 + noise / 0x100 % 2 * 0x800
+          | x ∷ _ ↦ x.value + flag x.first 0x800
+        ],
+          [ Order.take ])),
+  (0x14, gives c.slow_high),
+  (0x18, gives c.slow_low),
+  (0x1c, gives c.fast_high),
+  (0x20, gives c.fast_low),
+  (0x2c, gives (masked b s)),
+  (0x30, gives b.mask),
+  (0x34, gives (Port.raised b.many b.few s)),
+  (0x38, gives b.many),
+  (0x3c, gives b.few),
+  (0x40, clears clearable),
+  (0x44, clears Block.underflow),
+  (0x48, clears Block.overflow),
+  (0x4c, clears Block.command_lost),
+  (0x50, clears Block.wanted),
+  (0x54, clears Block.aborted),
+  (0x58, clears Block.sent),
+  (0x5c, some (field s.block.events 8 1, [ Order.forget Block.active ])),
+  (0x60, clears Block.stopped),
+  (0x64, clears Block.started),
+  (0x68, clears Block.called),
+  (0x6c, gives (switches s)),
+  (0x70, gives (status s)),
+  (0x74, gives (cond s.block.enabled (count s.block.queue) 0)),
+  (0x78, gives (count s.block.received)),
+  (0x7c, gives (holding c)),
+  (0x80, gives (s.block.causes + s.block.flushed * 0x800000)),
+  (0x84, gives (flag c.refuses 1)),
+  (0x88, gives b.requests),
+  (0x8c, gives b.few_for_dma),
+  (0x90, gives b.many_for_dma),
+  (0x94, gives c.setup),
+  (0x98, gives (flag c.answers_all 1)),
+  -- Before it is off, two bits may show anything.
+  (0x9c,
+      gives (
+        cond s.block.enabled 1
+          (cond (Port.is_busy s) (1 + noise % 4 * 2) (flag s.cut 2 + flag s.lost 4)))),
+  (0xa0, gives c.spikes),
+  (0xa8, clears Block.restarted),
+  (0xf4, gives 0),
+  (0xf8, gives 0x3230312a),
+  (0xfc, gives 0x44570140),
+]
+  where
+    c : Settings
+    c = s.block.settings
+
+    gives : ℕ → Option (ℕ × List Order)
+    gives v = some (v, [])
+
+    clears : (events : ℕ) → Option (ℕ × List Order)
+    clears e = some (noise % 2, [ Order.forget e ])
+
+-- Settings that are written while the block is on stay as they are.
+unfoldable pub write : Way → (offset value : ℕ) → Beside → Port → Option (Beside × List Order)
+write w o v b s = Registers.at o [
+  (0x00, sets 0x3ff (control c) with_control),
+  (0x04, sets 0xfff (target c) with_target),
+  (0x08, sets 0x3ff c.own λ x c. record c { own = x }),
+  (0x10,
+      Registers.plainly w (
+        orders
+          [ Order.give
+              (record { value = v % 0x100; read = bit v 8; stop = bit v 9; again = bit v 10 }) ])),
+  (0x14, sets 0xffff c.slow_high λ x c. record c { slow_high = at_least 6 x }),
+  (0x18, sets 0xffff c.slow_low λ x c. record c { slow_low = at_least 8 x }),
+  (0x1c, sets 0xffff c.fast_high λ x c. record c { fast_high = at_least 6 x }),
+  (0x20, sets 0xffff c.fast_low λ x c. record c { fast_low = at_least 8 x }),
+  (0x30, some (record b { mask = Registers.stored w 0x1fff b.mask v }, [])),
+  (0x38, some (record b { many = at_most (Registers.stored w 0xff b.many v) }, [])),
+  (0x3c, some (record b { few = at_most (Registers.stored w 0xff b.few v) }, [])),
+  (0x6c, switched (Registers.stored w 7 (switches s) v)),
+  (0x7c, sets 0xffffff (holding c) with_holding),
+  (0x84, sets 1 (flag c.refuses 1) λ x c. record c { refuses = eqb x 1 }),
+  (0x88, some (record b { requests = Registers.stored w 3 b.requests v }, [])),
+  (0x8c, some (record b { few_for_dma = Registers.stored w 0xf b.few_for_dma v }, [])),
+  (0x90, some (record b { many_for_dma = Registers.stored w 0xf b.many_for_dma v }, [])),
+  (0x94, sets 0xff c.setup λ x c. record c { setup = x }),
+  -- Whether this one changes while the block is on isn't said.
+  (0x98,
+      let x : ℕ = Registers.stored w 1 (flag c.answers_all 1) v in
+        cond (eqb x (flag c.answers_all 1)) (orders [])
+          (orders [ Order.configure (record c { answers_all = eqb x 1 }) ])),
+  (0xa0, sets 0xff c.spikes λ x c. record c { spikes = at_least 1 x }),
+]
+  where
+    c : Settings
+    c = s.block.settings
+
+    orders : List Order → Option (Beside × List Order)
+    orders l = some (b, l)
+
+    at_most : ℕ → ℕ
+    at_most x = cond (ltb Block.depth x) Block.depth x
+
+    sets : (mask old : ℕ) → (ℕ → Settings → Settings) → Option (Beside × List Order)
+    sets mask old change =
+        let x : ℕ = Registers.stored w mask old v in
+        cond (s.block.enabled || eqb x old) (orders []) (orders [ Order.configure (change x c) ])
+
+    -- A master can be told to begin with no command only while it has none. An abort can't be taken
+    -- back, and is ignored while the block is off.
+    switched : ℕ → Option (Beside × List Order)
+    switched x =
+        Registers.only_if
+          (not (bit x 2)
+            || s.block.blocked
+            || Master.is_idle s.master && eqb (count s.block.queue) 0)
+          (orders (
+            Order.block (bit x 2)
+            ∷ Order.switch (bit x 0)
+            ∷ cond (bit x 1 && s.block.enabled && not (Master.ends s.master)) [ Order.give_up ] []))
+
+module _ (noise : ℕ) where
+  unfoldable inputs : List Order → List Input
+  inputs [] = []
+  inputs (o ∷ rest) = record { noise = noise; what = What.order o } ∷ inputs rest
+
+  pub face : Face Port.machine Beside
+  unfolding read write
+  face = record {
+    before = [];
+    read = λ o b s. elim (read noise o b s) [ none ↦ none | some r ↦ some (r.0, inputs r.1) ];
+    write = λ w o v b s. elim (write w o v b s) [ none ↦ none | some r ↦ some (r.0, inputs r.1) ];
+  }

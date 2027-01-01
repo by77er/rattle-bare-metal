@@ -1,0 +1,260 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- A master: from commands to the symbols of `Wire`, byte by byte.
+use Peripherals.DwI2c.Block
+from Peripherals.DwI2c.Block use Block, Command, Settings
+from Peripherals.DwI2c.Wire use News, Symbol
+use Peripherals.Words
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌
+from native.Bool use eqb, ltb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use [], ◌∷◌
+from std.Option use Option, none, some
+
+-- What a byte is.
+pub data Part : Type 0 where
+  wakes : Part  -- the START byte
+  calls : Part  -- a general call
+  seven : (reads : Bool) → Part  -- an address of seven bits
+  upper : (reads : Bool) → Part  -- one of ten: its first byte, always for a write
+  lower : (reads : Bool) → Part
+  upper_again : Part  -- its first byte for a read, after a second START
+  sends : Command → Part
+  takes : Command → Part
+
+pub data Work : Type 0 where
+  idle : Work
+  opens : Work  -- it waits for the bus, or for the end of its START
+  -- Nine bits, the last of which is the answer. After nine, the next byte isn't known yet.
+  goes : Part → (bits got : ℕ) (first : Bool) → Work
+  turns : Part → Work  -- towards a second START
+  closes : (why : ℕ) → Work  -- towards a STOP, and an abort unless `why` is 0
+
+pub record Master : Type 0 where
+  pub work : Work
+  pub gives_up : Bool  -- an abort was asked for
+
+abbrev pub initial : Master
+initial = record { work = Work.idle; gives_up = false }
+
+abbrev is_data : Part → Bool
+is_data p = elim p [ Part.sends _ ↦ true | Part.takes _ ↦ true | _ ↦ false ]
+
+abbrev is_read : Part → Bool
+is_read p = elim p [ Part.takes _ ↦ true | _ ↦ false ]
+
+abbrev byte_of : Settings → Part → ℕ
+byte_of c p = elim p [
+  | Part.wakes ↦ 1
+  | Part.calls ↦ 0
+  | Part.seven r ↦ c.target % 128 * 2 + Words.flag r 1
+  | Part.upper _ ↦ 0xf0 + c.target / 256 * 2
+  | Part.lower _ ↦ c.target % 256
+  | Part.upper_again ↦ 0xf1 + c.target / 256 * 2
+  | Part.sends d ↦ d.value
+  | Part.takes _ ↦ 0xff
+]
+
+-- How a transfer for a command begins, after its START.
+abbrev address : Settings → (reads : Bool) → Part
+address c r =
+    cond c.special (cond c.start_byte (cond c.wide_target (Part.upper r) (Part.seven r)) Part.calls)
+      (cond c.wide_target (Part.upper r) (Part.seven r))
+
+abbrev opening : Settings → (reads : Bool) → Part
+opening c r = cond (c.special && c.start_byte) Part.wakes (address c r)
+
+abbrev part_for : Command → Part
+part_for d = cond d.read (Part.takes d) (Part.sends d)
+
+abbrev differs : Bool → Bool → Bool
+differs a b = cond a (not b) b
+
+-- Whether a command needs a START of its own after another.
+abbrev apart : Command → Command → Bool
+apart c d = d.again || differs c.read d.read
+
+-- ## Between bytes
+
+-- A word about what was open: `short` has a master that has written to an address of ten bits send just
+-- its first byte to read from there.
+abbrev after_command : (short : Bool) → Command → Block → Work → Block × Work
+after_command short c b now =
+    cond c.stop (b, Work.closes 0)
+      (elim b.queue [
+        | [] ↦ (b, now)
+        | d ∷ rest ↦
+            cond (apart c d) (b,
+                cond b.settings.restarts
+                  (Work.turns (
+                    cond
+                      (short
+                        && b.settings.wide_target
+                        && not b.settings.special
+                        && d.read
+                        && not c.read)
+                      Part.upper_again (address b.settings d.read)))
+                  (Work.closes 0))
+              (record b { queue = rest }, Work.goes (part_for d) 0 0 false)
+      ])
+
+abbrev first_command : Block → Work → Block × Work
+first_command b now = elim b.queue [
+  | [] ↦ (b, now)
+  | d ∷ rest ↦
+      cond (d.read && b.settings.special && not b.settings.start_byte) (b, Work.closes 0x20)
+        (record b { queue = rest }, Work.goes (part_for d) 0 0 true)
+]
+
+-- A byte and its answer are over.
+abbrev after : (short gives_up : Bool) → Part → (got : ℕ) → Block → Work → Block × Work
+after short gives_up p got b now =
+    let refused : Bool = eqb (got % 2) 1 in
+    let or : ℕ → Block × Work → Block × Work =
+      λ why r. cond refused (b, Work.closes why) (cond gives_up (b, Work.closes 0x10000) r) in
+    elim p [
+      | Part.wakes ↦
+          cond refused
+            (cond gives_up (b, Work.closes 0x10000)
+              (elim b.queue [
+                | [] ↦ (b, now)
+                | d ∷ _ ↦ (b, Work.turns (address b.settings d.read))
+              ]))
+            (b, Work.closes 0x80)
+      | Part.calls ↦ or 0x10 (first_command b now)
+      | Part.seven _ ↦ or 1 (first_command b now)
+      | Part.upper r ↦ or 2 (b, Work.goes (Part.lower r) 0 0 false)
+      | Part.lower r ↦ or 4 (cond r (b, Work.turns Part.upper_again) (first_command b now))
+      | Part.upper_again ↦ or 2 (first_command b now)
+      | Part.sends c ↦ or 8 (after_command short c b now)
+      | Part.takes c ↦ cond gives_up (b, Work.closes 0x10000) (after_command short c b now)
+    ]
+
+-- Before a START: what can't be done at all.
+abbrev refusal : Settings → Command → ℕ
+refusal c d =
+    Words.flag (c.special && c.start_byte && not c.restarts) 0x200
+    + Words.flag (not c.special && c.wide_target && d.read && not c.restarts) 0x400
+
+pub record Told : Type 0 where
+  pub block : Block
+  pub master : Master
+
+abbrev told : Master → Block × Work → Told
+told m r = record { block = r.0; master = record m { work = r.1 } }
+
+-- A command that waits begins, unless it can't.
+abbrev begins : Block → Master → Option Told
+begins b m = elim b.queue [
+  | [] ↦ some (told m (b, Work.idle))
+  | d ∷ _ ↦ cond (b.blocked || not b.enabled) (some (told m (b, Work.idle))) (
+      cond (eqb (refusal b.settings d) 0)
+        (Words.only_if (Block.sound b.settings) (some (told m (b, Work.opens))))
+        (some (told m (Block.abort (refusal b.settings d) b, Work.idle))))
+]
+
+-- Bit `k` of a byte as it is sent, from the upper end.
+abbrev sends_bit : Settings → Part → (k : ℕ) → Bool
+sends_bit c p k = Words.bit (byte_of c p) (7 - k)
+
+-- What the wire tells. `choice` is left open.
+unfoldable pub hears : (choice : ℕ) → News → Block → Master → Option Told
+hears choice n b m = elim m.work [
+  | Work.idle ↦ begins b m
+  | Work.opens ↦ elim n [
+    | News.begun ↦ elim b.queue [
+      | [] ↦ none
+      | d ∷ _ ↦ some (told m (b, Work.goes (opening b.settings d.read) 0 0 false))
+    ]
+    | _ ↦ some (told m (b, m.work))
+  ]
+  | Work.turns p ↦ elim n [
+    | News.begun ↦ some (told m (b, Work.goes p 0 0 false))
+    | _ ↦ some (told m (b, m.work))
+  ]
+  | Work.closes why ↦ elim n [
+    | News.over ↦ some (record {
+      block = cond (eqb why 0) b (Block.abort why b);
+      master = cond (eqb why 0) (record m { work = Work.idle }) initial;
+    })
+    -- The abort may come before the STOP.
+    | _ ↦ some (
+        cond (eqb why 0 || eqb (choice % 2) 0) (told m (b, m.work)) (record {
+          block = Block.abort why b;
+          master = record { work = Work.closes 0; gives_up = false };
+        }))
+  ]
+  | Work.goes p k got first ↦
+      let over : ℕ → ℕ → Block → Told = λ k got b.
+        cond (eqb k 9)
+          (told m (after (eqb (choice / 2 % 2) 1) m.gives_up p got b (Work.goes p k got first)))
+          (told m (b, Work.goes p k got first)) in
+      elim n [
+        | News.got v ↦
+            let got' : ℕ = 2 * got + Words.flag v 1 in
+            let byte : Block = elim p [
+              | Part.takes _ ↦
+                  cond (eqb k 7)
+                    (record b { arriving = some (record { value = got'; first = first }) })
+                    (cond (eqb k 8) (Block.settle b) b)
+              | _ ↦ b
+            ] in
+            some (over (k + 1) got' byte)
+        | News.beaten ↦ some (record { block = Block.abort 0x1000 b; master = initial })
+        | _ ↦ some (over k got b)
+      ]
+]
+
+-- ## The next symbol
+
+-- The answer to a byte that came. The last byte before a START or a STOP is refused, so it has to wait
+-- for the next command, and also for room if the bus has to wait for that.
+abbrev answer : Block → (gives_up : Bool) → Command → Option Symbol
+answer b gives_up c = Words.only_if (not b.settings.holds_full || Block.nothing_arrives b) (
+    cond (gives_up || c.stop) (some (Symbol.send true))
+      (elim b.queue [ [] ↦ none | d ∷ _ ↦ some (Symbol.send (apart c d)) ]))
+
+-- `waits` is left open: whether a full queue holds up a byte before its first bit.
+unfoldable pub wants : (waits : Bool) → Block → Master → Option Symbol
+wants waits b m = elim m.work [
+  | Work.idle ↦ none
+  | Work.opens ↦ none
+  | Work.turns _ ↦ some Symbol.again
+  | Work.closes _ ↦ some Symbol.finish
+  | Work.goes p k _ _ ↦
+      cond (ltb k 8)
+        (Words.only_if
+          (not (is_read p && waits && eqb k 0 && b.settings.holds_full && not (Block.has_room b)))
+          (some (cond (is_read p) Symbol.hear (Symbol.send (sends_bit b.settings p k)))))
+        (cond (eqb k 8) (elim p [ Part.takes c ↦ answer b m.gives_up c | _ ↦ some Symbol.hear ])
+          none)
+]
+
+abbrev pub is_idle : Master → Bool
+is_idle m = elim m.work [ Work.idle ↦ true | _ ↦ false ]
+
+abbrev pub is_opening : Master → Bool
+is_opening m = elim m.work [ Work.opens ↦ true | _ ↦ false ]
+
+-- Whether the command that was taken last is still at work.
+abbrev pub works : Master → Bool
+works m = elim m.work [ Work.goes p k _ _ ↦ is_data p && ltb k 9 | _ ↦ false ]
+
+-- Whether the next command has begun, though it still is in the queue: its address is being sent.
+abbrev pub has_begun : Master → Bool
+has_begun m = elim m.work [
+  | Work.opens ↦ true
+  | Work.turns _ ↦ true
+  | Work.goes p _ _ _ ↦ not (is_data p)
+  | _ ↦ false
+]
+
+-- The program ends the transfer, after the byte that is at work.
+abbrev pub give_up : Master → Master
+give_up m = elim m.work [
+  | Work.closes why ↦ cond (eqb why 0) (record m { work = Work.closes 0x10000 }) m
+  | _ ↦ record m { gives_up = true }
+]
+
+-- Whether it is about to do so.
+abbrev pub ends : Master → Bool
+ends m = m.gives_up || elim m.work [ Work.closes why ↦ eqb why 0x10000 | _ ↦ false ]

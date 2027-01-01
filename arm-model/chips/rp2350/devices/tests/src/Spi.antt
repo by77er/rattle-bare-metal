@@ -33,15 +33,14 @@ pub entry : Entry
 entry = record {
   initial = record { port = Port.initial; beside = Registers.initial };
   cycle = λ noise w s.
-      elim (Port.step (record {
-        noise = noise;
-        what =
-            What.passes
-              (record { clock = Words.bit w 0; select = Words.bit w 1; line = Words.bit w 2 });
-      }) s.port) [
-        | none ↦ (0x100000000, s)
-        | some p ↦ (0, record s { port = p })
-      ];
+      elim (Port.step
+        (record {
+          noise = noise;
+          what =
+              What.passes
+                (record { clock = Words.bit w 0; select = Words.bit w 1; line = Words.bit w 2 });
+        })
+        s.port) [ none ↦ (0x100000000, s) | some p ↦ (0, record s { port = p }) ];
   read = λ noise o s. elim (Face.reads (Registers.face noise) o (s.beside, s.port)) [
     | none ↦ (0x100000000, s)
     | some r ↦ (r.0, record { beside = r.1.0; port = r.1.1 })
@@ -52,7 +51,7 @@ entry = record {
         | some r ↦ (0, record { beside = r.0; port = r.1 })
       ];
   asks = λ s. Words.flag (Registers.asks s.beside s.port) 1;
-  wire = λ n s.
-      shown (cond (eqb n 0) (Port.clock_line s.port)
+  wire = λ n s. shown (
+      cond (eqb n 0) (Port.clock_line s.port)
         (cond (eqb n 1) (Port.select_line s.port) (Port.data_out s.port)));
 }

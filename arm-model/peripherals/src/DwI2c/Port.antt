@@ -1,0 +1,282 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- The whole block: a master or a slave on one pair of lines. A step is a cycle of its clock, ic_clk, or an
+-- order of the program.
+--
+-- `noise` picks what the manual leaves open. Where it says nothing, there is no next state.
+use Peripherals.DwI2c.Block
+from Peripherals.DwI2c.Block use Block, Command, Settings
+use Peripherals.DwI2c.Master
+from Peripherals.DwI2c.Master use Master
+use Peripherals.DwI2c.Slave
+from Peripherals.DwI2c.Slave use Slave
+use Peripherals.DwI2c.Wire
+from Peripherals.DwI2c.Wire use Bus, Lead, Phase
+from Peripherals.Machine use Machine
+use Peripherals.Words
+from Prim.Native.Nat use ℕ, ◌+◌, ◌/◌
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+
+pub record Port : Type 0 where
+  pub block : Block
+  pub bus : Bus
+  pub master : Master
+  pub lead : Lead
+  pub slave : Slave
+  pub cut : Bool  -- a slave was switched off while it was at work
+  pub lost : Bool  -- and data with it
+
+abbrev pub plain : Settings
+plain = record {
+  master = false;
+  slave = false;
+  fast = false;
+  wide_target = false;
+  wide_own = false;
+  restarts = false;
+  only_addressed = false;
+  late_empty = false;
+  holds_full = false;
+  target = 0;
+  special = false;
+  start_byte = false;
+  own = 0;
+  slow_high = 6;
+  slow_low = 8;
+  fast_high = 6;
+  fast_low = 8;
+  hold = 1;
+  hold_in = 0;
+  spikes = 1;
+  setup = 2;
+  refuses = false;
+  answers_all = false;
+}
+
+abbrev pub initial : Port
+initial = record {
+  block = record {
+    settings = plain;
+    enabled = false;
+    blocked = false;
+    queue = [];
+    received = [];
+    arriving = none;
+    events = 0;
+    causes = 0;
+    flushed = 0;
+  };
+  bus = Wire.free_bus;
+  master = Master.initial;
+  lead = Wire.at_rest;
+  slave = Slave.initial;
+  cut = false;
+  lost = false;
+}
+
+abbrev pub is_busy : Port → Bool
+is_busy s = not (Master.is_idle s.master && Slave.is_idle s.slave)
+
+-- ## A cycle
+
+-- START and STOP are told whoever makes them, but a slave can be asked to tell only of its own.
+abbrev tells : Port → Port
+tells s =
+    let b : Block = s.block in
+    let mine : Bool = not (b.settings.slave && b.settings.only_addressed) || s.slave.chosen in
+    cond (b.enabled || is_busy s)
+      (record s {
+        block = record b {
+          events = Words.put b.events (
+              Words.flag (is_busy s) Block.active
+              + Words.flag (s.bus.stopped && mine) Block.stopped
+              + Words.flag s.bus.started Block.started);
+        };
+      })
+      s
+
+abbrev bit : (noise number : ℕ) → Bool
+bit n k = Words.bit n k
+
+abbrev leads : (noise : ℕ) → Port → Option Port
+leads noise s = elim (Master.hears (noise / 8) s.lead.news s.block s.master) [
+  | none ↦ none
+  | some t ↦
+      elim (Wire.lead (Block.times s.block.settings)
+        (record {
+          begin = Master.is_opening t.master;
+          wanted = Master.wants (bit noise 2) t.block t.master;
+          go = bit noise 1;
+          pick = bit noise 5;
+        })
+        s.bus s.lead) [
+          | none ↦ none
+          | some l ↦ some (record s { block = t.block; master = t.master; lead = l })
+        ]
+]
+
+abbrev serves : (noise : ℕ) (clock : Bool) → Port → Option Port
+serves noise clock s = elim (Slave.serve (noise / 2) clock s.bus s.block s.slave) [
+  | none ↦ none
+  | some r ↦ some (record s { block = r.0; slave = r.1 })
+]
+
+-- Once a block that is switched off has come to rest, nothing is left to tell.
+abbrev forgets : Port → Port
+forgets s =
+    cond (s.block.enabled || is_busy s) s
+      (record s { block = record s.block { events = 0; causes = 0; flushed = 0 } })
+
+unfoldable pub cycle : (noise : ℕ) (clock line : Bool) → Port → Option Port
+unfolding Wire.watch Block.settle Master.hears Master.wants Wire.lead Slave.serve
+cycle noise clock line s =
+    let now : Port = tells (record s {
+      bus =
+          Wire.watch s.block.settings.spikes (Block.count_high s.block.settings + 10) clock line
+            s.bus;
+    }) in
+    let now : Port = record now { block = cond (bit noise 0) (Block.settle now.block) now.block } in
+    elim (cond now.block.settings.slave (serves noise clock now)
+      (cond now.block.settings.master (leads noise now) (some now))) [
+        | none ↦ none
+        | some t ↦ some (forgets t)
+      ]
+
+-- ## Orders
+
+pub data Order : Type 0 where
+  configure : Settings → Order
+  switch : (on : Bool) → Order
+  block : Bool → Order  -- commands wait
+  give_up : Order
+  give : Command → Order
+  take : Order
+  forget : (events : ℕ) → Order
+
+abbrev pub may_switch_on : Settings → Bool
+may_switch_on c =
+    not (c.master && c.slave) && leb 1 c.spikes && (not c.slave || leb 2 c.setup && eqb c.hold_in 0)
+
+-- It ends the command at work, which is the next in the queue as long as its address is sent. A START
+-- that hasn't begun yet doesn't come.
+abbrev off : (noise : ℕ) → Port → Port
+off noise s =
+    let b : Block = s.block in
+    let waits : Bool =
+      Master.is_opening s.master && elim s.lead.phase [ Phase.rests ↦ true | _ ↦ false ] in
+    let sleeps : Bool = Slave.is_idle s.slave in
+    record s {
+      block = record b {
+        enabled = false;
+        queue =
+            cond (Master.has_begun s.master && not waits) (elim b.queue [ [] ↦ [] | d ∷ _ ↦ [ d ] ])
+              [];
+        received = [];
+        arriving = none;
+        flushed = 0;
+      };
+      master = cond waits Master.initial s.master;
+      slave = cond sleeps s.slave (record s.slave { work = Slave.Work.quits });
+      cut = not sleeps && (Slave.is_taking s.slave || bit noise 0);
+      lost = not sleeps && Slave.loses (bit noise 1) s.slave;
+    }
+
+-- The cause of a START byte that can't be sent has to go before its abort can be cleared.
+abbrev stands : Block → Bool
+stands b =
+    Words.bit b.causes 9 && not b.settings.restarts && b.settings.special && b.settings.start_byte
+
+abbrev forget_events : (mask : ℕ) → Port → Option Port
+forget_events e s =
+    let b : Block = s.block in
+    let all : ℕ = cond (is_busy s) (Words.clear e Block.active) e in
+    cond (Words.bit e 6)
+      (Words.only_if (not (stands b)) (
+        some (record s {
+          block = record b { events = Words.clear b.events all; causes = 0; flushed = 0 };
+        })))
+      (some (record s { block = record b { events = Words.clear b.events all } }))
+
+-- A command that nobody can take is lost.
+abbrev given : Command → Block → Block
+given d b = cond (not b.enabled || Block.is_flushed b) b (
+    cond (not (b.settings.master || b.settings.slave)) (Block.abort 0x800 b) (
+      cond (ltb (Words.count b.queue) Block.depth) (record b { queue = b.queue ++ [ d ] })
+        (Block.tell Block.command_lost b)))
+
+unfoldable pub obey : (noise : ℕ) → Order → Port → Option Port
+obey noise o s = elim o [
+  | Order.configure c ↦
+      Words.only_if (not s.block.enabled && not (is_busy s))
+        (some (record s { block = record s.block { settings = c } }))
+  | Order.switch true ↦ cond s.block.enabled (some s) (
+      Words.only_if (may_switch_on s.block.settings)
+        (some (record s { block = record s.block { enabled = true }; cut = false; lost = false })))
+  | Order.switch false ↦ some (cond s.block.enabled (off noise s) s)
+  | Order.block x ↦ some (record s { block = record s.block { blocked = x } })
+  | Order.give_up ↦ cond (not s.block.enabled) (some s) (
+      Words.only_if (not (Master.is_idle s.master))
+        (some (record s { master = Master.give_up s.master })))
+  | Order.give d ↦ some (record s { block = given d s.block })
+  | Order.take ↦ some (record s {
+    block = elim s.block.received [
+      | [] ↦ Block.tell Block.underflow s.block
+      | _ ∷ rest ↦ record s.block { received = rest }
+    ];
+  })
+  | Order.forget e ↦ forget_events e s
+]
+
+-- ## What it shows
+
+-- Whether the queue for a master or a slave counts as empty, with `most` commands in it.
+abbrev is_empty : (most : ℕ) → Port → Bool
+is_empty most s =
+    let b : Block = s.block in
+    cond b.enabled
+      (leb (Words.count b.queue) most
+        && not (b.settings.late_empty && (Master.works s.master || Slave.works s.slave)))
+      (is_busy s)
+
+-- All events, as a mask. Two of them hang on how full the queues are.
+abbrev pub raised : (many few : ℕ) → Port → ℕ
+raised many few s =
+    s.block.events
+    + Words.flag (ltb many (Words.count s.block.received)) Block.full
+    + Words.flag (is_empty few s) Block.empty
+
+pub data What : Type 0 where
+  passes : (clock line : Bool) → What  -- a cycle, with the levels of the lines
+  order : Order → What
+
+pub record Input : Type 0 where
+  pub noise : ℕ
+  pub what : What
+
+pub record Output : Type 0 where
+  pub pulls_clock : Bool
+  pub pulls_line : Bool
+  pub events : ℕ
+
+abbrev pub output : Port → Output
+output s = record {
+  pulls_clock = Wire.pulls_clock s.lead || s.slave.pulls_clock;
+  pulls_line = s.lead.pulls_line || s.slave.pulls_line;
+  events = s.block.events;
+}
+
+unfoldable pub step : Input → Port → Option Port
+unfolding cycle obey
+step i s = elim i.what [ What.passes c d ↦ cycle i.noise c d s | What.order o ↦ obey i.noise o s ]
+
+abbrev pub machine : Machine
+machine = record {
+  State = Port;
+  Input = Input;
+  Output = Output;
+  initial = initial;
+  step = step;
+  output = output;
+}

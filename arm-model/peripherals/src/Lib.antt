@@ -4,3 +4,4 @@
 pub mod Machine
 pub mod Words
 pub mod Pl022
+pub mod DwI2c
