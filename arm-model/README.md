@@ -43,6 +43,10 @@ ANTT_HOME=/path/to/rattle/antt ./build.sh
 
 That checks the libraries and compiles them to JavaScript for the tests, which need Node.js, Python 3 and what each names at its top. `./build.sh check --no-cache` only checks, and trusts no earlier run.
 
+## Version
+
+0.1.0, for the folder as a whole, by [the rules of this repository](../README.md#versioning). It is the first release: the processors, the RP2350's Arm side, the place for devices, and the tests.
+
 ## Sources
 
 The rules follow the *Armv8-M Architecture Reference Manual* (Arm DDI 0553), in words and definitions of their own. Nothing of its text or pseudocode is copied. **The full manual wasn't at hand while they were written**, so they haven't been compared with it rule by rule, and rest on general knowledge of it and on the tests. Facts about the chip come from Raspberry Pi's `pico-sdk` and boot ROM sources. Licence: Apache-2.0.
