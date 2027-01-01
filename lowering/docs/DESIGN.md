@@ -22,12 +22,15 @@ The split follows Rattle's own [bootstrap backend](https://github.com/anthropics
 
 For a MIR body, a processor of the Arm model at the start of its code, and memory that holds what MIR's memory and locals hold:
 
-> For every number `k`, either the processor makes at least `k` steps without going wrong, or it gets to an end that MIR can get to as well: past the code, at the target of an `exit`, returned with MIR's value, or at the place for MIR's kind of abort. At each of them memory holds what MIR's memory and locals hold then. Or else MIR itself can fault, which a verified program can't.
+> 1. **Safe.** For every number `n`, either the processor makes `n` steps without going wrong, or its run gets to an end that MIR can get to as well: past the code, at the target of an `exit`, returned with MIR's value, or at the place for MIR's kind of abort. Memory then holds what MIR's memory and locals hold.
+> 2. **Ends with MIR.** If the processor's run gets to no end, MIR has a run that never ends.
+>
+> Or else MIR itself can fault, which a verified program can't.
 
 - **The processor is the whole model,** `ArmM.Step.step`. It fetches halfwords from memory, decodes them and checks every access. The statement mentions no abstract assembly language.
 - **It never faults and never does what the architecture leaves open.** Both would end the model's run, and the theorem says that the run goes on.
-- **Endless programs are covered.** Most firmware never returns. Then the theorem holds for every `k`, so the processor goes on for ever without going wrong. Once device registers are in, what it has touched is at every point what MIR may have touched.
-- **Endings have to be MIR's in both ways,** and that part isn't proved yet. The statement above allows the processor to run for ever where MIR ends. The theorem has to say as well that it runs for ever only if MIR can, as Rattle's own compiler proves for x86-64.
+- **Endless programs are covered.** Most firmware never returns. Then the first part holds for every `n`, so the processor goes on for ever without going wrong. Once device registers are in, what it has touched is at every point what MIR may have touched.
+- **Termination is kept.** The second part is what Rattle's own compiler proves for x86-64, for one thread: an endless run of the code is an endless run of the MIR. The proof goes from one start of a loop to the next. Between the two, the processor makes a step or more and MIR passes a node or more, so neither can go on for ever without the other.
 - **The direction is the right one.** What the processor does, MIR can do. So what was proved of the MIR holds of the chip, as far as the model is right.
 
 ## What can be observed

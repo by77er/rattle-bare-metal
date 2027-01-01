@@ -1,0 +1,86 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Parts of runs of a MIR computation, and runs that never end.
+--
+-- `Passes n` is a path through `n` nodes of a tree, from one point of a run to a later one. It takes
+-- the choices and answers that `Reaches` does.
+from Prim.Native.Nat use suc, ℕ, ◌+◌
+from RattleDenotation.Operations use Call, Op, on_memory
+from RattleLanguage.MemoryOp use MemoryAnswer, MemoryOp
+from RattleLanguage.Target use Target
+from RattleMemory.Memory use Memory, MemoryChoice, perform_memory
+from RattleMemory.Result use done
+from RattleTrees.Node use Arity, Choice, choose, op, ◌⊕◌
+from RattleTrees.Proofs.Tree use root_injective
+from RattleTrees.Tree use Tree, root, ◌>>=◌
+from ThumbLowering.Reaches use End, Reaches, begins, chooses, ends, remembers, returned
+from std.Logic use inl
+from std.Path use subst, sym, ◌≡◌
+
+pub data Passes (target : Target) {A : Type 0}
+    : ℕ → Memory → Tree (Op ⊕ Call) A → Memory → Tree (Op ⊕ Call) A → Type 0 where
+  stays : {m : Memory} {t : Tree (Op ⊕ Call) A} → Passes target 0 m t m t
+  chosen :
+      {n : ℕ} {m m' : Memory} {t u : Tree (Op ⊕ Call) A} {arity : Arity}
+      {next : Choice arity → Tree (Op ⊕ Call) A}
+      → root t ≡ choose arity next
+      → (choice : Choice arity) → Passes target n m (next choice) m' u
+      → Passes target (suc n) m t m' u
+  remembered :
+      {n : ℕ} {m middle m' : Memory} {t u : Tree (Op ⊕ Call) A} {o : MemoryOp}
+      {next : MemoryAnswer o → Tree (Op ⊕ Call) A} {choice : MemoryChoice o}
+      {answer : MemoryAnswer o}
+      → root t ≡ op (inl (on_memory o)) next
+      → perform_memory target o choice m ≡ done (answer, middle)
+      → Passes target n middle (next answer) m' u
+      → Passes target (suc n) m t m' u
+
+mod _ {target : Target} {A : Type 0} where
+  pub passes_both : {n k : ℕ} {m middle m' : Memory} {t u v : Tree (Op ⊕ Call) A}
+      → Passes target n m t middle u
+      → Passes target k middle u m' v
+      → Passes target (n + k) m t m' v
+  passes_both {k = k} {m} {m' = m'} {t} {v = v} stays rest =
+      subst (λ n. Passes target n m t m' v) {x = k} omega rest
+  passes_both {k = k} {m} {m' = m'} {t} {v = v} (chosen {n = n} is choice path) rest =
+      subst (λ n. Passes target n m t m' v) {x = suc (n + k)} omega
+        (chosen is choice (passes_both path rest))
+  passes_both {k = k} {m} {m' = m'} {t} {v = v}
+        (remembered {n = n} {o = o} {choice = choice} is does path) rest =
+      subst (λ n. Passes target n m t m' v) {x = suc (n + k)} omega
+        (remembered {o = o} {choice = choice} is does (passes_both path rest))
+
+  -- A run to an end, after a part of a run.
+  pub then_reaches : {n : ℕ} {m middle m' : Memory} {t u : Tree (Op ⊕ Call) A} {end : End A}
+      → Passes target n m t middle u
+      → Reaches target middle u m' end
+      → Reaches target m t m' end
+  then_reaches stays rest = rest
+  then_reaches (chosen is choice path) rest = chooses is choice (then_reaches path rest)
+  then_reaches (remembered {o = o} {choice = choice} is does path) rest =
+      remembers {o = o} {choice = choice} is does (then_reaches path rest)
+
+  -- A run that never ends: from each point it goes on to another by at least one node.
+  pub record Endless (m : Memory) (t : Tree (Op ⊕ Call) A) : Type 0 where
+    pub memory : ℕ → Memory
+    pub rest : ℕ → Tree (Op ⊕ Call) A
+    pub nodes : ℕ → ℕ
+    pub starts : (memory 0 ≡ m) × (rest 0 ≡ t)
+    pub goes_on :
+        (k : ℕ) → Passes target (suc (nodes k)) (memory k) (rest k) (memory (suc k)) (rest (suc k))
+
+mod _ {target : Target} {A B : Type 0} (f : A → Tree (Op ⊕ Call) B) where
+  -- What returns is followed by the rest.
+  pub passes_into : {m m' : Memory} {t : Tree (Op ⊕ Call) A} {a : A}
+      → Reaches target m t m' (returned a)
+      → (n : ℕ) × Passes target n m (t >>= f) m' (f a)
+  passes_into {m} {t} {a} (ends is) = (0,
+      subst (λ u. Passes target 0 m u m (f a))
+        (sym (root_injective (begins {target = target} f is))) stays)
+  passes_into (chooses {next = after} is choice rest) =
+      let (n, path) = passes_into rest in
+      (suc n, chosen {next = λ c. after c >>= f} (begins {target = target} f is) choice path)
+  passes_into (remembers {o = o} {next = after} {choice = choice} is does rest) =
+      let (n, path) = passes_into rest in
+      (suc n,
+        remembered {o = o} {next = λ c. after c >>= f} {choice = choice}
+          (begins {target = target} f is) does path)

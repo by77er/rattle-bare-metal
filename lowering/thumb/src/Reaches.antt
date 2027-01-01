@@ -55,7 +55,7 @@ mod _ {target : Target} {A B : Type 0} (f : A → Tree (Op ⊕ Call) B) where
   abbrev grafted : Node (Op ⊕ Call) A (Tree (Op ⊕ Call) A) → Node (Op ⊕ Call) B (Tree (Op ⊕ Call) B)
   grafted n = graft (λ a. root (f a)) (λ u. u >>= f) n
 
-  begins : {t : Tree (Op ⊕ Call) A} {n : Node (Op ⊕ Call) A (Tree (Op ⊕ Call) A)}
+  pub begins : {t : Tree (Op ⊕ Call) A} {n : Node (Op ⊕ Call) A (Tree (Op ⊕ Call) A)}
       → root t ≡ n
       → root (t >>= f) ≡ grafted n
   begins {t} is = root-bind t f ∙ ap grafted is

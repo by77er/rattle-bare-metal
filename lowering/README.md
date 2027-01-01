@@ -17,7 +17,7 @@ It takes Rattle's MIR straight to Thumb, for targets with 32- or 64-bit pointers
 | `Terms`, `Computing`, `Evaluating` | Terms over 32-bit words, and code that leaves a term's value in a register | proved |
 | `Commands` | Writes to memory, one after another, and code that makes them and leaves everything else as it was | proved |
 | `Copies`, `Blocks` | Copying values, and Rattle's memory laid over the chip's | proved |
-| `Reaches` | One run of a MIR computation, to a value, a fault or an abort | proved |
+| `Reaches`, `Paths` | One run of a MIR computation: to a value, a fault or an abort, a part of it, or for ever | proved |
 | `Homes`, `Matching` | Where each local lives, and when the chip's memory shows what MIR has | proved |
 | `Numbers`, `Wides`, `Arithmetic`, `Operators`, `Operands` | Rattle's numbers and operators on them, in one or two words | proved |
 | `Reading`, `Putting`, `Straight`, `Transfers` | Operands, places, assignments, loads and stores | proved |
@@ -28,13 +28,10 @@ It takes Rattle's MIR straight to Thumb, for targets with 32- or 64-bit pointers
 
 ## What is proved
 
-`body_right` in [`Correct`](thumb/src/Correct.antt) is about any body that the compiler takes. Say its code lies in memory, and the processor starts it with memory that shows MIR's locals and blocks. Then for every number of steps, one of these holds:
+Two theorems in [`Correct`](thumb/src/Correct.antt) are about any body that the compiler takes. Say its code lies in memory, and the processor starts it with memory that shows MIR's locals and blocks.
 
-- the processor makes that many steps without going wrong, as in an endless loop;
-- it gets to where the body ends, and MIR can end the same way: with the same result, or the same kind of abort;
-- MIR can be at fault, so the program was wrong already.
-
-**What that leaves open:** nothing yet says that the code ends when MIR does. Code that went round for ever would meet the statement, even for a body that returns. Rattle's own compiler proves that every endless run of its code is one of MIR's too, and so will this.
+- **`safe`:** for every `n`, the processor makes `n` steps without going wrong, or it gets to an end within its run. At an end, MIR can end the same way: with the same result, or the same kind of abort. Or else MIR can be at fault, so the program was wrong already.
+- **`ends_with_it`:** if the processor gets to no end, MIR has a run that never ends either. So code of a body that always ends gets to an end.
 
 So far the compiler takes:
 

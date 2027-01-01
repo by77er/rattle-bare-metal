@@ -18,6 +18,7 @@ pub mod Commands
 pub mod Copies
 pub mod Blocks
 pub mod Reaches
+pub mod Paths
 pub mod Homes
 pub mod Matching
 pub mod Numbers

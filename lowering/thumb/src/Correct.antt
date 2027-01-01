@@ -1,10 +1,10 @@
 -- SPDX-License-Identifier: Apache-2.0
--- The compiler is right. For every number of steps, the processor makes that many without going
--- wrong, or gets to an end that MIR can get to as well, or MIR itself can be at fault.
+-- The compiler is right. The processor never goes wrong, an end that it gets to is one that MIR can
+-- get to as well, and it runs for ever only if MIR can, unless MIR itself can be at fault.
 from ArmM.Machine.Sem use Implementation
 from ArmM.State.Core use Core
-from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
-from RattleDenotation.Context use as_bool
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌^◌, ◌≤◌
+from RattleDenotation.Context use Context, as_bool
 from RattleDenotation.Denotation use
     Flow, aborting, after_block, after_iteration, and_then, exiting, normally, or_fault, reserving,
     returning, run_body, run_statement
@@ -19,7 +19,7 @@ from RattleLanguage.Target use Target, little_endian
 from RattleLanguage.Value use Value, bool
 from RattleMemory.Memory use Memory
 from RattleTrees.Node use fault, ret, ◌⊕◌
-from RattleTrees.Proofs.Tree use again, bind_assoc, iterate_unfold, pure-bind, root-node
+from RattleTrees.Proofs.Tree use again, bind-pure, bind_assoc, iterate_unfold, pure-bind, root-node
 from RattleTrees.Tree use Tree, iterate, pure, root, step, ◌>>=◌
 use ThumbLowering.Assembly
 from ThumbLowering.Blocks use Holds
@@ -36,16 +36,16 @@ from ThumbLowering.Matching use
 from ThumbLowering.Operands use AtHand
 use ThumbLowering.Ops
 from ThumbLowering.Ops use Loaded, jump
+use ThumbLowering.Paths
+from ThumbLowering.Paths use Endless, Passes, chosen, passes_both, passes_into, then_reaches
 from ThumbLowering.Putting use Elsewhere, put, put_right
 from ThumbLowering.Reaches use
-    Reaches, aborted, aborts, aborts-bind, chooses, ends, faulted, faults, faults-bind,
-    reaches-bind, returned
+    Reaches, aborted, aborts, aborts-bind, begins, ends, faulted, faults, faults-bind, returned
 from ThumbLowering.Reading use is_read, operand_number, operand_right
 from ThumbLowering.Registers use Upper, upper
 from ThumbLowering.Straight use shows_all, straight
 from ThumbLowering.Transfers use straight_right
-from ThumbLowering.Walking use
-    Goes, Leads, Ready, all_bytes, bytes_joined, goes_both, ready_apart, stays
+from ThumbLowering.Walking use Goes, Ready, all_bytes, bytes_joined, goes_both, ready_apart, stays
 from ThumbLowering.Wides use Wide
 from ThumbLowering.World use World
 from native.List use get_elem?
@@ -54,6 +54,11 @@ from std.List use List, [], ◌++◌, ◌∷◌
 from std.Logic use inl, inr, ◌⊎◌
 from std.Option use Option, none, none-ne-some, some, some-injective
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- A loop, from the locals that a round starts with.
+abbrev round : Context → List Ty → Body → Locals → Tree (Op ⊕ Call) Flow
+round context types body =
+    iterate λ current. run_body context types body current >>= λ flow. pure (after_iteration flow)
 
 mod _ (s : Setting) (little : s.context.declarations.target.endianness ≡ little_endian)
     (i : Implementation) (b : Core) (image : ℕ → ℕ) (ground : Ground i b.system b.regs s.places)
@@ -85,785 +90,790 @@ mod _ (s : Setting) (little : s.context.declarations.target.endianness ≡ littl
     | returning value ↦ (x.pc.val ≡ labels.finish) × Gave value blocks x w
   ]
 
-  -- Control only gets somewhere else by a jump.
-  abbrev Moved : Flow → ℕ → Type 0
-  Moved flow steps = elim flow [ normally _ ↦ Unit | _ ↦ 0 < steps ]
-
-  pub record Left (tree : Tree (Op ⊕ Call) Flow) (labels : Labels) (past : ℕ) (x : Here) (w : World)
-      (blocks : Memory) : Type 0 where
-    pub steps : ℕ
-    pub y : Here
-    pub v : World
-    pub goes : Goes i s.places b steps x w y v
-    pub flow : Flow
-    pub new_blocks : Memory
-    pub reaches : Reaches target blocks tree new_blocks (returned flow)
-    pub arrived : Arrived labels past flow new_blocks y v
-    pub moved : Moved flow steps
-
-  pub record Stopped (tree : Tree (Op ⊕ Call) Flow) (labels : Labels) (x : Here) (w : World)
-      (blocks : Memory) : Type 0 where
-    pub steps : ℕ
-    pub y : Here
-    pub v : World
-    pub goes : Goes i s.places b steps x w y v
-    pub kind : AbortKind
-    pub new_blocks : Memory
-    pub reaches : Reaches target blocks tree new_blocks (aborted kind)
-    pub there : y.pc.val ≡ labels.aborts kind
-
-  pub data Outcome (n : ℕ) (tree : Tree (Op ⊕ Call) Flow) (labels : Labels) (past : ℕ) (x : Here)
-      (w : World) (blocks : Memory) : Type 0 where
-    wrong :
-        {m : Memory} → Reaches target blocks tree m faulted → Outcome n tree labels past x w blocks
-    busy : Busy i s.places b n x w → Outcome n tree labels past x w blocks
-    left : Left tree labels past x w blocks → Outcome n tree labels past x w blocks
-    stopped : Stopped tree labels x w blocks → Outcome n tree labels past x w blocks
-
   abbrev Flows : Type 0
   Flows = Tree (Op ⊕ Call) Flow
 
-  -- More steps in front.
-  moved_more : (flow : Flow) (before steps : ℕ) → Moved flow steps → Moved flow (before + steps)
-  moved_more (normally _) before steps _ = tt
-  moved_more (exiting _ _) before steps some_steps = omega some_steps
-  moved_more (returning _) before steps some_steps = omega some_steps
+  -- How many steps are still to be made before the next round of a loop, once control has left a
+  -- piece of code. It leaves by a jump, except at its end.
+  abbrev due : Flow → ℕ
+  due = elim [ normally _ ↦ 1 | _ ↦ 0 ]
 
-  carry :
-      {t : Flows} {labels : Labels} {past : ℕ} {x y : Here} {w : World} {blocks : Memory}
-      (n steps : ℕ)
-      → Goes i s.places b steps x w y w
-      → Outcome (n - steps) t labels past y w blocks
-      → Outcome n t labels past x w blocks
-  carry n steps goes (wrong is) = wrong is
-  carry n steps goes (busy is) = busy (busy_after steps n goes is)
-  carry n steps goes (left l) = left (record {
-    steps = steps + l.steps;
-    y = l.y;
-    v = l.v;
-    goes = goes_both i s.places b goes l.goes;
-    flow = l.flow;
-    new_blocks = l.new_blocks;
-    reaches = l.reaches;
-    arrived = l.arrived;
-    moved = moved_more l.flow steps l.steps l.moved;
-  })
-  carry n steps goes (stopped l) = stopped (record {
-    steps = steps + l.steps;
-    y = l.y;
-    v = l.v;
-    goes = goes_both i s.places b goes l.goes;
-    kind = l.kind;
-    new_blocks = l.new_blocks;
-    reaches = l.reaches;
-    there = l.there;
-  })
+  mod _ (top : Labels) (over : ℕ) where
+    -- The processor gets to where the body ends, and MIR ends so too.
+    pub record Left (t : Flows) (m : Memory) (x : Here) (w : World) : Type 0 where
+      pub steps : ℕ
+      pub y : Here
+      pub v : World
+      pub goes : Goes i s.places b steps x w y v
+      pub flow : Flow
+      pub memory : Memory
+      pub reaches : Reaches target m t memory (returned flow)
+      pub arrived : Arrived top over flow memory y v
 
-  mod _ {t : Flows} (rest : Flow → Flows) {labels others : Labels} {middle past : ℕ} {x : Here}
-      {w : World} {blocks : Memory} where
-    -- What is left to do once the first part has left.
-    continued : (n : ℕ) (l : Left t labels middle x w blocks) (flow : Flow)
-        → l.flow ≡ flow
-        → Outcome (n - l.steps) (rest flow) others past l.y l.v l.new_blocks
-        → Outcome n (t >>= rest) others past x w blocks
-    continued n l flow same outcome = next n l (
-        subst (λ f. Outcome (n - l.steps) (rest f) others past l.y l.v l.new_blocks) (sym same)
-          outcome)
-      where
-        next : (n : ℕ) (l : Left t labels middle x w blocks)
-            → Outcome (n - l.steps) (rest l.flow) others past l.y l.v l.new_blocks
-            → Outcome n (t >>= rest) others past x w blocks
-        next n l (wrong is) = wrong (reaches-bind rest l.reaches is)
-        next n l (busy is) = busy (busy_after l.steps n l.goes is)
-        next n l (left k) = left (record {
-          steps = l.steps + k.steps;
-          y = k.y;
-          v = k.v;
-          goes = goes_both i s.places b l.goes k.goes;
-          flow = k.flow;
-          new_blocks = k.new_blocks;
-          reaches = reaches-bind rest l.reaches k.reaches;
-          arrived = k.arrived;
-          moved = moved_more k.flow l.steps k.steps k.moved;
-        })
-        next n l (stopped k) = stopped (record {
-          steps = l.steps + k.steps;
-          y = k.y;
-          v = k.v;
-          goes = goes_both i s.places b l.goes k.goes;
-          kind = k.kind;
-          new_blocks = k.new_blocks;
-          reaches = reaches-bind rest l.reaches k.reaches;
-          there = k.there;
-        })
+    pub record Stopped (t : Flows) (m : Memory) (x : Here) (w : World) : Type 0 where
+      pub steps : ℕ
+      pub y : Here
+      pub v : World
+      pub goes : Goes i s.places b steps x w y v
+      pub kind : AbortKind
+      pub memory : Memory
+      pub reaches : Reaches target m t memory (aborted kind)
+      pub there : y.pc.val ≡ top.aborts kind
 
-    -- Nothing is left to do but to say how control leaves.
-    concluded : (n : ℕ) (l : Left t labels middle x w blocks) (flow new_flow : Flow)
-        → l.flow ≡ flow
-        → rest flow ≡ pure new_flow
-        → Arrived others past new_flow l.new_blocks l.y l.v
-        → Moved new_flow l.steps
-        → Outcome n (t >>= rest) others past x w blocks
-    concluded n l flow new_flow same is arrived moved = left (record {
+    pub data Ended (t : Flows) (m : Memory) (x : Here) (w : World) : Type 0 where
+      wrong : {m' : Memory} → Reaches target m t m' faulted → Ended t m x w
+      left : Left t m x w → Ended t m x w
+      stopped : Stopped t m x w → Ended t m x w
+
+    mutual
+      -- From here the run ends, or it gets to the start of a loop after `least` steps or more, while
+      -- MIR goes through one node or more.
+      pub data Next : (least : ℕ) → Flows → Memory → Here → World → Type 0 where
+        ended : {least : ℕ} {t : Flows} {m : Memory} {x : Here} {w : World}
+            → Ended t m x w
+            → Next least t m x w
+        further :
+            {least : ℕ} {t u : Flows} {m m' : Memory} {x y : Here} {w v : World} (steps nodes : ℕ)
+            → least ≤ steps
+            → Goes i s.places b steps x w y v
+            → Passes target (suc nodes) m t m' u
+            → At_loop u m' y v
+            → Next least t m x w
+
+      -- The processor is at the start of a loop with what MIR has there, and the code around the loop
+      -- is right as well.
+      pub data At_loop : Flows → Memory → Here → World → Type 0 where
+        at_loop :
+            {m : Memory} {y : Here} {v : World} (body : Body) (inner : Piece) (labels : Labels)
+            (k : Flow → Flows) (now : Locals)
+            → body_code s.context s.homes body ≡ some inner
+            → ((kind : AbortKind) → labels.aborts kind ≡ top.aborts kind)
+            → Ready s.places image y.pc.val ((looped inner).ops y.pc.val labels)
+            → Same now m y v
+            → ((flow : Flow) (m : Memory) (z : Here) (v : World)
+                → Arrived labels (y.pc.val + (looped inner).size) flow m z v
+                → Next (due flow) (k flow) m z v)
+            → At_loop (round s.context s.types body now >>= k) m y v
+
+    -- What follows a piece of code, however control leaves it.
+    abbrev Followed : Labels → (past : ℕ) (k : Flow → Flows) → Type 0
+    Followed labels past k =
+        (flow : Flow) (m : Memory) (y : Here) (v : World)
+        → Arrived labels past flow m y v
+        → Next (due flow) (k flow) m y v
+
+    -- ## Steps in front
+
+    ended_later : {t : Flows} {m : Memory} {x y : Here} {w v : World} (steps : ℕ)
+        → Goes i s.places b steps x w y v
+        → Ended t m y v
+        → Ended t m x w
+    ended_later steps goes (wrong is) = wrong is
+    ended_later steps goes (left l) = left (record {
+      steps = steps + l.steps;
+      y = l.y;
+      v = l.v;
+      goes = goes_both i s.places b goes l.goes;
+      flow = l.flow;
+      memory = l.memory;
+      reaches = l.reaches;
+      arrived = l.arrived;
+    })
+    ended_later steps goes (stopped l) = stopped (record {
+      steps = steps + l.steps;
+      y = l.y;
+      v = l.v;
+      goes = goes_both i s.places b goes l.goes;
+      kind = l.kind;
+      memory = l.memory;
+      reaches = l.reaches;
+      there = l.there;
+    })
+
+    later : {least : ℕ} {t : Flows} {m : Memory} {x y : Here} {w v : World} (more steps : ℕ)
+        → Goes i s.places b steps x w y v
+        → more ≤ steps + least
+        → Next least t m y v
+        → Next more t m x w
+    later more steps goes less (ended e) = ended (ended_later steps goes e)
+    later more steps goes less (further others nodes enough rest path head) =
+        further (steps + others) nodes (omega (less, enough)) (goes_both i s.places b goes rest)
+          path head
+
+    -- ## Nodes in front
+
+    ended_after : {n : ℕ} {t u : Flows} {m m' : Memory} {x : Here} {w : World}
+        → Passes target n m t m' u
+        → Ended u m' x w
+        → Ended t m x w
+    ended_after path (wrong is) = wrong (then_reaches path is)
+    ended_after path (left l) = left (record {
       steps = l.steps;
       y = l.y;
       v = l.v;
       goes = l.goes;
-      flow = new_flow;
-      new_blocks = l.new_blocks;
-      reaches =
-          reaches-bind rest l.reaches
-            (ends (ap (λ f. root (rest f)) same ∙ ap root is ∙ root-node (ret new_flow)));
-      arrived = arrived;
-      moved = moved;
+      flow = l.flow;
+      memory = l.memory;
+      reaches = then_reaches path l.reaches;
+      arrived = l.arrived;
     })
-
-    onwards : (n : ℕ)
-        → ((kind : AbortKind) → labels.aborts kind ≡ others.aborts kind)
-        → ((l : Left t labels middle x w blocks) (flow : Flow)
-            → l.flow ≡ flow
-            → Arrived labels middle flow l.new_blocks l.y l.v
-            → Moved flow l.steps
-            → Outcome n (t >>= rest) others past x w blocks)
-        → Outcome n t labels middle x w blocks
-        → Outcome n (t >>= rest) others past x w blocks
-    onwards n same next (wrong is) = wrong (faults-bind rest is)
-    onwards n same next (busy is) = busy is
-    onwards n same next (left l) = next l l.flow refl l.arrived l.moved
-    onwards n same next (stopped l) = stopped (record {
+    ended_after path (stopped l) = stopped (record {
       steps = l.steps;
       y = l.y;
       v = l.v;
       goes = l.goes;
       kind = l.kind;
-      new_blocks = l.new_blocks;
-      reaches = aborts-bind rest l.reaches;
-      there = l.there ∙ same l.kind;
+      memory = l.memory;
+      reaches = then_reaches path l.reaches;
+      there = l.there;
     })
 
-  -- A piece of code is right if it does what MIR does, wherever it lies.
-  abbrev pub Right : Piece → (Locals → Flows) → Type 0
-  Right piece tree =
-      (n : ℕ) (labels : Labels) (locals : Locals) (blocks : Memory) (x : Here) (w : World)
-      → Ready s.places image x.pc.val (piece.ops x.pc.val labels)
-      → Same locals blocks x w
-      → Outcome n (tree locals) labels (x.pc.val + piece.size) x w blocks
+    after_nodes : {least n : ℕ} {t u : Flows} {m m' : Memory} {x : Here} {w : World}
+        → Passes target n m t m' u
+        → Next least u m' x w
+        → Next least t m x w
+    after_nodes path (ended e) = ended (ended_after path e)
+    after_nodes {n = n} {t} {m = m} path
+          (further {u = u'} {m' = m''} steps nodes enough goes more head) =
+        further steps (n + nodes) enough goes
+          (subst (λ k. Passes target k m t m'' u') {x = n + suc nodes} omega
+            (passes_both path more))
+          head
 
-  nothing_right : Right nothing_at_all λ locals. pure (normally locals)
-  nothing_right n labels locals blocks x w ready same = left (record {
-    steps = 0;
-    y = x;
-    v = w;
-    goes = stays i s.places b;
-    flow = normally locals;
-    new_blocks = blocks;
-    reaches = ends (root-node (ret (normally locals)));
-    arrived = (omega, same);
-    moved = tt;
-  })
+    -- What MIR does before it returns `a`, and then the rest.
+    before :
+        {A : Type 0} {least : ℕ} {t : Tree (Op ⊕ Call) A} {m m' : Memory} {a : A} {x : Here}
+        {w : World} (k : A → Flows)
+        → Reaches target m t m' (returned a)
+        → Next least (k a) m' x w
+        → Next least (t >>= k) m x w
+    before k is next = let (_, path) = passes_into k is in after_nodes path next
 
-  both_right : (one other : Piece) (first rest : Locals → Flows)
-      → Right one first
-      → Right other rest
-      → Right (both one other) λ locals. first locals >>= and_then rest
-  both_right one other first rest first_right rest_right n labels locals blocks x w ready same =
-      let (ready_one, _) = ready_apart s.places image x.pc.val (one.ops x.pc.val labels) _ ready in
-      onwards (and_then rest) n (λ _. refl) by_flow
-        (first_right n labels locals blocks x w ready_one same)
-    where
-      here : ℕ
-      here = x.pc.val + one.size
+    -- A piece of code is right if it does what MIR does, wherever it lies and whatever follows it.
+    abbrev Right : Piece → (Locals → Flows) → Type 0
+    Right piece tree =
+        (labels : Labels) (k : Flow → Flows) (locals : Locals) (m : Memory) (x : Here) (w : World)
+        → ((kind : AbortKind) → labels.aborts kind ≡ top.aborts kind)
+        → Ready s.places image x.pc.val (piece.ops x.pc.val labels)
+        → Same locals m x w
+        → Followed labels (x.pc.val + piece.size) k
+        → Next 1 (tree locals >>= k) m x w
 
-      by_flow : (l : Left (first locals) labels here x w blocks) (flow : Flow)
-          → l.flow ≡ flow
-          → Arrived labels here flow l.new_blocks l.y l.v
-          → Moved flow l.steps
-          → Outcome n
-              (first locals >>= and_then rest)
-              labels
-              (x.pc.val + (one.size + other.size))
-              x w blocks
-      by_flow l (normally now) same (there, now_same) _ =
-          continued (and_then rest) n l (normally now) same (
-            subst (λ past. Outcome (n - l.steps) (rest now) labels past l.y l.v l.new_blocks)
-              {x = l.y.pc.val + other.size} (omega there)
-              (rest_right (n - l.steps) labels now l.new_blocks l.y l.v
-                (subst (λ n. Ready s.places image n (other.ops n labels)) (sym there)
-                  (subst (λ n. Ready s.places image n (other.ops here labels))
-                    (ap (λ n. x.pc.val + n) (one.sized x.pc.val labels))
-                    (ready_apart s.places image x.pc.val (one.ops x.pc.val labels) _ ready).1))
-                now_same))
-      by_flow l (exiting depth now) same arrived moved =
-          concluded (and_then rest) n l (exiting depth now) (exiting depth now) same refl arrived
-            moved
-      by_flow l (returning v) same arrived moved =
-          concluded (and_then rest) n l (returning v) (returning v) same refl arrived moved
+    nothing_right : Right nothing_at_all λ locals. pure (normally locals)
+    nothing_right labels k locals m x w _ ready same followed =
+        before k (ends (root-node (ret (normally locals))))
+          (followed (normally locals) m x w (omega, same))
 
-  block_right : (inner : Piece) (tree : Locals → Flows)
-      → Right inner tree
-      → Right (blocked inner) λ locals. tree locals >>= λ flow. pure (after_block flow)
-  block_right inner tree inner_right n labels locals blocks x w ready same =
-      onwards (λ flow. pure (after_block flow)) n (λ _. refl) by_flow
-        (inner_right n (inside past labels) locals blocks x w ready same)
-    where
-      past : ℕ
-      past = x.pc.val + inner.size
+    both_right : (one other : Piece) (first rest : Locals → Flows)
+        → Right one first
+        → Right other rest
+        → Right (both one other) λ locals. first locals >>= and_then rest
+    both_right one other first rest first_right rest_right labels k locals m x w stopping ready same
+          followed =
+        subst (λ t. Next 1 t m x w) (sym (bind_assoc (first locals) (and_then rest) k))
+          (first_right labels (λ flow. and_then rest flow >>= k) locals m x w stopping ready_one
+            same by_flow)
+      where
+        here : ℕ
+        here = x.pc.val + one.size
 
-      by_flow : (l : Left (tree locals) (inside past labels) past x w blocks) (flow : Flow)
-          → l.flow ≡ flow
-          → Arrived (inside past labels) past flow l.new_blocks l.y l.v
-          → Moved flow l.steps
-          → Outcome n (tree locals >>= λ flow. pure (after_block flow)) labels past x w blocks
-      by_flow l (normally now) same arrived _ =
-          concluded _ n l (normally now) (normally now) same refl arrived tt
-      by_flow l (exiting zero now) same arrived _ =
-          concluded _ n l (exiting zero now) (normally now) same refl arrived tt
-      by_flow l (exiting (suc depth) now) same arrived moved =
-          concluded _ n l (exiting (suc depth) now) (exiting depth now) same refl arrived moved
-      by_flow l (returning v) same arrived moved =
-          concluded _ n l (returning v) (returning v) same refl arrived moved
+        ready_one : Ready s.places image x.pc.val (one.ops x.pc.val labels)
+        ready_one = (ready_apart s.places image x.pc.val (one.ops x.pc.val labels) _ ready).0
 
-  -- A jump changes nothing that MIR has.
-  after_jump : {locals : Locals} {blocks : Memory} {x : Here} {w : World} {to : ℕ}
-      → Same locals blocks x w
-      → (jumped : Jumped i s.places b x w to) → Same locals blocks jumped.y w
-  after_jump same jumped = record {
-    upper_is = jumped.above ∙ same.upper_is;
-    loaded = same.loaded;
-    matches = same.matches;
-  }
+        ready_other : Ready s.places image here (other.ops here labels)
+        ready_other =
+            subst (λ n. Ready s.places image n (other.ops here labels))
+              (ap (λ n. x.pc.val + n) (one.sized x.pc.val labels))
+              (ready_apart s.places image x.pc.val (one.ops x.pc.val labels) _ ready).1
 
-  exit_right :
-      (depth : ℕ) → Right (going λ labels. labels.exits depth) λ locals. pure (exiting depth locals)
-  exit_right depth n labels locals blocks x w ready same =
-      let jumped = jumps {b = b} ground (labels.exits depth) x w same.loaded ready in
-      left (record {
-        steps = suc jumped.steps;
-        y = jumped.y;
-        v = w;
-        goes = jumped.goes;
-        flow = exiting depth locals;
-        new_blocks = blocks;
-        reaches = ends (root-node (ret (exiting depth locals)));
-        arrived = (jumped.there, after_jump same jumped);
-        moved = omega;
-      })
+        by_flow : Followed labels here λ flow. and_then rest flow >>= k
+        by_flow (normally now) m y v (there, now_same) =
+            rest_right labels k now m y v stopping
+              (subst (λ n. Ready s.places image n (other.ops n labels)) (sym there) ready_other)
+              now_same
+              (subst (λ past. Followed labels past k) {x = x.pc.val + (one.size + other.size)}
+                (omega there) followed)
+        by_flow (exiting depth now) m y v arrived =
+            subst (λ t. Next 0 t m y v) (sym (pure-bind _ k))
+              (followed (exiting depth now) m y v arrived)
+        by_flow (returning value) m y v arrived =
+            subst (λ t. Next 0 t m y v) (sym (pure-bind _ k))
+              (followed (returning value) m y v arrived)
 
-  abort_right : (kind : AbortKind) → Right (going λ labels. labels.aborts kind) λ _. aborting kind
-  abort_right kind n labels locals blocks x w ready same =
-      let jumped = jumps {b = b} ground (labels.aborts kind) x w same.loaded ready in
-      stopped (record {
-        steps = suc jumped.steps;
-        y = jumped.y;
-        v = w;
-        goes = jumped.goes;
-        kind = kind;
-        new_blocks = blocks;
-        reaches = aborts (root-node _);
-        there = jumped.there;
-      })
+    sooner : {t : Flows} {m : Memory} {x : Here} {w : World} → Next 1 t m x w → Next 0 t m x w
+    sooner = later 0 0 (stays i s.places b) omega
 
-  -- A loop takes at least one step for each time round.
-  loop_right : (inner : Piece) (tree : Locals → Flows)
-      → Right inner tree
-      → Right
-          (looped inner)
-          (iterate λ current. tree current >>= λ flow. pure (after_iteration flow))
-  loop_right inner tree inner_right n labels locals blocks x w ready same =
-      rounds n n omega locals blocks x w refl same
-    where
-      at : ℕ
-      at = x.pc.val
+    block_right : (inner : Piece) (tree : Locals → Flows)
+        → Right inner tree
+        → Right (blocked inner) λ locals. tree locals >>= λ flow. pure (after_block flow)
+    block_right inner tree inner_right labels k locals m x w stopping ready same followed =
+        subst (λ t. Next 1 t m x w)
+          (sym (bind_assoc (tree locals) (λ flow. pure (after_block flow)) k))
+          (inner_right (inside (x.pc.val + inner.size) labels)
+            (λ flow. pure (after_block flow) >>= k) locals m x w stopping ready same by_flow)
+      where
+        by_flow :
+            Followed
+              (inside (x.pc.val + inner.size) labels)
+              (x.pc.val + inner.size)
+              λ flow. pure (after_block flow) >>= k
+        by_flow (normally now) m y v arrived =
+            subst (λ t. Next 1 t m y v) (sym (pure-bind _ k))
+              (followed (normally now) m y v arrived)
+        by_flow (exiting zero now) m y v arrived =
+            subst (λ t. Next 0 t m y v) (sym (pure-bind _ k))
+              (sooner (followed (normally now) m y v arrived))
+        by_flow (exiting (suc depth) now) m y v arrived =
+            subst (λ t. Next 0 t m y v) (sym (pure-bind _ k))
+              (followed (exiting depth now) m y v arrived)
+        by_flow (returning value) m y v arrived =
+            subst (λ t. Next 0 t m y v) (sym (pure-bind _ k))
+              (followed (returning value) m y v arrived)
 
-      past : ℕ
-      past = at + (inner.size + 4)
+    -- A jump changes nothing that MIR has.
+    after_jump : {locals : Locals} {m : Memory} {x : Here} {w : World} {to : ℕ}
+        → Same locals m x w
+        → (jumped : Jumped i s.places b x w to) → Same locals m jumped.y w
+    after_jump same jumped = record {
+      upper_is = jumped.above ∙ same.upper_is;
+      loaded = same.loaded;
+      matches = same.matches;
+    }
 
-      inner_labels : Labels
-      inner_labels = inside at labels
+    exit_right : (depth : ℕ)
+        → Right (going λ labels. labels.exits depth) λ locals. pure (exiting depth locals)
+    exit_right depth labels k locals m x w stopping ready same followed =
+        let jumped = jumps {b = b} ground (labels.exits depth) x w same.loaded ready in
+        before k (ends (root-node (ret (exiting depth locals)))) (
+          later 1 (suc jumped.steps) jumped.goes omega
+            (followed (exiting depth locals) m jumped.y w (jumped.there, after_jump same jumped)))
 
-      body : Locals → Tree (Op ⊕ Call) (Locals ⊎ Flow)
-      body current = tree current >>= λ flow. pure (after_iteration flow)
+    abort_right : (kind : AbortKind) → Right (going λ labels. labels.aborts kind) λ _. aborting kind
+    abort_right kind labels k locals m x w aborts_are ready same followed =
+        let jumped = jumps {b = b} ground (labels.aborts kind) x w same.loaded ready in
+        ended (stopped (record {
+          steps = suc jumped.steps;
+          y = jumped.y;
+          v = w;
+          goes = jumped.goes;
+          kind = kind;
+          memory = m;
+          reaches = aborts-bind k (aborts (root-node _));
+          there = jumped.there ∙ aborts_are kind;
+        }))
 
-      onward : Flow → Flows
-      onward flow = again body (after_iteration flow)
+    -- One round of a loop, from its start.
+    goes_round :
+        (body : Body) (inner : Piece) (labels : Labels) (k : Flow → Flows) (now : Locals)
+        (m : Memory) (y : Here) (v : World)
+        → body_code s.context s.homes body ≡ some inner
+        → Right inner (run_body s.context s.types body)
+        → ((kind : AbortKind) → labels.aborts kind ≡ top.aborts kind)
+        → Ready s.places image y.pc.val ((looped inner).ops y.pc.val labels)
+        → Same now m y v
+        → Followed labels (y.pc.val + (looped inner).size) k
+        → Next 1 (round s.context s.types body now >>= k) m y v
+    goes_round body inner labels k now m y v compiled inner_right stopping ready same followed =
+        subst (λ t. Next 1 t m y v) opened
+          (inner_right (inside at labels) onward now m y v stopping ready_inner same by_flow)
+      where
+        at : ℕ
+        at = y.pc.val
 
-      opened : (now : Locals) → (tree now >>= onward) ≡ iterate body now
-      opened now = sym (
-          iterate_unfold body now
-          ∙ bind_assoc (tree now) (λ flow. pure (after_iteration flow)) (again body)
-          ∙ ap (λ g. tree now >>= g) λ j flow. pure-bind (after_iteration flow) (again body) j)
+        tree : Locals → Flows
+        tree = run_body s.context s.types body
 
-      ready_back : Ready s.places image (at + inner.size) [ jump at ]
-      ready_back =
-          subst (λ n. Ready s.places image n [ jump at ])
-            (ap (λ n. at + n) (inner.sized at inner_labels))
-            (ready_apart s.places image at (inner.ops at inner_labels) [ jump at ] ready).1
+        turn : Locals → Tree (Op ⊕ Call) (Locals ⊎ Flow)
+        turn current = tree current >>= λ flow. pure (after_iteration flow)
 
-      silent : (n : ℕ) (t : Flows) {y : Here} {v : World} {blocks : Memory}
-          → Outcome n t labels past y v blocks
-          → Outcome n (step t) labels past y v blocks
-      silent n t (wrong is) = wrong (chooses {next = λ _. t} (root-node _) (zero, omega) is)
-      silent n t (busy is) = busy is
-      silent n t (left l) = left (record {
-        steps = l.steps;
-        y = l.y;
-        v = l.v;
-        goes = l.goes;
-        flow = l.flow;
-        new_blocks = l.new_blocks;
-        reaches = chooses {next = λ _. t} (root-node _) (zero, omega) l.reaches;
-        arrived = l.arrived;
-        moved = l.moved;
-      })
-      silent n t (stopped l) = stopped (record {
-        steps = l.steps;
-        y = l.y;
-        v = l.v;
-        goes = l.goes;
-        kind = l.kind;
-        new_blocks = l.new_blocks;
-        reaches = chooses {next = λ _. t} (root-node _) (zero, omega) l.reaches;
-        there = l.there;
-      })
+        onward : Flow → Flows
+        onward flow = again turn (after_iteration flow) >>= k
 
-      rounds : (fuel n : ℕ)
-          → n ≤ fuel
-          → (now : Locals) (blocks : Memory) (y : Here) (v : World) → y.pc.val ≡ at
-          → Same now blocks y v
-          → Outcome n (iterate body now) labels past y v blocks
-      rounds _ zero _ now blocks y v _ _ = busy (none_left {b = b})
-      rounds zero (suc _) never now blocks y v _ _ = absurd (omega never)
-      rounds (suc fuel) (suc n) less now blocks y v there same =
-          subst (λ t. Outcome (suc n) t labels past y v blocks) (opened now)
-            (onwards onward (suc n) (λ _. refl) (by_flow (rounds fuel))
-              (subst (λ k. Outcome (suc n) (tree now) inner_labels (k + inner.size) y v blocks)
-                there
-                (inner_right (suc n) inner_labels now blocks y v
-                  (subst (λ k. Ready s.places image k (inner.ops k inner_labels)) (sym there)
-                    (ready_apart s.places image at (inner.ops at inner_labels) [ jump at ] ready).0)
-                  same)))
-        where
-          by_flow :
-              ((n : ℕ)
-                → n ≤ fuel
-                → (now : Locals) (blocks : Memory) (y : Here) (v : World) → y.pc.val ≡ at
-                → Same now blocks y v
-                → Outcome n (iterate body now) labels past y v blocks)
-              → (l : Left (tree now) inner_labels (at + inner.size) y v blocks) (flow : Flow)
-              → l.flow ≡ flow
-              → Arrived inner_labels (at + inner.size) flow l.new_blocks l.y l.v
-              → Moved flow l.steps
-              → Outcome (suc n) (tree now >>= onward) labels past y v blocks
-          by_flow round l (normally next) is (arrived, same) _ =
-              let jumped =
-                jumps {b = b} ground at l.y l.v same.loaded
-                  (subst (λ k. Ready s.places image k [ jump at ]) (sym arrived) ready_back) in
-              continued onward (suc n) l (normally next) is (
-                silent (suc n - l.steps) (iterate body next) (
-                  carry (suc n - l.steps) (suc jumped.steps) jumped.goes (
-                    round (suc n - l.steps - suc jumped.steps) (omega less) next l.new_blocks
-                      jumped.y l.v jumped.there (after_jump same jumped))))
-          by_flow round l (exiting zero next) is (arrived, same) moved =
-              continued onward (suc n) l (exiting zero next) is (
-                silent (suc n - l.steps) (iterate body next) (
-                  round (suc n - l.steps) (omega (less, moved)) next l.new_blocks l.y l.v arrived
-                    same))
-          by_flow round l (exiting (suc depth) next) is arrived moved =
-              concluded onward (suc n) l (exiting (suc depth) next) (exiting depth next) is refl
-                arrived moved
-          by_flow round l (returning v) is arrived moved =
-              concluded onward (suc n) l (returning v) (returning v) is refl arrived moved
+        opened : (tree now >>= onward) ≡ (iterate turn now >>= k)
+        opened = sym (
+            ap (λ t. t >>= k)
+              (iterate_unfold turn now
+                ∙ bind_assoc (tree now) (λ flow. pure (after_iteration flow)) (again turn)
+                ∙ ap (λ g. tree now >>= g)
+                    λ j flow. pure-bind (after_iteration flow) (again turn) j)
+            ∙ bind_assoc (tree now) (λ flow. again turn (after_iteration flow)) k)
 
-  -- Straight code.
-  command_goes : (c : Command) (x : Here) (w : World) → Type 0
-  command_goes c x w =
-      Leads i s.places b x w (x.pc.val + all_bytes (code_of c))
-        (with_bytes w (after s.base c w.bytes)) λ y. upper y ≡ upper x
+        ready_inner : Ready s.places image at (inner.ops at (inside at labels))
+        ready_inner =
+            (ready_apart s.places image at (inner.ops at (inside at labels)) [ jump at ] ready).0
 
-  straight_piece : (statement : Statement) (c : Command)
-      → straight s.context s.homes statement ≡ some c
-      → Right (fixed (code_of c)) (run_statement s.context s.types statement)
-  straight_piece statement c compiled n labels locals blocks x w ready same =
-      elim (straight_right s little {bytes = w.bytes} {locals = locals} {blocks = blocks} statement
-        c compiled same.matches) [
-          | inl (_, is) ↦ wrong is
-          | inr did ↦
-              let it =
-                runs {b = b} {image = image} ground s.base c x w did.roomy same.loaded ready did.can
-                  (ap (λ u. u.g11.val) same.upper_is ∙ framed) in
-              left (record {
-                steps = it.steps;
-                y = it.y;
-                v = with_bytes w (after s.base c w.bytes);
-                goes = it.goes;
-                flow = normally did.locals;
-                new_blocks = did.new_blocks;
-                reaches = did.reaches;
-                arrived = (it.there,
-                    record {
-                      upper_is = it.holds ∙ same.upper_is;
-                      loaded = after_loaded {b = b} ground s.base c w same.loaded did.can;
-                      matches = did.matches;
-                    });
-                moved = tt;
-              })
-        ]
+        ready_back : Ready s.places image (at + inner.size) [ jump at ]
+        ready_back =
+            subst (λ n. Ready s.places image n [ jump at ])
+              (ap (λ n. at + n) (inner.sized at (inside at labels)))
+              (ready_apart s.places image at (inner.ops at (inside at labels)) [ jump at ] ready).1
 
-  return_right : (o : Operand) (home : Home) (c : Command)
-      → IsHome s 0 home
-      → put s.context s.homes home.type home.layout.size (at_home home) o ≡ some c
-      → Right
-          (both (fixed (code_of c)) (going λ labels. labels.finish))
-          (run_statement s.context s.types (Statement.return o))
-  return_right o home c home_is compiled n labels locals blocks x w ready same =
-      by_value (read s.context locals o) refl
-    where
-      elsewhere : Elsewhere s little o (s.base + home.offset) home.layout.size
-      elsewhere y another used another_is filled _ =
-          elim (home_apart s 0 (suc y) home another (λ same. omega same) home_is another_is) [
-            | inl before ↦ inl (omega before)
-            | inr past ↦ inr (omega past)
+        -- Back at the start, which MIR notes with a node of its own.
+        back : (next : Locals) (m : Memory) (z : Here) (v : World)
+            → z.pc.val ≡ at
+            → Same next m z v
+            → Next 0 (step (iterate turn next) >>= k) m z v
+        back next m z v there same =
+            further 0 0 omega (stays i s.places b)
+              (chosen {next = λ _. iterate turn next >>= k}
+                (begins {target = target} k (root-node _)) (zero, omega) Paths.stays)
+              (at_loop body inner labels k next compiled stopping
+                (subst (λ n. Ready s.places image n ((looped inner).ops n labels)) (sym there)
+                  ready)
+                same
+                (subst (λ n. Followed labels (n + (looped inner).size) k) (sym there) followed))
+
+        by_flow : Followed (inside at labels) (at + inner.size) onward
+        by_flow (normally next) m z v (there, same) =
+            let jumped =
+              jumps {b = b} ground at z v same.loaded
+                (subst (λ n. Ready s.places image n [ jump at ]) (sym there) ready_back) in
+            later 1 (suc jumped.steps) jumped.goes omega
+              (back next m jumped.y v jumped.there (after_jump same jumped))
+        by_flow (exiting zero next) m z v (there, same) = back next m z v there same
+        by_flow (exiting (suc depth) next) m z v arrived =
+            subst (λ t. Next 0 t m z v) (sym (pure-bind _ k))
+              (followed (exiting depth next) m z v arrived)
+        by_flow (returning value) m z v arrived =
+            subst (λ t. Next 0 t m z v) (sym (pure-bind _ k))
+              (followed (returning value) m z v arrived)
+
+    straight_piece : (statement : Statement) (c : Command)
+        → straight s.context s.homes statement ≡ some c
+        → Right (fixed (code_of c)) (run_statement s.context s.types statement)
+    straight_piece statement c compiled labels k locals m x w stopping ready same followed =
+        elim (straight_right s little {bytes = w.bytes} {locals = locals} {blocks = m} statement c
+          compiled same.matches) [
+            | inl (_, is) ↦ ended (wrong (faults-bind k is))
+            | inr did ↦
+                let it =
+                  runs {b = b} {image = image} ground s.base c x w did.roomy same.loaded ready
+                    did.can (ap (λ u. u.g11.val) same.upper_is ∙ framed) in
+                before k did.reaches (
+                  later 1 it.steps it.goes omega (
+                    followed (normally did.locals) did.new_blocks it.y
+                      (with_bytes w (after s.base c w.bytes)) (it.there,
+                        record {
+                          upper_is = it.holds ∙ same.upper_is;
+                          loaded = after_loaded {b = b} ground s.base c w same.loaded did.can;
+                          matches = did.matches;
+                        })))
           ]
 
-      alike : (other : Home) → IsHome s 0 other → home ≡ other
-      alike other other_is = some-injective home other (sym home_is ∙ other_is)
+    return_right : (o : Operand) (home : Home) (c : Command)
+        → IsHome s 0 home
+        → put s.context s.homes home.type home.layout.size (at_home home) o ≡ some c
+        → Right
+            (both (fixed (code_of c)) (going λ labels. labels.finish))
+            (run_statement s.context s.types (Statement.return o))
+    return_right o home c home_is compiled labels k locals m x w stopping ready same followed =
+        by_value (read s.context locals o) refl
+      where
+        elsewhere : Elsewhere s little o (s.base + home.offset) home.layout.size
+        elsewhere y another used another_is filled _ =
+            elim (home_apart s 0 (suc y) home another (λ same. omega same) home_is another_is) [
+              | inl lower ↦ inl (omega lower)
+              | inr past ↦ inr (omega past)
+            ]
 
-      by_value : (found : Option Value)
-          → read s.context locals o ≡ found
-          → Outcome n
-              (run_statement s.context s.types (Statement.return o) locals)
-              labels
-              (x.pc.val + (all_bytes (code_of c) + 4))
-              x w blocks
-      by_value none given = wrong {m = blocks} (
-          faults (
-            ap (λ o. root (or_fault (bind o λ value. some (returning value)))) given
-            ∙ root-node fault))
-      by_value (some v) given =
-          let puts =
-            put_right s little {bytes = w.bytes} {locals = locals} home.type home.layout
-              (at_home home) (s.base + home.offset) o c v ((plan s).each 0 home home_is).laid
-              compiled (shows_all s little (is_read o) same.matches) given
-              (home_steady s 0 home (s.base + home.offset) home.layout.size w.bytes home_is)
-              elsewhere in
-          let (ready_c, ready_jump) = ready_apart s.places image x.pc.val (code_of c) _ ready in
-          let it =
-            runs {b = b} {image = image} ground s.base c x w puts.roomy same.loaded ready_c puts.can
-              (ap (λ u. u.g11.val) same.upper_is ∙ framed) in
-          let v' : World = with_bytes w (after s.base c w.bytes) in
-          let loaded = after_loaded {b = b} ground s.base c w same.loaded puts.can in
-          let jumped = jumps {b = b} ground labels.finish it.y v' loaded (
-            subst (λ n. Ready s.places image n [ jump labels.finish ]) (sym it.there) ready_jump) in
-          let gave =
-            gave_result s {blocks = blocks} same.matches (after s.base c w.bytes) puts.small 0 home
-              home_is puts.kept refl in
-          left (record {
-            steps = it.steps + suc jumped.steps;
-            y = jumped.y;
-            v = v';
-            goes = goes_both i s.places b it.goes jumped.goes;
-            flow = returning v;
-            new_blocks = blocks;
-            reaches = ends (
+        alike : (other : Home) → IsHome s 0 other → home ≡ other
+        alike other other_is = some-injective home other (sym home_is ∙ other_is)
+
+        by_value : (found : Option Value)
+            → read s.context locals o ≡ found
+            → Next 1 (run_statement s.context s.types (Statement.return o) locals >>= k) m x w
+        by_value none given = ended (
+            wrong {m' = m} (
+              faults-bind k (
+                faults (
+                  ap (λ o. root (or_fault (bind o λ value. some (returning value)))) given
+                  ∙ root-node fault))))
+        by_value (some value) given =
+            let puts =
+              put_right s little {bytes = w.bytes} {locals = locals} home.type home.layout
+                (at_home home) (s.base + home.offset) o c value ((plan s).each 0 home home_is).laid
+                compiled (shows_all s little (is_read o) same.matches) given
+                (home_steady s 0 home (s.base + home.offset) home.layout.size w.bytes home_is)
+                elsewhere in
+            let (ready_c, ready_jump) = ready_apart s.places image x.pc.val (code_of c) _ ready in
+            let it =
+              runs {b = b} {image = image} ground s.base c x w puts.roomy same.loaded ready_c
+                puts.can (ap (λ u. u.g11.val) same.upper_is ∙ framed) in
+            let v : World = with_bytes w (after s.base c w.bytes) in
+            let loaded = after_loaded {b = b} ground s.base c w same.loaded puts.can in
+            let jumped = jumps {b = b} ground labels.finish it.y v loaded (
+              subst (λ n. Ready s.places image n [ jump labels.finish ]) (sym it.there)
+                ready_jump) in
+            let gave =
+              gave_result s {blocks = m} same.matches (after s.base c w.bytes) puts.small 0 home
+                home_is puts.kept refl in
+            before k
+              (ends (
                 ap (λ o. root (or_fault (bind o λ value. some (returning value)))) given
-                ∙ root-node (ret (returning v)));
-            arrived = (jumped.there,
-                record {
-                  upper_is = jumped.above ∙ it.holds ∙ same.upper_is;
-                  loaded = loaded;
-                  holds = gave.holds;
-                  result = λ other nans encoded other_is is.
-                      subst
-                        (λ (h : Home).
-                          HasValue (after s.base c w.bytes) (s.base + h.offset) h.layout v)
-                        (alike other other_is)
-                        (puts.shows nans encoded
-                          (ap (λ (h : Home). h.layout.encode nans v) (alike other other_is) ∙ is));
-                });
-            moved = omega;
-          })
+                ∙ root-node (ret (returning value))))
+              (later 1 (it.steps + suc jumped.steps) (goes_both i s.places b it.goes jumped.goes)
+                omega
+                (followed (returning value) m jumped.y v (jumped.there,
+                  record {
+                    upper_is = jumped.above ∙ it.holds ∙ same.upper_is;
+                    loaded = loaded;
+                    holds = gave.holds;
+                    result = λ other nans encoded other_is is.
+                        subst
+                          (λ (h : Home).
+                            HasValue (after s.base c w.bytes) (s.base + h.offset) h.layout value)
+                          (alike other other_is)
+                          (puts.shows nans encoded (
+                            ap (λ (h : Home). h.layout.encode nans value) (alike other other_is)
+                            ∙ is));
+                  })))
 
-  -- Falling off the end of one piece, a jump leads on.
-  lands :
-      {t : Flows} {labels : Labels} {middle past : ℕ} {x : Here} {w : World} {blocks : Memory}
-      (n : ℕ)
-      → ((y : Here) (v : World) (now : Locals) (m : Memory)
-          → y.pc.val ≡ middle
-          → Same now m y v
-          → Jumped i s.places b y v past)
-      → Outcome n t labels middle x w blocks
-      → Outcome n t labels past x w blocks
-  lands n next (wrong is) = wrong is
-  lands n next (busy is) = busy is
-  lands {t} {labels} {middle} {past} {x} {w} {blocks} n next (left l) =
-      by_flow l.flow refl l.arrived
-    where
-      by_flow : (flow : Flow)
-          → l.flow ≡ flow
-          → Arrived labels middle flow l.new_blocks l.y l.v
-          → Outcome n t labels past x w blocks
-      by_flow (normally now) same (there, now_same) =
-          let jumped = next l.y l.v now l.new_blocks there now_same in
-          left (record {
-            steps = l.steps + suc jumped.steps;
-            y = jumped.y;
-            v = l.v;
-            goes = goes_both i s.places b l.goes jumped.goes;
-            flow = normally now;
-            new_blocks = l.new_blocks;
-            reaches = subst (λ f. Reaches target blocks t l.new_blocks (returned f)) same l.reaches;
-            arrived = (jumped.there, after_jump now_same jumped);
-            moved = tt;
-          })
-      by_flow (exiting depth now) same arrived = left (record {
-        steps = l.steps;
-        y = l.y;
-        v = l.v;
-        goes = l.goes;
-        flow = exiting depth now;
-        new_blocks = l.new_blocks;
-        reaches = subst (λ f. Reaches target blocks t l.new_blocks (returned f)) same l.reaches;
-        arrived = arrived;
-        moved = subst (λ f. Moved f l.steps) same l.moved;
-      })
-      by_flow (returning v) same arrived = left (record {
-        steps = l.steps;
-        y = l.y;
-        v = l.v;
-        goes = l.goes;
-        flow = returning v;
-        new_blocks = l.new_blocks;
-        reaches = subst (λ f. Reaches target blocks t l.new_blocks (returned f)) same l.reaches;
-        arrived = arrived;
-        moved = subst (λ f. Moved f l.steps) same l.moved;
-      })
-  lands n next (stopped l) = stopped l
+    test_right : (o : Operand) (wide : Wide) (one other : Piece) (on_true on_false : Locals → Flows)
+        → operand_number s.context s.homes o ≡ some (Ty.bool, wide)
+        → Right one on_true
+        → Right other on_false
+        → Right (tested (code Assembly.t0 wide.low) one other) λ locals.
+          or_fault (bind (read s.context locals o) as_bool) >>= λ holds.
+          cond holds (on_true locals) (on_false locals)
+    test_right o wide one other on_true on_false compiled one_right other_right labels k locals m x
+          w stopping ready same followed =
+        by_value (read s.context locals o) refl
+      where
+        test : List Ops.Op
+        test = code Assembly.t0 wide.low
 
-  test_right : (o : Operand) (wide : Wide) (one other : Piece) (on_true on_false : Locals → Flows)
-      → operand_number s.context s.homes o ≡ some (Ty.bool, wide)
-      → Right one on_true
-      → Right other on_false
-      → Right (tested (code Assembly.t0 wide.low) one other) λ locals.
-        or_fault (bind (read s.context locals o) as_bool) >>= λ holds.
-        cond holds (on_true locals) (on_false locals)
-  test_right o wide one other on_true on_false compiled one_right other_right n labels locals blocks
-        x w ready same =
-      by_value (read s.context locals o) refl
-    where
-      test : List Ops.Op
-      test = code Assembly.t0 wide.low
+        head : ℕ
+        head = x.pc.val + (all_bytes test + 8)
 
-      head : ℕ
-      head = x.pc.val + (all_bytes test + 8)
+        middle : ℕ
+        middle = head + (one.size + 4)
 
-      middle : ℕ
-      middle = head + (one.size + 4)
+        past : ℕ
+        past = x.pc.val + (all_bytes test + 8 + (one.size + 4 + other.size))
 
-      past : ℕ
-      past = x.pc.val + (all_bytes test + 8 + (one.size + 4 + other.size))
+        picked : Bool → Flows
+        picked holds = cond holds (on_true locals) (on_false locals)
 
-      chosen : Bool → Flows
-      chosen holds = cond holds (on_true locals) (on_false locals)
+        tree : Flows
+        tree = or_fault (bind (read s.context locals o) as_bool) >>= picked
 
-      tree : Flows
-      tree = or_fault (bind (read s.context locals o) as_bool) >>= chosen
+        front : Ready s.places image x.pc.val (test ++ test_to middle)
+        front = (ready_apart s.places image x.pc.val (test ++ test_to middle) _ ready).0
 
-      front : Ready s.places image x.pc.val (test ++ test_to middle)
-      front = (ready_apart s.places image x.pc.val (test ++ test_to middle) _ ready).0
-
-      back :
-          Ready s.places image head
-            ((one.ops head labels ++ [ jump (middle + other.size) ]) ++ other.ops middle labels)
-      back =
-          subst
-            (λ n.
-              Ready s.places image n (
+        back :
+            Ready s.places image head
+              ((one.ops head labels ++ [ jump (middle + other.size) ]) ++ other.ops middle labels)
+        back =
+            subst
+              (λ n. Ready s.places image n (
                 (one.ops head labels ++ [ jump (middle + other.size) ]) ++ other.ops middle labels))
-            (ap (λ n. x.pc.val + n) (bytes_joined test (test_to middle)))
-            (ready_apart s.places image x.pc.val (test ++ test_to middle) _ ready).1
+              (ap (λ n. x.pc.val + n) (bytes_joined test (test_to middle)))
+              (ready_apart s.places image x.pc.val (test ++ test_to middle) _ ready).1
 
-      -- The code for true, and the jump over the code for false.
-      parts :
-          Ready s.places image head (one.ops head labels)
-          × Ready s.places image (head + one.size) [ jump (middle + other.size) ]
-          × Ready s.places image middle (other.ops middle labels)
-      parts =
-          let (upper_part, lower_part) =
-            ready_apart s.places image head (one.ops head labels ++ [ jump (middle + other.size) ])
-              (other.ops middle labels) back in
-          let (code, leave) =
-            ready_apart s.places image head (one.ops head labels) [ jump (middle + other.size) ]
-              upper_part in
-          (code,
-            subst (λ n. Ready s.places image n [ jump (middle + other.size) ])
-              (ap (λ n. head + n) (one.sized head labels)) leave,
-            subst (λ n. Ready s.places image n (other.ops middle labels))
-              (omega (bytes_joined (one.ops head labels) [ jump (middle + other.size) ],
-                one.sized head labels))
-              lower_part)
+        -- The code for true, and the jump over the code for false.
+        parts :
+            Ready s.places image head (one.ops head labels)
+            × Ready s.places image (head + one.size) [ jump (middle + other.size) ]
+            × Ready s.places image middle (other.ops middle labels)
+        parts =
+            let (upper_part, lower_part) =
+              ready_apart s.places image head
+                (one.ops head labels ++ [ jump (middle + other.size) ]) (other.ops middle labels)
+                back in
+            let (code, leave) =
+              ready_apart s.places image head (one.ops head labels) [ jump (middle + other.size) ]
+                upper_part in
+            (code,
+              subst (λ n. Ready s.places image n [ jump (middle + other.size) ])
+                (ap (λ n. head + n) (one.sized head labels)) leave,
+              subst (λ n. Ready s.places image n (other.ops middle labels))
+                (omega (bytes_joined (one.ops head labels) [ jump (middle + other.size) ],
+                  one.sized head labels))
+                lower_part)
 
-      branch : (c : Bool) (n : ℕ) (z : Here)
-          → z.pc.val ≡ cond c head middle
-          → Same locals blocks z w
-          → Outcome n (chosen c) labels past z w blocks
-      branch true n z there same =
-          lands n
-            (λ y v now m arrived now_same.
-              let it = jumps {b = b} ground (middle + other.size) y v now_same.loaded (
-                subst (λ n. Ready s.places image n [ jump (middle + other.size) ])
-                  (omega (arrived, there)) parts.1) in
-              record {
-                steps = it.steps;
-                y = it.y;
-                goes = it.goes;
-                there = it.there ∙ omega;
-                above = it.above;
-              })
-            (one_right n labels locals blocks z w
-              (subst (λ n. Ready s.places image n (one.ops n labels)) (sym there) parts.0) same)
-      branch false n z there same =
-          subst (λ past. Outcome n (on_false locals) labels past z w blocks)
-            {x = z.pc.val + other.size} (omega there)
-            (other_right n labels locals blocks z w
-              (subst (λ n. Ready s.places image n (other.ops n labels)) (sym there) parts.2) same)
+        branch : (c : Bool) (z : Here)
+            → z.pc.val ≡ cond c head middle
+            → Same locals m z w
+            → Next 1 (picked c >>= k) m z w
+        branch true z there same =
+            one_right labels k locals m z w stopping
+              (subst (λ n. Ready s.places image n (one.ops n labels)) (sym there) parts.0) same
+              after_one
+          where
+            after_one : Followed labels (z.pc.val + one.size) k
+            after_one (normally now) m' y v (arrived, now_same) =
+                let jumped = jumps {b = b} ground (middle + other.size) y v now_same.loaded (
+                  subst (λ n. Ready s.places image n [ jump (middle + other.size) ])
+                    (omega (arrived, there)) parts.1) in
+                later 1 (suc jumped.steps) jumped.goes omega (
+                  followed (normally now) m' jumped.y v
+                    (jumped.there ∙ omega, after_jump now_same jumped))
+            after_one (exiting depth now) m' y v arrived =
+                followed (exiting depth now) m' y v arrived
+            after_one (returning value) m' y v arrived = followed (returning value) m' y v arrived
+        branch false z there same =
+            other_right labels k locals m z w stopping
+              (subst (λ n. Ready s.places image n (other.ops n labels)) (sym there) parts.2) same
+              (subst (λ past. Followed labels past k) {x = past} (omega there) followed)
 
-      low_bit : (c : Bool) (low high : ℕ) → low + 2 ^ 32 * high ≡ cond c 1 0 → low ≡ cond c 1 0
-      low_bit true low high is = omega is
-      low_bit false low high is = omega is
+        low_bit : (c : Bool) (low high : ℕ) → low + 2 ^ 32 * high ≡ cond c 1 0 → low ≡ cond c 1 0
+        low_bit true low high is = omega is
+        low_bit false low high is = omega is
 
-      after_test : (c : Bool) (y : Here)
-          → y.pc.val ≡ x.pc.val + all_bytes test
-          → cond c (y.pc.val + 8) middle ≡ cond c head middle
-      after_test true y there = omega there
-      after_test false y there = refl
+        after_test : (c : Bool) (y : Here)
+            → y.pc.val ≡ x.pc.val + all_bytes test
+            → cond c (y.pc.val + 8) middle ≡ cond c head middle
+        after_test true y there = omega there
+        after_test false y there = refl
 
-      tested_as : (c : Bool)
-          → AtHand target s.base s.places w.bytes Ty.bool wide (bool c)
-          → Outcome n (chosen c) labels past x w blocks
-      tested_as c at_hand =
-          let (ready_test, ready_branch) =
-            ready_apart s.places image x.pc.val test (test_to middle) front in
-          let it =
-            evaluates {b = b} ground w same.loaded s.base wide.low Assembly.t0 x
-              (omega at_hand.light.low.deep) ready_test at_hand.light.low.reads
-              (ap (λ u. u.g11.val) same.upper_is ∙ framed) in
-          let jumped =
-            tests {b = b} ground c middle it.y w same.loaded
-              (subst (λ n. Ready s.places image n (test_to middle)) (sym it.there) ready_branch)
-              (it.holds.is ∙ low_bit c _ _ at_hand.is) in
-          carry n (it.steps + suc jumped.steps) (goes_both i s.places b it.goes jumped.goes) (
-            branch c (n - (it.steps + suc jumped.steps)) jumped.y
-              (jumped.there ∙ after_test c it.y it.there)
-              (record {
+        tested_as : (c : Bool)
+            → AtHand target s.base s.places w.bytes Ty.bool wide (bool c)
+            → Next 1 (picked c >>= k) m x w
+        tested_as c at_hand =
+            let (ready_test, ready_branch) =
+              ready_apart s.places image x.pc.val test (test_to middle) front in
+            let it =
+              evaluates {b = b} ground w same.loaded s.base wide.low Assembly.t0 x
+                (omega at_hand.light.low.deep) ready_test at_hand.light.low.reads
+                (ap (λ u. u.g11.val) same.upper_is ∙ framed) in
+            let jumped =
+              tests {b = b} ground c middle it.y w same.loaded
+                (subst (λ n. Ready s.places image n (test_to middle)) (sym it.there) ready_branch)
+                (it.holds.is ∙ low_bit c _ _ at_hand.is) in
+            later 1 (it.steps + suc jumped.steps) (goes_both i s.places b it.goes jumped.goes) omega
+              (branch c jumped.y (jumped.there ∙ after_test c it.y it.there) (record {
                 upper_is = jumped.above ∙ it.holds.above ∙ same.upper_is;
                 loaded = same.loaded;
                 matches = same.matches;
               }))
 
-      by_value : (found : Option Value)
-          → read s.context locals o ≡ found
-          → Outcome n tree labels past x w blocks
-      by_value none given = wrong {m = blocks} (
-          faults-bind chosen
-            (faults (ap (λ o. root (or_fault (bind o as_bool))) given ∙ root-node fault)))
-      by_value (some v) given =
-          let at_hand =
-            operand_right s little {bytes = w.bytes} {locals = locals} o Ty.bool wide v
-              (shows_all s little (is_read o) same.matches) compiled given in
-          let (c, v_is) = at_hand.shape in
-          subst (λ t. Outcome n t labels past x w blocks)
-            (sym (
-              ap (λ o. or_fault (bind o as_bool) >>= chosen) (given ∙ ap some v_is)
-              ∙ pure-bind c chosen))
-            (tested_as c (subst (AtHand target s.base s.places w.bytes Ty.bool wide) v_is at_hand))
+        by_value :
+            (found : Option Value) → read s.context locals o ≡ found → Next 1 (tree >>= k) m x w
+        by_value none given = ended (
+            wrong {m' = m} (
+              faults-bind k (
+                faults-bind picked
+                  (faults (ap (λ o. root (or_fault (bind o as_bool))) given ∙ root-node fault)))))
+        by_value (some v) given =
+            let at_hand =
+              operand_right s little {bytes = w.bytes} {locals = locals} o Ty.bool wide v
+                (shows_all s little (is_read o) same.matches) compiled given in
+            let (c, v_is) = at_hand.shape in
+            subst (λ t. Next 1 (t >>= k) m x w)
+              (sym (
+                ap (λ o. or_fault (bind o as_bool) >>= picked) (given ∙ ap some v_is)
+                ∙ pure-bind c picked))
+              (tested_as c
+                (subst (AtHand target s.base s.places w.bytes Ty.bool wide) v_is at_hand))
 
-  -- ## The compiler
+    -- ## The compiler
 
-  -- What is compiled so far needs no tables made while it runs.
-  never_late : (statement : Statement) (piece : Piece)
-      → statement_code s.context s.homes statement ≡ some piece
-      → is_some (late_method statement) ≡ false
-  never_late (Statement.assign x (Rvalue.function_pointer _)) piece compiled =
-      let (c, c_is, _) =
-        bind_found (bind (get_elem? s.homes (suc x)) λ home. none) (λ c. some (fixed (code_of c)))
-          compiled in
-      let (_, _, never) = bind_found (get_elem? s.homes (suc x)) (λ _. none) c_is in
-      absurd (none-ne-some _ never)
-  never_late (Statement.call _ _ _) piece never = absurd (none-ne-some _ never)
-  never_late _ _ _ = refl
-
-  mutual
-    pub statement_right : (statement : Statement) (piece : Piece)
+    -- What is compiled so far needs no tables made while it runs.
+    never_late : (statement : Statement) (piece : Piece)
         → statement_code s.context s.homes statement ≡ some piece
-        → Right piece (run_statement s.context s.types statement)
-    statement_right (Statement.cond o on_true on_false) piece compiled =
-        let ((ty, wide), o_is, more) = bind_found (operand_number s.context s.homes o) _ compiled in
-        let (one, one_is, more) = bind_found (body_code s.context s.homes on_true) _ more in
-        let (other, other_is, more) = bind_found (body_code s.context s.homes on_false) _ more in
-        by_type ty wide one other o_is (body_right on_true one one_is)
-          (body_right on_false other other_is) more
-      where
-        by_type : (ty : Ty) (wide : Wide) (one other : Piece)
-            → operand_number s.context s.homes o ≡ some (ty, wide)
-            → Right one (run_body s.context s.types on_true)
-            → Right other (run_body s.context s.types on_false)
-            → elim ty [ Ty.bool ↦ some (tested (code Assembly.t0 wide.low) one other) | _ ↦ none ]
-              ≡ some piece
-            → Right piece (run_statement s.context s.types (Statement.cond o on_true on_false))
-        by_type Ty.bool wide one other o_is one_right other_right same =
-            subst
-              (λ p. Right p (run_statement s.context s.types (Statement.cond o on_true on_false)))
-              (some-injective _ _ same)
-              (test_right o wide one other (run_body s.context s.types on_true)
-                (run_body s.context s.types on_false) o_is one_right other_right)
-        by_type _ _ _ _ _ _ _ never = absurd (none-ne-some _ never)
-    statement_right (Statement.block body) piece compiled =
-        let (inner, inner_is, same) = bind_found (body_code s.context s.homes body) _ compiled in
-        subst (λ p. Right p (run_statement s.context s.types (Statement.block body)))
-          (some-injective _ _ same)
-          (block_right inner (run_body s.context s.types body) (body_right body inner inner_is))
-    statement_right (Statement.loop body) piece compiled =
-        let (inner, inner_is, same) = bind_found (body_code s.context s.homes body) _ compiled in
-        subst (λ p. Right p (run_statement s.context s.types (Statement.loop body)))
-          (some-injective _ _ same)
-          (loop_right inner (run_body s.context s.types body) (body_right body inner inner_is))
-    statement_right (Statement.exit depth) piece compiled =
-        subst (λ p. Right p (run_statement s.context s.types (Statement.exit depth)))
-          (some-injective _ _ compiled) (exit_right depth)
-    statement_right (Statement.return o) piece compiled =
-        let (home, home_is, more) = bind_found (get_elem? s.homes 0) _ compiled in
-        let (c, c_is, same) =
-          bind_found (put s.context s.homes home.type home.layout.size (at_home home) o) _ more in
-        subst (λ p. Right p (run_statement s.context s.types (Statement.return o)))
-          (some-injective _ _ same) (return_right o home c home_is c_is)
-    statement_right (Statement.abort kind) piece compiled =
-        subst (λ p. Right p (run_statement s.context s.types (Statement.abort kind)))
-          (some-injective _ _ compiled) (abort_right kind)
-    statement_right Statement.unreachable piece compiled =
-        λ n labels locals blocks x w ready same. wrong {m = blocks} (faults (root-node fault))
-    statement_right statement piece compiled =
-        let (c, c_is, same) =
-          bind_found (straight s.context s.homes statement) (λ c. some (fixed (code_of c)))
+        → is_some (late_method statement) ≡ false
+    never_late (Statement.assign x (Rvalue.function_pointer _)) piece compiled =
+        let (c, c_is, _) =
+          bind_found (bind (get_elem? s.homes (suc x)) λ home. none) (λ c. some (fixed (code_of c)))
             compiled in
-        subst (λ p. Right p (run_statement s.context s.types statement)) (some-injective _ _ same)
-          (straight_piece statement c c_is)
+        let (_, _, never) = bind_found (get_elem? s.homes (suc x)) (λ _. none) c_is in
+        absurd (none-ne-some _ never)
+    never_late (Statement.call _ _ _) piece never = absurd (none-ne-some _ never)
+    never_late _ _ _ = refl
 
-    pub body_right : (body : Body) (piece : Piece)
-        → body_code s.context s.homes body ≡ some piece
-        → Right piece (run_body s.context s.types body)
-    body_right Body.skip piece compiled =
-        subst (λ p. Right p (run_body s.context s.types Body.skip)) (some-injective _ _ compiled)
-          nothing_right
-    body_right (Body.seq first rest) piece compiled =
-        let (one, one_is, more) = bind_found (statement_code s.context s.homes first) _ compiled in
-        let (others, others_is, same) = bind_found (body_code s.context s.homes rest) _ more in
-        subst (λ p. Right p (run_body s.context s.types (Body.seq first rest)))
-          (some-injective _ _ same)
-          (subst (Right (both one others))
-            (λ j locals.
-              reserving (sym (never_late first one one_is) j) for_tables
-                (run_statement s.context s.types first locals)
-              >>= and_then (run_body s.context s.types rest))
-            (both_right one others (run_statement s.context s.types first)
-              (run_body s.context s.types rest) (statement_right first one one_is)
-              (body_right rest others others_is)))
+    mutual
+      pub statement_right : (statement : Statement) (piece : Piece)
+          → statement_code s.context s.homes statement ≡ some piece
+          → Right piece (run_statement s.context s.types statement)
+      statement_right (Statement.cond o on_true on_false) piece compiled =
+          let ((ty, wide), o_is, more) =
+            bind_found (operand_number s.context s.homes o) _ compiled in
+          let (one, one_is, more) = bind_found (body_code s.context s.homes on_true) _ more in
+          let (other, other_is, more) = bind_found (body_code s.context s.homes on_false) _ more in
+          by_type ty wide one other o_is (body_right on_true one one_is)
+            (body_right on_false other other_is) more
+        where
+          by_type : (ty : Ty) (wide : Wide) (one other : Piece)
+              → operand_number s.context s.homes o ≡ some (ty, wide)
+              → Right one (run_body s.context s.types on_true)
+              → Right other (run_body s.context s.types on_false)
+              → elim ty [ Ty.bool ↦ some (tested (code Assembly.t0 wide.low) one other) | _ ↦ none ]
+                ≡ some piece
+              → Right piece (run_statement s.context s.types (Statement.cond o on_true on_false))
+          by_type Ty.bool wide one other o_is one_right other_right same =
+              subst
+                (λ p. Right p (run_statement s.context s.types (Statement.cond o on_true on_false)))
+                (some-injective _ _ same)
+                (test_right o wide one other (run_body s.context s.types on_true)
+                  (run_body s.context s.types on_false) o_is one_right other_right)
+          by_type _ _ _ _ _ _ _ never = absurd (none-ne-some _ never)
+      statement_right (Statement.block body) piece compiled =
+          let (inner, inner_is, same) = bind_found (body_code s.context s.homes body) _ compiled in
+          subst (λ p. Right p (run_statement s.context s.types (Statement.block body)))
+            (some-injective _ _ same)
+            (block_right inner (run_body s.context s.types body) (body_right body inner inner_is))
+      statement_right (Statement.loop body) piece compiled =
+          let (inner, inner_is, same_code) =
+            bind_found (body_code s.context s.homes body) _ compiled in
+          subst (λ p. Right p (run_statement s.context s.types (Statement.loop body)))
+            (some-injective _ _ same_code)
+            λ labels k locals m x w stopping ready same followed.
+              goes_round body inner labels k locals m x w inner_is (body_right body inner inner_is)
+                stopping ready same followed
+      statement_right (Statement.exit depth) piece compiled =
+          subst (λ p. Right p (run_statement s.context s.types (Statement.exit depth)))
+            (some-injective _ _ compiled) (exit_right depth)
+      statement_right (Statement.return o) piece compiled =
+          let (home, home_is, more) = bind_found (get_elem? s.homes 0) _ compiled in
+          let (c, c_is, same) =
+            bind_found (put s.context s.homes home.type home.layout.size (at_home home) o) _ more in
+          subst (λ p. Right p (run_statement s.context s.types (Statement.return o)))
+            (some-injective _ _ same) (return_right o home c home_is c_is)
+      statement_right (Statement.abort kind) piece compiled =
+          subst (λ p. Right p (run_statement s.context s.types (Statement.abort kind)))
+            (some-injective _ _ compiled) (abort_right kind)
+      statement_right Statement.unreachable piece compiled =
+          λ labels k locals m x w stopping ready same followed.
+            ended (wrong {m' = m} (faults-bind k (faults (root-node fault))))
+      statement_right statement piece compiled =
+          let (c, c_is, same) =
+            bind_found (straight s.context s.homes statement) (λ c. some (fixed (code_of c)))
+              compiled in
+          subst (λ p. Right p (run_statement s.context s.types statement)) (some-injective _ _ same)
+            (straight_piece statement c c_is)
+
+      pub body_right : (body : Body) (piece : Piece)
+          → body_code s.context s.homes body ≡ some piece
+          → Right piece (run_body s.context s.types body)
+      body_right Body.skip piece compiled =
+          subst (λ p. Right p (run_body s.context s.types Body.skip)) (some-injective _ _ compiled)
+            nothing_right
+      body_right (Body.seq first rest) piece compiled =
+          let (one, one_is, more) =
+            bind_found (statement_code s.context s.homes first) _ compiled in
+          let (others, others_is, same) = bind_found (body_code s.context s.homes rest) _ more in
+          subst (λ p. Right p (run_body s.context s.types (Body.seq first rest)))
+            (some-injective _ _ same)
+            (subst (Right (both one others))
+              (λ j locals.
+                reserving (sym (never_late first one one_is) j) for_tables
+                  (run_statement s.context s.types first locals)
+                >>= and_then (run_body s.context s.types rest))
+              (both_right one others (run_statement s.context s.types first)
+                (run_body s.context s.types rest) (statement_right first one one_is)
+                (body_right rest others others_is)))
+
+    -- ## The theorem
+
+    resumes : {t : Flows} {m : Memory} {y : Here} {v : World} → At_loop t m y v → Next 1 t m y v
+    resumes (at_loop body inner labels k now compiled stopping ready same followed) =
+        goes_round body inner labels k now _ _ _ compiled (body_right body inner compiled) stopping
+          ready same followed
+
+    -- So many steps without going wrong, or an end before that.
+    keeps_going : (fuel n : ℕ) {t : Flows} {m : Memory} {x : Here} {w : World}
+        → n ≤ fuel
+        → Next 1 t m x w
+        → Ended t m x w ⊎ Busy i s.places b n x w
+    keeps_going _ zero _ _ = inr (none_left {b = b})
+    keeps_going zero (suc _) never _ = absurd (omega never)
+    keeps_going (suc fuel) (suc n) less (ended e) = inl e
+    keeps_going (suc fuel) (suc n) less (further steps nodes enough goes path head) =
+        elim (keeps_going fuel (suc n - steps) (omega (less, enough)) (resumes head)) [
+          | inl e ↦ inl (ended_after path (ended_later steps goes e))
+          | inr busy ↦ inr (busy_after steps (suc n) goes busy)
+        ]
+
+    -- A point of a run that never ends.
+    record Point : Type 0 where
+      rest : Flows
+      memory : Memory
+      y : Here
+      v : World
+      next : Next 1 rest memory y v
+      endless : ¬ (Ended rest memory y v)
+
+    record Onwards (p : Point) : Type 0 where
+      to : Point
+      nodes : ℕ
+      path : Passes target (suc nodes) p.memory p.rest to.memory to.rest
+
+    onwards : (p : Point) → Onwards p
+    onwards p = by_next p.next p.endless
+      where
+        by_next : Next 1 p.rest p.memory p.y p.v → ¬ (Ended p.rest p.memory p.y p.v) → Onwards p
+        by_next (ended e) endless = absurd (endless e)
+        by_next (further {u = u} {m' = m'} {y = y} {v = v} steps nodes enough goes path head)
+              endless =
+            record {
+              to = record {
+                rest = u;
+                memory = m';
+                y = y;
+                v = v;
+                next = resumes head;
+                endless = λ e. endless (ended_after path (ended_later steps goes e));
+              };
+              nodes = nodes;
+              path = path;
+            }
+
+    point : Point → ℕ → Point
+    point p zero = p
+    point p (suc n) = (onwards (point p n)).to
+
+    never_ends : (p : Point) → Endless {target = target} p.memory p.rest
+    unfolding point
+    never_ends p = record {
+      memory = λ n. (point p n).memory;
+      rest = λ n. (point p n).rest;
+      nodes = λ n. (onwards (point p n)).nodes;
+      starts = (refl, refl);
+      goes_on = λ n. (onwards (point p n)).path;
+    }
+
+    -- The code of a whole body, which lies in memory, and a processor at its start with what MIR has.
+    pub record Compiled (body : Body) (locals : Locals) (m : Memory) (x : Here) (w : World)
+        : Type 0 where
+      pub piece : Piece
+      pub is : body_code s.context s.homes body ≡ some piece
+      pub over_is : over ≡ x.pc.val + piece.size
+      pub ready : Ready s.places image x.pc.val (piece.ops x.pc.val top)
+      pub same : Same locals m x w
+
+    starts_right : (body : Body) (locals : Locals) (m : Memory) (x : Here) (w : World)
+        → Compiled body locals m x w
+        → Next 1 (run_body s.context s.types body locals) m x w
+    starts_right body locals m x w it =
+        subst (λ t. Next 1 t m x w) (bind-pure (run_body s.context s.types body locals))
+          (body_right body it.piece it.is top pure locals m x w (λ _. refl) it.ready it.same
+            λ flow m y v arrived. ended (left (record {
+              steps = 0;
+              y = y;
+              v = v;
+              goes = stays i s.places b;
+              flow = flow;
+              memory = m;
+              reaches = ends (root-node (ret flow));
+              arrived = subst (λ past. Arrived top past flow m y v) (sym it.over_is) arrived;
+            })))
+
+    -- The processor never goes wrong: for every `n` it makes that many steps, or gets to an end.
+    pub safe : (body : Body) (locals : Locals) (m : Memory) (x : Here) (w : World)
+        → Compiled body locals m x w
+        → (n : ℕ) → Ended (run_body s.context s.types body locals) m x w ⊎ Busy i s.places b n x w
+    safe body locals m x w it n = keeps_going n n omega (starts_right body locals m x w it)
+
+    -- And it only goes on for ever if MIR can.
+    pub ends_with_it : (body : Body) (locals : Locals) (m : Memory) (x : Here) (w : World)
+        → Compiled body locals m x w
+        → ¬ (Ended (run_body s.context s.types body locals) m x w)
+        → Endless {target = target} m (run_body s.context s.types body locals)
+    ends_with_it body locals m x w it endless = never_ends (record {
+      rest = run_body s.context s.types body locals;
+      memory = m;
+      y = x;
+      v = w;
+      next = starts_right body locals m x w it;
+      endless = endless;
+    })
