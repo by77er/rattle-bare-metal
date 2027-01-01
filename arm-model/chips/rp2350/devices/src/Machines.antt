@@ -5,3 +5,4 @@ pub mod Divider
 pub mod Dma
 pub mod Pwm
 pub mod Adc
+pub mod Watchdog
