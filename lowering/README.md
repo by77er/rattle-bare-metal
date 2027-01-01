@@ -22,12 +22,13 @@ It takes Rattle's MIR straight to Thumb, for targets with 32- or 64-bit pointers
 | `Spares` | The words of a frame that no local owns, where a command may keep a part that a term needs twice | proved |
 | `Numbers`, `Wides`, `Arithmetic`, `Operators`, `Operands` | Rattle's numbers and operators on them, in one or two words | proved |
 | `Shifts`, `Shifting`, `Dividing`, `Extending`, `Further`, `Converting` | More of them: shifts, division, minimum and maximum, negation and casts | proved |
-| `Layouts` | That a layout is the same one at any greater depth, that a field's layout is the layout of its own type, that a type with a shape is as big as the shape, and that a field of a value that memory shows is shown itself, at its own offset | proved |
+| `Layouts` | That a layout is the same one at any greater depth, that a field's layout is the layout of its own type, that a type with a shape is as big as the shape, that a field of a value that memory shows is shown itself, at its own offset, and that no shape the compiler has repeats a tag | proved |
 | `Reading`, `Putting`, `Addressing`, `Straight`, `Filling`, `Transfers` | Operands, places, assignments, loads and stores | proved |
 | `Devices`, `Touching` | Calls of [`platform`](../platform) that read or write a device register, as one load or store each | proved |
 | `Branching` | Jumps, tests, and runs that are known only for so many steps | proved |
 | `Rounds` | A loop that runs a command a number of times the code does not know, counting in a word of the frame | proved; nothing compiles to one yet |
 | `Switching` | Whether a number is one of a switch arm's keys, as a term | proved |
+| `Tagging` | Which variant a tag stands for, as a term | proved; nothing compiles to one yet |
 | `Frames`, `Threads` | The code that enters and leaves a frame, and runs of a whole MIR program through its calls | proved |
 | `Instances`, `Passing` | Each copy of a generic function with its homes, and arguments written for a function that is called | proved |
 | `Compile` | The compiler, from a MIR function to instructions | |

@@ -41,6 +41,7 @@ pub mod Addressing
 pub mod Straight
 pub mod Filling
 pub mod Switching
+pub mod Tagging
 pub mod Transfers
 pub mod Branching
 pub mod Rounds

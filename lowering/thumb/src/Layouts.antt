@@ -14,7 +14,7 @@ from RattleLanguage.Layout.Scalars use
     Layout, Niche, if_outside, in_niche, maybe_uninit_layout, niche, no_niche, restricted
 from RattleLanguage.Layout.Shapes use
     Field, Shape, aggregate_layout, array_shape, elements, encode_fields, field_range,
-    tag_of_variant, with_tag
+    tag_of_variant, tags_differ, with_tag
 from RattleLanguage.Options use bind, only_if, pair_up, repeat, traverse
 from RattleLanguage.Proofs.Bytes use overwrite_inside, overwrite_outside
 from RattleLanguage.Proofs.Layout use Apart, Covered, GoodShape, covered_outside, shape_is_good
@@ -28,6 +28,7 @@ from RattleLanguage.Types use
 from RattleLanguage.Value use
     Value, Values, aggregate, from_values, next_value, no_provenance, no_values
 from ThumbLowering.Homes use HasValue
+from ThumbLowering.Known use both_true
 from native.Bool use leb
 from native.List use get_elem?
 from std.Bool use Bool, cond, false, not, true
@@ -504,6 +505,49 @@ mod _ (declarations : Declarations) where
       (shape_is_good (λ _. Unit) declarations
         (layout_within declarations declarations.limits.max_type_depth) (λ _ _ _. tt)
         (is_proper_within declarations declarations.limits.max_type_depth) ty shape is).0
+
+  -- `shape_of` refuses a shape whose tags repeat, so no number is the tag of two variants. A term
+  -- that asks of each tag whether it is the number, and adds up the answers, needs this: otherwise
+  -- two of its summands could fire at once, while `index_of_tag` takes only the first.
+  pub shape_tags_differ : (ty : Concrete) (shape : Shape)
+      → shape_of declarations ty ≡ some shape
+      → tags_differ shape.tags ≡ true
+  shape_tags_differ (array_of element count) shape is =
+      let (layout, _, same) =
+        bind_found (layout_within declarations declarations.limits.max_type_depth element)
+          (λ (l : Layout). some (array_shape l count)) is in
+      sym (
+        ap (λ (sh : Shape). tags_differ sh.tags)
+          (some-injective (array_shape layout count) shape same))
+  shape_tags_differ (simd_of lane count) shape is =
+      let aligned : Layout → Shape =
+        λ l. record (array_shape l count) { align = count * l.size } in
+      let (layout, _, same) =
+        bind_found
+          (bind (only_if (is_vector lane count) lane)
+            (layout_within declarations declarations.limits.max_type_depth))
+          (λ (l : Layout). some (aligned l)) is in
+      sym (ap (λ (sh : Shape). tags_differ sh.tags) (some-injective (aligned layout) shape same))
+  shape_tags_differ (instance_of id arguments) shape is =
+      let (definition, _, more) = bind_found (declarations.types id) _ is in
+      let (declared_types, _, more_still) =
+        bind_found (variants_of declarations (instance_of id arguments)) _ more in
+      let (variants, _, chosen) =
+        bind_found
+          (traverse (traverse (layout_within declarations declarations.limits.max_type_depth))
+            declared_types)
+          _ more_still in
+      let own : Shape =
+        shape_from
+          (arrangement_of declarations.target definition.repr (map (map extent_of) variants))
+          variants in
+      let (passes, same) = only_if_found _ own chosen in
+      sym (ap (λ (sh : Shape). tags_differ sh.tags) same)
+      ∙ (both_true (tags_differ own.tags) _ passes).0
+  shape_tags_differ (scalar _) shape never = absurd (none-ne-some shape never)
+  shape_tags_differ (maybe_uninit_of _) shape never = absurd (none-ne-some shape never)
+  shape_tags_differ (a_const _) shape never = absurd (none-ne-some shape never)
+  shape_tags_differ (witness_of _ _) shape never = absurd (none-ne-some shape never)
 
 -- ## A field's bytes within a value's
 

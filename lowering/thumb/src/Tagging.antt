@@ -1,0 +1,162 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Which variant a tag stands for, as a term. `Switching` asks whether a number is one of an arm's
+-- keys; this asks the same of each of a shape's tags and adds the answers up, so that the one which
+-- fires names its variant and, where none does, the answer is the untagged variant's index. At most
+-- one can fire, because `shape_of` refuses a shape whose tags repeat (`Layouts.shape_tags_differ`).
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌
+from RattleLanguage.Layout.Shapes use index_of_tag, is_number, tags_differ
+from RattleLanguage.Options use any
+from ThumbLowering.Arithmetic use Good, Light, a_number, flag, more_room, with_both
+from ThumbLowering.Known use both_true
+from ThumbLowering.Numbers use Span, length_of
+from ThumbLowering.Switching use one_key, one_right
+use ThumbLowering.Terms
+from ThumbLowering.Terms use Term, binary, value
+from ThumbLowering.Wides use Wide, number_at
+from ThumbLowering.World use Places
+from native.Bool use eqb, eqb-eq-false_iff, eqb-eq-true_iff
+from std.Bool use Bool, cond, false, not, true, true≢false, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some, some-injective
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- What one tag contributes: nothing at all where a variant has no tag of its own, and otherwise
+-- whether the number is this tag, times the step from the untagged index to this one. The step is
+-- taken the long way round, since a number has no sign.
+abbrev pub one_tag : Span → Wide → (index start : ℕ) → Option ℕ → Term
+one_tag span a index start none = Terms.number 0
+one_tag span a index start (some m) =
+    binary Terms.multiply (one_key span a m) (Terms.number (index + (2 ^ 32 - start % 2 ^ 32)))
+
+-- The variant itself: the untagged index, and then each tag's contribution. The recursion is on the
+-- left, where nesting is free.
+abbrev pub tag_variant : Span → Wide → (index start : ℕ) → List (Option ℕ) → Term
+tag_variant span a index start [] = Terms.number start
+tag_variant span a index start (tag ∷ rest) =
+    binary Terms.add (tag_variant span a (index + 1) start rest) (one_tag span a index start tag)
+
+not_true : (b : Bool) → not b ≡ true → b ≡ false
+not_true false _ = refl
+not_true true is = absurd (true≢false (sym is))
+
+neither : (b c : Bool) → (b || c) ≡ false → (b ≡ false) × (c ≡ false)
+neither false _ is = (refl, is)
+neither true _ is = absurd (true≢false is)
+
+-- Which way round `eqb` is asked matters, because `is_number` compares the tag with the number and
+-- `Switching.one_right` the number with the tag.
+pub eqb_both_ways : (p q : ℕ) → eqb p q ≡ eqb q p
+eqb_both_ways p q = by_case (eqb p q) refl
+  where
+    by_case : (t : Bool) → eqb p q ≡ t → eqb p q ≡ eqb q p
+    by_case true is = is ∙ sym ((eqb-eq-true_iff q p).1 (omega ((eqb-eq-true_iff p q).0 is)))
+    by_case false is =
+        is
+        ∙ sym ((eqb-eq-false_iff q p).1 λ same. (eqb-eq-false_iff p q).0 is (omega same))
+
+-- Where no tag is the number, the answer is the one given for that case.
+pub missed : (n index : ℕ) (tags : List (Option ℕ)) (otherwise : Option ℕ)
+    → any (is_number n) tags ≡ false
+    → index_of_tag n index tags otherwise ≡ otherwise
+missed n index [] otherwise _ = refl
+missed n index (tag ∷ rest) otherwise none_of_them =
+    let (here, later) = neither (is_number n tag) _ none_of_them in
+    ap (λ (t : Bool). cond t (some index) (index_of_tag n (index + 1) rest otherwise)) here
+    ∙ missed n (index + 1) rest otherwise later
+
+-- A tag that repeats none of the later ones leaves those still not repeating each other.
+pub later_differ : (tag : Option ℕ) (rest : List (Option ℕ))
+    → tags_differ (tag ∷ rest) ≡ true
+    → tags_differ rest ≡ true
+later_differ none rest differ = differ
+later_differ (some m) rest differ = (both_true _ _ differ).1
+
+mod _ (base : ℕ) (places : Places) (bytes : ℕ → ℕ) (span : Span) (a : Wide)
+    (light : Light base places bytes a)
+    (a_few : number_at base places bytes a < 256 ^ length_of span) where
+  abbrev n : ℕ
+  n = number_at base places bytes a
+
+  abbrev asks : (key : ℕ) → value base bytes (one_key span a key) ≡ flag (eqb n key)
+  asks key = (one_right base places bytes span a light a_few key).1
+
+  -- One tag's term is a word that code can compute, whether or not the variant has one.
+  pub one_tag_good : (index start : ℕ) (tag : Option ℕ)
+      → Good base places bytes 4 (one_tag span a index start tag)
+  one_tag_good index start none = more_room base places bytes 4 omega (a_number base places bytes 0)
+  one_tag_good index start (some m) =
+      with_both base places bytes Terms.multiply 4
+        (one_right base places bytes span a light a_few m).0
+        (a_number base places bytes (index + (2 ^ 32 - start % 2 ^ 32))) omega omega omega
+
+  -- A tag that is not the number contributes nothing.
+  pub one_tag_zero : (index start : ℕ) (tag : Option ℕ)
+      → is_number n tag ≡ false
+      → value base bytes (one_tag span a index start tag) ≡ 0
+  one_tag_zero index start none _ = refl
+  one_tag_zero index start (some m) is =
+      ap (λ (p : ℕ). p * ((index + (2 ^ 32 - start % 2 ^ 32)) % 2 ^ 32) % 2 ^ 32)
+        (asks m ∙ ap flag (eqb_both_ways n m ∙ is))
+      ∙ omega
+
+  -- And the one that is contributes the whole step.
+  pub one_tag_hits : (index start m : ℕ)
+      → is_number n (some m) ≡ true
+      → value base bytes (one_tag span a index start (some m))
+          ≡ (index + (2 ^ 32 - start % 2 ^ 32)) % 2 ^ 32
+  one_tag_hits index start m is =
+      ap (λ (p : ℕ). p * ((index + (2 ^ 32 - start % 2 ^ 32)) % 2 ^ 32) % 2 ^ 32)
+        (asks m ∙ ap flag (eqb_both_ways n m ∙ is))
+      ∙ omega
+
+  -- What the whole term is worth: a word that code can compute, the variant that `index_of_tag`
+  -- names, and that the term is that variant.
+  abbrev Answer : (index start : ℕ) → List (Option ℕ) → Type 0
+  Answer index start tags =
+      Good base places bytes 5 (tag_variant span a index start tags)
+      × (variant : ℕ)
+        × (index_of_tag n index tags (some start) ≡ some variant)
+        × (value base bytes (tag_variant span a index start tags) ≡ variant % 2 ^ 32)
+
+  pub tags_right : (index start : ℕ) (tags : List (Option ℕ))
+      → tags_differ tags ≡ true
+      → Answer index start tags
+  tags_right index start [] differ =
+      (more_room base places bytes 5 omega (a_number base places bytes start), start, refl, refl)
+  tags_right index start (none ∷ rest) differ =
+      let (later, variant, found, is) = tags_right (index + 1) start rest differ in
+      (with_both base places bytes Terms.add 5 later (one_tag_good index start none) omega omega
+          omega,
+        variant, found,
+        (λ j. (is j + one_tag_zero index start none refl j) % 2 ^ 32) ∙ omega)
+  tags_right index start (some m ∷ rest) differ =
+      by_tag (eqb m n) refl (tags_right (index + 1) start rest (later_differ (some m) rest differ))
+    where
+      by_tag : (t : Bool)
+          → eqb m n ≡ t
+          → Answer (index + 1) start rest
+          → Answer index start (some m ∷ rest)
+      by_tag true is (later, variant, found, value_is) =
+          let none_after : any (is_number n) rest ≡ false =
+            ap (λ (k : ℕ). any (is_number k) rest) (omega ((eqb-eq-true_iff m n).0 is))
+            ∙ not_true _ (both_true _ _ differ).0 in
+          let same : variant ≡ start =
+            some-injective variant start (
+              sym found ∙ missed n (index + 1) rest (some start) none_after) in
+          (with_both base places bytes Terms.add 5 later (one_tag_good index start (some m)) omega
+              omega omega,
+            index,
+            ap (λ (t : Bool). cond t (some index) (index_of_tag n (index + 1) rest (some start))) is,
+            (λ j. (value_is j + one_tag_hits index start m is j) % 2 ^ 32)
+            ∙ ap
+                (λ (u : ℕ).
+                  (u % 2 ^ 32 + (index + (2 ^ 32 - start % 2 ^ 32)) % 2 ^ 32) % 2 ^ 32)
+                same
+            ∙ omega)
+      by_tag false is (later, variant, found, value_is) =
+          (with_both base places bytes Terms.add 5 later (one_tag_good index start (some m)) omega
+              omega omega,
+            variant,
+            ap (λ (t : Bool). cond t (some index) (index_of_tag n (index + 1) rest (some start))) is
+            ∙ found,
+            (λ j. (value_is j + one_tag_zero index start (some m) is j) % 2 ^ 32) ∙ omega)

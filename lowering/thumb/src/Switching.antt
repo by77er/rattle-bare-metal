@@ -17,7 +17,7 @@ from std.Option use Option, none, some
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
 -- A key that is too large for the type is never it.
-abbrev one_key : Span → Wide → (key : ℕ) → Term
+abbrev pub one_key : Span → Wide → (key : ℕ) → Term
 one_key span a key =
     cond (ltb key (256 ^ length_of span)) (equal_of span a (constant_wide key)) (Terms.number 0)
 
@@ -37,7 +37,7 @@ mod _ (base : ℕ) (places : Places) (bytes : ℕ → ℕ) (span : Span) (a : Wi
   abbrev n : ℕ
   n = number_at base places bytes a
 
-  one_right : (key : ℕ)
+  pub one_right : (key : ℕ)
       → Good base places bytes 4 (one_key span a key)
         × (value base bytes (one_key span a key) ≡ flag (eqb n key))
   one_right key = by_size (ltb key (256 ^ length_of span)) refl
