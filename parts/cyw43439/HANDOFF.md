@@ -61,8 +61,25 @@ Run the repository's root `./check.sh` once first: besides checking the shared l
 `.deps` symlinks that every project resolves its libraries through. This project mounts nothing but
 AnTT's own libraries, so that is all it needs.
 
-Git Bash mangles `$HOME` and `$ANTT_HOME` when they are passed through `wsl.exe ... bash -lc '...'`.
-Put them in a file and source it.
+## Two things about this setup that cost time to find
+
+**Git Bash mangles `$HOME` and `$ANTT_HOME`** when they are passed through `wsl.exe ... bash -lc '...'`,
+and a quoted heredoc inside such a command does not protect them either. Put them in a file and source
+it.
+
+**Pushing from inside a worktree does not work here.** This workstream has its own worktree, made with
+`git worktree add` from the main checkout, which is better than sharing another session's folder. But
+the worktree's `.git` file names the main checkout with a Windows path, which WSL cannot resolve, so
+`git -C <worktree> push` fails with "not a git repository". Commit in the worktree with Windows git,
+which needs no network, then push the branch **by ref from the main checkout**, which has a real `.git`
+directory:
+
+```sh
+git -C /mnt/c/Users/bit/Claude/rattle-bare-metal \
+  push git@github.com:by77er/rattle-bare-metal.git cyw43439/gspi:main
+```
+
+Fetch the same way before every push, and rebase rather than force.
 
 ## The boundary — read before planning more work
 

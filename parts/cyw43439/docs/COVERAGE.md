@@ -58,9 +58,18 @@ the datasheet documents it. Everything in this folder is of that kind.
 **Almost nothing else is.** Past F0 the datasheet stops:
 
 - It gives **not one address** reachable through F1, the function whose whole purpose (4.1) is to reach
-  "the internal System-on-a-Chip address space". The registers 4.2.3 tells the host to program — "a
-  PMU register to set the crystal frequency", the PLL registers — are named in prose and nowhere else.
-  A host cannot follow 4.2.3 from the datasheet alone.
+  "the internal System-on-a-Chip address space". This is literal, and was checked: searching the whole
+  document for a hexadecimal number of four digits or more returns **nothing at all**. Every address in
+  it is one of table 6's own, `x0000` to `x001F` — thirty-two bytes, in a part with 512 KB of SRAM and
+  640 KB of ROM (10.1).
+- The registers 4.2.3 tells the host to program — "a PMU register to set the crystal frequency", "the
+  PLL registers" — are named in prose, four times between 4.2.3 and figure 15, and identified nowhere.
+  **A host cannot follow 4.2.3 from the datasheet alone.** 10.3 likewise speaks of "the GPIO control
+  register" and gives no address.
+- It names the processor that answers — an **Arm Cortex-M3** (10.1), v7-M with Thumb-2 — and says
+  nothing of its memory map. Note what that means for this repository in particular: `arm-model` could
+  model that core, and it would not help. What runs on it is closed and nothing says where anything is,
+  so the core being one we could model changes nothing about what is provable.
 - It describes **no framing at all** for F2 or F3. 11.2 says the format is BDC/LMAC, "a propriety
   Cypress format", run by a Cypress operating system called HNDRTE on the chip's own Arm processor.
   Naming a format is not documenting one.
@@ -82,9 +91,16 @@ What follows, concretely:
    documents. The most that is reachable is "the host drives the bus correctly, and if the firmware
    behaves as the driver supposes, then …", with the supposition written down as an assumption.
 
-If more is wanted, the only honest routes are a newer or fuller document from Infineon (Rev. \*D, or
-the "gSPI Interface" application note that the family once had), or measurement against real silicon,
-which would make claims *tested* rather than *proved* — the repository's own distinction.
+A sense of proportion: of the datasheet's 87 pages, the host interface gets about nine (4.1, 4.2 and
+18.3), and they are the only pages that specify behaviour a proof can use. Chapters 13 to 17, about
+twenty pages, are DC, RF and power characterisation -- numbers for a board designer, not behaviour.
+The Bluetooth and radio chapters describe features and conformance, not state. This is a datasheet
+written for somebody choosing and wiring the part, which is what a datasheet is for. It was never meant
+to let anyone reimplement the host driver, and it does not.
+
+If more is wanted, the only honest routes are a newer or fuller document from Infineon (Rev. \*D, or the
+"gSPI Interface" application note that the family once had), or measurement against real silicon, which
+would make claims *tested* rather than *proved* -- the repository's own distinction.
 
 ## Choices that the datasheet leaves open
 
