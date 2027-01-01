@@ -40,11 +40,16 @@ conjunction with Raspberry Pi silicon, so it was read as evidence and nothing wa
 | A frame's sections and length | the three kinds of transfer, the command, the response delay, the data, the status word, and CS | 4.2, 4.2.1, figures 10, 11, 13, 14, note 58 | the order of bytes within a word (below) |
 | The edges | the device samples on the rising edge always; which edge it drives on follows 0x0000 bit 4; the host drives on falling edges and reads on rising | 4.2.1, 18.3, table 6 | |
 | F0's registers | 0x0000, 0x0002, 0x0004, 0x0006, 0x0008, 0x000C, 0x000E, 0x0014, 0x0018, 0x001C to 0x001F, with table 6's defaults | table 6 | a write to a register the host may only read, a transfer whose length does not match a register's width, a transfer down a fixed address |
-| The power-up handshake | the end of the reset, the poll of 0x0014, the wake-up bit | 4.2.2, 4.2.3 | everything after the wake-up bit (below) |
+| The power-up handshake | the end of the reset, the poll of 0x0014, the wake-up bit, and that 4.2.3's order is forced -- a write before the reset is over has no described outcome, so the model gives it no next state | 4.2.2, 4.2.3 | everything after the wake-up bit (below) |
+| The host's side of it | that a host builds well-formed commands, asks for the bytes it meant, keeps its frames aligned, and learns the byte order from 4.2.3's own check | 4.2.1, 4.2.3, table 6, figure 12 | anything that needs the device to answer a particular way |
 | F1, F2 and F3 | nothing: a transfer is answered with `unknown` | 4.1 names them | — |
 
-`Gspi.Facts.no_answer_past_f0` and `no_answer_where_table_6_is_silent` make the last row a theorem
+`Gspi.Facts.no_answer_past_f0` and `no_answer_where_table_6_is_silent` make the F1/F2/F3 row a theorem
 rather than a remark: every answer the model knows is a read of a register table 6 documents.
+
+The host-side row is the part of the work that survives the boundary untouched. Its theorems are about
+what a host puts on the wire, proved against a device free to answer anything at all, so none of them
+needs a fact about the firmware. `Gspi/Host.antt` holds them.
 
 ## What cannot be proved about this part, and why
 
@@ -98,9 +103,10 @@ The Bluetooth and radio chapters describe features and conformance, not state. T
 written for somebody choosing and wiring the part, which is what a datasheet is for. It was never meant
 to let anyone reimplement the host driver, and it does not.
 
-If more is wanted, the only honest routes are a newer or fuller document from Infineon (Rev. \*D, or the
-"gSPI Interface" application note that the family once had), or measurement against real silicon, which
-would make claims *tested* rather than *proved* -- the repository's own distinction.
+If more is wanted, the routes that looked open are now closed. Rev. \*D was obtained and says nothing
+new; no gSPI application note exists publicly (see Provenance for both). What is left is measurement
+against real silicon, which would make claims *tested* rather than *proved* -- the repository's own
+distinction -- or a document Infineon has not published.
 
 ## Choices that the datasheet leaves open
 
@@ -174,8 +180,15 @@ differs between them — and evidence of a *host's* choice, not of a rule the pa
 here has a length and an order of sections and no order of bytes. Modelling it would mean either
 guessing, or allowing every arrangement, which would make the handshake unprovable for no gain.
 
-This is the one piece of the bus's framing that is missing, and closing it needs a document we do not
-have.
+This is the one piece of the bus's framing that the datasheet does not state, and **no document will
+close it**: Rev. *D says nothing more than Rev. *B, and there is no gSPI application note (see
+Provenance). It is closed instead by a proof, in `Gspi/Host.antt`. 0x0014's pattern `0xFEEDBEAD` has
+four distinct bytes, so a rearrangement of a word's bytes that fixes it fixes every word
+(`Host.determined`, `Host.then_every_word`), and 4.2.3 already has the host read that register back
+before it does anything else (`Host.the_opening_settles_the_order`). The arrangement is therefore not
+something the model has to guess: it is something the documented handshake establishes at run time, and
+the model can say so. The frame still carries a length and an order of sections and no order of bytes—
+that part is unchanged — but nothing now rests on the gap.
 
 **Timing in nanoseconds.** 18.3's table 42 constrains the host's clock generator: a period of at least
 20.8 ns (50 MHz), a high or low time between 0.45 and 0.55 of the period less the rise time, rise and
@@ -192,9 +205,21 @@ Read this before relying on any section number above.
   `98bd69129fe8d1857a5fb0fc95258ecdf33d0229c6dc01dd93a6a80db07d63a9`. It came from a **distributor's
   mirror (hestore.eu)**, not from Infineon: Infineon's own product page returned nothing to automated
   fetches and Farnell timed out repeatedly.
-- A **Rev. \*D of April 2023 is known to exist** and we could not obtain it. Anything here may have been
-  corrected, or contradicted, in it. The open questions and contradictions above are the first things
-  to check against a newer copy.
+- **Rev. \*D of 17 April 2023 was since obtained and is technically identical.** 2,366,775 bytes, sha256
+  `8040ff339b0cea84d2aa19c0afec8295150be49947488416370514ad960356eb`, also from a distributor's mirror
+  (media.amperka.com). 87 page footers read "Document Number: 002-30348 Rev. *D" and "Revised April 17,
+  2023". A full text diff with page furniture stripped shows the only differences to be the mirror's
+  cover page, extraction layout jitter, the copyright year, and the revision history itself, which
+  records \*C as "Obsolete document. Completing sunset review." and \*D as "Reactivating the datasheet."
+  **Not one technical word changed, and the gSPI sections are byte-for-byte the same.** Every open
+  question and contradiction below and above survives into the current revision; none of them is an
+  artefact of reading an old copy.
+- **There is no public gSPI application note**, for this part or the family. Infineon's CYW43439 product
+  page lists twelve documents — a Wi-Fi software user guide (AN232689), a module selection guide, a
+  Linux technical brief, FMAC and Bluetooth release notes, an STM32 expansion-pack guide, the CLM
+  regulatory manual (AN225347), a product brief, the datasheet and two FIT reports — and not one covers
+  the generic SPI host interface or the SDIO/SPI host protocol. Two extended web searches found none
+  either. The datasheet's nine pages are the whole public account of this bus.
 - The part number and document number were verified by extracting the text and reading them, **after a
   first download of document 002-14943 turned out to be the CYW43340** — a different chip, whose own
   revision history says gSPI sections were removed throughout. Check the part number on anything you

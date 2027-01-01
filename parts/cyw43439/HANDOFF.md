@@ -20,11 +20,16 @@ with Raspberry Pi silicon. Both were read as evidence and nothing was taken from
 
 Three provenance caveats, all of which will otherwise be rediscovered the hard way:
 
-1. **This copy came from a distributor's mirror (hestore.eu)**, not from Infineon. Infineon's own
-   product page returned nothing to automated fetches and Farnell timed out repeatedly.
-2. **A Rev. \*D of April 2023 exists and we do not have it.** Anything cited here may have been
-   corrected in it. The contradictions and open questions in
-   [`docs/COVERAGE.md`](docs/COVERAGE.md) are the first things to check against a newer copy.
+1. **Both copies came from distributors' mirrors**, not from Infineon. Infineon's own product page
+   returned nothing to automated fetches and Farnell timed out repeatedly.
+2. **Rev. \*D was obtained and is technically identical to Rev. \*B.** `cyw43439-datasheet-revD.pdf`
+   beside the other, 2,366,775 bytes, sha256
+   `8040ff339b0cea84d2aa19c0afec8295150be49947488416370514ad960356eb`, from media.amperka.com, text at
+   `dsD.txt` (4,312 lines). A full text diff with page furniture stripped differs only in the mirror's
+   cover page, extraction jitter, the copyright year, and the revision history, which records \*C as an
+   obsolete document under sunset review and \*D as reactivating it. **Not one technical word changed.**
+   So every contradiction and open question in [`docs/COVERAGE.md`](docs/COVERAGE.md) is live in the
+   current revision, and this question is closed for good -- do not spend time on it again.
 3. **Document 002-14943 is the CYW43340, not this part.** It was downloaded by mistake first, and its
    revision history says gSPI sections were removed throughout — which is why the first thing done
    with this copy was to confirm, by extracting its text, that it really is the CYW43439 and really is
@@ -33,7 +38,7 @@ Three provenance caveats, all of which will otherwise be rediscovered the hard w
 
 ## What is here
 
-Four modules under `src/Gspi`, and two short duplicates beside them (below). 93 declarations, all
+Five modules under `src/Gspi`, and two short duplicates beside them (below). 120 declarations, all
 admitted with `--no-cache`, no warnings.
 
 - `Command.antt` — the 32-bit command word (figure 12). Pure `[spec]`. Its fields round-trip, two
@@ -44,7 +49,12 @@ admitted with `--no-cache`, no warnings.
 - `Bus.antt` — the interface as a `Machine`: F0's registers as table 6 gives them, the
   defaults after a reset, `place` (which address and width names which register), `held`, `put`, the
   three inputs (`starts`, `transfer`, `stirs`) and `answer`.
-- `Facts.antt` — seventeen theorems. `README.md` lists them.
+- `Host.antt` — **the host's side**, and the part of this work that survives the boundary untouched.
+  Every theorem in it is proved against a device free to answer anything, so none of them needs a fact
+  about the firmware: that a host builds commands figure 12 can carry, asks for the bytes it meant
+  (including the 2048 written as a zero), keeps its frames a whole number of words, and that 4.2.3's
+  order is forced rather than advised. It also holds **the byte-order result** -- see below.
+- `Facts.antt` — seventeen theorems. `README.md` lists them all, and the host's.
 
 Every rule in the source carries `[spec]`, `[driver]` or `[open]`, and **no theorem rests on
 `[driver]`**. That convention is explained at the top of `Frame.antt` and in
@@ -89,7 +99,8 @@ gives not one address reachable through F1, no framing at all for F2 or F3 (11.2
 "a propriety Cypress format" and leaves it there), and nothing about the firmware. So:
 
 - the bus can be proved, and is;
-- a host's use of the bus can be proved against a device that may answer anything;
+- a host's use of the bus can be proved against a device that may answer anything, and now is
+  (`Host.antt`) — this is where the remaining value is, and it is not small;
 - nothing can be proved about what the chip computes, and nothing behind F1 without an axiom resting
   on a driver licensed for Raspberry Pi silicon only;
 - "the Pico 2 W joins a network" will not become a provable statement from public documents.
@@ -100,16 +111,25 @@ either fail to compile, that is the model quietly claiming to know something it 
 
 ## Open questions, in the order they would pay off
 
-1. **The order of bytes within a word** is the one piece of the bus's framing that is missing, and it
-   cannot be closed from what we have. Table 6 gives a word length and an endianness and never says
-   what either value does to a 32-bit quantity, and a 32-bit command in 16-bit word mode is two words
-   whose order is nowhere stated. `cyw43-driver` has two code paths for it, before and after the word
-   length is set, which is evidence of a host's choice and not of a rule. Rev. \*D, or the family's
-   "gSPI Interface" application note, is the only honest way in.
+The first two were the ones a document was wanted for. One is closed by a proof and the other is not
+closable at all; neither is worth more searching.
+
+1. ~~**The order of bytes within a word.**~~ **Closed, by proof rather than by document.** No document
+   will settle it: Rev. \*D says nothing more, and there is no public gSPI application note (Infineon's
+   product page lists twelve documents and not one covers the host interface; two extended searches
+   found none). It did not need one. 0x0014 holds `0xFEEDBEAD`, whose four bytes are all different, and
+   4.2.3 has the host read it back before it does anything else. A rearrangement of a word's four bytes
+   that fixes such a word cannot have moved anything, so the documented check proves host and device
+   agree about *every* word: `Host.determined`, `Host.then_every_word`,
+   `Host.the_opening_settles_the_order`. The frame still carries no order of bytes, and nothing now
+   rests on that.
 2. **What 0x0000 bits 2 and 3 hold after a reset.** Table 6 lists no such bits; the driver calls them a
    clock phase and a clock polarity and changes the host's polarity right after the configuration
    write. So a host cannot know, from public documents, which edges the device is using before it has
-   configured it. This is the sharpest gap in the bus's own specification.
+   configured it. This is the sharpest gap in the bus's own specification, and it is now the only one
+   left that a document could fix: Rev. \*D does not list those bits either, and there is no application
+   note to consult. Measurement against real silicon is the one route, which would make it *tested*
+   rather than *proved*.
 3. **Which interrupt says the device is awake.** 4.2.2 says the wake-up write is followed by an F2
    interrupt; 4.2.3 says the interrupt comes only after the PLL locks, which needs a crystal-frequency
    register the datasheet never identifies. Not modellable here: the register is behind F1.

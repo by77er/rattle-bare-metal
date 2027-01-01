@@ -253,13 +253,18 @@ step i s = elim i [
         f2_info = Words.field noise 64 16;
       }))
   | Input.transfer c v ↦
-      cond (reaches_f0 c)
-        (elim (place c.address (Command.bytes c)) [
-          | none ↦ some s  -- an address table 6 documents no register at: the state is unchanged
-          | some p ↦
-              cond c.write (Words.only_if (host_may_write p) (some (put s p v))) (some s)
-        ])
-        -- Past F0 the firmware answers, and the gSPI registers the host owns are untouched.
+      -- A read leaves the registers alone, whether or not the reset is over: 4.2.3 has the host poll
+      -- with one before it is. A **write** before the reset is over is nowhere described, so the model
+      -- stops rather than claim it lands [spec, 4.2.3].
+      cond c.write
+        (Words.only_if s.started
+          (cond (reaches_f0 c)
+            (elim (place c.address (Command.bytes c)) [
+              | none ↦ some s  -- an address table 6 documents no register at
+              | some p ↦ Words.only_if (host_may_write p) (some (put s p v))
+            ])
+            -- Past F0 the firmware takes it, and the registers the host owns are untouched.
+            (some s)))
         (some s)
 ]
 

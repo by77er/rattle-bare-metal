@@ -175,16 +175,20 @@ the_firmware_leaves_0x0000 noise s t e = go s.started refl
 -- interrupt when it is awake, 4.2.3 only after the host has programmed a PLL register the datasheet
 -- never names -- is past this model's edge.
 pub a_write_sets_the_wake_bit : (c : Command) (v : ℕ) (s t : Bus)
+    → s.started ≡ true
     → c.function ≡ Command.interface → c.incrementing ≡ true → c.write ≡ true
     → c.address ≡ 0x0000 → c.size ≡ 1
     → step (Input.transfer c v) s ≡ some t
     → Gspi.awake t ≡ Words.bit v 7
 unfolding step
-a_write_sets_the_wake_bit c v s t f on writing at size e =
+a_write_sets_the_wake_bit c v s t old f on writing at size e =
     let named : c ≡ asked = rw (f, on, writing, at, size) refl in
     let reduced : step (Input.transfer asked v) s ≡ some t =
           subst (λ d. step (Input.transfer d v) s ≡ some t) named e in
-    let got : Gspi.put s Place.control v ≡ t = cc only reduced in
+    let awake_now : Words.only_if s.started (some (Gspi.put s Place.control v)) ≡ some t = reduced in
+    let landed : some (Gspi.put s Place.control v) ≡ some t =
+          subst (λ b. Words.only_if b (some (Gspi.put s Place.control v)) ≡ some t) old awake_now in
+    let got : Gspi.put s Place.control v ≡ t = cc only landed in
     rw (← got) refl
   where
     asked : Command

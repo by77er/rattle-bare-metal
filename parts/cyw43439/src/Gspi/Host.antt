@@ -1,0 +1,283 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- The host's side of the bus, and why the datasheet's test register settles the byte order.
+--
+-- Sections, figures and tables are the *CYW43439 Datasheet*'s (002-30348, checked against both Rev. *B
+-- of 22 March 2021 and Rev. *D of 17 April 2023, which are technically identical). The marks [spec],
+-- [driver] and [open] are as `Frame.antt` explains them. **Everything in this file is [spec].**
+--
+-- ## The byte order, and how the document closes its own gap
+--
+-- Table 6 gives a word length at 0x0000 bit 0 and an endianness at bit 1, and never says what
+-- arrangement either value produces; a 32-bit command in 16-bit word mode is two words whose order is
+-- nowhere stated. `docs/COVERAGE.md` records that as the one missing piece of the framing. It cannot
+-- be closed by reading the document -- but it need not be, because the document hands the host a way to
+-- settle it at run time, and that *can* be proved.
+--
+-- 0x0014 "contains a predefined pattern, which the host can read to determine if the gSPI interface is
+-- working properly" (table 6), namely 32'hFEEDBEAD, and 4.2.3 has the host poll it until it "gets a
+-- response back with the correct register content". Whatever the device's arrangement is and whatever
+-- the host assumes, the two compose into some rearrangement of a word's four bytes. The pattern's four
+-- bytes are FE, ED, BE and AD -- **all four different** -- and that is the whole trick: a rearrangement
+-- that leaves such a word alone cannot have moved anything. So a host that reads the pattern back has
+-- not merely checked that the wires work. It has proved that it and the device agree about the byte
+-- order of *every* word.
+--
+-- `determined` and `then_every_word` below are that argument. It rests on nothing but table 6 and
+-- 4.2.3, and it is why no further document is needed to make the framing proofs sound.
+from Cyw43439.Gspi.Bus use Answer, Bus, Input, Place
+from Cyw43439.Gspi.Command use Command
+from Cyw43439.Gspi.Frame use Kind, Setting
+use Cyw43439.Gspi.Bus as Gspi
+use Cyw43439.Gspi.Command as Command
+use Cyw43439.Gspi.Facts as Facts
+use Cyw43439.Gspi.Frame
+use Cyw43439.Words
+use Cyw43439.Machine as Machine
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌<◌, ◌%◌, ◌^◌
+from native.Bool use eqb, eqb-eq-false_iff, eqb-eq-true_iff
+from std.Bool use Bool, cond, false, true
+from std.Option use none, some
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌≢◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## Bytes of a word
+
+-- Which byte of a word, counted from the low end.
+pub data Byte : Type 0 where
+  low : Byte
+  mid_low : Byte
+  mid_high : Byte
+  high : Byte
+
+abbrev pub index : Byte → ℕ
+index b = elim b [ Byte.low ↦ 0 | Byte.mid_low ↦ 1 | Byte.mid_high ↦ 2 | Byte.high ↦ 3 ]
+
+abbrev pub byte : (word : ℕ) → Byte → ℕ
+byte v b = Words.field v (8 * index b) 8
+
+-- How a word comes back after a trip down the bus: byte `k` of what the host assembles is byte
+-- `o.k` of what the device held. The device's own arrangement and the host's assumption about it
+-- compose into exactly one of these, whichever each of them is.
+pub record Order : Type 0 where
+  pub lowest : Byte
+  pub second : Byte
+  pub third : Byte
+  pub highest : Byte
+
+abbrev pub plain : Order
+plain = record { lowest = Byte.low; second = Byte.mid_low; third = Byte.mid_high; highest = Byte.high }
+
+abbrev pub assembled : Order → (word : ℕ) → ℕ
+assembled o v =
+    byte v o.lowest + byte v o.second * 2 ^ 8 + byte v o.third * 2 ^ 16 + byte v o.highest * 2 ^ 24
+
+-- A word whose four bytes differ pairwise.
+pub record FourWays (v : ℕ) : Type 0 where
+  pub a : byte v Byte.low ≢ byte v Byte.mid_low
+  pub b : byte v Byte.low ≢ byte v Byte.mid_high
+  pub c : byte v Byte.low ≢ byte v Byte.high
+  pub d : byte v Byte.mid_low ≢ byte v Byte.mid_high
+  pub e : byte v Byte.mid_low ≢ byte v Byte.high
+  pub f : byte v Byte.mid_high ≢ byte v Byte.high
+
+-- 32'hFEEDBEAD is such a word: FE, ED, BE, AD. Table 6 chose it well, and `determined` needs exactly
+-- this of it.
+pub pattern_is_four_ways : FourWays Gspi.pattern
+pattern_is_four_ways = record { a = omega; b = omega; c = omega; d = omega; e = omega; f = omega }
+
+-- In a word whose bytes differ, a byte is told apart by its place.
+pinned : (v : ℕ) (x y : Byte) → FourWays v → byte v x ≡ byte v y → x ≡ y
+pinned v Byte.low Byte.low w e = refl
+pinned v Byte.low Byte.mid_low w e = absurd (w.a e)
+pinned v Byte.low Byte.mid_high w e = absurd (w.b e)
+pinned v Byte.low Byte.high w e = absurd (w.c e)
+pinned v Byte.mid_low Byte.low w e = absurd (w.a (sym e))
+pinned v Byte.mid_low Byte.mid_low w e = refl
+pinned v Byte.mid_low Byte.mid_high w e = absurd (w.d e)
+pinned v Byte.mid_low Byte.high w e = absurd (w.e e)
+pinned v Byte.mid_high Byte.low w e = absurd (w.b (sym e))
+pinned v Byte.mid_high Byte.mid_low w e = absurd (w.d (sym e))
+pinned v Byte.mid_high Byte.mid_high w e = refl
+pinned v Byte.mid_high Byte.high w e = absurd (w.f e)
+pinned v Byte.high Byte.low w e = absurd (w.c (sym e))
+pinned v Byte.high Byte.mid_low w e = absurd (w.e (sym e))
+pinned v Byte.high Byte.mid_high w e = absurd (w.f (sym e))
+pinned v Byte.high Byte.high w e = refl
+
+-- Which byte of the source the order puts at a given place of the result.
+abbrev pub at : Order → Byte → Byte
+at o k = elim k [
+  | Byte.low ↦ o.lowest
+  | Byte.mid_low ↦ o.second
+  | Byte.mid_high ↦ o.third
+  | Byte.high ↦ o.highest
+]
+
+-- Each byte of what the host assembles is the byte of the source that the order names.
+taken : (o : Order) (v : ℕ) (k : Byte) → byte (assembled o v) k ≡ byte v (at o k)
+taken o v Byte.low = omega
+taken o v Byte.mid_low = omega
+taken o v Byte.mid_high = omega
+taken o v Byte.high = omega
+
+-- **The datasheet's check determines the order.** If a word whose four bytes differ survives the trip
+-- unchanged, then nothing was rearranged.
+pub determined : (o : Order) (v : ℕ) → FourWays v → assembled o v ≡ v → o ≡ plain
+determined o v w e =
+    rw (pinned v o.lowest Byte.low w (sym (taken o v Byte.low) ∙ ap (λ x. byte x Byte.low) e),
+        pinned v o.second Byte.mid_low w (sym (taken o v Byte.mid_low) ∙ ap (λ x. byte x Byte.mid_low) e),
+        pinned v o.third Byte.mid_high w (sym (taken o v Byte.mid_high) ∙ ap (λ x. byte x Byte.mid_high) e),
+        pinned v o.highest Byte.high w (sym (taken o v Byte.high) ∙ ap (λ x. byte x Byte.high) e))
+      refl
+
+-- And then every word of 32 bits survives it, not only the pattern. So the poll of 4.2.3 is not a
+-- smoke test: it is what makes every later read of a register mean what the host takes it to mean.
+pub then_every_word : (o : Order) → o ≡ plain → (v : ℕ) → v < 2 ^ 32 → assembled o v ≡ v
+then_every_word o is v small = rw is omega
+
+-- Put together: a host that has read the pattern back reads every register correctly thereafter.
+pub the_poll_settles_it : (o : Order) (v : ℕ)
+    → assembled o Gspi.pattern ≡ Gspi.pattern
+    → v < 2 ^ 32
+    → assembled o v ≡ v
+the_poll_settles_it o v checked small =
+    then_every_word o (determined o Gspi.pattern pattern_is_four_ways checked) v small
+
+-- ## What a host must get right
+--
+-- These hold against a device that may answer anything, which is why they survive the boundary: none
+-- of them says what the chip does, only what the host put on the wire.
+
+-- What a host wants of a transfer, in the terms it thinks in: a count of bytes, not figure 12's field.
+pub record Asks : Type 0 where
+  pub write : Bool
+  pub incrementing : Bool
+  pub function : ℕ
+  pub address : ℕ
+  pub bytes : ℕ  -- between 1 and 2048
+
+-- A whole 2048 does not fit the eleven-bit field, and figure 12's note gives zero that meaning.
+abbrev pub size_for : (bytes : ℕ) → ℕ
+size_for n = cond (eqb n 2048) 0 n
+
+abbrev pub commanded : Asks → Command
+commanded a = record {
+  write = a.write;
+  incrementing = a.incrementing;
+  function = a.function;
+  address = a.address;
+  size = size_for a.bytes;
+}
+
+-- Every command a host builds within the documented ranges is well formed, so `Command.kept` and the
+-- framing theorems apply to it.
+pub well_formed : (a : Asks)
+    → a.function < 4 → a.address < 2 ^ 17 → 0 < a.bytes → a.bytes < 2049
+    → Command.Fits (commanded a)
+well_formed a f ad small big = record { function = f; address = ad; size = go a.bytes refl }
+  where
+    go : (n : ℕ) → a.bytes ≡ n → size_for a.bytes < 2 ^ 11
+    go n e = rw e (which (eqb n 2048) refl)
+      where
+        which : (b : Bool) → eqb n 2048 ≡ b → cond b 0 n < 2 ^ 11
+        which true p = omega
+        which false p = omega (big, e, (eqb-eq-false_iff n 2048).0 p)
+
+-- And the command asks for exactly the bytes the host wanted, the 2048 that is written as a zero
+-- included. Getting this backwards would cost 2048 bytes, so it is worth a theorem.
+pub asked_for : (a : Asks)
+    → 0 < a.bytes → a.bytes < 2049
+    → Command.bytes (commanded a) ≡ a.bytes
+asked_for a small big = go a.bytes refl
+  where
+    go : (n : ℕ) → a.bytes ≡ n → Command.bytes (commanded a) ≡ a.bytes
+    go n e = rw e (which (eqb n 2048) refl)
+      where
+        which : (b : Bool) → eqb n 2048 ≡ b → Command.of_size (cond b 0 n) ≡ n
+        which true p = rw (is_2048) refl
+          where
+            is_2048 : n ≡ 2048
+            is_2048 = (eqb-eq-true_iff n 2048).0 p
+        which false p = at n (omega (small, e))
+          where
+            at : (k : ℕ) → 0 < k → Command.of_size k ≡ k
+            at zero more = absurd (omega more)
+            at (suc j) more = refl
+
+-- A host that sets the response delay to a whole number of words keeps every frame it sends a whole
+-- number of words, which is 4.2's alignment. Table 6's own default for F1 is four bytes, which is one
+-- word in 32-bit mode and two in 16-bit mode, so the documented default already satisfies this.
+pub a_whole_number_of_words : (c : Setting) (k : Kind) (apart : Bool) (n m : ℕ)
+    → c.delay ≡ m * Frame.word_bytes c
+    → Frame.bits c k apart n % Frame.word_bits c ≡ 0
+a_whole_number_of_words c k apart n m is = Facts.aligned c k apart n (go c.wide refl)
+  where
+    go : (w : Bool) → c.wide ≡ w → 8 * c.delay % Frame.word_bits c ≡ 0
+    go false p =
+        let two : c.delay ≡ m * 2 = subst (λ x. c.delay ≡ m * cond x 4 2) p is in
+        subst (λ x. 8 * c.delay % cond x 32 16 ≡ 0) (sym p) (omega two)
+    go true p =
+        let four : c.delay ≡ m * 4 = subst (λ x. c.delay ≡ m * cond x 4 2) p is in
+        subst (λ x. 8 * c.delay % cond x 32 16 ≡ 0) (sym p) (omega four)
+
+-- **The handshake's order is not advice.** A write before the power-on reset is over is nowhere
+-- described, so the model gives it no next state: nothing can be proved about a host that tries to set
+-- the wake-up bit before it has seen the pattern come back. 4.2.3's sequence is forced, not suggested.
+pub nothing_before_the_reset : (c : Command) (v : ℕ) (s : Bus)
+    → s.started ≡ false → c.write ≡ true
+    → Gspi.step (Input.transfer c v) s ≡ none
+unfolding Gspi.step
+nothing_before_the_reset c v s young writing = rw (writing, young) refl
+
+-- ## 4.2.3's opening, as a list of what the host puts on the wire
+--
+-- Three steps: wait the power-on reset out, read 0x0014 and check the pattern, then set the wake-up bit
+-- at 0x0000. The model is given no further input, so nothing here assumes the device does anything the
+-- document does not promise -- the undocumented bits of the reset state are whatever `noise` says.
+
+abbrev pub poll : Command
+poll = record { write = false; incrementing = true; function = Command.interface;
+                address = 0x0014; size = 4 }
+
+abbrev pub wake : Command
+wake = record { write = true; incrementing = true; function = Command.interface;
+                address = 0x0000; size = 1 }
+
+abbrev pub opening : (noise value : ℕ) → List Input
+opening noise value = Input.starts noise ∷ Input.transfer poll 0 ∷ Input.transfer wake value ∷ []
+
+-- [spec, 4.2.3] The sequence goes through from the reset state whatever the undocumented bits hold:
+-- every step of it is one the document describes, so the model never runs out of things to say.
+pub the_opening_goes_through : (noise value : ℕ)
+    → Machine.run Gspi.machine (opening noise value) Gspi.initial
+      ≡ some (Gspi.put (Gspi.fresh noise) Place.control value)
+unfolding Machine.run Gspi.step
+the_opening_goes_through noise value = refl
+
+-- And it leaves the chip awake exactly when the host asked it to.
+pub the_opening_wakes_it : (noise value : ℕ) (t : Bus)
+    → Machine.run Gspi.machine (opening noise value) Gspi.initial ≡ some t
+    → Gspi.awake t ≡ Words.bit value 7
+the_opening_wakes_it noise value t e =
+    let both : some (Gspi.put (Gspi.fresh noise) Place.control value) ≡ some t =
+          sym (the_opening_goes_through noise value) ∙ e in
+    let got : Gspi.put (Gspi.fresh noise) Place.control value ≡ t = cc only both in
+    rw (← got) refl
+
+-- **The second step is the whole byte-order argument, wired to the machine.** The device answers the
+-- poll with the pattern [spec, table 6]; so if the host's own reading of the four bytes it got back
+-- reproduces the pattern, that reading is the identity, and every later word the host reads is read
+-- right. The host learns this from the check the datasheet already tells it to make.
+pub the_opening_settles_the_order : (noise : ℕ) (o : Order) (answered : ℕ)
+    → Gspi.answer (Gspi.fresh noise) poll ≡ Answer.gives answered
+    → assembled o answered ≡ Gspi.pattern
+    → (v : ℕ) → v < 2 ^ 32 → assembled o v ≡ v
+the_opening_settles_the_order noise o answered told matched v small =
+    let gave : Gspi.answer (Gspi.fresh noise) poll ≡ Answer.gives Gspi.pattern =
+          Facts.the_pattern_comes_back (Gspi.fresh noise) poll refl refl refl refl refl refl in
+    let both : Answer.gives Gspi.pattern ≡ Answer.gives answered = sym gave ∙ told in
+    let is_pattern : Gspi.pattern ≡ answered = cc only both in
+    let checked : assembled o Gspi.pattern ≡ Gspi.pattern =
+          subst (λ x. assembled o x ≡ Gspi.pattern) (sym is_pattern) matched in
+    the_poll_settles_it o v checked small
