@@ -19,6 +19,7 @@ It takes Rattle's MIR straight to Thumb, for targets with 32- or 64-bit pointers
 | `Copies`, `Blocks` | Copying values, and Rattle's memory laid over the chip's | proved |
 | `Reaches`, `Paths` | One run of a MIR computation, with the registers it touches: to a value, a fault or an abort, a part of it, or for ever | proved |
 | `Homes`, `Matching` | Where each local lives, and when the chip's memory shows what MIR has | proved |
+| `Spares` | The words of a frame that no local owns, where a command may keep a part that a term needs twice | proved |
 | `Numbers`, `Wides`, `Arithmetic`, `Operators`, `Operands` | Rattle's numbers and operators on them, in one or two words | proved |
 | `Shifts`, `Shifting`, `Dividing`, `Extending`, `Further`, `Converting` | More of them: shifts, division, minimum and maximum, negation and casts | proved |
 | `Layouts` | That a layout is the same one at any greater depth, that a field's layout is the layout of its own type, that a type with a shape is as big as the shape, and that a field of a value that memory shows is shown itself, at its own offset | proved |

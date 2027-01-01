@@ -1,7 +1,7 @@
 -- SPDX-License-Identifier: Apache-2.0
 -- When the chip's memory shows what MIR has: every local with a value at its home in the frame, and
 -- every block of memory at its own addresses.
-from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
 from RattleDenotation.Context use Context
 from RattleDenotation.Expressions use Locals, update
 from RattleLanguage.Syntax use Local, Ty
@@ -11,7 +11,7 @@ from ThumbLowering.Blocks use Holds, untouched
 from ThumbLowering.Bytes use compare
 from ThumbLowering.Copies use Keeps, Steady
 from ThumbLowering.Homes use
-    HasValue, Home, Planned, at_home, end_of_home, has_still, lay_out, placed
+    HasValue, Home, Planned, at_home, end_of_home, has_still, lay_out, placed, rounded
 from ThumbLowering.Reaching use covered, covering
 from ThumbLowering.World use Area, Places, covers
 from native.Bool use eqb, eqb-eq-false_iff, eqb-eq-true_iff
@@ -22,9 +22,19 @@ from std.Logic use inl, inr, ◌⊎◌
 from std.Option use some, some-injective
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
--- The first word of a frame says where to return to. Then come the homes.
+-- The first word of a frame says where to return to.
+abbrev pub returns_from : ℕ
+returns_from = 4
+
+-- Then come its words for temporaries: a name for a part that a term needs twice, which terms
+-- themselves have no room for. Their offsets are the same in every frame, so the code that makes
+-- code needs nothing of the frame it is in to name one.
+abbrev pub spares : ℕ
+spares = 4
+
+-- And then the homes.
 abbrev pub homes_from : ℕ
-homes_from = 4
+homes_from = returns_from + 4 * spares
 
 -- A body's own surroundings. The home of its result comes before those of its locals.
 pub record Setting : Type 0 where
@@ -52,9 +62,10 @@ mod _ (s : Setting) where
   abbrev pub Taken : ℕ → Type 0
   Taken at = (s.stack.start ≤ at) × (at < s.stack.end) × (s.lent at ≡ false)
 
-  -- No body writes to the frames before its own, nor where it returns to.
+  -- No body writes to the frames before its own, nor where it returns to. Its words for
+  -- temporaries are above that, so writing one of those leaves this as it was.
   abbrev pub Before : (ℕ → ℕ) → Type 0
-  Before bytes = (k : ℕ) → Taken k → k < s.base + homes_from → bytes k ≡ s.before k
+  Before bytes = (k : ℕ) → Taken k → k < s.base + returns_from → bytes k ≡ s.before k
 
   -- `zero` is the result, and local `x` is `suc x`.
   abbrev pub IsHome : ℕ → Home → Type 0

@@ -15,7 +15,7 @@ Other work happens in the same repository at the same time, mostly in `arm-model
 
 ## Where it stands
 
-`main` checks whole, with no hole and no axiom: 62 modules in `thumb` and 13 in `rp2350`.
+`main` checks whole, with no hole and no axiom: 63 modules in `thumb` and 13 in `rp2350`.
 
 | | State |
 |---|---|
@@ -53,7 +53,7 @@ Other work happens in the same repository at the same time, mostly in `arm-model
    - `construct` must not read a field from the home it writes; `fields_code` refuses that, by `not (is_read o target)` on every source. Use a temporary once there are some.
    - A term for the variant from its tag: add up, for each tag, whether it is equal, times the difference of the indices. Nested to the left, this stays shallow.
    - To test fields, the context in `tests/qemu.py` needs type definitions.
-2. **Temporaries and a counted loop in `Commands`.** Terms have at most 6 registers, and there is no name for a part that is used twice. Two additions open up most of what is left: a few words of each frame for temporaries, and a command `repeat`, which runs a command so many times with its counter in a register that terms don't use (R8 or R10). With them come:
+2. **A counted loop in `Commands`.** Temporaries are done: every frame now keeps four words between the word it returns through and its homes, and `Spares` says what writing one does. `spare_at n` is the same offset in every frame, so `Straight.compute` needs nothing of the frame it is in to name one; `Spares.spares_term` gives back `Matches` for the bytes after the write, together with `reads`, that `kept_in n` is then the term that was written. What is still missing is a command `repeat`, which runs a command so many times with its counter in a register that terms don't use (R8 or R10), for a count that is not known when the code is made. That wants a branch inside `code_of`, which today emits straight-line code only and knows no address; `Ops` has `skip` and `jump`, so the instructions are there, but `code_of : Command → List Op` would have to take the program counter, and `Pieces`, `Compile` and `Correct` all call it. With the two of them come:
    - rotations, saturating operators and casts, `overflowing_*`, `widening_mul`, funnel shifts
    - counting bits. CLZ, RBIT and REV are ready as terms (`zeros`, `mirrored`, `swapped`), but nothing relates them to Rattle's `count_bits`, `bits_reversed` and `bytes_swapped` yet
    - 64-bit division, `bit_deposit`, `bit_extract`, carryless products, and 128-bit integers

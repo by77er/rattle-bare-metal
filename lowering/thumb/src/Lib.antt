@@ -22,6 +22,7 @@ pub mod Paths
 pub mod Threads
 pub mod Homes
 pub mod Matching
+pub mod Spares
 pub mod Numbers
 pub mod Wides
 pub mod Arithmetic

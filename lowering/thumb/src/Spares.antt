@@ -1,0 +1,182 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- The words of a frame that no local owns. A term has room for six registers and no name for a part
+-- that it needs twice; a command can put such a part in one of these words instead, and a later term
+-- read it back. They sit between the word a frame returns through and the homes, so their offsets
+-- are the same in every frame and the code that makes code needs nothing of its own frame to name
+-- one. MIR sees nothing of either the write or the read.
+use ArmM.Base.Bits
+use ArmM.Syntax.Instr
+from ArmM.Syntax.Instr use Size
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleDenotation.Expressions use Locals
+from RattleMemory.Memory use Memory
+from ThumbLowering.Assembly use bytes_of
+from ThumbLowering.Blocks use untouched
+from ThumbLowering.Bytes use
+    compare, outside, read_back, read_number, read_small, stays_small, write_number
+from ThumbLowering.Commands use CanRun, Command, Roomy, after, store
+from ThumbLowering.Copies use Keeps
+from ThumbLowering.Homes use Home, has_still
+from ThumbLowering.Matching use
+    IsHome, Matches, Setting, Taken, homes_from, plan, returns_from, spares
+from ThumbLowering.Reaching use covered, covering
+from ThumbLowering.World use covers
+use ThumbLowering.Terms
+from ThumbLowering.Terms use Binary, Readable, Term, apply, depth, value
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, cond, false, true
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, ◌∙◌, ◌≡◌
+
+-- The offset of a word for temporaries: they come between the word a frame returns through and the
+-- homes, so this is the same in every frame.
+abbrev pub spare_at : ℕ → ℕ
+spare_at n = returns_from + 4 * n
+
+-- The code that writes a term into one of those words, and the term that reads it back.
+abbrev pub keep : ℕ → Term → Command
+keep n what = store Instr.word (Terms.frame (spare_at n)) what
+
+abbrev pub kept_in : ℕ → Term
+kept_in n = Terms.load Instr.word (Terms.frame (spare_at n))
+
+-- No operation of a term gives anything but a word.
+apply_fits : (op : Binary) (a b : ℕ) → apply op a b < 2 ^ 32
+apply_fits = elim [
+  | Binary.add ↦ λ a b. omega
+  | Binary.subtract ↦ λ a b. omega
+  | Binary.multiply ↦ λ a b. omega
+  | Binary.high ↦ λ a b. omega
+  | Binary.and ↦ λ a b. omega
+  | Binary.or ↦ λ a b. omega
+  | Binary.xor ↦ λ a b. omega
+  | Binary.quotient ↦ λ a b. omega
+  | Binary.signed_quotient ↦ λ a b. Bits.val-lt {n = 32} _
+  | Binary.zeros ↦ λ a b. omega
+  | Binary.mirrored ↦ λ a b. Bits.val-lt {n = 32} _
+  | Binary.swapped ↦ λ a b. Bits.val-lt {n = 32} _
+  | Binary.shift_left ↦ λ a b. omega
+  | Binary.shift_right ↦ λ a b. omega
+  | Binary.is_equal ↦ λ a b. either (eqb a b)
+  | Binary.is_below ↦ λ a b. either (ltb a b)
+  | Binary.carries ↦ λ a b. either (leb (2 ^ 32) (a + b))
+]
+  where
+    either : (t : Bool) → cond t 1 0 < 2 ^ 32
+    either = elim [ true ↦ omega | false ↦ omega ]
+
+-- However many bytes a size is, a number of them is a word.
+size_fits : (size : Size) → 256 ^ bytes_of size ≤ 2 ^ 32
+size_fits = elim [ Instr.byte ↦ omega | Instr.half ↦ omega | Instr.word ↦ omega ]
+
+-- And so every term stands for a word.
+pub value_fits : (base : ℕ) (bytes : ℕ → ℕ) (t : Term)
+    → ((k : ℕ) → bytes k < 256)
+    → value base bytes t < 2 ^ 32
+value_fits base bytes (Terms.number n) small = omega
+value_fits base bytes (Terms.frame offset) small = omega
+value_fits base bytes (Terms.load size address) small =
+    omega (read_small bytes (value base bytes address) (bytes_of size) small, size_fits size)
+value_fits base bytes (Terms.binary op left right) small =
+    apply_fits op (value base bytes left) (value base bytes right)
+
+mod _ (s : Setting) where
+  -- The bytes of memory once the write has happened.
+  abbrev pub spare_bytes : (n : ℕ) (what : Term) (bytes : ℕ → ℕ) → ℕ → ℕ
+  spare_bytes n what bytes =
+      write_number bytes (s.base + spare_at n) 4 (value s.base bytes what)
+
+  -- Where such a word is: inside the frame, so in the chip's memory for data.
+  pub spare_within : (n : ℕ) → n < spares → covers s.places.ram (s.base + spare_at n) 4 ≡ true
+  spare_within n few =
+      let (low, high) = covered s.stack s.base s.whole s.room in
+      let (start, end) = s.in_ram in
+      covering s.places.ram (s.base + spare_at n) 4 (omega (low, start))
+        (omega (few, (plan s).goes_up, s.fits, high, end))
+
+  -- So its address needs no wrapping round.
+  pub spare_address : (n : ℕ) → n < spares → (s.base + spare_at n) % 2 ^ 32 ≡ s.base + spare_at n
+  spare_address n few =
+      omega ((covered s.places.ram (s.base + spare_at n) 4 (spare_within n few)).1, s.low)
+
+  -- And MIR has no memory of its own there.
+  pub spare_taken : (n k : ℕ)
+      → n < spares
+      → s.base + spare_at n ≤ k
+      → k < s.base + spare_at n + 4
+      → Taken s k
+  spare_taken n k few from to =
+      let (low, high) = covered s.stack s.base s.whole s.room in
+      (omega (low, from), omega (to, few, (plan s).goes_up, s.fits, high),
+        s.own k (omega from) (omega (to, few, (plan s).goes_up)))
+
+  -- Every home is above it, so writing it leaves every local where it was.
+  pub spare_below : (n x : ℕ) (home : Home)
+      → n < spares
+      → IsHome s x home
+      → spare_at n + 4 ≤ home.offset
+  spare_below n x home few is = omega (few, ((plan s).each x home is).low)
+
+  -- A byte that MIR may have is not one of its four.
+  pub spare_elsewhere : (n o : ℕ)
+      → n < spares
+      → ¬ (Taken s o)
+      → (o < s.base + spare_at n) ⊎ (s.base + spare_at n + 4 ≤ o)
+  spare_elsewhere n o few free =
+      by_order (compare o (s.base + spare_at n)) (compare o (s.base + spare_at n + 4))
+    where
+      by_order : (o < s.base + spare_at n) ⊎ (s.base + spare_at n ≤ o)
+          → (o < s.base + spare_at n + 4) ⊎ (s.base + spare_at n + 4 ≤ o)
+          → (o < s.base + spare_at n) ⊎ (s.base + spare_at n + 4 ≤ o)
+      by_order (inl before) _ = inl before
+      by_order _ (inr past) = inr past
+      by_order (inr low) (inl high) = absurd (free (spare_taken n o few low high))
+
+  -- What writing a term into a word for temporaries does.
+  pub record Spared (n : ℕ) (what : Term) (bytes : ℕ → ℕ) (locals : Locals) (blocks : Memory)
+      : Type 0 where
+    pub wrote : after s.base (keep n what) bytes ≡ spare_bytes n what bytes
+    pub roomy : Roomy (keep n what)
+    pub can : CanRun s.base s.places (keep n what) bytes
+    pub kept : Keeps s.base s.places (s.base + spare_at n) 4 bytes (spare_bytes n what bytes)
+    pub small : (k : ℕ) → spare_bytes n what bytes k < 256
+    pub matches : Matches s (spare_bytes n what bytes) locals blocks
+    pub reads : value s.base (spare_bytes n what bytes) (kept_in n) ≡ value s.base bytes what
+
+  pub spares_term : {bytes : ℕ → ℕ} {locals : Locals} {blocks : Memory} (n : ℕ) (what : Term)
+      → n < spares
+      → depth what ≤ 7
+      → Readable s.base bytes s.places.ram what
+      → Matches s bytes locals blocks
+      → Spared n what bytes locals blocks
+  spares_term {bytes} {locals} {blocks} n what few deep readable matches = record {
+    wrote = ap (λ (a : ℕ). write_number bytes a 4 (value s.base bytes what)) (spare_address n few);
+    roomy = (omega, deep);
+    can = (tt, readable,
+      ap (λ (a : ℕ). covers s.places.ram a 4) (spare_address n few) ∙ spare_within n few);
+    kept = λ o aside. outside bytes (s.base + spare_at n) 4 (value s.base bytes what) o aside;
+    small = stays_small bytes (s.base + spare_at n) 4 (value s.base bytes what) matches.small;
+    matches = record {
+      small = stays_small bytes (s.base + spare_at n) 4 (value s.base bytes what) matches.small;
+      shown = λ x home v home_is given.
+          has_still {bytes = bytes} {changed = spare_bytes n what bytes}
+            (λ i less.
+              outside bytes (s.base + spare_at n) 4 (value s.base bytes what)
+                (s.base + home.offset + i)
+                (inr (omega (spare_below n (suc x) home few home_is))))
+            (matches.shown x home v home_is given);
+      holds =
+          untouched s.places.ram (Taken s) {blocks = blocks} {bytes = bytes}
+            (spare_bytes n what bytes) matches.holds
+            λ o free.
+              outside bytes (s.base + spare_at n) 4 (value s.base bytes what) o
+                (spare_elsewhere n o few free);
+      below = λ k is_taken low.
+          outside bytes (s.base + spare_at n) 4 (value s.base bytes what) k (inl (omega low))
+          ∙ matches.below k is_taken low;
+    };
+    reads =
+        ap (λ (a : ℕ). read_number (spare_bytes n what bytes) a 4) (spare_address n few)
+        ∙ read_back bytes (s.base + spare_at n) (value s.base bytes what)
+            (value_fits s.base bytes what matches.small);
+  }
