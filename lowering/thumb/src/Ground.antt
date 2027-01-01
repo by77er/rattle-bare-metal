@@ -21,7 +21,7 @@ from ArmM.State.System use System
 use ArmM.Step
 from ThumbLowering.World use Area, Places, World, covers, goes_on, serve
 from ThumbLowering.Bytes use read_number
-from std.Bool use Bool, false, true, not, ◌&&◌
+from std.Bool use Bool, beq, false, true, not, ◌&&◌
 from std.Logic use ◌⊎◌
 from std.Option use none, some
 from std.Path use refl, ◌≡◌
@@ -81,6 +81,9 @@ module _ (i : Implementation) (system : System) (regs : Regs) where
     -- The processor has the large instruction set, and lets loads and stores be unaligned.
     pub mainline : is_mainline i.arch ≡ true
     pub unaligned : List.has (Banked.at system.configuration regs.secure) 3 ≡ false
+    -- The architecture promises nothing for an unaligned access across such a boundary.
+    pub ram_in_one_region : (at : Word) (size : ℕ) → covers places.ram at.val size ≡ true
+        → Memory.crosses at size ≡ false
     pub code_fits : places.code.end < 2 ^ 32
     pub ram_fits : places.ram.end ≤ 2 ^ 32
     -- Nothing is both code and memory for data.
@@ -94,6 +97,11 @@ never_both false _ = refl
 never_neither : (s : Bool) → (not s && s) ≡ false
 never_neither true = refl
 never_neither false = refl
+
+-- An instruction doesn't lie half in Secure memory.
+of_one_side : (s : Bool) → (not s && not (beq false s)) ≡ false
+of_one_side true = refl
+of_one_side false = refl
 
 module _ {i : Implementation} {b : Core} {places : Places} (ground : Ground i b.system b.regs places) where
   pub half_fetched : (x : Here) (at : Word) (w : World)
@@ -124,4 +132,4 @@ module _ {i : Implementation} {b : Core} {places : Places} (ground : Ground i b.
         ≡ some (((half_at w x.pc.val * 0x10000 + half_at w (Bits.word (x.pc.val + 2)).val, true), core_of b x), w)
   unfolding Step.fetch serve Prog.bind
   wide_fetched x w inside inside' wide =
-      goes_on places (half_fetched x x.pc w inside) (rw wide (goes_on places (half_fetched x (Bits.word (x.pc.val + 2)) w inside') refl))
+      goes_on places (half_fetched x x.pc w inside) (rw (wide, ground.code_own (Bits.word (x.pc.val + 2)) inside', of_one_side b.regs.secure) (goes_on places (half_fetched x (Bits.word (x.pc.val + 2)) w inside') refl))

@@ -236,6 +236,8 @@ def compare(words, place, diffs):
         # Numbers 8, 9 and 12 to 15 count as an access too, which always faults.
         if re.search(r'number=(8|9|12|13|14|15) ', a): continue
         ours = text(parse(a)[1])
+        # STC without an index or a change of its base. The access is checked before it is undefined.
+        if b == 'invalid' and ours[0].startswith('stc') and h1 & 0x1e0 == 0: continue
         if b == 'invalid': diffs[f'{ours[0]}, LLVM reads nothing'].append((w, ' '.join([ours[0], ', '.join(ours[1])]))); continue
         # LLVM warns of LDRD and STRD that move SP, which compilers use and the manual allows.
         if ours[0] in ('ldrd', 'strd') and '[sp' in b and b.endswith('!'): b = b.removeprefix('soft ')

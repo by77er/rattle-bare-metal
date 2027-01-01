@@ -320,9 +320,17 @@ branches = [
   row 0xffffff00 0xf3af8000 (λ c w. instruction (Instr.hint (wide_hint (bits w 0 8)))),
   row 0xfffff800 0xf3af8800 (λ c w. unpredictable),
   row 0xffffffff 0xf3bf8f2f (λ c w. instruction Instr.clear_exclusive),
-  row 0xfffffff0 0xf3bf8f40 (λ c w. instruction (Instr.barrier Barrier.dsb (bits w 0 4))),
+  -- Options 0 and 4 of DSB are SSBB and PSSBB.
+  row 0xfffffff0 0xf3bf8f40 (λ c w. if_allowed
+      (not (c.in_block && (is (bits w 0 4) 0 || is (bits w 0 4) 4)))
+      (Instr.barrier Barrier.dsb (bits w 0 4))),
   row 0xfffffff0 0xf3bf8f50 (λ c w. instruction (Instr.barrier Barrier.dmb (bits w 0 4))),
   row 0xfffffff0 0xf3bf8f60 (λ c w. instruction (Instr.barrier Barrier.isb (bits w 0 4))),
+  -- The same with a wrong value in bits that are fixed but not looked at
+  row 0xfff0d700 0xf3a08000 (λ c w. unpredictable),
+  row 0xfff0d0f0 0xf3b08020 (λ c w. unpredictable),
+  row 0xfff0d0e0 0xf3b08040 (λ c w. unpredictable),
+  row 0xfff0d0f0 0xf3b08060 (λ c w. unpredictable),
   -- UDF, and what else has a condition of 14 or 15
   row 0xfb80d000 0xf3808000 (λ c w. undefined),
   row 0xf800d000 0xf0008000 (λ c w. if_allowed
@@ -559,7 +567,8 @@ coprocessors = [
   row 0xeff00800 0xec500000 (λ c w. if_allowed
       (all_plain [ t_of w, n_of w ] && not (is (t_of w) (n_of w)))
       (Instr.from_coprocessor_two (two_way w) (rt w) (rn w))),
-  row 0xefe00800 0xec000000 (λ c w. undefined),
+  row 0xefe00800 0xec000000 (λ c w. instruction
+      (Instr.store_coprocessor (one_way w) false (bits w 12 4) (place w))),
   row 0xee100800 0xec000000 (λ c w. if_allowed
       (not (is (n_of w) 15))
       (Instr.store_coprocessor (one_way w) (flag w 22) (bits w 12 4) (place w))),

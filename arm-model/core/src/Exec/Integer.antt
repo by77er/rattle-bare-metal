@@ -65,6 +65,7 @@ unfoldable pub move : (inverted sets : Bool) → Reg → Operand → Sem Unit
 move inverted sets rd o = do
   y ← operand o
   let z : Word = cond inverted (Bits.invert y.result) y.result
+  when (is_sp rd) (check_limit z)
   set_or_branch rd z
   when sets (set_logical z y.carry)
 

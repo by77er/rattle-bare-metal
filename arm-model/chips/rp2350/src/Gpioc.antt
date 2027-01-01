@@ -10,7 +10,7 @@ from ArmM.World.Device use Reply
 from RP2350.Registers use Way
 use RP2350.Sio
 from RP2350.Sio use Sio
-from native.Bool use eqb, ltb
+from native.Bool use eqb, leb, ltb
 from std.Bool use Bool, cond, false, true, not, ◌&&◌
 from std.List use List, [], ◌∷◌
 
@@ -31,17 +31,18 @@ take secure op values s =
     cond (not ok) unknown (elim values [
       | x ∷ [] ↦
         cond (ltb op.opc1 4) (done (Sio.change_half enables secure high w x.val s))
-          (cond (ltb op.opc1 8 && not high && not (eqb op.opc1 4))
-            (done (Sio.change_pins enables secure w (2 ^ (x.val % 64)) s)) unknown)
+          -- A number of a pin from 64 up is a shift that C leaves open.
+          (cond (ltb op.opc1 8 && not high && not (eqb op.opc1 4) && ltb x.val 64)
+            (done (Sio.change_pins enables secure w (2 ^ x.val) s)) unknown)
       | x ∷ y ∷ [] ↦
         cond high unknown
           (cond (ltb op.opc1 4)
             (done (Sio.change_pins enables secure w (x.val + y.val * 0x100000000) s))
-            (cond (ltb op.opc1 8)
+            (cond (ltb op.opc1 8 && ltb x.val 64)
               (done (Sio.change_pins enables secure
                 (cond (eqb op.opc1 4) (cond (eqb (y.val % 2) 1) Way.raise Way.lower) w)
-                (cond (eqb op.opc1 4) 1 (y.val % 2) * 2 ^ (x.val % 64)) s))
-              (cond (ltb op.opc1 12 && ltb y.val 2)
+                (cond (eqb op.opc1 4) 1 (y.val % 2) * 2 ^ x.val) s))
+              (cond (leb 8 op.opc1 && ltb op.opc1 12 && ltb y.val 2)
                 (done (Sio.change_half enables secure (eqb y.val 1) w x.val s)) unknown)))
       | _ ↦ unknown
     ])

@@ -36,13 +36,19 @@ merge mask old new = clear old mask + bit_and new mask
 abbrev within : (low high x : ℕ) → Bool
 within low high x = leb low x && leb x high
 
--- Registers that take accesses of less than a word: priorities, and the status of faults.
-abbrev pub has_parts : (offset : ℕ) → Bool
-has_parts o = within 0x400 0x5ef o || within 0xd18 0xd23 o || within 0xd28 0xd2b o
+-- Registers that take accesses of less than a word: priorities, and the status of faults. Without the
+-- Main Extension there are none.
+abbrev pub has_parts : Arch → (offset : ℕ) → Bool
+has_parts a o = is_mainline a && (within 0x400 0x5ef o || within 0xd18 0xd23 o || within 0xd28 0xd2b o)
 
 -- Registers that describe the processor's features in detail, which the model doesn't hold.
 abbrev pub is_identity : (offset : ℕ) → Bool
-is_identity o = within 0xd40 0xd87 o
+is_identity o = within 0xd40 0xd87 o || within 0xfb8 0xfff o
+
+-- Registers for debugging, and two that the implementer defines: what calibrates SysTick, and AFSR.
+abbrev pub is_debug : (offset : ℕ) → Bool
+is_debug o = within 0x1c 0x1f o || within 0xd30 0xd33 o || within 0xd3c 0xd3f o || within 0xdf0 0xe0f o
+    || within 0xfb0 0xfb7 o
 
 module _ (i : Implementation) (core : Core) (secure : Bool) where
   -- `secure` is the view: which copies the access reaches.
@@ -57,9 +63,13 @@ module _ (i : Implementation) (core : Core) (secure : Bool) where
   abbrev private : ℕ → ℕ
   private x = cond (secure || not a.security) x 0
 
+  -- Whether a view reaches what AIRCR.BFHFNMINS can give to Non-secure state.
+  abbrev reaches : Bool
+  reaches = secure || not a.security || s.faults_nonsecure
+
   -- NMI, HardFault and BusFault belong to one state at a time.
   abbrev shared : ℕ → ℕ
-  shared x = cond (secure || not a.security || s.faults_nonsecure) x 0
+  shared x = cond reaches x 0
 
   -- ## Interrupts
 
@@ -103,14 +113,17 @@ module _ (i : Implementation) (core : Core) (secure : Bool) where
   may_interrupt n =
       ltb n a.interrupts && (secure || not a.security || has s.interrupts.nonsecure n)
 
+  -- DebugMonitor belongs to Secure state if a debugger may enter it there (DEMCR.SDME).
+  monitors : Bool
+  monitors = secure || not a.security || not i.secure_debug
+
   -- Index into `Faults.priorities`, whose first is exception 4.
   may_system : ℕ → Bool
   may_system k =
       let n : ℕ = k + 4 in
       cond (is_mainline a)
         (eqb n 4 || eqb n 6 || eqb n 11 || eqb n 14 || eqb n 15
-          || (eqb n 5 && (secure || not a.security || s.faults_nonsecure))
-          || (eqb n 7 && secure) || (eqb n 12 && (secure || not a.security)))
+          || (eqb n 5 && reaches) || (eqb n 7 && secure) || (eqb n 12 && monitors))
         (eqb n 11 || eqb n 14 || eqb n 15)
 
   -- ## Which bits of SHCSR stand for what
@@ -125,8 +138,8 @@ module _ (i : Implementation) (core : Core) (secure : Bool) where
   enabled_bits = [ (16, 4), (17, 5), (18, 6), (19, 7) ]
 
   shows : ℕ → Bool
-  shows n = cond (eqb n 5 || eqb n 2) (secure || not a.security || s.faults_nonsecure)
-      (cond (eqb n 7) secure true)
+  shows n = (is_mainline a || eqb n 2 || eqb n 3 || leb 11 n)
+      && cond (eqb n 5 || eqb n 2) reaches (cond (eqb n 7) secure (cond (eqb n 12) (is_mainline a && monitors) true))
 
   -- The copy that holds what the view shows of exception `n`.
   abbrev copy : ℕ → Bool
@@ -137,13 +150,12 @@ module _ (i : Implementation) (core : Core) (secure : Bool) where
   gather ((b, n) ∷ rest) mask =
       b2n (has (mask (Banked.at s.faults (copy n))) n && shows n) (2 ^ b) + gather rest mask
 
-  -- NMI and HardFault can't be made active or pending here.
-  -- `in_copy`: the copy that `mask` belongs to.
-  scatter : (in_copy : Bool) → List (ℕ × ℕ) → ℕ → ℕ → ℕ
-  scatter in_copy [] mask x = mask
-  scatter in_copy ((b, n) ∷ rest) mask x =
-      scatter in_copy rest
-        (cond (shows n && leb 4 n && beq (copy n) in_copy) (List.put mask n (has x b)) mask) x
+  -- `in_copy`: the copy that `mask` belongs to. `may`: which exceptions the write reaches.
+  scatter : (may : ℕ → Bool) → (in_copy : Bool) → List (ℕ × ℕ) → ℕ → ℕ → ℕ
+  scatter may in_copy [] mask x = mask
+  scatter may in_copy ((b, n) ∷ rest) mask x =
+      scatter may in_copy rest
+        (cond (shows n && may n && beq (copy n) in_copy) (List.put mask n (has x b)) mask) x
 
   -- ## Reading
 
@@ -175,7 +187,7 @@ module _ (i : Implementation) (core : Core) (secure : Bool) where
       let now : Option Exception = Priority.due a s in
       let other : ℕ → ℕ → ℕ = λ n w. b2n (has f.pending n) w in
       core.regs.exception
-      + b2n (leb nested 1) 0x800
+      + b2n (leb nested 1 && is_mainline a) 0x800
       + elim now [ none ↦ 0 | some e ↦ e.number * 0x1000 ]
       + b2n (not (eqb s.interrupts.pending 0)) 0x400000
       + other 15 0x4000000 + other 14 0x10000000
@@ -192,7 +204,7 @@ module _ (i : Implementation) (core : Core) (secure : Bool) where
   aircr = 0xfa050000 + Banked.at s.group secure * 0x100
       + cond secure
         (b2n s.reset_secure_only 8 + b2n s.faults_nonsecure 0x2000 + b2n s.prioritize_secure 0x4000)
-        (b2n (s.faults_nonsecure && a.security) 0x2000)
+        (b2n (cond a.security s.faults_nonsecure (is_v8 a && is_mainline a)) 0x2000)
 
   shcsr : ℕ
   shcsr = gather active_bits (λ g. g.active) + gather pending_bits (λ g. g.pending)
@@ -203,8 +215,10 @@ module _ (i : Implementation) (core : Core) (secure : Bool) where
 
   fpccr : ℕ
   fpccr = cond secure s.float_context.secure
-      (bit_and s.float_context.secure (0x50000100 + b2n s.faults_nonsecure 0x50)
-        + s.float_context.nonsecure)
+      (bit_and s.float_context.secure
+          (cond a.security (0x50000000 + b2n (not i.secure_debug) 0x100 + b2n s.faults_nonsecure 0x50)
+            (cond (is_v8 a) 0x50000150 0x40000150))
+        + bit_and s.float_context.nonsecure (cond (is_v8 a) 0x8000062b 0x8000002b))
 
   mpu_type : ℕ
   mpu_type = 256 * elim a.protection [
@@ -220,7 +234,7 @@ module _ (i : Implementation) (core : Core) (secure : Bool) where
   mvfr (suc (suc k)) = cond (has_floats_v5 a) 0x40 0
 
   unfoldable pub read : (offset : ℕ) → ℕ
-  unfolding visible word_of four may_interrupt may_system active_bits pending_bits enabled_bits shows
+  unfolding visible word_of four may_interrupt monitors may_system active_bits pending_bits enabled_bits shows
       gather nothing system_priorities icsr aircr shcsr cfsr fpccr mpu_type mvfr
   read o =
       let k : ℕ = o / 4 in
@@ -249,16 +263,26 @@ module _ (i : Implementation) (core : Core) (secure : Bool) where
             (cond (is 0xd04) icsr
             (cond (is 0xd08) (Banked.at s.vectors secure).val
             (cond (is 0xd0c) aircr
-            (cond (is 0xd10) (Banked.at s.sleep secure)
-            (cond (is 0xd14) (Banked.at s.configuration secure)
+            (cond (is 0xd10) sleeps
+            (cond (is 0xd14) configures
             (cond (within 0xd18 0xd23 o) (system_priorities (o - 0xd18))
             (cond (is 0xd24) shcsr
-            (cond (is 0xd28) cfsr
-            (cond (is 0xd2c) (shared s.hard_status)
+            (cond (is_mainline a && is 0xd28) cfsr
+            (cond (is_mainline a && is 0xd2c) (shared s.hard_status)
             (cond (is 0xd34) (Banked.at s.memory_fault secure).val
             (cond (is 0xd38) (shared s.bus_fault.val)
             (cond (is 0xd88) (Banked.at s.coprocessors secure)
-            (cond (is 0xd8c && secure) s.nonsecure_coprocessors 0)))))))))))))
+            (cond (is 0xd8c && secure) s.nonsecure_coprocessors
+            (cond (is 0xd8c && not a.security && is_mainline a && is_v8 a) 0xcff 0))))))))))))))
+        where
+          -- SLEEPDEEP is one bit for both states, unless Secure state keeps it.
+          sleeps : ℕ
+          sleeps = bit_and (Banked.at s.sleep secure) 0x1a
+              + cond (secure || not a.security || not (has s.sleep.secure 3)) (bit_and (Banked.at s.sleep a.security) 4) 0
+          -- BFHFNMIGN too is one bit, which Non-secure code can always read.
+          configures : ℕ
+          configures = clear (Banked.at s.configuration secure) 0x100
+              + bit_and (Banked.at s.configuration a.security) 0x100
       bytes : ℕ → ℕ
       bytes n = four mpu.attributes (λ _. true) n
       units : ℕ
@@ -286,6 +310,16 @@ module _ (i : Implementation) (core : Core) (secure : Bool) where
             (cond (is 0xf3c) (Banked.at s.float_defaults secure)
             (cond (within 0xf40 0xf4b o) (mvfr ((o - 0xf40) / 4)) 0)))
 
+  -- The bits that hold no promised value (`Memory.system_read` lets any come back): two of ICSR, and the
+  -- addresses of faults that no status bit calls valid.
+  unfoldable pub open_bits : (offset : ℕ) → ℕ
+  open_bits o =
+      cond (eqb o 0xd04) (0x800000 + b2n (eqb core.regs.exception 0 && is_mainline a) 0x800)
+        (cond (not (is_mainline a && is_v8 a)) 0
+        (cond (eqb o 0xd34 && not (has (Banked.at s.fault_status secure) 7)) 0xffffffff
+        (cond (eqb o 0xd38 && reaches && not (has s.bus_status 7)) 0xffffffff
+        (cond (eqb o 0xde8 && secure && not (has s.secure_status 6)) 0xffffffff 0))))
+
   -- Reading the control register of SysTick clears its flag.
   unfoldable pub after_read : (offset : ℕ) → Core
   after_read o = cond (eqb o 0x10)
@@ -306,8 +340,28 @@ module _ (i : Implementation) (core : Core) (secure : Bool) where
   abbrev with_tick : Tick → Option Core
   with_tick t = with_system (record s { ticks = Banked.put s.ticks secure t })
 
-  abbrev with_mpu : Mpu → Option Core
-  with_mpu m = with_system (record s { mpu = Banked.put s.mpu secure m })
+  -- Attributes that promise nothing once a region uses them (MAIRDecode): an inner half of 0 for normal
+  -- memory, a type of device memory that doesn't exist, or a reserved shareability.
+  is_odd : Mpu → Region → Bool
+  is_odd m r =
+      let attribute : ℕ = List.nth m.attributes (Bits.field r.limit 1 3) 0 in
+      Bits.bit r.limit 0
+        && cond (ltb attribute 16) (not (eqb (attribute % 4) 0))
+          (eqb (attribute % 16) 0 || eqb (Bits.field r.base 3 2) 1)
+
+  any_odd : Mpu → List Region → Bool
+  any_odd m [] = false
+  any_odd m (r ∷ rest) = is_odd m r || any_odd m rest
+
+  -- The MPU as a write leaves it. It stops the model if the unit then is on with such a region, or off
+  -- with HFNMIENA set.
+  with_mpu : Mpu → Option Core
+  with_mpu m =
+      let is_on : Bool = has m.control 0 in
+      let by_limits : Bool =
+          elim a.protection [ Protection.by_limit _ _ ↦ true | _ ↦ false ] in
+      cond ((has m.control 1 && not is_on) || (is_on && by_limits && any_odd m m.regions)) none
+        (with_system (record s { mpu = Banked.put s.mpu secure m }))
 
   write_icsr : ℕ → Option Core
   write_icsr x =
@@ -317,16 +371,19 @@ module _ (i : Implementation) (core : Core) (secure : Bool) where
       let nmi_to : Bool = copy 2 in
       let t : System = record s { faults = Banked.put s.faults secure g } in
       let n : Faults = Banked.at t.faults nmi_to in
-      cond (secure || not a.security || s.faults_nonsecure)
+      let clash : ℕ → ℕ → Bool = λ up down. has x up && has x down in
+      -- Setting and clearing at once leaves an unknown state.
+      cond (clash 26 25 || clash 28 27 || (reaches && clash 31 30)) none (cond reaches
         (with_system
           (record t { faults = Banked.put t.faults nmi_to (record n { pending = one 2 31 30 n.pending }) }))
-        (with_system t)
+        (with_system t))
 
   -- A write counts only with the key. A request to reset is left to the machine, which sees `none`.
   write_aircr : ℕ → Option Core
   write_aircr x =
       cond (not (eqb (x / 0x10000) 0x5fa)) (some core)
-        (cond (has x 2 && (secure || not s.reset_secure_only || not a.security)) none
+        (cond ((has x 2 && (secure || not s.reset_secure_only || not a.security))
+            || (secure && a.security && has x 13 && has x 14)) none
           (let t : System = record s {
               group = Banked.put s.group secure (cond (is_mainline a) (x / 256 % 8) 0);
             } in
@@ -336,16 +393,20 @@ module _ (i : Implementation) (core : Core) (secure : Bool) where
               })
               t)))
 
-  write_shcsr : ℕ → Option Core
-  write_shcsr x = with_system (record s {
+  -- `across`: Secure code writes to the Non-secure copy. That alone can end a HardFault or an NMI.
+  write_shcsr : (across : Bool) → ℕ → Option Core
+  write_shcsr across x = with_system (record s {
     faults = record { secure = new true; nonsecure = new false };
   })
     where
+      may_end : ℕ → Bool
+      may_end n = cond (eqb n 3) (across && not (has x 2))
+          (cond (eqb n 2) (across && s.faults_nonsecure && not (has x 5)) true)
       new : Bool → Faults
       new c = let g : Faults = Banked.at s.faults c in record g {
-        active = scatter c active_bits g.active x;
-        pending = scatter c pending_bits g.pending x;
-        enabled = scatter c enabled_bits g.enabled x;
+        active = scatter may_end c active_bits g.active x;
+        pending = scatter (λ n. cond (eqb n 3) (is_v8 a && reaches) true) c pending_bits g.pending x;
+        enabled = scatter (λ _. true) c enabled_bits g.enabled x;
       }
 
   -- `first`, `lanes` and `value` as in `set_four`
@@ -359,6 +420,10 @@ module _ (i : Implementation) (core : Core) (secure : Bool) where
         priorities = set_four g.priorities (λ k. may_system k && beq (copy (k + 4)) c) first lanes value;
       }
 
+  -- RLAR has no bit 4. In RASR, that bit is a part of the size.
+  abbrev real_limit : ℕ → ℕ
+  real_limit x = elim a.protection [ Protection.by_limit _ _ ↦ clear x 0x10 | _ ↦ x ]
+
   -- One region register. `k` picks an alias of the region's number.
   write_region : (k : ℕ) (is_limit : Bool) → ℕ → Option Core
   write_region k is_limit x =
@@ -366,15 +431,15 @@ module _ (i : Implementation) (core : Core) (secure : Bool) where
       let r : Region = mpu_region n in
       with_mpu (record mpu {
         regions = List.replace mpu.regions n
-          (cond is_limit (record r { limit = Bits.word (clear x 0x10) }) (record r { base = Bits.word x }));
+          (cond is_limit (record r { limit = Bits.word (real_limit x) }) (record r { base = Bits.word x }));
       })
 
   -- `lanes` has a bit for each byte written, and `value` stands at its place in the word. The
   -- result is `none` where the model doesn't follow, as for a reset.
-  unfoldable pub write : (offset lanes value : ℕ) → Option Core
-  unfolding visible set_word clear_word set_four may_interrupt may_system active_bits pending_bits
-      enabled_bits shows scatter nothing write_icsr write_aircr write_shcsr write_priorities write_region
-  write o lanes x =
+  unfoldable pub write : (across : Bool) → (offset lanes value : ℕ) → Option Core
+  unfolding visible set_word clear_word set_four may_interrupt monitors may_system active_bits pending_bits
+      enabled_bits shows scatter nothing is_odd any_odd with_mpu write_icsr write_aircr write_shcsr write_priorities write_region
+  write across o lanes x =
       let k : ℕ = o / 4 % 16 in
       let n : Interrupts = s.interrupts in
       let bank : ℕ → ℕ → Bool = λ first count. within first (first + 4 * count - 1) o in
@@ -405,7 +470,9 @@ module _ (i : Implementation) (core : Core) (secure : Bool) where
       is = eqb o
       low : Option Core
       low =
-          cond (is 0x8) (cond (secure || not a.security) (with_system (record s { auxiliary = x })) (some core))
+          -- CPPWR lets the state of coprocessors be lost, which the model doesn't follow.
+          cond (is 0xc && not (eqb x 0) && is_v8 a) none
+          (cond (is 0x8) (cond (secure || not a.security) (with_system (record s { auxiliary = x })) (some core))
             (cond (is 0x10) (with_tick (record tick {
               enabled = has x 0; interrupts = has x 1; source = has x 2;
             }))
@@ -418,31 +485,44 @@ module _ (i : Implementation) (core : Core) (secure : Bool) where
               })) (some core))
             (cond (is 0xd0c) (write_aircr x)
             (cond (is 0xd10) (with_system (record s {
-              sleep = Banked.put s.sleep secure (bit_and x (cond (secure && a.security) 0x1e 0x16));
+              sleep = with_deep (Banked.put s.sleep secure (bit_and x (cond (secure && a.security) 0x1a 0x12)));
             }))
             (cond (is 0xd14) (with_system (record s {
-              configuration = Banked.put s.configuration secure
-                (cond (is_mainline a)
-                  (cond (is_v8 a) (0x201 + bit_and x (cond (secure || not a.security || s.faults_nonsecure) 0x51a 0x41a))
-                    (bit_and x 0x31b))
-                  (Banked.at s.configuration secure));
+              configuration = cond (is_mainline a)
+                (with_ignored (Banked.put s.configuration secure
+                  (cond (is_v8 a) (0x201 + bit_and x 0x41a) (bit_and x 0x21b))))
+                s.configuration;
             }))
-            (cond (is 0xd24) (write_shcsr x)
+            (cond (is 0xd24) (write_shcsr across x)
             (cond (is 0xd2c) (with_system (record s { hard_status = clear s.hard_status (shared x) }))
             (cond (is 0xd34) (with_system (record s {
               memory_fault = Banked.put s.memory_fault secure (Bits.word x);
             }))
             (cond (is 0xd38) (with_system (record s {
-              bus_fault = cond (secure || not a.security || s.faults_nonsecure) (Bits.word x) s.bus_fault;
+              bus_fault = cond reaches (Bits.word x) s.bus_fault;
             }))
-            (cond (is 0xd88) (with_system (record s {
+            -- The two fields for floats have to agree.
+            (cond (is 0xd88) (cond (has_floats a && not (eqb (x / 0x100000 % 4) (x / 0x400000 % 4))) none (with_system (record s {
               coprocessors = Banked.put s.coprocessors secure (real_coprocessors x);
-            }))
-            (cond (is 0xd8c && secure) (with_system (record s {
-              nonsecure_coprocessors = bit_and x 0xcff;
-            }))
-            (some core)))))))))))))))
+            })))
+            (cond (is 0xd8c && secure)
+              (cond (has_floats a && not (beq (has x 10) (has x 11))) none (with_system (record s {
+                nonsecure_coprocessors = there 8 0 0 + cond (has_floats a) (bit_and x 0xc00) 0;
+              })))
+            (some core))))))))))))))))
         where
+          -- The bits that both states share are kept in one copy.
+          with_deep : Banked ℕ → Banked ℕ
+          with_deep b = let old : ℕ = bit_and (Banked.at s.sleep a.security) 4 in
+              let new : ℕ = cond (secure || not a.security || not (has s.sleep.secure 3)) (bit_and x 4) old in
+              Banked.put b a.security (clear (Banked.at b a.security) 4 + new)
+          with_ignored : Banked ℕ → Banked ℕ
+          with_ignored b = let old : ℕ = bit_and (Banked.at s.configuration a.security) 0x100 in
+              let new : ℕ = cond reaches (bit_and x 0x100) old in
+              Banked.put b a.security (clear (Banked.at b a.security) 0x100 + new)
+          there : ℕ → ℕ → ℕ → ℕ
+          there zero j acc = acc
+          there (suc fuel) j acc = there fuel (suc j) (acc + b2n (i.coprocessors j && has x j) (2 ^ j))
           -- Two bits for each coprocessor that exists, of which 10 stands for the floats.
           real_coprocessors : ℕ → ℕ
           real_coprocessors v = go 8 0 0 + cond (has_floats a) (v / 0x100000 % 4 * 0x500000) 0
@@ -456,17 +536,18 @@ module _ (i : Implementation) (core : Core) (secure : Bool) where
       units : Option Core
       units =
           cond (is 0xd94) (with_mpu (record mpu { control = cond (eqb region_count 0) 0 (x % 8) }))
-            (cond (is 0xd98) (cond (ltb x (List.length mpu.regions)) (with_mpu (record mpu { number = x })) none)
+            (cond (is 0xd98) (cond (eqb region_count 0) (some core)
+              (cond (ltb x region_count) (with_mpu (record mpu { number = x })) none))
             (cond (within 0xd9c 0xdbb o)
               (write_region ((o - 0xd9c) / 8) (eqb ((o - 0xd9c) / 4 % 2) 1) x)
             (cond (is 0xdc0) (with_mpu (record mpu { attributes = set_bytes mpu.attributes 0 x }))
             (cond (is 0xdc4) (with_mpu (record mpu { attributes = set_bytes mpu.attributes 4 x }))
             (cond (not secure) (some core)
             (cond (is 0xdd0) (with_system (record s {
-              sau = record s.sau { enabled = has x 0; all_nonsecure = has x 1 };
+              sau = record s.sau { enabled = has x 0 && not (eqb a.attribution 0); all_nonsecure = has x 1 };
             }))
-            (cond (is 0xdd8) (cond (ltb x a.attribution)
-              (with_system (record s { sau = record s.sau { number = x } })) none)
+            (cond (is 0xdd8) (cond (eqb a.attribution 0) (some core) (cond (ltb x a.attribution)
+              (with_system (record s { sau = record s.sau { number = x } })) none))
             (cond (is 0xddc) (sau_region λ r. record r { base = Bits.word (x / 32 * 32) })
             (cond (is 0xde0) (sau_region λ r. record r { limit = Bits.word (clear x 0x1c) })
             (cond (is 0xde4) (with_system (record s { secure_status = clear s.secure_status x }))
@@ -489,7 +570,7 @@ module _ (i : Implementation) (core : Core) (secure : Bool) where
       floats : Option Core
       floats =
           -- STIR makes an interrupt pending.
-          cond (is 0xf00) (cond (may_interrupt (x % 512))
+          cond (is 0xf00) (cond (is_mainline a && may_interrupt (x % 512))
               (with_interrupts (record s.interrupts { pending = List.with s.interrupts.pending (x % 512) }))
               (some core))
             (cond (not (has_floats a)) (some core)
@@ -504,12 +585,15 @@ module _ (i : Implementation) (core : Core) (secure : Bool) where
           -- Non-secure code changes its own bits, and some shared ones if the others allow it.
           new_context : ℕ → Banked ℕ
           new_context v = cond (not a.security)
-              (record { secure = bit_and v 0x40000150; nonsecure = bit_and v 0x8000002b })
+              (record {
+                secure = bit_and v (cond (is_v8 a) 0x50000150 0x40000150);
+                nonsecure = bit_and v (cond (is_v8 a) 0x8000062b 0x8000002b);
+              })
               (cond secure (record s.float_context { secure = bit_and v 0xfc0007ff }) (record {
                 secure = merge
                   (b2n (not (has s.float_context.secure 29)) 0x40000000
                     + b2n (not (has s.float_context.secure 27)) 0x10000000
-                    + 0x100 + b2n s.faults_nonsecure 0x50)
+                    + b2n (not i.secure_debug) 0x100 + b2n s.faults_nonsecure 0x50)
                   s.float_context.secure v;
                 nonsecure = bit_and v 0x8000062b;
               }))

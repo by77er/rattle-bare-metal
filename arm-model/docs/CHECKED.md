@@ -1,0 +1,73 @@
+# Which rules were checked against the manuals
+
+For version 0.2.0, the model was read against two manuals, rule by rule, and what differed was changed.
+
+- **Arm:** *Armv8-M Architecture Reference Manual*, DDI 0553B.y
+- **Chip:** *RP2350 Datasheet*, build of 19 November 2026
+
+This was reading, not proof: someone can have misread a rule on either side. Where the manual calls something UNPREDICTABLE, the model should stop. Where it calls a value UNKNOWN, the model should ask for any value or stop. Where it offers a choice, the model should allow every choice or stop. Settings for Cortex-M0, M0+, M3, M4 and M7 need the manuals of Armv6-M and Armv7-M, which weren't at hand.
+
+## Arm's manual
+
+| Subject | Where in the manual | Checked |
+|---|---|---|
+| Reset | B1.1, rule RBHVG, `TakeReset` | yes |
+| Sleep and events | B2.1, B2.2, WFE, WFI, SEV | yes |
+| Modes, privilege, registers, stack pointers, CONTROL | B3.1 to B3.8 | yes |
+| Exception numbers, priorities, escalation, masking, lockup | B3.9 to B3.13, B3.31 to B3.33 | yes |
+| Changes of security state | B3.14 to B3.17, SG, BXNS, BLXNS | yes |
+| Exception entry and return, stack limits, derived and late exceptions, the integrity signature | B3.18 to B3.26 | yes |
+| Instructions cut short by an interrupt | B3.27 | in part: the model never cuts one short, and stops where a program continues one |
+| Vector tables | B3.30 | yes |
+| Access to coprocessors | B3.36, CPACR, NSACR, CPPWR | yes. CPPWR stops the model. |
+| Floats: registers, encodings, rounding, flush to zero, NaN, lazy saving | B4 | yes |
+| Alignment, device memory, endianness | B7.4 to B7.6, B7.11, B7.15 | yes. Only little-endian data is modelled. |
+| Where code may run | B8.1, B10.1, rule RKJHG, `MPUCheck` | yes |
+| Exclusives | B9 | yes |
+| MPU, SAU, the chip's attribution, TT | B10, `SecurityCheck`, `TTResp` | yes |
+| SysTick | B11 | its registers. When it counts is left to the run. |
+| NVIC | B12 | yes |
+| Integer, DSP, load and store, branch and system instructions | C2 | every one that Armv8.0-M has, with its UNPREDICTABLE cases |
+| Float instructions | C2 | every one of FPv5 |
+| System registers | D1 | those that the model has |
+| The manual's own definitions | E2 | those behind the rows above |
+
+Not checked, because the model doesn't have it or stops there:
+
+- vectors (B5), pointer authentication (B6), low-overhead loops and branch future (B3.28, B3.29), custom instructions (B3.37)
+- the order of accesses between processors (B7.1, B7.2, B7.18) and caches (B7.19 to B7.29). Accesses happen one at a time here, which is stronger than the manual promises.
+- debug, trace, performance monitors and error records (B13 to B16, F)
+
+## Settings of other processors
+
+| Subject | Checked |
+|---|---|
+| Armv8-M Baseline (Cortex-M23) | against the same manual, where it names Baseline |
+| Armv6-M, Armv7-M: regions by size, EXC_RETURN, faults, unaligned accesses, absent instructions | no. They rest on general knowledge, LLVM and QEMU. |
+| Which instructions each processor has | against LLVM only |
+| FPCCR's bit 10 for Armv7-M, the MVFR registers | no |
+
+## The RP2350 datasheet
+
+| Subject | Section | Checked |
+|---|---|---|
+| Settings of the processors | 3.7.2 | yes |
+| Address map, ROM, flash windows, SRAM | 2.2, 4.1, 4.2, 4.4 | yes. Writes through the flash windows after a program opens them, and the cache's own memory, aren't modelled. |
+| Fixed security attributes, and no code from devices | 10.2.2 | yes |
+| Exclusives between the processors | 2.1.6 | yes |
+| SIO: GPIO, FIFOs, doorbells, spinlocks, both sets | 3.1.1 to 3.1.6, 3.1.11 | yes, with erratum RP2350-E2 |
+| SIO: interpolators, TMDS, RISC-V timer | 3.1.8 to 3.1.10 | not modelled |
+| Interrupt numbers, NMI mask, private registers | 3.2, 3.7.5 | yes |
+| GPIO coprocessor | 3.6.1 | yes |
+| Double-precision coprocessor | 3.6.2 | not modelled: the datasheet doesn't say exactly what each instruction does |
+| Redundancy coprocessor, with the canary and random functions | 3.6.3 | yes |
+| Access control of devices (`ACCESSCTRL`) | 10.6 | not modelled |
+| Errata | appendix D | those that touch the parts above |
+
+## What can't be read from a manual
+
+- **The number that TT reports for the ROM's callable part** comes from the published boot ROM source, and the other region numbers aren't known.
+- **What an instruction of the redundancy coprocessor leaves behind** when its check fails. The alarm reaches both processors before the next instruction, so the model lets it complete.
+- **The parity of its instructions.** The datasheet's rule says even, but every instruction that it lists is odd. The model follows the instructions.
+- **Whether a random number is taken before or after the generator moves on.** The model takes it before.
+- **A read from an empty FIFO**, and registers beyond the SIO's list. The model stops.

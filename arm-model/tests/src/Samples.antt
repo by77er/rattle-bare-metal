@@ -1,14 +1,12 @@
 -- SPDX-License-Identifier: Apache-2.0
 -- One step from a state made of a few numbers, and what comes of it as numbers. AnTT and the compiled
 -- model both compute it, so that agree.py can compare them.
-from Prim.Native.Nat use suc, zero, ℕ, bit_xor, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌^◌
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌^◌
 use ArmM.Base.Bits
 from ArmM.Base.Bits use Word
 use ArmM.Base.List
-use ArmM.Machine.Prog
 from ArmM.Machine.Prog use Exit, Prog, ask, done, ends
 from ArmM.Machine.Request use Answer, Request
-use ArmM.Reset
 use ArmM.State.Banked
 from ArmM.State.Core use Core
 use ArmM.State.Regs

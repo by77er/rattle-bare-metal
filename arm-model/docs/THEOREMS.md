@@ -24,6 +24,6 @@ AnTT checks each of these, with no axiom. They are statements about the model, n
 
 ## What isn't proved
 
-- That the model says what Arm's manual says. The manual can't be read by a proof checker, so this rests on general knowledge of it and on the tests.
+- That the model says what Arm's manual says. The manual can't be read by a proof checker, so this rests on [reading both](CHECKED.md) and on the tests.
 - That the JavaScript which the tests run says what the model says. `tests/agree.py` compares them on samples.
 - Anything about a whole instruction or program. The rules in `ArmM.Laws.Logic` are a start for that.

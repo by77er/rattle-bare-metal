@@ -41,7 +41,7 @@ function scenario(t) {
   const inside = a => a < 0x20000000 && a % 0x10000000 < 0x800000;  // twice each
   const theirs = (a, secure) => (a % 0x400000 < 0x200000) !== secure;
   // The board has more memory and devices, which are left out here.
-  const beyond = a => { if ((a >= 0x80000000 && a < 0x81000000) || (a >= 0x28000000 && a < 0x60000000) || a >= 0xf0000000 && a < 0xffff0000) c.left = true; };
+  const beyond = a => { if ((a >= 0x80000000 && a < 0x81000000) || (a >= 0x28000000 && a < 0x60000000) || a >= 0xf0000000 && a < 0xffff0000 || a >= 0xe0042000 && a < 0xe00ff000) c.left = true; };
   const device = {
     read: (a, n, secure) => (beyond(a), inside(a) ? (theirs(a, secure) ? (secure ? null : 0) : memory.read(0x10000000 + a % 0x400000, n)) : null),
     write: (a, n, x, secure) => (beyond(a), inside(a)) && (theirs(a, secure) ? !secure : memory.write(0x10000000 + a % 0x400000, n, x)),
@@ -62,7 +62,17 @@ function scenario(t) {
   const past = [];
   for (let i = 1; i < t.states.length; i++) {
     c.goal = t.states[i];
+    const back = t.states[i - 1][14];
     let ok = false, got; open_float = false; const before = c.core, trail = [];
+    // Whether this instruction faults for an address that isn't aligned. The status bit may be an old one,
+    // so the step is tried again without it.
+    const unaligned = () => {
+      const f = before._system._fault_status, clear = x => F(x) - (F(x) >> 24 & 1) * 2 ** 24;
+      const old = c.core;
+      c.core = { ...before, _system: { ...before._system, _fault_status: { ...f, _secure: clear(f._secure), _nonsecure: clear(f._nonsecure) } } };
+      c.step(); const g = c.core._system._fault_status; c.core = old;
+      return (F(g._secure) | F(g._nonsecure)) >> 24 & 1;
+    };
     for (let k = 0; k < 5 && !ok; k++) {
       if (!c.step()) return { end: c.stuck, i, events };
       got = state(c.core);
@@ -72,6 +82,7 @@ function scenario(t) {
       // QEMU ranks SecureFault with the Non-secure exceptions, which PRIS makes less urgent.
       if (F(c.core._system._prioritize_secure).name === 'true' && got[16] % 512 === 7 && t.states[i][16] % 512 === 3)
         return { end: 'SecureFault with PRIS', i, events };
+      if (c.core._activity.name === 'locked_up' && unaligned()) return { end: 'unaligned to a device, which QEMU lets pass', i, events };
       if (c.core._activity.name === 'locked_up') return { what: 'lockup alone', got: trail.map(g => names.filter((_, j) => g[j] !== t.states[i][j]).map(n => n + '=' + hex(g[names.indexOf(n)]) + '/' + hex(t.states[i][names.indexOf(n)])).join(' ')).join('\n  '), want: '', c, i, events };
       if (c.core._activity.name === 'sleeping') return { end: 'sleep', i, events };
       trail.push(got);
@@ -79,11 +90,35 @@ function scenario(t) {
       if (!ok && same(got, t.states[i - 1])) { /* a fault that is only pending so far */ }
     }
     events.add(c.core._regs._exception);
-    const usage = x => (F(x._system._fault_status._secure) | F(x._system._fault_status._nonsecure)) >> 24 & 1;
-    if (!ok && usage(c.core) && !usage(before)) return { end: 'unaligned to a device, which QEMU lets pass', i, events };
+    if (!ok && unaligned()) return { end: 'unaligned to a device, which QEMU lets pass', i, events };
+    const own = x => F(x._regs._secure).name === 'true' ? '_secure' : '_nonsecure';
+    const configured = (x, bit) => F(x._system._configuration[own(x)]) >> bit & 1;
+    // SP_NS is open to unprivileged Secure code.
+    const word_at = a => memory.read(a % 0x20000000, 2) * 65536 + memory.read(a % 0x20000000 + 2, 2);
+    const w = ok ? 0 : word_at(t.states[i - 1][15]);
+    if (!ok && (w & 0xfffff0ff) >>> 0 === 0xf3ef8098 && own(before) === '_secure') return { end: 'SP_NS for unprivileged code', i, events };
+    // QEMU writes CONTROL_NS.FPCA only if NSACR lets Non-secure code use the floats.
+    if (!ok && (w & 0xfff0ffff) >>> 0 === 0xf3808894 && !(F(before._system._nonsecure_coprocessors) >> 10 & 1)) return { end: 'FPCA through CONTROL_NS', i, events };
+    // QEMU shows BFHFNMIGN as zero to Non-secure accesses, though only its changes are for Secure code.
+    const one_bit = g => names.filter((_, j) => g[j] !== t.states[i][j]).every((n, _, all) => all.length === 1 && (g[names.indexOf(n)] ^ t.states[i][names.indexOf(n)]) === 0x100);
+    if (!ok && trail.some(one_bit) && (t.states[i - 1].includes(0xe002ed14) || t.states[i - 1].includes(0xe000ed14)))
+      return { end: 'CCR.BFHFNMIGN read by Non-secure access', i, events };
+    // FPCCR.CLRONRET clears floats only when a return is valid. QEMU does it before the checks.
+    if (!ok && back >= 0xffffff80 && F(before._system._float_context._secure) >> 28 & 1 && trail.some(g => names.filter((_, j) => g[j] !== t.states[i][j]).every(n => /^(fpscr|s\d+)$/.test(n))))
+      return { end: 'CLRONRET at a return that fails', i, events };
+    // QEMU stops at a stack's limit even with STKOFHFNMIGN.
+    if (!ok && configured(before, 10)) return { end: 'STKOFHFNMIGN', i, events };
     // The instruction itself used a float that is open. What QEMU had in it can't be seen afterwards.
     const parts = x => names.filter((_, j) => x[j] !== t.states[i][j]);
     if (!ok && open_float && trail.some(g => parts(g).every(n => n === 'fpscr' || /^s\d+$/.test(n)))) return { end: 'a float that was open is used', i, events };
+    // Secure code that ends a Non-secure exception, with R4 to R11 left to the handler, gets a SecureFault.
+    // QEMU lacks that check. Here the value comes from LR.
+    if (!ok && back >= 0xffffff80 && !(back & 0x21) && t.states[i - 1][16] % 512 && F(before._regs._secure).name === 'true' && F(c.core._system._secure_status) >> 2 & 1)
+      return { end: 'EXC_RETURN that leaves out R4 to R11 for a Non-secure exception', i, events };
+    // A breakpoint of Secure code goes to Secure state. QEMU always gives it to Non-secure state.
+    const at_break = memory.read(t.states[i - 1][15] % 0x20000000, 2) >> 8 === 0xbe;
+    if (!ok && at_break && F(before._regs._secure).name === 'true' && F(before._system._faults_nonsecure).name === 'true')
+      return { end: 'BKPT of Secure code, which QEMU gives to the other state', i, events };
     // QEMU lets the software trigger register pend a Secure interrupt through the Non-secure alias.
     const taken = t.states[i][16] % 512 - 16;
     if (!ok && taken >= 0 && !(F(c.core._system._interrupts._nonsecure) / 2 ** taken & 1) && t.states.slice(0, i).some(s => s.slice(0, 13).includes(0xe002ef00)))
@@ -94,6 +129,8 @@ function scenario(t) {
   }
   if (t.lockup) {
     for (let k = 0; k < 4; k++) { if (!c.step()) return { end: c.stuck, i: t.states.length, events }; if (c.core._activity.name === 'locked_up') return { end: 'locked up, as in QEMU', i: t.states.length, events }; }
+    // QEMU doesn't ignore bus faults in such handlers, whatever CCR.BFHFNMIGN says.
+    if ((F(c.core._system._configuration._secure) >> 8 & 1)) return { end: 'BFHFNMIGN', i: t.states.length, events };
     return { what: 'no lockup', i: t.states.length, got: '', want: 'lockup' };
   }
   if (t.end) for (const [a, h] of t.end) {

@@ -1,10 +1,11 @@
 -- SPDX-License-Identifier: Apache-2.0
 -- Loads and stores, with every check that comes before them.
-from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from Prim.Native.Nat use suc, zero, ℕ, bit_and, bit_xor, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
 use ArmM.Base.Bits
 from ArmM.Base.Bits use Word
 use ArmM.Base.List
 from ArmM.Config.Arch use is_mainline
+use ArmM.Exception.Faults
 use ArmM.Exception.Priority
 use ArmM.Machine.Control
 from ArmM.Machine.Prog use Fault, MemoryFault, SecurityFault, Unknown
@@ -68,10 +69,10 @@ judge i s writes aligned o address size =
     record {
       -- This is the order in which the faults count.
       refusal =
-        cond (p.allowed && is_device && not aligned) (some Fault.unaligned)
+        cond (Protection.applies p && is_device && not aligned) (some Fault.unaligned)
           (cond (not o.from_secure && found.to_secure)
             (some (Fault.security SecurityFault.bad_access address))
-            (cond (not p.allowed) (some (Fault.protection o.why address)) none));
+            (cond (not p.allowed) (some (Fault.protection o.why o.from_secure address)) none));
       access = record {
         address = address; size = size; to_secure = found.to_secure; privileged = o.privileged;
         purpose = o.purpose; kind = p.kind; ordered = o.ordered;
@@ -105,16 +106,18 @@ system_read o x size = do
   s ← core
   when (not (may_enter s o x)) (fail (Fault.bus o.why (Bits.word x)))
   let offset : ℕ = x % 4096
-  when (ltb size 4 && not (Control.has_parts offset)) (stuck Unknown.unpredictable_register)
-  when (Control.is_identity offset) (stuck Unknown.not_modelled)
+  when (ltb size 4 && not (Control.has_parts i.arch offset)) (stuck Unknown.unpredictable_register)
+  when (Control.is_identity offset || Control.is_debug offset) (stuck Unknown.not_modelled)
   let from_word : ℕ → ℕ = λ w. w / 256 ^ (x % 4) % 256 ^ size
+  let word : ℕ = offset / 4 * 4
+  let see : (view : Bool) → Sem ℕ = λ view. do
+      let open_ : ℕ = Control.open_bits i s view word
+      luck ← cond (eqb open_ 0) (pure 0) (call (Request.any 0xffffffff))
+      change λ c. Control.after_read i c view word
+      pure (from_word (bit_xor (Control.read i s view word) (bit_and luck open_)))
   elim (space_of x) [
-    | Space.own ↦ do
-      change λ c. Control.after_read i c o.from_secure (offset / 4 * 4)
-      pure (from_word (Control.read i s o.from_secure (offset / 4 * 4)))
-    | Space.other ↦ do
-      when o.from_secure (change λ c. Control.after_read i c false (offset / 4 * 4))
-      pure (cond o.from_secure (from_word (Control.read i s false (offset / 4 * 4))) 0)
+    | Space.own ↦ see o.from_secure
+    | Space.other ↦ cond o.from_secure (see false) (pure 0)
     | Space.untracked ↦ stuck Unknown.not_modelled
   ]
 
@@ -125,9 +128,12 @@ system_write o x size v = do
   when (not (may_enter s o x)) (fail (Fault.bus o.why (Bits.word x)))
   let offset : ℕ = x % 4096 / 4 * 4
   let lanes : ℕ = (2 ^ size - 1) * 2 ^ (x % 4)
+  when (ltb size 4 && not (Control.has_parts i.arch offset)) (stuck Unknown.unpredictable_register)
+  when (Control.is_debug offset) (stuck Unknown.not_modelled)
   let write_as : Bool → Sem Unit = λ view.
-      elim (Control.write i s view offset lanes (v * 256 ^ (x % 4))) [
-        | some t ↦ change λ _. t
+      elim (Control.write i s view (o.from_secure && not view) offset lanes (v * 256 ^ (x % 4))) [
+        -- An interrupt that a program makes pending may count as an event.
+        | some t ↦ change λ c. record t { event = c.event || Faults.signals i.arch c.system t.system }
         | none ↦ stuck Unknown.unpredictable_register
       ]
   elim (space_of x) [
@@ -138,19 +144,35 @@ system_write o x size v = do
 
 -- ## One access, which is aligned
 
+-- An access that the bus refuses. CCR.BFHFNMIGN lets handlers of HardFault and NMI go on, with only the
+-- status registers to tell (MemA_with_priv_security).
+unfoldable pub bus_error : Origin → Word → Sem Unit
+bus_error o address = do
+  i ← implementation
+  s ← core
+  let is_data : Bool = elim o.why [ MemoryFault.on_data ↦ true | _ ↦ false ]
+  let fault : Fault = Fault.bus o.why address
+  cond (is_data && List.has (Banked.at s.system.configuration i.arch.security) 8
+      && Priority.wants_negative i.arch s.system s.regs o.from_secure)
+    (change λ c. record c { system = Faults.record_fault o.from_secure fault c.system })
+    (fail fault)
+
 unfoldable pub read_one : (aligned : Bool) → Origin → Word → (size : ℕ) → Sem ℕ
 read_one aligned o address size = do
   a ← check false aligned o address size
   cond (in_system_space address.val) (system_read o address.val size) do
     found ← call (Request.read a)
-    elim found [ some v ↦ pure (v % 256 ^ size) | none ↦ fail (Fault.bus o.why address) ]
+    elim found [
+      | some v ↦ pure (v % 256 ^ size)
+      | none ↦ do bus_error o address; v ← call (Request.any 0xffffffff); pure (v % 256 ^ size)
+    ]
 
 unfoldable pub write_one : (aligned : Bool) → Origin → Word → (size value : ℕ) → Sem Unit
 write_one aligned o address size v = do
   a ← check true aligned o address size
   cond (in_system_space address.val) (system_write o address.val size v) do
     ok ← call (Request.write a v)
-    when (not ok) (fail (Fault.bus o.why address))
+    when (not ok) (bus_error o address)
 
 abbrev pub is_aligned : Word → ℕ → Bool
 is_aligned address size = eqb (address.val % size) 0
@@ -166,6 +188,14 @@ unfoldable pub write_aligned : Origin → Word → (size value : ℕ) → Sem Un
 write_aligned o address size v =
     cond (is_aligned address size) (write_one true o address size v) (fail Fault.unaligned)
 
+-- Whether bytes lie on both sides of a boundary of half a gigabyte, or of the address space. The
+-- architecture promises nothing for one access there (rules RMBRB and RDNBD).
+abbrev pub crosses : Word → (bytes : ℕ) → Bool
+crosses address bytes = not (eqb (address.val / 0x20000000) ((address.val + (bytes - 1)) / 0x20000000))
+
+abbrev pub within_region : Word → (bytes : ℕ) → Sem Unit
+within_region address bytes = when (crosses address bytes) (stuck Unknown.unpredictable_instruction)
+
 -- An access that need not be aligned. If it isn't, it goes byte by byte, unless the processor has
 -- no such accesses or is set to refuse them.
 unfoldable pub refuses_unaligned : Implementation → Core → Bool
@@ -177,7 +207,7 @@ read o address size =
     cond (is_aligned address size) (read_one true o address size) do
       i ← implementation
       s ← core
-      cond (refuses_unaligned i s) (fail Fault.unaligned) (go size 0)
+      cond (refuses_unaligned i s) (fail Fault.unaligned) do within_region address size; go size 0
   where
     go : ℕ → ℕ → Sem ℕ
     go zero k = pure 0
@@ -191,7 +221,7 @@ write o address size v =
     cond (is_aligned address size) (write_one true o address size (v % 256 ^ size)) do
       i ← implementation
       s ← core
-      cond (refuses_unaligned i s) (fail Fault.unaligned) (go size 0 v)
+      cond (refuses_unaligned i s) (fail Fault.unaligned) do within_region address size; go size 0 v
   where
     go : ℕ → ℕ → ℕ → Sem Unit
     go zero k w = skip
@@ -221,7 +251,10 @@ read_exclusive o address size =
       cond (in_system_space address.val) (stuck Unknown.unpredictable_instruction) do
         found ← call (Request.read_exclusive (for_all i s a))
         change λ c. record c { mark = some (record { address = address; size = size }) }
-        elim found [ some v ↦ pure (v % 256 ^ size) | none ↦ fail (Fault.bus o.why address) ]
+        elim found [
+          | some v ↦ pure (v % 256 ^ size)
+          | none ↦ do bus_error o address; v ← call (Request.any 0xffffffff); pure (v % 256 ^ size)
+        ]
 
 -- Whether it stored. A mark of another place or size may count or not.
 unfoldable pub write_exclusive : Origin → Word → (size value : ℕ) → Sem Bool
@@ -243,4 +276,7 @@ write_exclusive o address size v =
         a ← check true true o address size
         cond (in_system_space address.val) (stuck Unknown.unpredictable_instruction) do
           answer ← call (Request.write_exclusive (for_all i s a) v)
-          elim answer [ some stored ↦ pure stored | none ↦ fail (Fault.bus o.why address) ]
+          elim answer [
+            | some stored ↦ pure stored
+            | none ↦ do bus_error o address; v ← call (Request.any 1); pure (eqb v 1)
+          ]

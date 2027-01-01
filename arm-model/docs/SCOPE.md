@@ -87,12 +87,13 @@ It would also need things that this model doesn't give: a statement of what can 
 |---|---|
 | Proved | Theorems that AnTT checks, listed in `docs/THEOREMS.md`. They are about the model. |
 | Tested | That the model agrees with other tools: LLVM for encodings, QEMU and Unicorn for behaviour. |
-| Assumed | That the model agrees with the manuals and with the chip. No RP2350 was at hand, so nothing has been compared with one. |
+| Assumed | That the model agrees with the chip, and for Armv6-M and Armv7-M with their manuals. No RP2350 was at hand, so nothing has been compared with one. |
+| Read | That the model says what Arm's manual and the chip's datasheet say. The rules were compared one by one, by reading, and `docs/CHECKED.md` lists which. |
 
 QEMU and Unicorn share code, so they count as one witness, and QEMU has known gaps for this processor. Where they differ from Arm's manual the model follows the manual and `docs/DIFFERENCES.md` says so.
 
 ## Sources
 
-- *Armv8-M Architecture Reference Manual*, Arm DDI 0553. Arm doesn't permit copying it, so the rules here are in words of their own and refer to it by name. The full text wasn't at hand, so they haven't been compared with it rule by rule.
-- *RP2350 Datasheet*, Raspberry Pi, and the headers of `pico-sdk` (BSD-3-Clause), from which register reset values and the address map come.
+- *Armv8-M Architecture Reference Manual*, Arm DDI 0553B.y. Arm doesn't permit copying it, so the rules here are in words of their own and refer to it by name.
+- *RP2350 Datasheet*, Raspberry Pi, build of 19 November 2026, and the headers of `pico-sdk` (BSD-3-Clause).
 - The structure follows Rattle's `x86-model` (Apache-2.0).

@@ -4,14 +4,16 @@ from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌^◌
 use ArmM.Base.Bits
 from ArmM.Base.Bits use Word, ◌⊞◌, ◌⊟◌
 use ArmM.Base.List
+from ArmM.Config.Arch use is_v8
 use ArmM.Exec.Common
-from ArmM.Exec.Common use After, branch_exchange, branch_plain, check_base, finish, holds, is_pc
+from ArmM.Exec.Common use
+    After, branch_exchange, branch_plain, check_base, check_span, check_store, finish, holds, is_pc, is_sp
 use ArmM.Machine.Memory
 from ArmM.Machine.Memory use Origin
-from ArmM.Machine.Prog use Fault, MemoryFault
+from ArmM.Machine.Prog use Fault, MemoryFault, Unknown
 from ArmM.Machine.Request use Purpose, Request
 from ArmM.Machine.Sem use
-    Sem, call, change, change_regs, fail, flags, get, pure, regs, set, on_fault, skip, unknown, when, ◌>>=◌,
+    Sem, call, change, change_regs, fail, flags, get, implementation, pure, regs, set, on_fault, skip, stuck, unknown, when, ◌>>=◌,
     ◌>>◌
 use ArmM.State.Regs
 from ArmM.State.Regs use Regs
@@ -19,7 +21,7 @@ from ArmM.Syntax.Instr use Cond, Offset, Place, Size
 use ArmM.Syntax.Reg
 from ArmM.Syntax.Reg use Reg
 from native.Bool use eqb
-from std.Bool use Bool, cond, false, true, not, ◌&&◌
+from std.Bool use Bool, cond, false, true, not, ◌&&◌, ◌||◌
 from std.List use List, [], ◌∷◌
 from std.Option use none
 
@@ -45,7 +47,7 @@ locate (Place.based rn offset index writeback) = do
     | Offset.by_constant up k ↦ pure (cond up (x ⊞ Bits.word k) (x ⊟ Bits.word k))
     | Offset.by_register rm k ↦ do z ← get rm; pure (x ⊞ Bits.shl z k)
   ]
-  when writeback do check_base rn x y; set rn y
+  when writeback do check_base rn y; set rn y
   pure (cond index y x)
 
 unfoldable pub load :
@@ -53,18 +55,30 @@ unfoldable pub load :
 load size is_signed unprivileged rt place = do
   o ← as_code
   x ← locate place
+  -- The PC takes only aligned words.
+  when (is_pc rt && not (eqb (x.val % 4) 0)) (stuck Unknown.unpredictable_instruction)
   v ← Memory.read (record o { privileged = o.privileged && not unprivileged }) x (bytes size)
   let w : Word = cond is_signed (Bits.sign_extend 32 (Bits.of (8 * bytes size) v)) (Bits.word v)
   cond (is_pc rt) (branch_exchange false w) (finish (set rt w))
 
+-- Stores that move SP from below its limit.
+unfoldable check_place : Regs → Place → Sem Unit
+check_place r place = elim place [
+  | Place.based rn _ _ writeback ↦ when writeback (check_store r rn)
+  | Place.literal _ _ ↦ skip
+]
+
 unfoldable pub store : Size → (unprivileged : Bool) → Reg → Place → Sem Unit
+unfolding check_place
 store size unprivileged rt place = do
   o ← as_code
   v ← get rt
+  r ← regs
   x ← locate place
+  check_place r place
   Memory.write (record o { privileged = o.privileged && not unprivileged }) x (bytes size) v.val
 
--- If one of several loads faults, any of the registers may have changed.
+-- If one of several loads faults, any of the registers may have changed, but not the base.
 unfoldable blur : List Reg → Sem Unit
 blur [] = skip
 blur (r ∷ rest) = do
@@ -73,23 +87,35 @@ blur (r ∷ rest) = do
   when (not (is_pc r)) (set r x)
   blur rest
 
-unfoldable pub load_two : Reg → Reg → Place → Sem Unit
+unfoldable undo : Regs → List Reg → Sem Unit
 unfolding blur
+undo r list = do change_regs (λ _. r); blur list
+
+unfoldable pub load_two : Reg → Reg → Place → Sem Unit
+unfolding undo
 load_two rt rt2 place = do
   o ← as_code
+  r ← regs
+  when (elim place [ Place.literal _ _ ↦ not (eqb (r.pc.val % 4) 0) | _ ↦ false ])
+    (stuck Unknown.unpredictable_instruction)
   x ← locate place
-  on_fault (blur [ rt, rt2 ]) do
+  Memory.within_region x 8
+  on_fault (undo r [ rt, rt2 ]) do
     v ← Memory.read_aligned o x 4
     w ← Memory.read_aligned o (Memory.plus x 4) 4
     set rt (Bits.word v)
     set rt2 (Bits.word w)
 
 unfoldable pub store_two : Reg → Reg → Place → Sem Unit
+unfolding check_place
 store_two rt rt2 place = do
   o ← as_code
   v ← get rt
   w ← get rt2
+  r ← regs
   x ← locate place
+  check_place r place
+  Memory.within_region x 8
   Memory.write_aligned o x 4 v.val
   Memory.write_aligned o (Memory.plus x 4) 4 w.val
 
@@ -99,14 +125,16 @@ abbrev span : List Reg → ℕ
 span list = 4 * List.length list
 
 unfoldable pub load_many : (down writeback : Bool) → Reg → List Reg → Sem After
-unfolding blur
+unfolding undo
 load_many down writeback rn list = do
   o ← as_code
+  before ← regs
   x ← get rn
   let low : Word = cond down (x ⊟ Bits.word (span list)) x
   let new : Word = cond down low (x ⊞ Bits.word (span list))
-  when writeback do check_base rn x new; set rn new
-  on_fault (blur (others list)) (go o list low)
+  when writeback do check_span rn x new; set rn new
+  Memory.within_region low (span list)
+  on_fault (undo before (others list)) (go o list low)
   where
     -- The base keeps its value.
     others : List Reg → List Reg
@@ -127,7 +155,8 @@ store_many down writeback rn list = do
   x ← get rn
   let low : Word = cond down (x ⊟ Bits.word (span list)) x
   let new : Word = cond down low (x ⊞ Bits.word (span list))
-  when writeback (check_base rn x new)
+  when writeback (check_span rn x new)
+  Memory.within_region low (span list)
   go o true list low
   when writeback (set rn new)
   where
@@ -198,7 +227,8 @@ call_nonsecure target = do
   r ← regs
   let sp : Word = Regs.sp_of r true
   let new : Word = sp ⊟ Bits.word 8
-  let o : Origin = record (Memory.usual r) { purpose = Purpose.stacking; why = MemoryFault.on_data }
+  let o : Origin = record (Memory.usual r) { purpose = Purpose.stacking; why = MemoryFault.on_stacking }
+  when (not (eqb (sp.val % 8) 0)) (stuck Unknown.unpredictable_instruction)
   Common.check_limit new
   Memory.write_aligned o new 4 (r.next.val + 1)
   Memory.write_aligned o (Memory.plus new 4) 4 (r.exception + cond r.sfpa 0x100000 0)
@@ -211,6 +241,8 @@ unfoldable pub branch_to : (links to_nonsecure : Bool) → Reg → Sem After
 branch_to links to_nonsecure rm = do
   x ← get rm
   r ← regs
+  i ← implementation
+  when (is_v8 i.arch && (is_pc rm || is_sp rm)) (stuck Unknown.unpredictable_instruction)
   when (to_nonsecure && not r.secure) (fail Fault.undefined_instruction)
   cond (not links) (branch_exchange to_nonsecure x) (finish
     (cond (to_nonsecure && not (Bits.bit x 0)) (call_nonsecure x) do

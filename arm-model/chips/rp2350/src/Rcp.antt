@@ -1,33 +1,78 @@
 -- SPDX-License-Identifier: Apache-2.0
--- Coprocessor 7, the redundancy coprocessor. It checks values that a program holds twice, and
--- counts the steps of a program. If a check fails it never answers, and once an exception ends that
--- wait, it raises an NMI.
+-- Coprocessor 7, the redundancy coprocessor (RP2350 datasheet, 3.6.3). It checks values that a program
+-- holds twice, and counts the steps of a program. A check that fails raises an NMI at both processors,
+-- and from then on the coprocessor never answers again.
 --
--- Two things about it aren't published, so the chip's settings supply them: how a canary follows
--- from its tag and the salt, and the numbers of its random generator. How long it takes is left out.
-from Prim.Native.Nat use ℕ, bit_xor, ◌%◌, ◌*◌, ◌+◌
+-- How long it takes is left out. What it does to slow a program down shows all the same, in the random
+-- numbers that it uses up.
+from Prim.Native.Nat use ℕ, bit_and, bit_xor, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
 use ArmM.Base.Bits
 from ArmM.Base.Bits use Word
 from ArmM.Syntax.Instr use CoprocessorOp
 use ArmM.World.Device
 from ArmM.World.Device use Reply
-from native.Bool use eqb, ltb
+from native.Bool use eqb, leb, ltb
 from std.Bool use Bool, cond, false, true, not, ◌&&◌, ◌||◌
 from std.List use List, [], ◌∷◌
 from std.Option use Option, none, some
 
-pub record Hidden : Type 0 where
-  pub canary : (salt tag : ℕ) → ℕ
-  pub random : (salt drawn : ℕ) → ℕ  -- the number after `drawn` others
-
 pub record Rcp : Type 0 where
   pub salt : Option ℕ
   pub count : ℕ
-  pub drawn : ℕ
-  pub alarm : Bool  -- the NMI
+  pub state : ℕ  -- of the random generator: 24 bits, at first the top ones of the salt
+  pub alarm : Bool  -- a fault, which is also the NMI
 
 abbrev pub initial : Rcp
-initial = record { salt = none; count = 0; drawn = 0; alarm = false }
+initial = record { salt = none; count = 0; state = 0; alarm = false }
+
+-- ## What follows from the salt
+
+bit : (x n : ℕ) → ℕ
+bit x n = x / 2 ^ n % 2
+
+-- Whether an odd number of the bits is set.
+odd : (bits : List ℕ) → (x : ℕ) → ℕ
+odd [] x = 0
+odd (n ∷ rest) x = (bit x n + odd rest x) % 2
+
+-- The value for a tag mixes it with the low 40 bits of the salt (3.6.3.5).
+unfoldable pub canary : (salt tag : ℕ) → ℕ
+canary salt tag =
+    let part : ℕ → ℕ = λ n. salt / 256 ^ n % 256 in
+    let low : ℕ = bit_xor (part 0) (bit_and (part 3) tag) in
+    let middle : ℕ = bit_xor (part 1) (bit_and (part 4) (255 - tag)) in
+    let high : ℕ = bit_xor (part 2) tag in
+    low * 0x100 + middle * 0x10000 + high * 0x1000000
+
+-- Four shift registers side by side, each of which puts the parity of some of its bits in at the
+-- bottom. One that is zero gets a 1 (3.6.3.6).
+unfoldable pub stir : ℕ → ℕ
+unfolding odd bit
+stir s = turn 0 8 (7 ∷ 5 ∷ 4 ∷ 2 ∷ []) + turn 8 7 (6 ∷ 5 ∷ []) + turn 15 5 (4 ∷ 2 ∷ [])
+    + turn 20 4 (3 ∷ 2 ∷ [])
+  where
+    turn : (low width : ℕ) → (taps : List ℕ) → ℕ
+    turn low width taps =
+        let x : ℕ = s / 2 ^ low % 2 ^ width in
+        2 ^ low * cond (eqb x 0) 1 ((2 * x + odd taps x) % 2 ^ width)
+
+-- Each bit of the number is the parity of six bits of the state and of what most of three say.
+unfoldable pub random : (state : ℕ) → ℕ
+unfolding odd bit
+random s =
+    mix (7 ∷ 17 ∷ 6 ∷ 16 ∷ 13 ∷ 8 ∷ []) 9 12 21 * 128
+      + mix (14 ∷ 21 ∷ 19 ∷ 6 ∷ 16 ∷ 13 ∷ []) 4 14 6 * 64
+      + mix (7 ∷ 5 ∷ 2 ∷ 18 ∷ 11 ∷ 1 ∷ []) 18 14 7 * 32
+      + mix (4 ∷ 19 ∷ 17 ∷ 0 ∷ 18 ∷ 7 ∷ []) 18 11 3 * 16
+      + mix (23 ∷ 12 ∷ 7 ∷ 16 ∷ 14 ∷ 5 ∷ []) 17 3 15 * 8
+      + mix (15 ∷ 13 ∷ 20 ∷ 21 ∷ 8 ∷ 12 ∷ []) 7 22 9 * 4
+      + mix (4 ∷ 16 ∷ 11 ∷ 18 ∷ 9 ∷ 6 ∷ []) 14 21 16 * 2
+      + mix (11 ∷ 3 ∷ 4 ∷ 19 ∷ 10 ∷ 14 ∷ []) 1 2 9
+  where
+    mix : (ones : List ℕ) → (a b c : ℕ) → ℕ
+    mix ones a b c = bit_xor (odd ones s) (cond (ltb 1 (bit s a + bit s b + bit s c)) 1 0)
+
+-- ## Checks
 
 -- The two values that stand for true and false.
 abbrev pub yes : ℕ
@@ -39,31 +84,48 @@ no = 0x00c300c3
 is_truth : ℕ → Bool
 is_truth x = eqb x yes || eqb x no
 
+-- A fault. The NMI comes before the next instruction, so nothing tells whether this one ends.
+abbrev failed : Rcp → Rcp
+failed s = record s { alarm = true }
+
 checked : Bool → Rcp → Reply Unit × Rcp
-checked ok s = (cond ok Device.accepts Reply.stalls, s)
+checked ok s = (Device.accepts, cond ok s (failed s))
 
 tag_of : CoprocessorOp → ℕ
 tag_of op = op.crn * 16 + op.crm
 
-abbrev plain : CoprocessorOp → (crm opc2 : ℕ) → Bool
-plain op crm opc2 = eqb op.crn 0 && eqb op.crm crm && eqb op.opc2 opc2
+abbrev untagged : CoprocessorOp → Bool
+untagged op = eqb op.crn 0 && eqb op.crm 0
+
+-- Each instruction carries a bit that makes its parity odd. The datasheet's rule says even, but every
+-- instruction that it lists is odd (3.6.3.3, 3.6.3.7).
+parity : (opc1 extra : ℕ) → Bool
+unfolding bit
+parity opc1 extra = eqb ((bit opc1 0 + bit opc1 1 + bit opc1 2 + bit opc1 3 + extra) % 2) 1
+
+-- Every instruction of Secure code that waits a random time uses up a number.
+abbrev delayed : CoprocessorOp → Rcp → Rcp
+delayed op s = cond op.second s (record s { state = stir s.state })
+
+-- ## Instructions that bring values
 
 -- Operation `k` on one value.
-unfoldable take_one : Hidden → CoprocessorOp → (x : ℕ) → (salt : ℕ) → Rcp → Reply Unit × Rcp
-unfolding is_truth checked tag_of
-take_one h op x salt s =
-    let is : ℕ → Bool = eqb op.opc1 in
-    cond (is 0 && eqb op.opc2 1) (checked (eqb x (h.canary salt (tag_of op) % 0x100000000)) s)
-      (cond (is 1 && plain op 0 0) (checked (is_truth x) s)
-      (cond (is 2 && plain op 0 0) (checked (eqb x yes) s)
-      (cond (is 3 && plain op 0 1) (checked (eqb x no) s)
-      (cond (is 4 && eqb op.opc2 0) (Device.accepts, record s { count = tag_of op })
-      (cond (is 5 && eqb op.opc2 1)
+take_one : CoprocessorOp → (x : ℕ) → (salt : ℕ) → Rcp → Reply Unit × Rcp
+take_one op x salt s =
+    let is : ℕ → ℕ → Bool = λ k m. eqb op.opc1 k && eqb op.opc2 m in
+    cond (is 0 1) (checked (eqb x (canary salt (tag_of op))) s)
+      (cond (is 1 0 && untagged op) (checked (is_truth x) s)
+      (cond (is 2 0 && untagged op) (checked (eqb x yes) s)
+      (cond (is 3 1 && untagged op) (checked (eqb x no) s)
+      (cond (is 4 0) (Device.accepts, record s { count = tag_of op })
+      (cond (is 5 1)
         (checked (eqb s.count (tag_of op)) (record s { count = (s.count + 1) % 256 }))
-        (Reply.unmodelled, s))))))
+      (cond (parity op.opc1 (op.opc2 % 2) && leb op.opc1 6
+          && (untagged op || eqb op.opc1 0 || eqb op.opc1 4 || eqb op.opc1 5))
+        -- The rules allow it, and nothing says what it does.
+        (Reply.unmodelled, s) (Device.accepts, failed s)))))))
 
-unfoldable take_two : CoprocessorOp → (x y : ℕ) → Rcp → Reply Unit × Rcp
-unfolding is_truth checked
+take_two : CoprocessorOp → (x y : ℕ) → Rcp → Reply Unit × Rcp
 take_two op x y s =
     let is : ℕ → ℕ → Bool = λ k m. eqb op.opc1 k && eqb op.crm m in
     let z : ℕ = bit_xor x y in
@@ -74,51 +136,84 @@ take_two op x y s =
       (cond (is 4 0) (checked (eqb z yes) s)
       (cond (is 5 8) (checked (eqb z no) s)
       (cond (is 6 8) (checked (eqb z 0x96009600) s)
-      (cond (is 7 0) (checked (eqb x y) s) (Reply.unmodelled, s))))))))
+      (cond (is 7 0) (checked (eqb x y) s) (Device.accepts, failed s))))))))
 
 -- Until the salt is set, everything but setting it and asking for it fails.
-unfoldable pub take : Hidden → CoprocessorOp → List Word → Rcp → Reply Unit × Rcp
-unfolding take_one take_two
-take h op values s = elim s.salt [
-  | none ↦ (Reply.stalls, s)
-  | some salt ↦ elim values [
-    | x ∷ [] ↦ take_one h op x.val salt s
-    | x ∷ y ∷ [] ↦ take_two op x.val y.val s
+unfoldable pub take : CoprocessorOp → List Word → Rcp → Reply Unit × Rcp
+unfolding take_one take_two parity tag_of checked is_truth
+take op values s = cond s.alarm (Reply.stalls, s) (elim s.salt [
+  | none ↦ (Device.accepts, failed s)
+  | some salt ↦
+    let t : Rcp = delayed op s in elim values [
+    | x ∷ [] ↦ take_one op x.val salt t
+    | x ∷ y ∷ [] ↦ take_two op x.val y.val t
     | _ ↦ (Reply.unmodelled, s)
   ]
-]
+])
 
--- Either processor may set the salt of either: it is operation 8, and the last field says whose.
--- What a second time does isn't documented.
+-- Processor 0 sets the salts of both. This is operation 8, and the last field says whose.
 abbrev pub sets_salt : CoprocessorOp → List Word → Bool
 sets_salt op values = eqb op.opc1 8 && ltb op.crm 2 && elim values [ _ ∷ _ ∷ [] ↦ true | _ ↦ false ]
 
+-- A second salt is a fault.
 unfoldable pub set_salt : List Word → Rcp → Reply Unit × Rcp
-set_salt values s = elim s.salt [
-  | some _ ↦ (Reply.unmodelled, s)
+set_salt values s = cond s.alarm (Reply.stalls, s) (elim s.salt [
+  | some _ ↦ (Device.accepts, failed s)
   | none ↦ elim values [
-    | x ∷ y ∷ [] ↦ (Device.accepts, record s { salt = some (x.val + y.val * 0x100000000) })
+    | x ∷ y ∷ [] ↦
+      (Device.accepts, record s { salt = some (x.val + y.val * 0x100000000); state = y.val / 256 })
     | _ ↦ (Reply.unmodelled, s)
   ]
+])
+
+-- ## Instructions that fetch a value, and the rest
+
+unfoldable pub give : CoprocessorOp → (count : ℕ) → Rcp → Reply (List Word) × Rcp
+unfolding tag_of parity
+give op count s =
+    let is : ℕ → ℕ → Bool = λ k m. eqb op.opc1 k && eqb op.opc2 m in
+    let one : ℕ → Reply (List Word) = λ v. Reply.answers (Bits.word v ∷ []) in
+    let fault : Reply (List Word) × Rcp = (Reply.stalls, failed s) in
+    cond s.alarm (Reply.stalls, s)
+      (cond (not (eqb count 1)) fault
+        (cond (is 1 0 && untagged op) (elim s.salt [ none ↦ (one no, s) | some _ ↦ (one yes, delayed op s) ])
+          (elim s.salt [
+            | none ↦ fault
+            | some salt ↦
+              cond (is 0 1) (one (canary salt (tag_of op)), delayed op s)
+                (cond (is 2 0 && untagged op) (one (random s.state), record s { state = stir s.state })
+                  (cond (parity op.opc1 (op.opc2 % 2) && leb op.opc1 2 && (eqb op.opc1 0 || untagged op))
+                    (Reply.unmodelled, s) fault))
+          ])))
+
+-- The only operation without a value is the one that always fails, and holds its own processor. The
+-- other one gets its NMI at once (`Chip.coprocessors`).
+abbrev pub is_panic : CoprocessorOp → (crd : ℕ) → Bool
+is_panic op crd = eqb op.opc1 0 && eqb crd 0 && untagged op && eqb op.opc2 1
+
+unfoldable pub operate : CoprocessorOp → (crd : ℕ) → Rcp → Reply Unit × Rcp
+unfolding parity
+operate op crd s = cond (s.alarm || is_panic op crd) (Reply.stalls, s)
+    (cond (parity op.opc1 (op.opc2 % 2)) (Reply.unmodelled, s) (Device.accepts, failed s))
+
+-- ## For Non-secure code
+
+-- It learns nothing and can't raise a fault (3.6.3.2). What such code does to the counter and to the
+-- random generator isn't said.
+unfoldable pub take_outside : CoprocessorOp → List Word → Reply Unit
+unfolding parity
+take_outside op values = elim values [
+  | _ ∷ [] ↦ cond (parity op.opc1 (op.opc2 % 2) && leb op.opc1 6)
+    (cond (eqb op.opc1 4 || eqb op.opc1 5) Reply.unmodelled
+      (cond (eqb op.opc1 0 || untagged op) Device.accepts Reply.refuses))
+    Reply.refuses
+  | _ ↦ cond (parity op.opc1 (op.crm / 8) && leb op.opc1 8 && eqb (op.crm % 8) 0) Device.accepts
+    (cond (eqb op.opc1 8 && eqb op.crm 1) Device.accepts Reply.refuses)
 ]
 
-unfoldable pub give : Hidden → CoprocessorOp → (count : ℕ) → Rcp → Reply (List Word) × Rcp
-unfolding tag_of
-give h op count s =
-    let is : ℕ → Bool = eqb op.opc1 in
-    let one : ℕ → Reply (List Word) = λ v. Reply.answers (Bits.word v ∷ []) in
-    cond (not (eqb count 1)) (Reply.unmodelled, s)
-      (cond (is 1 && plain op 0 0) (one (elim s.salt [ none ↦ no | some _ ↦ yes ]), s)
-        (elim s.salt [
-          | none ↦ (Reply.stalls, s)
-          | some salt ↦
-            cond (is 0 && eqb op.opc2 1) (one (h.canary salt (tag_of op)), s)
-              (cond (is 2 && plain op 0 0 && op.second)
-                (one (h.random salt s.drawn % 256), record s { drawn = s.drawn + 1 })
-                (Reply.unmodelled, s))
-        ]))
-
--- The only operation without a value is the one that always fails.
-abbrev pub operate : CoprocessorOp → (crd : ℕ) → Rcp → Reply Unit × Rcp
-operate op crd s =
-    cond (eqb op.opc1 0 && eqb crd 0 && plain op 0 1) (Reply.stalls, s) (Reply.unmodelled, s)
+unfoldable pub give_outside : CoprocessorOp → (count : ℕ) → Reply (List Word)
+unfolding parity
+give_outside op count =
+    cond (not (eqb count 1) || not (parity op.opc1 (op.opc2 % 2)) || not (leb op.opc1 2)) Reply.refuses
+      (cond (eqb op.opc1 2) Reply.unmodelled
+        (cond (eqb op.opc1 0 || untagged op) (Reply.answers (Bits.word 0 ∷ [])) Reply.refuses))

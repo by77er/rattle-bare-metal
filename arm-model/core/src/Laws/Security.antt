@@ -3,15 +3,19 @@
 -- attribution units say and however the memory answers.
 from Prim.Native.Nat use ℕ, ◌%◌, ◌^◌
 from ArmM.Base.Bits use Word
+use ArmM.Base.List
+use ArmM.Exception.Faults
+use ArmM.Exception.Priority
 use ArmM.Laws.Logic
 from ArmM.Laws.Logic use Safe
 from ArmM.Machine.Request use Access, Request
 use ArmM.Machine.Memory
 from ArmM.Machine.Memory use Origin, Verdict
-from ArmM.Machine.Prog use Fault
-from ArmM.Machine.Sem use Implementation, Sem, call, fail, pure, when, ◌>>=◌
+from ArmM.Machine.Prog use Fault, MemoryFault
+from ArmM.Machine.Sem use Implementation, Sem, call, change, fail, pure, when, ◌>>=◌, ◌>>◌
 use ArmM.Machine.Protection
 use ArmM.Machine.Prog
+use ArmM.State.Banked
 from ArmM.State.Core use Core
 from std.Bool use Bool, cond, false, true, not, ◌&&◌
 from std.Option use Option, none, some
@@ -61,6 +65,27 @@ check-outside i s writes aligned o at size e =
         by none q = Logic.Safe.result (h q)
         by (some f) q = Logic.Safe.ended
 
+-- A refused access ends the instruction or is passed over, and asks for nothing.
+pub error-outside : (i : Implementation) (s : Core) (o : Origin) (at : Word)
+    → Safe Outside (λ _. Unit) (Memory.bus_error o at i s)
+unfolding Memory.bus_error Prog.bind
+error-outside i s o at =
+    by (elim o.why [ MemoryFault.on_data ↦ true | _ ↦ false ])
+        (List.has (Banked.at s.system.configuration i.arch.security) 8)
+        (Priority.wants_negative i.arch s.system s.regs o.from_secure)
+  where
+    fault : Fault
+    fault = Fault.bus o.why at
+    by : (is_data ignores wants : Bool)
+        → Safe Outside (λ _. Unit)
+          (cond (is_data && ignores && wants)
+            (change λ c. record c { system = Faults.record_fault o.from_secure fault c.system })
+            (fail fault) i s)
+    by true true true = Logic.Safe.result tt
+    by true false wants = Logic.Safe.ended
+    by true true false = Logic.Safe.ended
+    by false ignores wants = Logic.Safe.ended
+
 -- So a load or store, one aligned access at a time, only asks for Non-secure ones. System registers
 -- are in the processor and involve no request.
 pub read-outside :
@@ -76,13 +101,17 @@ read-outside i s aligned o at size e free =
     ask : Access → Sem ℕ
     ask a = do
       found ← call (Request.read a)
-      elim found [ some v ↦ pure (v % 256 ^ size) | none ↦ fail (Fault.bus o.why at) ]
+      elim found [
+        | some v ↦ pure (v % 256 ^ size)
+        | none ↦ do Memory.bus_error o at; v ← call (Request.any 0xffffffff); pure (v % 256 ^ size)
+      ]
     go : (r : Access × Core) → r.0.to_secure ≡ false → (b : Bool) → b ≡ false
         → Safe Outside (λ _. Unit) (cond b (Memory.system_read o at.val size) (ask r.0) i r.1)
     go r h true q = absurd (cc only q)
     go r h false q = Logic.Safe.asked h (elim [
       | some v ↦ Logic.Safe.result tt
-      | none ↦ Logic.Safe.ended
+      | none ↦ Logic.after Outside (error-outside i r.1 o at)
+        λ _ _. Logic.Safe.asked tt λ _. Logic.Safe.result tt
     ])
 
 pub write-outside :
@@ -98,11 +127,11 @@ write-outside i s aligned o at size v e free =
     ask : Access → Sem Unit
     ask a = do
       ok ← call (Request.write a v)
-      when (not ok) (fail (Fault.bus o.why at))
+      when (not ok) (Memory.bus_error o at)
     go : (r : Access × Core) → r.0.to_secure ≡ false → (b : Bool) → b ≡ false
         → Safe Outside (λ _. Unit) (cond b (Memory.system_write o at.val size v) (ask r.0) i r.1)
     go r h true q = absurd (cc only q)
     go r h false q = Logic.Safe.asked h (elim [
       | true ↦ Logic.Safe.result tt
-      | false ↦ Logic.Safe.ended
+      | false ↦ error-outside i r.1 o at
     ])

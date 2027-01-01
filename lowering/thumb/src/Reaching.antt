@@ -167,7 +167,7 @@ mod _ {i : Implementation} {b : Core} {places : Places} (ground : Ground i b.sys
           → serve places (Memory.read (origin (core_of b x).regs) at 4 i (core_of b x)) w
             ≡ some ((read_number w.bytes at.val 4, core_of b x), w)
       by_aligned true e = rw e (reads_one true at 4 w omega inside ∙ ap (λ n. some ((n, core_of b x), w)) (whole (w.bytes at.val) (w.bytes (at.val + 1)) (w.bytes (at.val + 1 + 1)) (w.bytes (at.val + 1 + 1 + 1)) (small _) (small _) (small _) (small _)))
-      by_aligned false e = rw (e, ground.mainline, ground.unaligned) (
+      by_aligned false e = rw (e, ground.mainline, ground.unaligned, ground.ram_in_one_region at 4 inside) (
           goes_on places (part 0 at.val omega omega) (
             goes_on places (
               goes_on places (part 1 (at.val + 1) omega omega) (
@@ -195,7 +195,7 @@ mod _ {i : Implementation} {b : Core} {places : Places} (ground : Ground i b.sys
       by_aligned true e = rw e (
           writes_one true at 4 (v % 256 ^ 4) w inside
           ∙ ap (λ n. some ((tt, core_of b x), record w { bytes = write_number w.bytes at.val 4 n })) (omega only small))
-      by_aligned false e = rw (e, ground.mainline, ground.unaligned) (
+      by_aligned false e = rw (e, ground.mainline, ground.unaligned, ground.ram_in_one_region at 4 inside) (
           goes_on places (part 0 at.val omega omega (v % 256) w) (
             goes_on places (part 1 (at.val + 1) omega omega (v / 256 % 256) _) (
               goes_on places (part 2 (at.val + 1 + 1) omega omega (v / 256 / 256 % 256) _) (
@@ -245,7 +245,7 @@ mod _ {i : Implementation} {b : Core} {places : Places} (ground : Ground i b.sys
             ≡ some ((read_number w.bytes at.val 2, core_of b x), w)
       by_aligned true e = rw e (reads_one true at 2 w omega inside
         ∙ ap (λ n. some ((n, core_of b x), w)) (omega (small at.val, small (at.val + 1))))
-      by_aligned false e = rw (e, ground.mainline, ground.unaligned) (
+      by_aligned false e = rw (e, ground.mainline, ground.unaligned, ground.ram_in_one_region at 2 inside) (
           goes_on places (part 0 at.val omega omega) (
             goes_on places (goes_on places (part 1 (at.val + 1) omega omega) refl) refl))
         where
@@ -267,7 +267,7 @@ mod _ {i : Implementation} {b : Core} {places : Places} (ground : Ground i b.sys
       by_aligned true e = rw e (
           writes_one true at 2 (v % 256 ^ 2) w inside
           ∙ ap (λ f. some ((tt, core_of b x), record w { bytes = f })) (two_bytes w.bytes at.val v))
-      by_aligned false e = rw (e, ground.mainline, ground.unaligned) (
+      by_aligned false e = rw (e, ground.mainline, ground.unaligned, ground.ram_in_one_region at 2 inside) (
           goes_on places (part 0 at.val omega omega (v % 256) w) (
             goes_on places (part 1 (at.val + 1) omega omega (v / 256 % 256) _)
               (ap (λ f. some ((tt, core_of b x), record w { bytes = f })) (two_by_two w.bytes at.val v))))

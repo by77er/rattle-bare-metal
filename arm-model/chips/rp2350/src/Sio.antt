@@ -145,7 +145,8 @@ write_word p secure o v s =
     let takes : Sio → Reply Unit × Sio = λ x. (Device.accepts, x) in
     let keep : Set → Reply Unit × Sio = λ x. takes (record s { sets = Banked.put s.sets secure x }) in
     let ring : (whose : ℕ) → Side → Way → Reply Unit × Sio = λ whose x w.
-        keep (put_side whose (record x { bells = Registers.apply w x.bells (v % 256) }) set) in
+        keep (put_side whose (record x { bells = Registers.apply w x.bells (v % 256) })
+          (record set { locks = List.without set.locks ((o - 0x180) / 4) })) in
     let half : Bool = eqb (o / 4 % 2) 1 in
     cond (Device.within 0x010 0x02c o)
       (takes (change_half false secure half (way_at (o - 0x010)) v s))
@@ -161,6 +162,7 @@ write_word p secure o v s =
           (keep (put_side p (record mine { wrote_full = true }) set)))
       (cond (Device.within 0x100 0x17c o)
         (keep (record set { locks = List.without set.locks ((o - 0x100) / 4) }))
+      -- A write here also frees the lock 0x80 below (erratum RP2350-E2).
       (cond (at o 0x180) (ring (other p) theirs Way.raise)
       (cond (at o 0x184) (ring (other p) theirs Way.lower)
       (cond (at o 0x188) (ring p mine Way.raise)
@@ -189,16 +191,22 @@ lines p s = of s.sets.secure 0x2000000 0x4000000 + of s.sets.nonsecure 0x8000000
 
 -- ## As a device
 
--- Secure code sees its own set at the first address, and the Non-secure one at the second.
+-- Secure code sees its own set at the first address, and the Non-secure one at the second, which is an
+-- error of the bus for others. Each block of registers fills 4096 bytes at most, and nothing says what
+-- is beyond it.
+abbrev is_second : Access → Bool
+is_second x = eqb (x.address.val / 0x20000 % 2) 1
+
+abbrev is_beyond : Access → Bool
+is_beyond x = leb 0x1000 (x.address.val % 0x20000)
+
 unfoldable pub read : (p : ℕ) → Access → Sio → Reply ℕ × Sio
 read p x s =
-    let second : Bool = eqb (x.address.val / 0x20000 % 2) 1 in
-    cond (second && not x.to_secure) (Reply.unmodelled, s)
-      (let r = read_word p (x.to_secure && not second) (Registers.offset x) s in
-        (elim r.0 [ Reply.answers v ↦ Reply.answers (Registers.narrow x v) | other_ ↦ other_ ], r.1))
+    cond (is_second x && not x.to_secure) (Reply.refuses, s) (cond (is_beyond x) (Reply.unmodelled, s)
+      (let r = read_word p (x.to_secure && not (is_second x)) (Registers.offset x) s in
+        (elim r.0 [ Reply.answers v ↦ Reply.answers (Registers.narrow x v) | other_ ↦ other_ ], r.1)))
 
 unfoldable pub write : (p : ℕ) → Access → ℕ → Sio → Reply Unit × Sio
 write p x v s =
-    let second : Bool = eqb (x.address.val / 0x20000 % 2) 1 in
-    cond (second && not x.to_secure) (Reply.unmodelled, s)
-      (write_word p (x.to_secure && not second) (Registers.offset x) (Registers.widen x.size v) s)
+    cond (is_second x && not x.to_secure) (Reply.refuses, s) (cond (is_beyond x) (Reply.unmodelled, s)
+      (write_word p (x.to_secure && not (is_second x)) (Registers.offset x) (Registers.widen x.size v) s))

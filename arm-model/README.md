@@ -16,6 +16,7 @@ Read more:
 - [What it covers and why it is built this way](docs/SCOPE.md)
 - [What is modelled, and what isn't](docs/COVERAGE.md)
 - [What is proved](docs/THEOREMS.md)
+- [Which rules were checked against the manuals](docs/CHECKED.md)
 - [How it was tested, and where it differs from simulators](docs/DIFFERENCES.md)
 - [How to compare it with a real Pico 2](tests/hardware/README.md)
 
@@ -45,8 +46,15 @@ That checks the libraries and compiles them to JavaScript for the tests, which n
 
 ## Version
 
-0.1.0, for the folder as a whole, by [the rules of this repository](../README.md#versioning). It is the first release: the processors, the RP2350's Arm side, the place for devices, and the tests.
+0.2.0, for the folder as a whole, by [the rules of this repository](../README.md#versioning). Arm's manual and the chip's datasheet were read against 0.1.0, and about 70 points changed. [What that found](docs/DIFFERENCES.md#mistakes-found-so-far) is listed.
+
+It breaks code written for 0.1.0:
+
+- `RP2350.Chip` has lost its parameter `hidden`. The functions behind it are in the datasheet, and now in `RP2350.Rcp`.
+- `Fault.protection` says from which security state the access came.
+- `Exception.Entry` and `Exception.Return` have other parts, though `Entry.take` and `Step.step` keep their types.
+- Where code may run is `Protection.may_run` for a region, and `default_runs` only for the default map.
 
 ## Sources
 
-The rules follow the *Armv8-M Architecture Reference Manual* (Arm DDI 0553), in words and definitions of their own. Nothing of its text or pseudocode is copied. **The full manual wasn't at hand while they were written**, so they haven't been compared with it rule by rule, and rest on general knowledge of it and on the tests. Facts about the chip come from Raspberry Pi's `pico-sdk` and boot ROM sources. Licence: Apache-2.0.
+The rules follow the *Armv8-M Architecture Reference Manual* (Arm DDI 0553B.y), in words and definitions of their own. Nothing of its text or pseudocode is copied. Facts about the chip come from the *RP2350 Datasheet*, and from Raspberry Pi's `pico-sdk` and boot ROM sources. Licence: Apache-2.0.

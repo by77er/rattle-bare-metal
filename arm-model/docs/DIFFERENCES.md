@@ -6,16 +6,18 @@ No real processor was at hand. Three tools stood in: LLVM 18 for encodings, Unic
 |---|---|---|
 | `decoding.py` | the decoder with LLVM's | every 16-bit and 386,000 32-bit encodings: no difference but those below |
 | `provided.py` | which instructions each processor has, with LLVM | 77,000 encodings for Cortex-M0, M3, M4, M23 and M33: none |
-| `single.py` | one instruction or IT block from a random state, with Unicorn | over 220,000 for Cortex-M33, 50,000 of floats, and samples for M0, M3, M4 and M7: none unexplained |
-| `lockstep.py` | every register after every step of random programs with faults, interrupts and changes of security state, with QEMU's `mps2-an505` | over 3,000 programs of about 150 steps: none unexplained |
+| `single.py` | one instruction or IT block from a random state, with Unicorn | 9,000 for Cortex-M33, 20,000 of floats, and 25,000 for M0, M3, M4 and M7: none unexplained |
+| `lockstep.py` | every register after every step of random programs with faults, interrupts and changes of security state, with QEMU's `mps2-an505` | 2,300 programs of about 150 steps, half of them with floats: none unexplained |
 | `one.py` | a compiled C program with two threads, supervisor calls and faults, with QEMU | Cortex-M0, M3, M4, M7 and M33, each at four levels of optimization: all results the same |
-| `hardware/simulator.py` | short programs with every register compared, in a form that [a Pico 2 can run too](../tests/hardware/README.md), with QEMU | 3,300 programs: all the same |
-| `agree.py` | the compiled model, which the other tests run, with AnTT's own evaluation of single steps | 1,900 steps: all the same |
-| `board.py` | a C program for both processors of the RP2350, in random orders, with the results that it should have | 30 orders: all right |
+| `hardware/simulator.py` | short programs with every register compared, in a form that [a Pico 2 can run too](../tests/hardware/README.md), with QEMU | 2,400 programs: all the same |
+| `agree.py` | the compiled model, which the other tests run, with AnTT's own evaluation of single steps | 800 steps: all the same |
+| `board.py` | a C program for both processors of the RP2350, in random orders, with the results that it should have | 24 orders: all right |
 
 A test leaves a case out where the model stops, and accepts the simulator's value where the architecture leaves one open.
 
-All were run again on version 0.1.0, in smaller samples for the slow ones.
+Those are the runs on version 0.2.0, or close to its end. Version 0.1.0 passed larger ones of `single.py`: over 220,000, and 50,000 of floats.
+
+None of the tests runs code from a region above 0x40000000, or checks the MPU of Armv6-M and Armv7-M.
 
 ## Where the model follows the manual and a simulator doesn't
 
@@ -24,7 +26,14 @@ QEMU:
 - sets FAULTMASK by MSR at a negative priority, where Armv8-M ignores that
 - lets the Non-secure alias of the software trigger register pend a Secure interrupt
 - shows HFSR to Non-secure code while BFHFNMINS is 0
-- lets unaligned accesses to device memory pass while the MPU is off
+- sends a BKPT of Secure code to Non-secure state while BFHFNMINS is 1
+- reads CCR.BFHFNMIGN as 0 for Non-secure code, and ignores that bit in handlers of NMI and HardFault
+- ignores CCR.STKOFHFNMIGN
+- lets Secure code end a Non-secure exception with an EXC_RETURN that says R4 to R11 were left to the handler
+- keeps SP_NS from unprivileged Secure code in MRS
+- clears the float registers under CLRONRET even if the return from the exception fails
+- asks NSACR before a write to CONTROL_NS can change FPCA
+- lets unaligned accesses to device memory pass
 - keeps bit 1 of EXC_RETURN
 - makes SecureFault less urgent under PRIS, as if it were Non-secure
 - answers 0 to a read of a part of a system register that only takes words. The model stops, as this is UNPREDICTABLE.
@@ -43,14 +52,17 @@ LLVM:
 - reads coprocessor loads and stores with numbers 10 and 11 in the second space, where no float instruction is
 - takes BXNS, BLXNS and TT for processors without the Security Extension
 
-## Open: where code may run
+## Mistakes found so far
 
-With the MPU on, the model never runs code from 0x40000000 to 0x5FFFFFFF or from 0xA0000000 up, even where a region allows it (`default_runs` in `ArmM.Machine.Protection`). QEMU refuses only from 0xE0000000 up. None of the tests above tries this, so they say nothing about it.
+**By the tests, before 0.1.0.** Compiled C showed that subtractions of some constants were read as float instructions, which the random tests had excused as floats without access. One run of `board.py` that never ended was right, since the test program could sleep through its last interrupt.
 
-It isn't settled which is right. The model may be too strict: these ranges may be closed only in the default map, so that a region can open them below 0xE0000000. Whether code can run from a region of device memory belongs to the same question. Only Arm's manual can answer both, and it is the first thing to check there. Until then, don't rest a proof on either answer. A proof that a fetch is refused in these ranges may have to change.
+**By reading the manuals, in 0.1.0.** About 70 points differed, and the tests had shown none of them. They were fixed in 0.2.0. The ones that matter most to a user:
 
-The RP2350 has its devices in the first range and no memory for code there, so this matters more for other chips.
-
-## What the comparisons found
-
-Some of the mistakes that they turned up, all fixed: compiled C showed that subtractions of some constants were read as float instructions, which the random tests had excused as floats without access; and one run of `board.py` that never ended was right, since the test program could sleep through its last interrupt.
+- Code could not run from 0x40000000 to 0x5FFFFFFF or from 0xA0000000 up, even where an MPU region allowed it. Only 0xE0000000 and up is closed like that. The RP2350 closes its own device ranges, in the chip and not in the processor.
+- Interrupts of the RP2350's devices from 30 up never arrived.
+- A fault while an exception was being entered or left could be taken in the wrong order, or be reported in the wrong register or to the wrong security state.
+- MPU regions of Armv6-M and Armv7-M from 512 bytes to 64 KB, or from 32 MB up, came out too small.
+- A fetch by Non-secure code across the edge of Secure memory, stack limit checks on some writes to SP, and loads that fault after changing their base register went wrong in rare cases.
+- WFE and WFI woke up under slightly wrong conditions.
+- Several dozen uses that the manual calls UNPREDICTABLE got a definite answer. They stop the model now.
+- On the RP2350: a failed check of the redundancy coprocessor has to reach both processors, an exclusive store outside the SRAM writes, and some writes to the SIO free a spinlock (erratum RP2350-E2).

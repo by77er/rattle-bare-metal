@@ -20,7 +20,8 @@
 Left out:
 
 - Vectors (MVE) and the other parts of Armv8.1-M.
-- Debug and trace registers, and the identification registers other than CPUID and what describes the MPU and SAU. An access stops the model.
+- Debug and trace registers, the identification registers other than CPUID and what describes the MPU and SAU, and CPPWR, which can switch a coprocessor off. An access stops the model.
+- Continuing a load or store of several registers that an interrupt cut short. The model never cuts one short itself.
 - A reset that software asks for, through AIRCR. It stops the model.
 - Bit-banding of Cortex-M3 and M4.
 - Caches and tightly coupled memories of Cortex-M7, and all of ACTLR but one bit.
@@ -31,28 +32,31 @@ Left out:
 
 | Part | State | Where the facts come from |
 |---|---|---|
-| Settings of the processors | 52 interrupts, 16 priorities, 8 + 8 MPU regions, 8 SAU regions, DSP, single-precision floats | register list of `pico-sdk` |
-| Address map | ROM, flash window, SRAM, SIO, private registers. The rest of 0x40000000 to 0x5fffffff is a parameter. | `pico-sdk` |
-| Fixed attributes: ROM | exempt, Non-secure for fetches, and callable parts | comments of the boot ROM's source |
-| Fixed attributes: the rest | flash and SRAM Non-secure, devices and SIO exempt | **from memory of the datasheet, not compared with it** |
-| SIO | processor number, GPIO outputs, enables and inputs, FIFOs, doorbells, spinlocks, a second set for Non-secure code, interrupts 25 to 28 | `pico-sdk` |
-| GPIO coprocessor | every operation that the SDK names | `pico-sdk` |
-| Redundancy coprocessor | every operation that the SDK names, for Secure code. The function that makes canaries and the random numbers are parameters, since they aren't published. | `pico-sdk` |
-| NMI mask registers | yes | `pico-sdk` |
-| Exclusives between the processors | a monitor over the SRAM. A successful store sends an event to its own processor. | comments of `pico-sdk`. **The size of its blocks, 16 bytes, is a guess.** |
+| Settings of the processors | 52 interrupts, 16 priorities, 8 + 8 MPU regions, 8 SAU regions, DSP, single-precision floats | datasheet 3.7.2 |
+| Address map | ROM, the three windows on the flash, SRAM, SIO, private registers. The range 0x40000000 to 0x5fffffff is a parameter. Nothing runs from outside the memories, as the chip doesn't connect fetches there. | datasheet 2.2, 10.2.2 |
+| Fixed attributes | the whole map, with the parts of the ROM that differ between fetches and data | datasheet 10.2.2 |
+| SIO | processor number, GPIO outputs, enables and inputs, FIFOs, doorbells, spinlocks with erratum RP2350-E2, a second set for Non-secure code, interrupts 25 to 28 | datasheet 3.1 |
+| GPIO coprocessor | every operation that the datasheet lists | datasheet 3.6.1 |
+| Redundancy coprocessor | every operation, with the published functions for canaries and random numbers. A failed check raises the NMI of both processors. Its delays are left out. | datasheet 3.6.3 |
+| Private registers: NMI masks, EPPB | yes, for privileged code | datasheet 3.7.5 |
+| Exclusives between the processors | a monitor over the SRAM, in blocks of 16 bytes. Elsewhere an exclusive store writes and still reports failure. | datasheet 2.1.6 |
 
 Left out, and stopping the model:
 
-- The double-precision coprocessor. The SDK shows how its instructions are combined, but not what each one does.
-- Interpolators, TMDS encoder and RISC-V timer of the SIO, and any access that the SDK doesn't describe, such as a read from an empty FIFO.
-- The flash cache's maintenance and memory, and flash or RAM that can be written through the window.
+- The double-precision coprocessor. The datasheet and the SDK show how its instructions are combined, but not exactly what each one does.
+- Interpolators, TMDS encoder and RISC-V timer of the SIO, and any access that isn't described, such as a read from an empty FIFO.
+- The flash cache's maintenance and memory. Writes through the flash windows go nowhere, as after a reset, even if the program opens them. Address translation stands as after a reset, too.
+- The sharing of GPIO pins between the security states, which starts with none for Non-secure code.
 - All other devices, until they are plugged in as a parameter. The access control (`ACCESSCTRL`) is one of them, so ROM, flash and SRAM are open to all, as they are after a reset.
 
 The boot ROM's program isn't included. `RP2350.Chip.power_on` starts both processors in a ROM that you supply. `start_at` starts processor 0 from a vector table with every other register as after a reset, where a real boot ROM leaves some of them changed: at least the MPU, the SAU, the redundancy coprocessor and CPACR.
 
+A reset leaves many registers open. `ArmM.Reset.initial` puts zeros there, which is handy to run. A proof that must hold for any start uses `ArmM.Reset.warm`, which keeps what the registers held before.
+
+`docs/CHECKED.md` says which of this was compared with the manuals, and what they leave open.
+
 ## Points that only a real chip could settle
 
-- the fixed attributes outside the ROM, and the region numbers that TT reports
-- the block size of the exclusive monitor, and what a shared exclusive access outside the SRAM does. The model allows a bus error and a store that always fails.
+- the region numbers that TT reports, other than that of the ROM's callable part
 - which values processors leave in registers that the architecture calls UNKNOWN. The model allows any.
 - whether both copies of ACTLR's bit 29 exist. The model has one, which only Secure code reaches.

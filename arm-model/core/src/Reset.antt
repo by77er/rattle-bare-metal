@@ -1,21 +1,24 @@
 -- SPDX-License-Identifier: Apache-2.0
 -- What a processor holds after a reset. The architecture leaves the general registers and the float
 -- registers unknown, so they are parameters.
-from Prim.Native.Nat use ℕ, ◌*◌, ◌/◌
+from Prim.Native.Nat use ℕ, bit_and, ◌*◌, ◌+◌, ◌/◌
 use ArmM.Base.Bits
 from ArmM.Base.Bits use Word
 use ArmM.Base.List
 from ArmM.Config.Arch use Arch, Protection, has_floats, is_mainline, is_v7
 use ArmM.Exception.Entry
+use ArmM.Exception.Faults
 use ArmM.Exception.Priority
-from ArmM.Machine.Sem use Sem, change, change_regs, implementation, ◌>>=◌
+from ArmM.Machine.Request use Request
+from ArmM.Machine.Sem use Sem, call, change, change_regs, implementation, ◌>>=◌
 use ArmM.State.Banked
 from ArmM.State.Core use Activity, Core
 use ArmM.State.Regs
 from ArmM.State.Regs use General, Regs
-from ArmM.State.System use Mpu, Region, System
+from ArmM.State.System use Faults, Mpu, Region, System, Tick
+from native.Bool use eqb
 from std.Bool use Bool, cond, false, true
-from std.List use List
+from std.List use List, [], ◌∷◌
 from std.Option use none, some
 
 abbrev z : Word
@@ -81,6 +84,48 @@ initial a vectors general floats = let r : Regs = record {
     mark = none; event = false; activity = Activity.running;
   }
 
+-- The start after an earlier run. `initial` has zeros where the manual promises nothing. Here these
+-- registers keep what they held, so a theorem for every `old` holds whatever they start with.
+unfoldable pub warm : Arch → (vectors : Word) → (old : Core) → Core
+warm a vectors old =
+    let c : Core = initial a vectors old.regs.general old.regs.floats in
+    let r : Regs = old.regs in
+    let s : System = old.system in
+    let t : System = c.system in
+    let stack : Regs.Stacks → Regs.Stacks = λ k.
+        record { main = z; process = k.process; main_limit = z; process_limit = z } in
+    let regs : Regs = record c.regs {
+        stacks = record { secure = stack r.stacks.secure; nonsecure = stack r.stacks.nonsecure };
+        fpscr = r.fpscr;
+      } in
+    record c {
+      regs = regs; before = regs;
+      system = record t {
+        memory_fault = s.memory_fault; bus_fault = s.bus_fault; secure_fault = s.secure_fault;
+        ticks = record {
+          secure = tick s.ticks.secure; nonsecure = tick s.ticks.nonsecure;
+        };
+        mpu = record { secure = mpu s.mpu.secure; nonsecure = mpu s.mpu.nonsecure };
+        sau = record {
+          enabled = false; all_nonsecure = false; number = s.sau.number; regions = off s.sau.regions;
+        };
+        float_address = s.float_address;
+        float_context = record {
+          secure = bit_and s.float_context.secure 0x7fa + t.float_context.secure;
+          nonsecure = bit_and s.float_context.nonsecure 0x62a + t.float_context.nonsecure;
+        };
+      };
+    }
+  where
+    tick : Tick → Tick
+    tick k = record k { enabled = false; interrupts = false; source = false; flagged = false }
+    -- No region is on.
+    off : List Region → List Region
+    off [] = []
+    off (x ∷ rest) = record x { limit = Bits.word (x.limit.val / 2 * 2) } ∷ off rest
+    mpu : Mpu → Mpu
+    mpu m = record m { control = 0; regions = off m.regions }
+
 -- The stack pointer is word 0 of the table, and the address of the first instruction is word 1.
 unfoldable pub start : Sem Unit
 start = do
@@ -100,4 +145,17 @@ start = do
   ]
   where
     lock : Sem Unit
-    lock = change λ c. record c { activity = Activity.locked_up }
+    -- HardFault counts as active, though no handler runs (rule RBHVG).
+    lock = do
+      i ← implementation
+      open_ ← call (Request.any 1)
+      change λ c.
+        let s : System = c.system in
+        let f : Faults = Banked.at s.faults i.arch.security in
+        Faults.lock_up (record c {
+          regs = record c.regs { thumb = eqb open_ 1 };
+          system = record s {
+            faults = Banked.put s.faults i.arch.security
+              (record f { active = List.with f.active Priority.hard_fault });
+          };
+        })

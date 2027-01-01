@@ -8,18 +8,18 @@ from ArmM.Config.Arch use Arch, has_double, has_floats, has_floats_v5
 use ArmM.Exception.Faults
 use ArmM.Exception.Frames
 use ArmM.Exception.Priority
-from ArmM.Exec.Common use check_base, holds, is_pc
+from ArmM.Exec.Common use check_span, holds, is_pc
 use ArmM.Exec.Coprocessor
 use ArmM.Float
 from ArmM.Float use Format, Mode, Result, Rounding, double, half, single
 use ArmM.Machine.Memory
 from ArmM.Machine.Memory use Origin
-from ArmM.Machine.Prog use Fault, MemoryFault, SecurityFault
+from ArmM.Machine.Prog use Fault, MemoryFault, SecurityFault, Unknown
 from ArmM.Machine.Sem use faulted, went
 from ArmM.Machine.Sem use
     Sem, attempt, change, change_regs, change_system, core, fail, get, implementation, keep_registers, on_fault,
     pure, regs, set,
-    set_flags, skip, unknown_float, when, ◌>>=◌, ◌>>◌
+    set_flags, skip, stuck, unknown_float, when, ◌>>=◌, ◌>>◌
 use ArmM.State.Banked
 use ArmM.State.Regs
 from ArmM.State.Regs use Regs
@@ -51,6 +51,7 @@ save_now = do
     why = MemoryFault.on_lazy; ordered = false;
     negative = some (not (Frames.context_bit s true 4));
   }
+  when (Frames.odd_access s secure) (stuck Unknown.unpredictable_register)
   let save : Sem Unit = do
     when (not (Frames.floats_open s secure privileged)) (fail (Fault.no_coprocessor false))
     when (i.arch.security && not secure && not (List.has s.nonsecure_coprocessors 10))
@@ -64,8 +65,11 @@ save_now = do
       change (Faults.pend_lazy i (as_lazy x) secure)
       d ← core
       let now : ℕ = Priority.execution_priority i.arch d.system d.regs
-      elim (Priority.preempts i.arch d.system now)
-        [ none ↦ skip | some _ ↦ fail Fault.already_pending ]
+      -- What was ready then is not ready now only if a program says so.
+      when (Faults.odd_ready_bits s secure) (stuck Unknown.unpredictable_register)
+      cond (Faults.is_locked d) (fail Fault.already_pending)
+        (elim (Priority.preempts i.arch d.system now)
+          [ none ↦ skip | some _ ↦ fail Fault.already_pending ])
   ]
   change_system (Frames.set_context_bit secure 0 false)
   Frames.blur_floats all
@@ -278,6 +282,7 @@ transfer loads first count rn up offset = do
   x ← base_of rn
   r ← regs
   let at : Word = cond up (x ⊞ Bits.word offset) (x ⊟ Bits.word offset)
+  Memory.within_region at (4 * count)
   cond loads (load_all (Memory.usual r) first count at) (store_from (Memory.usual r) first count at)
 
 unfoldable pub transfer_many :
@@ -288,7 +293,8 @@ transfer_many loads first count down writeback rn = do
   r ← regs
   let low : Word = cond down (x ⊟ Bits.word (4 * count)) x
   let new : Word = cond down low (x ⊞ Bits.word (4 * count))
-  when writeback (check_base rn x new)
+  when writeback (check_span rn x new)
+  Memory.within_region low (4 * count)
   cond loads (load_all (Memory.usual r) first count low) (store_from (Memory.usual r) first count low)
   when writeback (set rn new)
 
@@ -304,11 +310,12 @@ lazy_store rn = do
   when (not r.secure) (fail Fault.undefined_instruction)
   when (has_floats i.arch && r.sfpa) do
     Coprocessor.check_access 10 true
-    when (Frames.context_bit c.system true 0)
+    when (Frames.context_bit c.system (Frames.context_bit c.system true 2) 0)
       (fail (Fault.security SecurityFault.bad_lazy_state at))
     when (not (eqb (at.val % 8) 0)) (fail Fault.unaligned)
     let all : Bool = Frames.saves_all c.system true
     cond (List.has c.system.float_context.secure 30) (Frames.postpone_floats at false) do
+      Memory.within_region at 0x88
       Frames.save_floats (Memory.usual r) at all
       Frames.blur_floats all
     change_regs λ q. record q { fpca = false }
@@ -326,7 +333,14 @@ lazy_load rn = do
       -- They never left the registers.
       (change_system (Frames.set_context_bit true 0 false)) do
         when (not (eqb (at.val % 8) 0)) (fail Fault.unaligned)
-        Frames.restore_floats (Memory.usual r) at (Frames.saves_all c.system true)
+        let all : Bool = Frames.saves_all c.system true
+        Memory.within_region at 0x88
+        -- A part of them must not stay behind.
+        on_fault
+          (change_regs λ q. record q {
+            floats = cond all Frames.no_floats (Frames.cleared_low q.floats); fpscr = Bits.word 0;
+          })
+          (Frames.restore_floats (Memory.usual r) at all)
     change_regs λ q. record q { fpca = true }
 
 -- ## All of them

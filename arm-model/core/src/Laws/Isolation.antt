@@ -67,7 +67,7 @@ module _ {S : Type 0} (chip : Chip S) (p : ℕ) where
   loses : (b : Bool) (x : Processor) → (Board.lose_mark b x).running ≡ x.running
   loses b x = go x.mark
     where
-      go : (o : Option ℕ)
+      go : (o : Option Access)
           → (elim o as (λ _. Processor) [
               | none ↦ x
               | some _ ↦ record x { mark = none; woken = x.woken || b }
@@ -75,8 +75,8 @@ module _ {S : Type 0} (chip : Chip S) (p : ℕ) where
       go none = refl
       go (some _) = refl
 
-  loses_of : (b : ℕ) (x : Processor) → (Board.lose_mark_of b x).running ≡ x.running
-  loses_of b x = go (Board.holds_mark b x)
+  loses_of : (b : ℕ) (x : Processor) → (Board.lose_mark_of chip b x).running ≡ x.running
+  loses_of b x = go (Board.holds_mark chip b x)
     where
       go : (c : Bool) → (cond c (Board.lose_mark true x) x).running ≡ x.running
       go true = loses true x
@@ -129,6 +129,15 @@ module _ {S : Type 0} (chip : Chip S) (p : ℕ) where
   either_machine m true x y f g = f
   either_machine m false x y f g = g
 
+  -- What is fine after a change that disturbs nothing is fine.
+  from_there : {A : Type 0} {m n : Machine S} (r : Board.Served chip A)
+      → Undisturbed m n → Fine n r → Fine m r
+  unfolding Fine
+  from_there (Board.Served.answer a after) h f = then h f
+  from_there (Board.Served.again after) h f = then h f
+  from_there (Board.Served.abandoned after) h f = then h f
+  from_there Board.Served.unknown h f = tt
+
   read_fine : (x : Access) (marks : Bool) (m : Machine S) → Fine m (Board.serve_read chip p x marks m)
   unfolding Board.serve_read
   read_fine x marks m = from_device_fine _ _ m _ λ v after h. answered m _ _
@@ -141,11 +150,11 @@ module _ {S : Type 0} (chip : Chip S) (p : ℕ) where
   write_exclusive_fine :
       (x : Access) (v : ℕ) (m : Machine S) → Fine m (Board.serve_write_exclusive chip p x v m)
   unfolding Board.serve_write_exclusive
-  write_exclusive_fine x v m = either _ _ _ (answered m _ m (still m.processors))
-      (from_device_fine _ _ m _ λ _ after h. answered m _ _
-        (either_machine m (Board.is_shared x) _ _
-          (then (then h (stored p x after)) (replaced (Board.after_store chip p x after).processors _))
-          (then h (stored p x after))))
+  write_exclusive_fine x v m =
+      from_there _ (either_machine m (Board.is_shared x) _ m
+          (replaced m.processors _) (still m.processors))
+        (either _ _ _ (answered _ _ _ (still _))
+          (from_device_fine _ _ _ _ λ _ after h. answered _ _ _ (then h (stored p x after))))
 
   pub serve_fine : (luck : ℕ) (q : Request) (m : Machine S) → Fine m (Board.serve chip p luck q m)
   unfolding Board.serve Board.serve_read_exclusive
@@ -153,7 +162,7 @@ module _ {S : Type 0} (chip : Chip S) (p : ℕ) where
   serve_fine luck (Request.write x v) m = write_fine x v m
   serve_fine luck (Request.read_exclusive x) m =
       either _ _ _ (read_fine x false m) (either _ _ _ (read_fine x true m)
-        (either _ _ _ (answered m _ m (still m.processors)) (read_fine x false m)))
+        (from_there _ (replaced m.processors _) (read_fine x false _)))
   serve_fine luck (Request.write_exclusive x v) m = write_exclusive_fine x v m
   serve_fine luck Request.clear_exclusive m = answered m _ m (still m.processors)
   serve_fine luck (Request.barrier which option) m = answered m _ m (still m.processors)

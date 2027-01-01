@@ -6,10 +6,11 @@ from ArmM.Base.Bits use Word
 use ArmM.Base.List
 from ArmM.Config.Arch use has_floats
 from ArmM.Exec.Common use is_pc
-from ArmM.Machine.Prog use Fault
+from ArmM.Machine.Prog use Fault, Unknown
 from ArmM.Machine.Request use Request
 from ArmM.Machine.Sem use
-    Sem, call, core, fail, get, implementation, pure, regs, set, set_flags, skip, when, ◌>>=◌, ◌>>◌
+    Sem, call, core, fail, get, implementation, pure, regs, set, set_flags, skip, stuck,
+    when, ◌>>=◌, ◌>>◌
 use ArmM.State.Banked
 use ArmM.State.Regs
 from ArmM.Syntax.Instr use CoprocessorOp
@@ -26,6 +27,7 @@ check_access n exists_ = do
   i ← implementation
   s ← core
   let access : ℕ = Banked.at s.system.coprocessors s.regs.secure / 4 ^ n % 4
+  when (exists_ && eqb access 2) (stuck Unknown.unpredictable_register)
   let ok : Bool = eqb access 3 || (eqb access 1 && Regs.privileged s.regs)
   when (not exists_ || not ok) (fail (Fault.no_coprocessor s.regs.secure))
   when (i.arch.security && not s.regs.secure

@@ -7,7 +7,7 @@
 import json, os, pathlib, subprocess, sys, tempfile
 
 HERE = pathlib.Path(__file__).parent
-EXPECTED = 'atomic=50 locked=50 echo=6c bells=5 ticks=3 gpio=10ff0 gpio2=2 enables=220 canary=5076143a truth=a5c3a5c3 count=1 done0=1 done1=1'
+EXPECTED = 'atomic=50 locked=50 echo=6c bells=5 ticks=3 gpio=10ff0 gpio2=2 enables=220 canary=76e67a00 truth=a5c3a5c3 count=1 done0=1 done1=1'
 FIELDS = [x.split('=')[0] for x in EXPECTED.split()]
 
 

@@ -6,7 +6,7 @@ from ArmM.Base.Bits use Word
 use ArmM.Base.List
 from ArmM.Config.Arch use Arch, has_floats, is_mainline, is_v8
 use ArmM.Exception.Priority
-from ArmM.Exec.Common use After, finish
+from ArmM.Exec.Common use After, below_limit, finish
 from ArmM.Machine.Prog use Fault, Unknown
 use ArmM.Machine.Protection
 from ArmM.Machine.Protection use Attribution, Permission
@@ -36,7 +36,7 @@ is_other k = leb 0x80 k
 unfoldable pub exists_ : Arch → ℕ → Bool
 exists_ a k =
     let n : ℕ = k % 0x80 in
-    (not (is_other k) || (a.security && leb 8 n))
+    (not (is_other k) || (a.security && leb 8 n && (is_mainline a || not (eqb n 10 || eqb n 11))))
     && (leb n 9 || eqb n 16 || eqb n 20
       || ((eqb n 10 || eqb n 11) && is_v8 a)
       || (leb 17 n && leb n 19 && is_mainline a)
@@ -58,7 +58,8 @@ value_of a r k =
     cond (ltb k 8)
       (cond (ltb k 4) (Regs.flags_word r.flags) 0
         + cond (eqb (k % 2) 1 && Regs.privileged r) r.exception 0)
-      (cond (eqb k 20) (control_word r view)
+      (cond (eqb k 20 || (eqb k 0x94 && r.secure)) (control_word r view)
+        (cond (eqb k 0x98 && r.secure) (Regs.sp_of r false).val
         (cond (not (Regs.privileged r) || (is_other k && not r.secure)) 0
           (cond (eqb n 8) st.main.val
           (cond (eqb n 9) st.process.val
@@ -66,8 +67,7 @@ value_of a r k =
           (cond (eqb n 11) st.process_limit.val
           (cond (eqb n 16) (b2n m.primask 1)
           (cond (eqb n 17 || eqb n 18) m.basepri
-          (cond (eqb n 19) (b2n m.faultmask 1)
-          (cond (eqb n 20) (control_word r view) (Regs.sp_of r false).val))))))))))
+          (cond (eqb n 19) (b2n m.faultmask 1) 0))))))))))
 
 unfoldable pub read_special : Reg → ℕ → Sem Unit
 read_special rd k = do
@@ -99,7 +99,7 @@ write_control view x = do
   let r : Regs = s.regs
   let c : Control = Banked.at r.control view
   let fpu : Bool = has_floats i.arch
-  let may_count : Bool = r.secure && view || not i.arch.security
+  let may_count : Bool = r.secure || not i.arch.security
       || List.has s.system.nonsecure_coprocessors 10
   when (fpu && r.secure && view) (change_regs λ q. record q { sfpa = Bits.bit x 3 })
   when (Regs.privileged r) do
@@ -112,6 +112,15 @@ write_control view x = do
     }
     when (fpu && may_count) (change_regs λ q. record q { fpca = Bits.bit x 2 })
 
+-- SP_NS, which is checked like any change of that SP.
+unfoldable pub write_nonsecure_sp : Word → Sem Unit
+write_nonsecure_sp x = do
+  i ← implementation
+  s ← core
+  let to : Word = Bits.word (x.val / 4 * 4)
+  when (below_limit i.arch s false to) (fail (Fault.stack_limit false))
+  change_regs λ q. Regs.set_sp_of q false to
+
 unfoldable pub write_special : (which mask : ℕ) → Reg → Sem Unit
 write_special k mask rn = do
   i ← implementation
@@ -122,6 +131,9 @@ write_special k mask rn = do
   let view : Bool = r.secure && not (is_other k)
   let aligned : ℕ → Word = λ g. Bits.word (x.val / g * g)
   when (not (exists_ i.arch k)) (stuck Unknown.unpredictable_instruction)
+  -- The mask chooses halves of the flags, which only some processors have.
+  when ((not (is_mainline i.arch) && not (eqb mask 2)) || (ltb k 4 && List.has mask 0 && not i.arch.dsp))
+    (stuck Unknown.unpredictable_instruction)
   cond (ltb k 8)
     (when (ltb k 4) (change_regs λ q.
       let new : Flags = Regs.word_flags x in
@@ -129,7 +141,7 @@ write_special k mask rn = do
       record q {
         flags = cond (List.has mask 0 && i.arch.dsp) (record some_flags { ge = new.ge }) some_flags;
       }))
-    (cond (eqb k 20) (write_control view x)
+    (cond (eqb k 20) (write_control view x) (cond (eqb k 0x98 && r.secure) (write_nonsecure_sp x)
       (when (Regs.privileged r && (not (is_other k) || r.secure))
         (cond (eqb n 8) (with_stacks view λ t. record t { main = aligned 4 })
         (cond (eqb n 9) (with_stacks view λ t. record t { process = aligned 4 })
@@ -143,20 +155,17 @@ write_special k mask rn = do
           cond (not (eqb p 0) && (eqb m.basepri 0 || ltb p m.basepri)) (record m { basepri = p }) m)
         (cond (eqb n 19) (when (not (Bits.bit x 0) || may_mask_faults i s)
           (with_masks view λ m. record m { faultmask = Bits.bit x 0 }))
-        (cond (eqb n 20) (write_control view x) do
-          -- SP_NS, which is checked like any change of SP.
-          when (is_v8 i.arch && ltb (aligned 4).val (Regs.limit_of r false).val)
-            (fail Fault.stack_limit)
-          change_regs λ q. Regs.set_sp_of q false x)))))))))))
+        (when (eqb n 20) (write_control view x)))))))))))))
 
 unfoldable pub change_masks : (disables primask faultmask : Bool) → Sem Unit
 change_masks disables primask faultmask = do
   i ← implementation
   s ← core
   let r : Regs = s.regs
+  when ((faultmask || not primask) && not (is_mainline i.arch)) (stuck Unknown.unpredictable_instruction)
   when (Regs.privileged r) do
     when primask (with_masks r.secure λ m. record m { primask = disables })
-    when (faultmask && is_mainline i.arch && (not disables || may_mask_faults i s))
+    when (faultmask && (not disables || may_mask_faults i s))
       (with_masks r.secure λ m. record m { faultmask = disables })
 
 -- ## Hints and barriers
@@ -178,15 +187,17 @@ barrier which option = do call (Request.barrier which option); skip
 
 -- ## Security
 
--- Non-secure code that has reached a gateway becomes Secure. Elsewhere SG does nothing.
+-- Non-secure code that has reached a gateway becomes Secure. Outside Secure memory SG does nothing.
 unfoldable pub secure_gateway : Sem Unit
 secure_gateway = do
   i ← implementation
   s ← core
   let found : Attribution = Protection.attribute i s.system true s.regs.secure s.regs.pc
-  when (not s.regs.secure && found.to_secure) (change_regs λ r. record r {
-    secure = true; sfpa = false; block = 0; lr = Bits.word (r.lr.val / 2 * 2);
-  })
+  when found.to_secure do
+    change_regs λ r. record r { block = 0 }
+    when (not s.regs.secure) (change_regs λ r. record r {
+      secure = true; sfpa = false; lr = Bits.word (r.lr.val / 2 * 2);
+    })
 
 -- What an address allows, for TT and its variants. `alternate` asks about Non-secure code.
 unfoldable pub test_target : (rd rn : Reg) → (alternate unprivileged : Bool) → Sem Unit
@@ -205,13 +216,13 @@ test_target rd rn alternate unprivileged = do
   let p : Permission = ask false
   let reads : Bool = shows && p.allowed
   let both : Bool = shows && (ask true).allowed
-  let found : Attribution = Protection.attribute i s.system false view x
+  let found : Attribution = Protection.attribute i s.system false r.secure x
   let free : Bool = r.secure && not found.to_secure
   let number : Option ℕ → ℕ → ℕ → ℕ = λ region place valid.
       elim region [ none ↦ 0 | some n ↦ n * place + valid ]
   set rd (Bits.word (
     cond shows (number p.region 1 0x10000) 0
-    + cond r.secure (number found.region 0x100 0x20000 + number (i.region x) 0x1000000 0x800000) 0
+    + cond r.secure (number found.region 0x100 0x20000 + number (cond (Protection.always_exempt x.val) none (i.region x)) 0x1000000 0x800000) 0
     + b2n reads 0x40000 + b2n both 0x80000
     + b2n (free && reads) 0x100000 + b2n (free && both) 0x200000
     + b2n (r.secure && found.to_secure) 0x400000))

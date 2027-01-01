@@ -201,11 +201,11 @@ mod _ {places : Places} {i : Implementation} {b : Core} (ground : Ground i b.sys
         (put x t (Bits.word (read_number w.bytes (p ⊞ Bits.word k).val (bytes_of size)))) w
   unfolding Run.run Transfer.load Transfer.locate serve Prog.bind
   read_effect Size.word t n p k w is inside small =
-      rw is (goes_on places (reads {b = b} ground x (p ⊞ Bits.word k) w inside small) (rw (not_pc t, set_low b x t)))
+      rw (is, not_pc t) (goes_on places (reads {b = b} ground x (p ⊞ Bits.word k) w inside small) (rw (set_low b x t)))
   read_effect Size.half t n p k w is inside small =
-      rw is (goes_on places (reads_half {b = b} ground x (p ⊞ Bits.word k) w inside small) (rw (not_pc t, set_low b x t)))
+      rw (is, not_pc t) (goes_on places (reads_half {b = b} ground x (p ⊞ Bits.word k) w inside small) (rw (set_low b x t)))
   read_effect Size.byte t n p k w is inside small =
-      rw is (goes_on places (reads_byte {b = b} ground x (p ⊞ Bits.word k) w inside small) (rw (not_pc t, set_low b x t)))
+      rw (is, not_pc t) (goes_on places (reads_byte {b = b} ground x (p ⊞ Bits.word k) w inside small) (rw (set_low b x t)))
 
   pub write_effect : (size : Size) (t : Low) (n : Reg) (p : Word) (k : ℕ) (w : World)
       → Regs.get (core_of b x).regs n ≡ p

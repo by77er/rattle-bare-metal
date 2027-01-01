@@ -7,7 +7,7 @@ use ArmM.Base.List
 from ArmM.Config.Arch use Arch, Protection
 use ArmM.Machine.Protection
 from ArmM.Machine.Protection use
-    Permission, Wish, by_default, by_limit_rule, default_kind, default_runs, within
+    Permission, Wish, by_default, by_limit_rule, default_kind, may_run, within
 from ArmM.Machine.Request use MemoryType
 use ArmM.State.Banked
 from ArmM.State.System use Mpu, Region, System
@@ -33,12 +33,12 @@ abbrev pub matches : RegionRegisters → (address : ℕ) → Bool
 matches r a = eqb (r.rlar % 2) 1 && within (r.rbar / 32 * 32) (r.rlar / 32 * 32 + 31) a
 
 -- Bit 0 of RBAR forbids execution. Bit 1 lets unprivileged code in, and bit 2 forbids writes. Code
--- runs only where the default map lets it run, too.
+-- never runs from 0xE0000000 up.
 abbrev pub region_allows : RegionRegisters → Access → (address : ℕ) → Bool
 region_allows r access a = (access.is_privileged || eqb (r.rbar / 2 % 2) 1) && elim access.kind [
   | reading ↦ true
   | writing ↦ eqb (r.rbar / 4 % 2) 0
-  | executing ↦ eqb (r.rbar % 2) 0 && default_runs a
+  | executing ↦ eqb (r.rbar % 2) 0 && may_run a
 ]
 
 abbrev pub matching : List RegionRegisters → (address : ℕ) → List RegionRegisters
@@ -99,7 +99,7 @@ mod _ (m : Mpu) (w : Wish) (x : ℕ) where
     allowed =
         (not w.writes || not (Bits.bit r.base 2))
         && (w.privileged || Bits.bit r.base 1)
-        && (not w.fetches || (not (Bits.bit r.base 0) && default_runs x));
+        && (not w.fetches || (not (Bits.bit r.base 0) && may_run x));
     kind =
         cond (ltb (List.nth m.attributes (Bits.field r.limit 1 3) 0) 16) MemoryType.device
           (MemoryType.normal (Bits.bit r.base 4));
@@ -152,7 +152,7 @@ grants m access x n r = go access.kind access.is_privileged
         ∙ and_true (eqb (base / 4 % 2) 0 && (p || eqb (base / 2 % 2) 1))
         ∙ and_comm (eqb (base / 4 % 2) 0) (p || eqb (base / 2 % 2) 1)
     go executing p =
-        ap (λ b. (p || eqb (base / 2 % 2) 1) && (b && default_runs x))
+        ap (λ b. (p || eqb (base / 2 % 2) 1) && (b && may_run x))
           (ap (λ y. not (eqb (y % 2) 1)) (div-one base) ∙ is_even base)
 
 -- One region has matched so far, or none.

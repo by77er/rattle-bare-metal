@@ -22,7 +22,7 @@ from ArmM.State.System use System
 from Bare.Codec use Word, from_bytes, word_codec
 from Bare.Handlers use Dispatch, Installs
 from Bare.Table use HoldsTable, Memory, get_or-tabulate, length-tabulate, read, reads_word, tabulate
-from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Prim.Native.Nat use bit_and, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
 from native.Bool use eqb
 from native.List use get_or
 from std.Bool use Bool, cond, false, not, true, ◌&&◌
@@ -119,16 +119,21 @@ unfolding List.over
 none_over zero first f a = refl
 none_over (suc width) first f a = refl
 
+-- Nothing of nothing is ready, whoever gets the HardFaults.
+of_nothing : (b : Bool) → bit_and 0 (cond b 0xfff7 0xffff) ≡ 0
+of_nothing true = refl
+of_nothing false = refl
+
 -- After a reset nothing is pending.
 quiet : (a : Arch) (at : Bits.Word) → Priority.due a (Reset.initial_system a at) ≡ none
 unfolding Priority.due Reset.initial_system List.over
 quiet a at =
-    ap
+    rw (of_nothing (a.security && true)) (ap
       (λ (found : Option (Exception × ℕ)). elim found as (λ _. Option Exception) [
         | none ↦ none
         | some x ↦ some x.0
       ])
-      (none_over a.interrupts 16 _ none)
+      (none_over a.interrupts 16 _ none))
 
 -- ## The table
 
@@ -250,6 +255,47 @@ mod _ (vectors : Vectors) where
           (asked λ a honest.
             rw honest (comes_to (ap (λ v. some (Bits.word v)) (word_at e.number listed), refl)))
 
+    -- Going to a handler, when the frame is saved and nothing goes wrong.
+    enters :
+        (i : Implementation) (c : Core) (e : Exception) (tail : Bool) (l : Link)
+        → 0 < e.number
+        → e.number ≤ vectors.last
+        → (Banked.at c.system.vectors e.secure).val ≡ base
+        → (not e.secure
+            && (Protection.attribute i c.system false e.secure
+                (Bits.word (base + 4 * e.number))).to_secure)
+          ≡ false
+        → (i.arch.security && l.from_secure && not e.secure) ≡ false
+        → Leads
+            (from_memory m)
+            (λ r.
+              (r.0 ≡ none)
+              × (r.1.regs.pc.val ≡ vectors.handler e.number)
+              × (r.1.regs.thumb ≡ true)
+              × (r.1.regs.exception ≡ e.number)
+              × (r.1.regs.secure ≡ e.secure))
+            (Entry.enter_handler Entry.Care.stops_at_all tail l e i c)
+    unfolding Entry.enter_handler Entry.enter Prog.bind
+    enters i c e tail l handled listed at reachable same_side =
+        rw same_side
+          (leads_on (hides m _ _ _ i _) λ r same.
+            leads_on
+              (reads_vector i r.1 e listed (ap (λ s. (Banked.at s.vectors e.secure).val) same ∙ at)
+                (ap
+                    (λ s.
+                      not e.secure
+                      && (Protection.attribute i s false e.secure
+                          (Bits.word (base + 4 * e.number))).to_secure)
+                    same
+                  ∙ reachable))
+              λ v found.
+                rw
+                  (found.0
+                    ∙ ap (λ (w : Word 4). some (Bits.word w.value))
+                        (entry_for
+                          (record { number = e.number; is_handled = handled; is_listed = listed })))
+                  (comes_to (refl, goes_to e.number, is_thumb e.number, refl, refl)))
+
     -- Going to the handler of the most urgent exception, after the frame is saved.
     enters_handler :
         (i : Implementation) (c : Core) (e : Exception) (attempts : ℕ) (tail : Bool) (l : Link)
@@ -271,26 +317,11 @@ mod _ (vectors : Vectors) where
               × (r.1.regs.exception ≡ e.number)
               × (r.1.regs.secure ≡ e.secure))
             (Entry.take (suc attempts) tail l i c)
-    unfolding Entry.take Prog.bind
+    unfolding Entry.take_after Prog.bind
     enters_handler i c e attempts tail l handled listed at reachable same_side running due =
-        rw (running, due, same_side)
-          (leads_on (hides m _ _ _ i _) λ r same.
-            leads_on
-              (reads_vector i r.1 e listed (ap (λ s. (Banked.at s.vectors e.secure).val) same ∙ at)
-                (ap
-                    (λ s.
-                      not e.secure
-                      && (Protection.attribute i s false e.secure
-                          (Bits.word (base + 4 * e.number))).to_secure)
-                    same
-                  ∙ reachable))
-              λ v found.
-                rw
-                  (found.0
-                    ∙ ap (λ (w : Word 4). some (Bits.word w.value))
-                        (entry_for
-                          (record { number = e.number; is_handled = handled; is_listed = listed })))
-                  (comes_to (goes_to e.number, is_thumb e.number, refl, refl)))
+        rw due
+          (leads_on (enters i c e tail l handled listed at reachable same_side) λ r found.
+            rw found.0 (comes_to (found.1, found.2, found.3, found.4)))
 
     -- After a reset, the processor takes its stack pointer from entry 0 and starts at the handler
     -- of exception 1.

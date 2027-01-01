@@ -1,10 +1,12 @@
 -- SPDX-License-Identifier: Apache-2.0
 -- What the chip adds to each processor's private bus, at 0xe0080000: a choice of the interrupts that
--- also count as its NMI, and a register about deep sleep, which is only stored.
+-- also count as its NMI, and a register about deep sleep, which is only stored (RP2350 datasheet,
+-- 3.7.5.1). Like other device registers they have four addresses, for the four ways of a write.
 from Prim.Native.Nat use ℕ, bit_and, ◌%◌, ◌*◌, ◌+◌, ◌/◌
 from ArmM.Machine.Request use Access
 use ArmM.World.Device
 from ArmM.World.Device use Reply
+use RP2350.Registers
 from native.Bool use eqb
 from std.Bool use Bool, cond, not
 
@@ -17,20 +19,25 @@ initial = record { nmi = 0; sleep = 2 }
 
 unfoldable pub read : Access → Private → Reply ℕ × Private
 read x s =
-    let o : ℕ = x.address.val % 0x1000 in
-    cond (eqb o 0) (Reply.answers (s.nmi % 0x100000000), s)
-      (cond (eqb o 4) (Reply.answers (s.nmi / 0x100000000), s)
+    let o : ℕ = Registers.offset x in
+    let gives : ℕ → Reply ℕ × Private = λ w. (Reply.answers (Registers.narrow x w), s) in
+    cond (not x.privileged) (Reply.refuses, s)
+      (cond (eqb o 0) (gives (s.nmi % 0x100000000))
+      (cond (eqb o 4) (gives (s.nmi / 0x100000000))
         -- Bit 2 answers bit 1 at some later time.
-        (Reply.unmodelled, s))
+        (Reply.unmodelled, s)))
 
 unfoldable pub write : Access → ℕ → Private → Reply Unit × Private
 write x v s =
-    let o : ℕ = x.address.val % 0x1000 in
-    cond (eqb o 0)
-      (Device.accepts, record s { nmi = s.nmi / 0x100000000 * 0x100000000 + v % 0x100000000 })
-      (cond (eqb o 4)
-        (Device.accepts, record s { nmi = v % 0x100000 * 0x100000000 + s.nmi % 0x100000000 })
-        (cond (eqb o 8) (Device.accepts, record s { sleep = v % 4 }) (Reply.unmodelled, s)))
+    let o : ℕ = Registers.offset x in
+    let low : ℕ = s.nmi % 0x100000000 in
+    let high : ℕ = s.nmi / 0x100000000 in
+    let new : ℕ → ℕ = λ old.
+        Registers.apply (Registers.way_of x.address.val) old (Registers.widen x.size v) in
+    cond (not x.privileged) (Reply.refuses, s)
+      (cond (eqb o 0) (Device.accepts, record s { nmi = high * 0x100000000 + new low })
+      (cond (eqb o 4) (Device.accepts, record s { nmi = new high % 0x100000 * 0x100000000 + low })
+        (cond (eqb o 8) (Device.accepts, record s { sleep = new s.sleep % 4 }) (Reply.unmodelled, s))))
 
 abbrev pub urgent : (lines : ℕ) → Private → Bool
 urgent lines s = not (eqb (bit_and lines s.nmi) 0)

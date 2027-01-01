@@ -1,9 +1,9 @@
 -- SPDX-License-Identifier: Apache-2.0
 -- Which part of the chip answers at an address. The devices at 0x40000000 to 0x5fffffff are left to
 -- a parameter: any `Device` can stand there.
-from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌
+from Prim.Native.Nat use ℕ, bit_and, ◌%◌, ◌+◌
 use ArmM.Base.Bits
-from ArmM.Machine.Request use Access
+from ArmM.Machine.Request use Access, Purpose
 use ArmM.World.Device
 from ArmM.World.Device use Device, Reply, Requester
 use ArmM.World.Store
@@ -13,8 +13,8 @@ from RP2350.Private use Private
 from RP2350.Rcp use Rcp
 use RP2350.Sio
 from RP2350.Sio use Sio
-from native.Bool use eqb
-from std.Bool use Bool, cond, ◌||◌
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, cond, false, true, not, ◌&&◌, ◌||◌
 from std.Option use Option
 
 -- What each of the two processors has for itself.
@@ -47,14 +47,16 @@ unfoldable pub place : ℕ → Place
 place x =
     let at : ℕ → ℕ → Bool = λ low high. Device.within low high x in
     cond (at 0 0x7fff) Place.rom
-      -- The cache's own memory lies at the end of the window for cached reads.
-      (cond (at 0x10000000 0x13ffbfff || at 0x14000000 0x17ffffff || at 0x1c000000 0x1fffffff)
+      -- Three windows show the two memories of 16 MB. Beyond that they and the cache's own memory
+      -- aren't covered.
+      (cond (at 0x10000000 0x11ffffff || at 0x14000000 0x15ffffff || at 0x1c000000 0x1dffffff)
         Place.flash
         (cond (at 0x20000000 0x20081fff) Place.sram
           (cond (at 0x40000000 0x5fffffff) Place.devices
             (cond (at 0xd0000000 0xd003ffff) Place.sio
-              (cond (at 0xe0080000 0xe0080fff) Place.private
-                (cond (at 0x13ffc000 0x1bffffff) Place.uncovered Place.empty))))))
+              (cond (at 0xe0080000 0xe0083fff) Place.private
+                (cond (at 0x10000000 0x1fffffff || at 0xd0040000 0xdfffffff || at 0xe0084000 0xe00fefff)
+                  Place.uncovered Place.empty))))))
 
 module _ {P : Type 0} (devices : Device P) where
   abbrev memory : Access → Tree → Reply ℕ
@@ -64,14 +66,25 @@ module _ {P : Type 0} (devices : Device P) where
   abbrev in_flash : Access → Access
   in_flash x = record x { address = Bits.word (x.address.val % 0x4000000) }
 
+  -- After a reset, Non-secure code can't use the third window.
+  abbrev shuts_out : Access → Bool
+  shuts_out x = leb 0x1c000000 x.address.val && not x.to_secure
+
+  -- Code comes only from memory (datasheet, 10.2.2).
+  abbrev is_code : Access → Bool
+  is_code x = elim x.purpose [ Purpose.fetching ↦ true | _ ↦ false ]
+
+  abbrev holds_code : Access → Bool
+  holds_code x = ltb x.address.val 0x40000000
+
   private_to : Requester → Option ℕ
   private_to who = elim who [ Requester.processor p ↦ Option.some p | Requester.device _ ↦ Option.none ]
 
   unfoldable read : Requester → Access → World P → Reply ℕ × World P
   unfolding private_to
-  read who x s = elim (place x.address.val) [
+  read who x s = cond (is_code x && not (holds_code x)) (Reply.refuses, s) (elim (place x.address.val) [
     | Place.rom ↦ (memory x s.rom, s)
-    | Place.flash ↦ (memory (in_flash x) s.flash, s)
+    | Place.flash ↦ (cond (shuts_out x) Reply.refuses (memory (in_flash x) s.flash), s)
     | Place.sram ↦ (memory x s.sram, s)
     | Place.devices ↦ let r = devices.read who x s.devices in (r.0, record s { devices = r.1 })
     | Place.sio ↦ elim (private_to who) [
@@ -85,9 +98,10 @@ module _ {P : Type 0} (devices : Device P) where
     ]
     | Place.empty ↦ (Reply.refuses, s)
     | Place.uncovered ↦ (Reply.unmodelled, s)
-  ]
+  ])
 
-  -- Writes to the ROM and to the flash's window are errors of the bus.
+  -- Writes to the ROM go nowhere. So do those to the flash's windows, unless the program has opened
+  -- them, which the devices would have to say.
   unfoldable write : Requester → Access → ℕ → World P → Reply Unit × World P
   unfolding private_to
   write who x v s = elim (place x.address.val) [
@@ -103,12 +117,16 @@ module _ {P : Type 0} (devices : Device P) where
         (r.0, record s { private = put s.private p r.1 })
       | Option.none ↦ (Reply.refuses, s)
     ]
+    | Place.rom ↦ (Device.accepts, s)
+    | Place.flash ↦ (cond (shuts_out x) Reply.refuses Device.accepts, s)
+    | Place.empty ↦ (Reply.refuses, s)
     | Place.uncovered ↦ (Reply.unmodelled, s)
-    | _ ↦ (Reply.refuses, s)
   ]
 
+  -- Devices have the interrupts 0 to 24 and 30 to 45. The rest are those of the SIO, and some that only
+  -- programs raise.
   unfoldable pub lines : (p : ℕ) → World P → ℕ
-  lines p s = Sio.lines p s.sio + devices.lines p s.devices % 0x2000000
+  lines p s = Sio.lines p s.sio + bit_and (devices.lines p s.devices) 0x3fffc1ffffff
 
   unfoldable pub bus : Device (World P)
   unfolding read write

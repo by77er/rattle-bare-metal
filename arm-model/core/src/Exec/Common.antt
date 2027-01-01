@@ -10,9 +10,9 @@ from ArmM.Config.Arch use Arch, has_stack_limits, is_v8
 use ArmM.Exception.Priority
 use ArmM.Machine.Memory
 from ArmM.Machine.Memory use Origin
-from ArmM.Machine.Prog use Fault, MemoryFault
+from ArmM.Machine.Prog use Fault, MemoryFault, Unknown
 from ArmM.Machine.Request use Purpose
-from ArmM.Machine.Sem use Sem, change_regs, core, fail, implementation, pure, regs, when, ◌>>=◌, ◌>>◌
+from ArmM.Machine.Sem use Sem, change_regs, core, fail, implementation, pure, regs, stuck, when, ◌>>=◌, ◌>>◌
 use ArmM.State.Banked
 from ArmM.State.Core use Core
 use ArmM.State.Regs
@@ -101,11 +101,24 @@ unfoldable pub check_limit : Word → Sem Unit
 check_limit x = do
   i ← implementation
   s ← core
-  when (below_limit i.arch s s.regs.secure x) (fail Fault.stack_limit)
+  when (below_limit i.arch s s.regs.secure x) (fail (Fault.stack_limit s.regs.secure))
 
--- Change a base register. If that is SP, neither the old nor the new value may be below the limit.
-unfoldable pub check_base : Reg → (old new : Word) → Sem Unit
-check_base rn old new = when (is_sp rn) (check_limit (cond (ltb new.val old.val) new old))
+-- Change a base register. If that is SP, the new value may not be below the limit.
+unfoldable pub check_base : Reg → (new : Word) → Sem Unit
+check_base rn new = when (is_sp rn) (check_limit new)
+
+-- For several registers, the lowest address counts as well.
+unfoldable pub check_span : Reg → (old new : Word) → Sem Unit
+check_span rn old new = check_base rn (cond (ltb new.val old.val) new old)
+
+-- A store that moves SP up from below the limit may fault or not. The model stops there. `r` holds the
+-- registers from before it.
+unfoldable pub check_store : Regs → Reg → Sem Unit
+check_store r rn = when (is_sp rn) do
+  i ← implementation
+  s ← core
+  when (below_limit i.arch (record s { regs = r }) r.secure (Regs.sp_of r r.secure))
+    (stuck Unknown.unpredictable_instruction)
 
 -- ## Branches
 
@@ -130,15 +143,18 @@ leave_secure x = do
 -- from the Secure stack. The number must fit the mode, or a fault is due.
 unfoldable pub function_return : Sem Unit
 function_return = do
+  i ← implementation
   r ← regs
   let sp : Word = Regs.sp_of r true
   let o : Origin = record {
     from_secure = true; privileged = Regs.privileged_in r true; purpose = Purpose.stacking;
     why = MemoryFault.on_unstacking; ordered = false; negative = none;
   }
+  when (not (eqb (sp.val % 8) 0)) (stuck Unknown.unpredictable_instruction)
   back ← Memory.read_aligned o sp 4
   status ← Memory.read_aligned o (Memory.plus sp 4) 4
   let number : ℕ = status % 512
+  when (not (Priority.exists i.arch number)) (stuck Unknown.unpredictable_return)
   let fits : Bool = cond (eqb r.exception 0) (eqb number 0) (eqb r.exception 1 && not (eqb number 0))
   when (not fits) (fail (Fault.invalid_return true))
   change_regs λ q. let popped : Regs = Regs.set_sp_of q true (Memory.plus sp 8) in record popped {

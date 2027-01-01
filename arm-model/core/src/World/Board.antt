@@ -21,7 +21,7 @@ from ArmM.State.Regs use General
 from ArmM.Syntax.Instr use CoprocessorOp
 from ArmM.World.Device use Device, Reply, Requester, Transfer
 from native.Bool use eqb
-from std.Bool use Bool, cond, false, true, not, ◌&&◌, ◌||◌
+from std.Bool use Bool, beq, cond, false, true, not, ◌&&◌, ◌||◌
 from std.List use List, [], ◌∷◌
 from std.Option use Option, none, some
 
@@ -52,7 +52,7 @@ pub record Chip (S : Type 0) : Type 0 where
   -- watches, and in blocks of how many bytes.
   pub watches : ℕ → Bool
   pub block : ℕ
-  -- Whether a processor's own successful exclusive store sends it an event, as the loss of a mark to
+  -- Whether a processor's own exclusive store sends it an event, as the loss of a mark to
   -- another does.
   pub own_store_is_event : Bool
 
@@ -68,8 +68,8 @@ pub data Running : Type 0 where
 
 pub record Processor : Type 0 where
   pub running : Running
-  -- The block of memory that its last exclusive load marked for all to see.
-  pub mark : Option ℕ
+  -- Its last exclusive load of shared memory, which marks a block for all to see.
+  pub mark : Option Access
   -- Interrupts as masks, where bit 0 is the NMI and bit `n + 1` is interrupt `n`: those that were
   -- asked for at the last move, and those that were asked for newly since the last instruction.
   pub asked : ℕ
@@ -108,12 +108,6 @@ lose_mark is_event q = elim q.mark [
   | some _ ↦ record q { mark = none; woken = q.woken || is_event }
 ]
 
-abbrev pub holds_mark : ℕ → Processor → Bool
-holds_mark b q = elim q.mark [ none ↦ false | some x ↦ eqb x b ]
-
-abbrev pub lose_mark_of : (block : ℕ) → Processor → Processor
-lose_mark_of b q = cond (holds_mark b q) (lose_mark true q) q
-
 -- An access is shared if the memory's attributes say so. Devices always are.
 abbrev pub is_shared : Access → Bool
 is_shared x = elim x.kind [ MemoryType.device ↦ true | MemoryType.normal b ↦ b ]
@@ -124,6 +118,21 @@ module _ {S : Type 0} (chip : Chip S) where
 
   abbrev pub block_of : Access → ℕ
   block_of x = x.address.val / chip.block
+
+  abbrev pub holds_mark : (block : ℕ) → Processor → Bool
+  holds_mark b q = elim q.mark [ none ↦ false | some x ↦ eqb (block_of x) b ]
+
+  -- Whether an exclusive store goes with the load that left the mark. A monitor may be laxer than this
+  -- about the size and the kind of code.
+  abbrev pub fits_mark : Access → Processor → Bool
+  fits_mark x q = elim q.mark [
+    | none ↦ false
+    | some y ↦ eqb (block_of y) (block_of x) && eqb y.size x.size && beq y.to_secure x.to_secure
+      && beq y.privileged x.privileged
+  ]
+
+  abbrev pub lose_mark_of : (block : ℕ) → Processor → Processor
+  lose_mark_of b q = cond (holds_mark b q) (lose_mark true q) q
 
   -- A store takes the marks that others have on its block. `p` is the storing processor, or a number
   -- that none has.
@@ -164,38 +173,38 @@ module _ {S : Type 0} (chip : Chip S) where
   unfoldable pub serve_read : (p : ℕ) → Access → (marks : Bool) → Machine S → Served (Option ℕ)
   serve_read p x marks m = from_device
       (λ v after. Served.answer (some v)
-        (cond marks (update p (λ y. record y { mark = some (block_of x) }) after) after))
+        (cond marks (update p (λ y. record y { mark = some x }) after) after))
       none m (chip.device.read (Requester.processor p) x m.world)
 
   unfoldable pub serve_write : (p : ℕ) → Access → ℕ → Machine S → Served Bool
   serve_write p x v m = from_device (λ _ after. Served.answer true (after_store p x after))
       false m (chip.device.write (Requester.processor p) x v m.world)
 
-  -- Outside what the monitor watches, a shared exclusive load is an error of the bus, or leaves no
-  -- mark, so that the store never succeeds.
-  unfoldable pub serve_read_exclusive : (p luck : ℕ) → Access → Machine S → Served (Option ℕ)
+  -- Outside what the monitor watches, an exclusive load of shared memory is a plain one, and the store
+  -- stores but says that it failed.
+  unfoldable pub serve_read_exclusive : (p : ℕ) → Access → Machine S → Served (Option ℕ)
   unfolding serve_read
-  serve_read_exclusive p luck x m =
+  serve_read_exclusive p x m =
       cond (not (is_shared x)) (serve_read p x false m)
         (cond (chip.watches x.address.val) (serve_read p x true m)
-          (cond (eqb (luck % 2) 0) (Served.answer none m) (serve_read p x false m)))
+          (serve_read p x false (update p (lose_mark false) m)))
 
   unfoldable pub serve_write_exclusive : (p : ℕ) → Access → ℕ → Machine S → Served (Option Bool)
   serve_write_exclusive p x v m =
-      cond (is_shared x && not (chip.watches x.address.val && holds_mark (block_of x) (processor m p)))
-        (Served.answer (some false) m)
-        (from_device
-          (λ _ after. Served.answer (some true)
-            (cond (is_shared x)
-              (update p (lose_mark chip.own_store_is_event) (after_store p x after))
-              (after_store p x after)))
-          none m (chip.device.write (Requester.processor p) x v m.world))
+      let watched : Bool = chip.watches x.address.val in
+      -- Any such store takes the processor's own mark.
+      let n : Machine S =
+        cond (is_shared x) (update p (lose_mark chip.own_store_is_event) m) m in
+      cond (is_shared x && watched && not (fits_mark x (processor m p)))
+        (Served.answer (some false) n)
+        (from_device (λ _ after. Served.answer (some (not (is_shared x) || watched)) (after_store p x after))
+          none n (chip.device.write (Requester.processor p) x v n.world))
 
   unfoldable pub serve : (p luck : ℕ) → (q : Request) → Machine S → Served (Answer q)
   unfolding serve_read serve_write serve_read_exclusive serve_write_exclusive
   serve p luck (Request.read x) m = serve_read p x false m
   serve p luck (Request.write x v) m = serve_write p x v m
-  serve p luck (Request.read_exclusive x) m = serve_read_exclusive p luck x m
+  serve p luck (Request.read_exclusive x) m = serve_read_exclusive p x m
   serve p luck (Request.write_exclusive x v) m = serve_write_exclusive p x v m
   serve p luck Request.clear_exclusive m = Served.answer tt m
   serve p luck (Request.barrier which option) m = Served.answer tt m

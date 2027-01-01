@@ -17,5 +17,5 @@ Nothing about the hardware is assumed here. The proofs are as good as the model,
 - A write to VTOR keeps only multiples of 128, and Arm also asks for a multiple of the table's size, rounded up to a power of two. That has to be seen to.
 - `Protection` is about all addresses but 0xE0000000 to 0xE00FFFFF, which the MPU doesn't check. The default map for privileged code has to be off.
 - A region is made of blocks of 32 bytes, and can't forbid reads alone. The map has to fit in the MPU's regions, commonly 8.
-- **Code only runs below 0x40000000 or from 0x60000000 to 0x9FFFFFFF.** The model refuses it elsewhere even if a region allows it, so the map may not ask for it. QEMU does allow it, outside the system region from 0xE0000000 on. Which of the two a chip follows isn't settled.
+- **Code never runs from 0xE0000000 up**, even if a region allows it, so the map may not ask for it. A chip can close more: the RP2350 runs nothing from its devices, from 0x40000000 up.
 - BASEPRI and these regions don't exist on every Cortex-M: a Cortex-M0+ has no BASEPRI, and its regions are powers of two.

@@ -1,19 +1,17 @@
 -- SPDX-License-Identifier: Apache-2.0
 -- Entry points for running the whole chip.
-from Prim.Native.Nat use ℕ, bit_xor, ◌%◌, ◌*◌, ◌+◌
+from Prim.Native.Nat use ℕ
 use ArmM.Base.Bits
 from ArmM.Base.Bits use Word
 use ArmM.Base.List
-from ArmM.Machine.Sem use Implementation
 from ArmM.State.Regs use General
 use ArmM.World.Board
-from ArmM.World.Board use Choice, Chip, Machine
+from ArmM.World.Board use Choice, Machine
 use ArmM.World.Device
 use ArmM.World.Store
 from ArmM.World.Store use Tree
 from RP2350.Bus use World
 use RP2350.Chip
-from RP2350.Rcp use Hidden
 from std.Bool use Bool
 
 pub record Entry : Type 0 where
@@ -34,24 +32,17 @@ zeros = let z : Word = Bits.word 0 in record {
   g12 = z;
 }
 
--- Made up: the real functions aren't published.
-hidden : Hidden
-hidden = record {
-  canary = λ salt tag. bit_xor (salt % 0x100000000) (tag * 0x01010101);
-  random = λ salt drawn. salt + drawn * 37;
-}
-
 pub chip : Entry
 chip = record {
   blank = Tree.blank;
   load = λ t at v. Store.write t at 4 v;
   read = Store.read;
   power_on = λ rom flash sram.
-    Chip.power_on hidden Device.not_covered (Chip.world hidden Device.not_covered rom flash sram tt)
+    Chip.power_on Device.not_covered (Chip.world Device.not_covered rom flash sram tt)
       zeros (List.repeat 32 (Bits.word 0));
   start_at = λ vectors rom flash sram.
-    Chip.start_at hidden Device.not_covered (Bits.word vectors)
-      (Chip.world hidden Device.not_covered rom flash sram tt) zeros (List.repeat 32 (Bits.word 0));
-  move = Board.move (Chip.chip hidden Device.not_covered);
+    Chip.start_at Device.not_covered (Bits.word vectors)
+      (Chip.world Device.not_covered rom flash sram tt) zeros (List.repeat 32 (Bits.word 0));
+  move = Board.move (Chip.chip Device.not_covered);
   run = Choice.run; tick = Choice.tick; event = Choice.event; lose = Choice.lose;
 }

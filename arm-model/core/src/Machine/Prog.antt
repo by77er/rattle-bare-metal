@@ -14,15 +14,17 @@ pub data SecurityFault : Type 0 where
 -- Why an instruction can't be completed.
 pub data Fault : Type 0 where
   -- UsageFault
-  undefined_instruction invalid_state unaligned divide_by_zero stack_limit : Fault
+  undefined_instruction invalid_state unaligned divide_by_zero : Fault
+  stack_limit : (secure : Bool) → Fault  -- of the state that owns the stack
   -- `to_secure`: Secure state takes the fault, whatever code caused it.
   no_coprocessor : (to_secure : Bool) → Fault
   invalid_return : (to_secure : Bool) → Fault
   -- MemManage and BusFault, with the address if there is one to report
-  protection : (why : MemoryFault) (address : Word) → Fault
+  -- `secure`: whose protection unit refused, which needn't be that of the state that runs
+  protection : (why : MemoryFault) (secure : Bool) (address : Word) → Fault
   bus : (why : MemoryFault) (address : Word) → Fault
   security : (why : SecurityFault) (address : Word) → Fault
-  vector_table : Fault  -- HardFault
+  vector_table : (to_secure : Bool) → Fault  -- HardFault
   breakpoint : Fault
   already_pending : Fault  -- an exception that is pending by now, from an earlier access
 

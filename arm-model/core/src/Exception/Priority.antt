@@ -3,7 +3,7 @@
 -- counts from -4 and the model from 0, so each priority here is 4 more than in the manual.
 from Prim.Native.Nat use ℕ, bit_and, min, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌, ◌*◌
 use ArmM.Base.List
-from ArmM.Config.Arch use Arch
+from ArmM.Config.Arch use Arch, is_mainline
 use ArmM.State.Banked
 from ArmM.State.Banked use Banked
 from ArmM.State.Regs use Masks, Regs
@@ -52,6 +52,11 @@ zero_priority = 4
 -- Exceptions that each security state has its own of. The rest belong to one state at a time.
 abbrev pub is_banked : ℕ → Bool
 is_banked n = eqb n 3 || eqb n 4 || eqb n 6 || eqb n 11 || eqb n 14 || eqb n 15
+
+-- Whether the processor has an exception of this number (0 stands for none).
+abbrev pub exists : Arch → ℕ → Bool
+exists a n = leb n 3 || eqb n 11 || leb 14 n && ltb n (16 + a.interrupts)
+    || (is_mainline a && (eqb n 12 || (leb 4 n && leb n 7)))
 
 module _ (a : Arch) (s : System) where
   -- The copy of `Faults` that holds an exception, for the state `secure`.
@@ -133,6 +138,13 @@ module _ (a : Arch) (s : System) where
   abbrev ready : Faults → ℕ
   ready f = bit_and f.pending (0xff0f + bit_and f.enabled 0xf0)
 
+  -- Which of two exceptions is taken first: by priority, then by number, then Secure before Non-secure.
+  unfoldable pub before : Exception → Exception → Bool
+  before d e =
+      let p : ℕ = priority false d in let q : ℕ = priority false e in
+      cond (not (eqb p q)) (ltb p q)
+        (cond (not (eqb d.number e.number)) (ltb d.number e.number) (d.secure && not e.secure))
+
   better : Option (Exception × ℕ) → Exception → Option (Exception × ℕ)
   better none e = some (e, priority false e)
   better (some (d, p)) e = let q : ℕ = priority false e in cond
@@ -143,9 +155,13 @@ module _ (a : Arch) (s : System) where
   unfolding better
   due = elim all [ none ↦ none | some (e, p) ↦ some e ]
     where
+      -- Non-secure state takes a HardFault only if AIRCR.BFHFNMINS gives it the faults.
+      nonsecure_ready : ℕ
+      nonsecure_ready = bit_and (ready s.faults.nonsecure)
+          (cond (a.security && not s.faults_nonsecure) 0xfff7 0xffff)
       system_ones : Option (Exception × ℕ)
       system_ones =
-          List.over 16 0 (ready s.faults.nonsecure)
+          List.over 16 0 nonsecure_ready
             (λ n best. better best (record { number = n; secure = false }))
             (List.over 16 0 (ready s.faults.secure)
               (λ n best. better best (record { number = n; secure = is_banked n || owner n })) none)

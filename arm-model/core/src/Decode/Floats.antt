@@ -12,6 +12,16 @@ from std.List use List, [], ◌∷◌
 abbrev row : (mask value : ℕ) → (ℕ → Decoded) → Row
 row mask value f = record { mask = mask; value = value; meaning = λ c w. f w }
 
+-- These must not stand in an IT block.
+abbrev row_outside : (mask value : ℕ) → (ℕ → Decoded) → Row
+row_outside mask value f = record {
+  mask = mask; value = value; meaning = λ c w. cond c.in_block unpredictable (f w);
+}
+
+-- Bits that should be zero where they have no meaning.
+abbrev zeros : ℕ → Bool
+zeros w = is (bits w 0 4) 0
+
 -- An encoding without a meaning still counts as an access to coprocessor 10, which may be closed.
 abbrev absent : ℕ → Decoded
 absent w = instruction (Instr.coprocessor
@@ -149,15 +159,15 @@ arithmetic = [
 
 pub added_by_v5 : List Row
 added_by_v5 = [
-  row 0xff800e50 0xfe000a00 (λ w. three w
+  row_outside 0xff800e50 0xfe000a00 (λ w. three w
       (FloatInstr.select (wide w) (bits w 20 2) (d w) (n w) (m w))),
-  row 0xffb00e10 0xfe800a00 (λ w. two_ways w
+  row_outside 0xffb00e10 0xfe800a00 (λ w. two_ways w
       (FloatInstr.binary (wide w) Binary.maxnm (d w) (n w) (m w))
       (FloatInstr.binary (wide w) Binary.minnm (d w) (n w) (m w))),
-  row 0xffbc0ed0 0xfeb80a40 (λ w. two w
+  row_outside 0xffbc0ed0 0xfeb80a40 (λ w. two w
       (FloatInstr.round_whole (wide w) (HowRounded.by_instruction (directed (bits w 16 2))) false
         (d w) (m w))),
-  row 0xffbc0e50 0xfebc0a40 (λ w. cond (wide w && not (leb (m w) 15)) (absent w)
+  row_outside 0xffbc0e50 0xfebc0a40 (λ w. cond (wide w && not (leb (m w) 15)) (absent w)
       (yes (FloatInstr.to_whole (wide w) (HowRounded.by_instruction (directed (bits w 16 2)))
         (flag w 7) (d_as false w) (m w)))),
   row 0 0 absent
@@ -165,14 +175,14 @@ added_by_v5 = [
 
 pub moves : List Row
 moves = [
-  row 0xfff00f7f 0xee000a10 (λ w. if_ok (plain (bits w 12 4))
+  row 0xfff00f10 0xee000a10 (λ w. if_ok (plain (bits w 12 4) && zeros w && is (bits w 5 2) 0)
       (FloatInstr.from_core (n_as false w) (reg w 12 4))),
-  row 0xfff00f7f 0xee100a10 (λ w. if_ok (plain (bits w 12 4))
+  row 0xfff00f10 0xee100a10 (λ w. if_ok (plain (bits w 12 4) && zeros w && is (bits w 5 2) 0)
       (FloatInstr.to_core (reg w 12 4) (n_as false w))),
   -- One half of a double register
-  row 0xffd00f7f 0xee000b10 (λ w. cond (flag w 7) (absent w) (if_ok (plain (bits w 12 4))
+  row 0xffd00f70 0xee000b10 (λ w. cond (flag w 7) (absent w) (if_ok (plain (bits w 12 4) && zeros w)
       (FloatInstr.from_core (2 * bits w 16 4 + bits w 21 1) (reg w 12 4)))),
-  row 0xffd00f7f 0xee100b10 (λ w. cond (flag w 7) (absent w) (if_ok (plain (bits w 12 4))
+  row 0xffd00f70 0xee100b10 (λ w. cond (flag w 7) (absent w) (if_ok (plain (bits w 12 4) && zeros w)
       (FloatInstr.to_core (reg w 12 4) (2 * bits w 16 4 + bits w 21 1)))),
   row 0xffff0fff 0xeee10a10 (λ w. if_ok (plain (bits w 12 4)) (FloatInstr.write_status (reg w 12 4))),
   row 0xffff0fff 0xeef10a10 (λ w. if_ok (not (is (bits w 12 4) 13))
@@ -197,8 +207,13 @@ one_or_two w = cond (wide w) 2 1
 
 pub transfers : List Row
 transfers = [
-  row 0xffb00fff 0xec200a00 (λ w. cond (flag w 22) (absent w) (if_ok (not (is (bits w 16 4) 15) && is (bits w 12 4) 0) (FloatInstr.lazy_store (reg w 16 4)))),
-  row 0xffb00fff 0xec300a00 (λ w. cond (flag w 22) (absent w) (if_ok (not (is (bits w 16 4) 15) && is (bits w 12 4) 0) (FloatInstr.lazy_load (reg w 16 4)))),
+  -- VLSTM and VLLDM
+  row 0xffb00f80 0xec200a00 (λ w. cond (flag w 22) (absent w)
+      (if_ok (not (is (bits w 16 4) 15) && is (bits w 12 4) 0 && is (bits w 0 7) 0)
+        (FloatInstr.lazy_store (reg w 16 4)))),
+  row 0xffb00f80 0xec300a00 (λ w. cond (flag w 22) (absent w)
+      (if_ok (not (is (bits w 16 4) 15) && is (bits w 12 4) 0 && is (bits w 0 7) 0)
+        (FloatInstr.lazy_load (reg w 16 4)))),
   row 0xfff00ed0 0xec400a10 (λ w.
       let at : ℕ = cond (wide w) (2 * m w) (m w) in
       cond (not (leb at 31)) (absent w)

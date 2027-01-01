@@ -7,7 +7,7 @@ use ArmM.Machine.Memory
 from ArmM.Machine.Memory use Origin
 from ArmM.Machine.Prog use Fault, SecurityFault
 use ArmM.Machine.Protection
-from ArmM.Machine.Protection use Wish, default_runs, within
+from ArmM.Machine.Protection use Wish, may_run, within
 from ArmM.Machine.Request use MemoryType
 from ArmM.Machine.Sem use Implementation
 use ArmM.State.Banked
@@ -26,9 +26,10 @@ from std.List use List, [], map, ◌∷◌
 from std.Option use none, some
 from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
 
--- Code runs only from these two ranges, whatever the regions say: the model goes by the default map.
+-- Code can't run from the system's own space at the top, whatever the regions say. So the first case
+-- covers the second, which stays for programs that name it.
 pub data CanRun (region : Region Rights) : Type 0 where
-  in_low : region.start + region.size ≤ 0x40000000 → CanRun region
+  in_low : region.start + region.size ≤ 0xe0000000 → CanRun region
   in_middle : 0x60000000 ≤ region.start → region.start + region.size ≤ 0xa0000000 → CanRun region
 
 -- What an MPU region can say: whole blocks of 32 bytes, at least one, that can be read. It has no
@@ -132,14 +133,14 @@ matches_region k small r is a =
 runs_there : (r : Region Rights)
     → IsRegion r
     → (a : ℕ) → contains r a ≡ true
-    → (r.what.executes && default_runs a) ≡ r.what.executes
+    → (r.what.executes && may_run a) ≡ r.what.executes
 runs_there r is a here = go r.what.executes is.can_run
   where
-    go : (runs : Bool) → (runs ≡ true → CanRun r) → (runs && default_runs a) ≡ runs
+    go : (runs : Bool) → (runs ≡ true → CanRun r) → (runs && may_run a) ≡ runs
     go false _ = refl
     go true can = by (can refl)
       where
-        by : CanRun r → default_runs a ≡ true
+        by : CanRun r → may_run a ≡ true
         by (in_low low) = grind only (here, low)
         by (in_middle low high) = grind only (here, low, high)
 
@@ -156,15 +157,15 @@ allows_same k r is a here access =
       ap (λ x. eqb x 1) low.2 ∙ is_set r.what.is_shared in
     let writes : eqb ((registers_for k r).rbar / 4 % 2) 0 ≡ r.what.writes =
       ap (λ x. eqb x 0) low.1 ∙ is_clear r.what.writes in
-    let runs : (eqb ((registers_for k r).rbar % 2) 0 && default_runs a) ≡ r.what.executes =
-      ap (λ x. eqb x 0 && default_runs a) low.3
-      ∙ ap (λ b. b && default_runs a) (is_clear r.what.executes)
+    let runs : (eqb ((registers_for k r).rbar % 2) 0 && may_run a) ≡ r.what.executes =
+      ap (λ x. eqb x 0 && may_run a) low.3
+      ∙ ap (λ b. b && may_run a) (is_clear r.what.executes)
       ∙ runs_there r is a here in
     ap
       (λ x.
         (access.is_privileged || x)
         && allowed_kind access.kind true (eqb ((registers_for k r).rbar / 4 % 2) 0)
-            (eqb ((registers_for k r).rbar % 2) 0 && default_runs a))
+            (eqb ((registers_for k r).rbar % 2) 0 && may_run a))
       reaches
     ∙ λ i.
         (access.is_privileged || r.what.is_shared)
@@ -307,15 +308,18 @@ acts_negative i c o = elim o.negative [
 
 -- The order in which `Memory.judge` counts faults, for an aligned access that the security units
 -- let through.
-verdict : (allowed is_device : Bool) (unaligned outside refused : Fault)
+verdict : (applies allowed is_device : Bool) (unaligned outside refused : Fault)
     → cond
-        (allowed && is_device && false)
+        (applies && is_device && false)
         (some unaligned)
         (cond false (some outside) (cond (not allowed) (some refused) none))
       ≡ cond allowed none (some refused)
-verdict true true _ _ _ = refl
-verdict true false _ _ _ = refl
-verdict false _ _ _ _ = refl
+verdict true true true _ _ _ = refl
+verdict true true false _ _ _ = refl
+verdict true false true _ _ _ = refl
+verdict true false false _ _ _ = refl
+verdict false true _ _ _ _ = refl
+verdict false false _ _ _ _ = refl
 
 opened : {A : Type 0} (b c : Bool) (a x : A) → cond b (some a) none ≡ cond c (some a) none → b ≡ c
 opened true true a x e = refl
@@ -339,7 +343,7 @@ pub loads_and_stores : (i : Implementation) (c : Core) (access : Access) (o : Or
     → a < 2 ^ 32
     → is_unchecked a ≡ false
     → (Memory.judge i c (wish access).writes true o (Bits.word a) size).refusal
-      ≡ cond (permits regions access a) none (some (Fault.protection o.why (Bits.word a)))
+      ≡ cond (permits regions access a) none (some (Fault.protection o.why o.from_secure (Bits.word a)))
 unfolding Memory.judge
 loads_and_stores i c access o a size loads privileged reachable regions enforces low checked =
     let asked : Wish = record {
@@ -356,10 +360,10 @@ loads_and_stores i c access o a size loads privileged reachable regions enforces
       Protection.protect i.arch c.system (acts_negative i c o) o.from_secure false (wish access)
         (Bits.word a) in
     rw (same, reachable)
-      (verdict answer.allowed
+      (verdict (Protection.applies answer) answer.allowed
           (elim answer.kind [ MemoryType.device ↦ true | MemoryType.normal _ ↦ false ])
           Fault.unaligned (Fault.security SecurityFault.bad_access (Bits.word a))
-          (Fault.protection o.why (Bits.word a))
-        ∙ ap (λ b. cond b none (some (Fault.protection o.why (Bits.word a))))
+          (Fault.protection o.why o.from_secure (Bits.word a))
+        ∙ ap (λ b. cond b none (some (Fault.protection o.why o.from_secure (Bits.word a))))
             (opened answer.allowed (permits regions access a) a a
               (enforces access a (low, checked))))
