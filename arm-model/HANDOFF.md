@@ -31,7 +31,7 @@ Nothing is parked on another branch.
 4. **Smaller gaps,** all listed in `COVERAGE.md`: the trace macrocell and cross trigger beyond their registers, ACTLR, CPPWR, bus errors that come late, pinned lines of the flash cache and its memory, writes through the flash windows, GPIO shared between the security states (`GPIO_NSMASK`, which belongs to the access control), and coprocessor 5 from Non-secure code.
 5. **Release 0.3.0:** it breaks code, and the README lists how. Add it to the table in the top README, to `CHANGELOG.md` and to `tags.sh`. Pushing tags was refused (HTTP 403) from where this was written, so the tags that `tags.sh` lists may still be missing: `DRY_RUN=1 ./tags.sh` says which.
 
-The devices (`chips/rp2350/devices`, `peripherals`) and the lowering (`../lowering`) are separate pieces of work with plans of their own, and others may be pushing to them. Keep `SCOPE.md` and `COVERAGE.md` true as things change.
+The devices (`chips/rp2350/devices`, `peripherals`) and the lowering (`../lowering`) are separate pieces of work with [a handoff](chips/rp2350/devices/HANDOFF.md) [of their own](../lowering/HANDOFF.md), and others may be pushing to them. Keep `SCOPE.md` and `COVERAGE.md` true as things change.
 
 ## Setting up
 
