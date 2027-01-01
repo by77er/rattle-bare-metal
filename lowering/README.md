@@ -30,6 +30,7 @@ It takes Rattle's MIR straight to Thumb, for targets with 32- or 64-bit pointers
 | `Pieces`, `Calling` | Each kind of statement, and a call from its arguments to its result | proved |
 | `Correct` | That the compiler is right | proved |
 | `Linking` | Several functions in one piece of memory, and that each call finds its function there | proved |
+| `Stores` | That a chip's memory, kept as words, holds the bytes that the proof speaks of | proved |
 | `Logs`, `Aboard` | One processor of a whole machine that runs compiled code, while devices and interrupt lines act in between | proved |
 | `Chips` | That a compiled program on such a machine does what MIR may do | proved |
 | `Examples` | The code of two small functions, one of which calls itself | |
@@ -55,7 +56,19 @@ So far the compiler takes:
 
 It gives no code for anything else, such as division, shifts, casts, fields, switches and calls through pointers. Those come next.
 
-Proved means that AnTT checks it, with no axiom. It is about the Arm model, which was compared with simulators and not with a chip. What the theorems ask of the chip is a premise (`Running` in [`States`](thumb/src/States.antt), and `Host` in [`Aboard`](thumb/src/Aboard.antt)). [`rp2350`](rp2350) shows that the RP2350's processors meet their part of it as a reset leaves them. Its memory and registers are still to come, and no startup code sets anything up.
+Proved means that AnTT checks it, with no axiom. It is about the Arm model, which was compared with simulators and not with a chip. What the theorems ask of the chip is a premise (`Running` in [`States`](thumb/src/States.antt), and `Host` in [`Aboard`](thumb/src/Aboard.antt)). [`rp2350`](rp2350) has its own part below. No startup code sets anything up yet.
+
+## On the RP2350
+
+[`rp2350`](rp2350) shows that the model of this chip, with all devices it has so far, keeps the promises of `Host` ([`Board`](rp2350/src/Board.antt)). That holds as long as:
+
+- **Processor:** it is as a reset leaves it, which [`Processor`](rp2350/src/Processor.antt) proves: Secure, privileged, with the MPU, the SAU and all interrupts off. The other processor is off.
+- **Memory:** code is in the first 32 MB of flash, and data is in the SRAM.
+- **Registers:** the program uses only those in [`Registers`](rp2350/src/Registers.antt), a word at a time: the GPIO's inputs, outputs and output enables, and the raw time of `TIMER0`.
+- **Timer:** startup code has brought `TIMER0` out of its reset.
+- **DMA:** startup code leaves the DMA in its reset, because it would move data on its own.
+
+Everything else on the chip may act as the model lets it, such as clocks, UARTs and PIO. What a register answers isn't promised, so a program must be right for any answer. Registers that only take writes, such as those that set and clear GPIO bits, can't be listed yet, because Rattle's platform has one list for reads and writes.
 
 ## What is tested
 

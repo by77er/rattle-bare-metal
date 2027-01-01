@@ -1,0 +1,193 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- What the devices leave alone, whatever they do by themselves: both memories, what each processor has
+-- for itself, and that the first timer is there to be read.
+use ArmM.Base.List
+from Prim.Native.Nat use bit_or, ℕ, ◌%◌, ◌+◌, ◌^◌
+from RP2350.Bus use World
+use RP2350Devices.Clocks
+use RP2350Devices.Devices as Periphery
+from RP2350Devices.Devices use Devices, Happening
+use RP2350Devices.Resets
+from RP2350Devices.Resets use Resets
+use RP2350Devices.Timer
+from RP2350Devices.Timer use Timer
+from RP2350Devices.Uart use Uart
+from native.Bits use test_bit-bit_or, test_bit-two-pow, test_bit_def
+from native.Bool use eqb, eqb-eq-false_iff, eqb-eq-true_iff, ltb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.Path use refl, sym, ◌∙◌, ◌≡◌
+
+-- The first timer has left its reset, and nobody has locked it. The DMA, which would move data on its
+-- own, is held in reset.
+pub record Settled (d : Devices) : Type 0 where
+  pub ready : Resets.is_ready Resets.timer0 d.resets ≡ true
+  pub unlocked : d.timer0.locked ≡ false
+  pub no_copies :
+      (Resets.is_held Resets.dma d.resets ≡ true) × (Resets.is_ready Resets.dma d.resets ≡ false)
+
+pub record Left_alone (s t : World Devices) : Type 0 where
+  pub flash : t.flash ≡ s.flash
+  pub sram : t.sram ≡ s.sram
+  pub private : t.private ≡ s.private
+  pub rcp : t.rcp ≡ s.rcp
+  pub settled : Settled s.devices → Settled t.devices
+
+only_devices : (s : World Devices) (d : Devices)
+    → (Settled s.devices → Settled d)
+    → Left_alone s (record s { devices = d })
+only_devices s d settled = record {
+  flash = refl;
+  sram = refl;
+  private = refl;
+  rcp = refl;
+  settled = settled;
+}
+
+either :
+    {s t u : World Devices} (b : Bool) → Left_alone s t → Left_alone s u → Left_alone s (cond b t u)
+either true one _ = one
+either false _ other = other
+
+one_of : {d e : Devices} (b : Bool) → Settled d → Settled e → Settled (cond b d e)
+one_of true one _ = one
+one_of false _ other = other
+
+-- The clock and the alarms of a timer don't lock it.
+ticked : (b : Bool) (t : Timer) → (cond b (Timer.tick t) t).locked ≡ t.locked
+unfolding Timer.tick Timer.ring
+ticked false t = refl
+ticked true t = by_pause t.paused
+  where
+    by_pause : (b : Bool)
+        → (cond b t (record (Timer.ring t) { time = (t.time + 1) % 0x10000000000000000 })).locked
+          ≡ t.locked
+    by_pause true = refl
+    by_pause false = refl
+
+with_uart : {d : Devices} (u : ℕ) (x : Uart) → Settled d → Settled (Periphery.with_uart d u x)
+with_uart u x t =
+    one_of (eqb u 0) (record { ready = t.ready; unlocked = t.unlocked; no_copies = t.no_copies })
+      (record { ready = t.ready; unlocked = t.unlocked; no_copies = t.no_copies })
+
+has_or : (a b i : ℕ) → List.has (bit_or a b) i ≡ (List.has a i || List.has b i)
+unfolding List.has
+has_or a b i =
+    rw (← test_bit_def (bit_or a b) i, ← test_bit_def a i, ← test_bit_def b i)
+      (test_bit-bit_or a b i)
+
+released_too : (n : ℕ) (r : Resets)
+    → Resets.is_ready Resets.timer0 r ≡ true
+    → Resets.is_ready Resets.timer0 (Resets.release n r) ≡ true
+unfolding Resets.release
+released_too n r ready = by_case (ltb n 29 && not (List.has r.held n))
+  where
+    by_case : (b : Bool)
+        → Resets.is_ready Resets.timer0 (cond b (record r { ready = bit_or r.ready (2 ^ n) }) r)
+          ≡ true
+    by_case true = rw (has_or r.ready (2 ^ n) 23, ready) refl
+    by_case false = ready
+
+still_held : (n : ℕ) (r : Resets)
+    → Resets.is_held Resets.dma r ≡ true
+    → Resets.is_held Resets.dma (Resets.release n r) ≡ true
+unfolding Resets.release
+still_held n r held = by_case (ltb n 29 && not (List.has r.held n))
+  where
+    by_case : (b : Bool)
+        → Resets.is_held Resets.dma (cond b (record r { ready = bit_or r.ready (2 ^ n) }) r) ≡ true
+    by_case true = held
+    by_case false = held
+
+-- What is held isn't released.
+not_released : (n : ℕ) (r : Resets)
+    → (Resets.is_held Resets.dma r ≡ true) × (Resets.is_ready Resets.dma r ≡ false)
+    → Resets.is_ready Resets.dma (Resets.release n r) ≡ false
+unfolding Resets.release List.has
+not_released n r (held, off) = by_number (eqb n 2) refl
+  where
+    by_case : (b : Bool)
+        → eqb 2 n ≡ false
+        → Resets.is_ready Resets.dma (cond b (record r { ready = bit_or r.ready (2 ^ n) }) r)
+          ≡ false
+    by_case true other =
+        rw (has_or r.ready (2 ^ n) 2, off, ← test_bit_def (2 ^ n) 2, test_bit-two-pow n 2, other)
+          refl
+    by_case false _ = off
+
+    by_number : (b : Bool) → eqb n 2 ≡ b → Resets.is_ready Resets.dma (Resets.release n r) ≡ false
+    by_number true is = rw ((eqb-eq-true_iff n 2).0 is, held) off
+    by_number false is =
+        by_case _ ((eqb-eq-false_iff 2 n).1 λ same. (eqb-eq-false_iff n 2).0 is (sym same))
+
+module _ (crystal_hertz : ℕ) where
+  pub leaves :
+      (h : Happening) (s : World Devices) → Left_alone s (Periphery.happens crystal_hertz h s)
+  unfolding Timer.ring Periphery.happens Periphery.after_reference Periphery.after_system
+      Periphery.after_baud
+  leaves Happening.crystal_cycle s =
+      only_devices s _
+        λ t. record { ready = t.ready; unlocked = t.unlocked; no_copies = t.no_copies }
+  leaves Happening.reference_cycle s = record {
+    flash = refl;
+    sram = refl;
+    private = refl;
+    rcp = refl;
+    settled = λ t. one_of (not (Clocks.reference_runs crystal_hertz s.devices.clocks)) t (record {
+      ready = t.ready;
+      unlocked = ticked _ s.devices.timer0 ∙ t.unlocked;
+      no_copies = t.no_copies;
+    });
+  }
+  leaves Happening.system_cycle s =
+      either (not (Clocks.system_runs crystal_hertz s.devices.clocks))
+        (only_devices s s.devices λ t. t)
+        (record {
+          flash = refl;
+          sram = refl;
+          private = refl;
+          rcp = refl;
+          settled = λ t. record {
+            ready = t.ready;
+            unlocked = ticked _ s.devices.timer0 ∙ t.unlocked;
+            no_copies = t.no_copies;
+          };
+        })
+  leaves (Happening.baud u starts) s = only_devices s _ λ t. one_of _ (with_uart (u % 2) _ t) t
+  leaves (Happening.released n) s =
+      either _
+        (only_devices s _ λ t. record {
+          ready = released_too n s.devices.resets t.ready;
+          unlocked = t.unlocked;
+          no_copies = (still_held n s.devices.resets t.no_copies.0,
+              not_released n s.devices.resets t.no_copies);
+        })
+        (only_devices s s.devices λ t. t)
+  leaves Happening.reference_follows s =
+      only_devices s _
+        λ t. record { ready = t.ready; unlocked = t.unlocked; no_copies = t.no_copies }
+  leaves Happening.system_follows s =
+      only_devices s _
+        λ t. record { ready = t.ready; unlocked = t.unlocked; no_copies = t.no_copies }
+  leaves (Happening.clock_follows n) s =
+      only_devices s _
+        λ t. record { ready = t.ready; unlocked = t.unlocked; no_copies = t.no_copies }
+  leaves (Happening.pll_locks n) s = either _ (only_devices s s.devices λ t. t) (
+      only_devices s _
+        λ t. record { ready = t.ready; unlocked = t.unlocked; no_copies = t.no_copies })
+  leaves (Happening.pll_slips n notes) s =
+      only_devices s _
+        λ t. record { ready = t.ready; unlocked = t.unlocked; no_copies = t.no_copies }
+  leaves (Happening.generator_follows k phase) s =
+      only_devices s _
+        λ t. record { ready = t.ready; unlocked = t.unlocked; no_copies = t.no_copies }
+  leaves (Happening.alarm_rings n) s = only_devices s _ λ t.
+      one_of (eqb n 0) (record { ready = t.ready; unlocked = t.unlocked; no_copies = t.no_copies })
+        (record { ready = t.ready; unlocked = t.unlocked; no_copies = t.no_copies })
+  leaves (Happening.modem u lines) s = only_devices s _ λ t. with_uart (u % 2) _ t
+  leaves (Happening.noise m) s =
+      only_devices s _
+        λ t. record { ready = t.ready; unlocked = t.unlocked; no_copies = t.no_copies }
+  leaves (Happening.outside driven high) s =
+      only_devices s _
+        λ t. record { ready = t.ready; unlocked = t.unlocked; no_copies = t.no_copies }
+  leaves (Happening.controller n) s = only_devices s _ λ t. rw t.no_copies.1 t

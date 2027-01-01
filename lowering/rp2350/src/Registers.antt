@@ -1,0 +1,217 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- The first registers that a program may use: pins 0 to 47 and the clock of the first timer. They take
+-- every read and write of a whole word at any time, once the timer has left its reset.
+use ArmM.Base.Bits
+from ArmM.Machine.Request use Access, MemoryType, Purpose
+from ArmM.World.Device use Reply, Requester
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+use RP2350.Bus
+from RP2350.Bus use World
+use RP2350.Sio
+use RP2350Devices.Block
+use RP2350Devices.Devices as Periphery
+from RP2350Devices.Devices use Devices
+use RP2350Devices.Timer
+from ThumbOnRp2350.Happenings use Settled
+from native.Bool use eqb, eqb-eq-true_iff
+from std.Bool use Bool, false, true, ◌||◌
+from std.Path use refl, subst, sym, ◌≡◌
+
+abbrev pub gpio_in : ℕ
+gpio_in = 0xd0000004
+
+abbrev pub gpio_hi_in : ℕ
+gpio_hi_in = 0xd0000008
+
+abbrev pub gpio_out : ℕ
+gpio_out = 0xd0000010
+
+abbrev pub gpio_hi_out : ℕ
+gpio_hi_out = 0xd0000014
+
+abbrev pub gpio_oe : ℕ
+gpio_oe = 0xd0000030
+
+abbrev pub gpio_hi_oe : ℕ
+gpio_hi_oe = 0xd0000034
+
+abbrev pub timer_high : ℕ
+timer_high = 0x400b0024
+
+abbrev pub timer_low : ℕ
+timer_low = 0x400b0028
+
+abbrev pub listed : ℕ → Bool
+listed a =
+    eqb a gpio_in
+    || (eqb a gpio_hi_in
+        || (eqb a gpio_out
+            || (eqb a gpio_hi_out
+                || (eqb a gpio_oe || (eqb a gpio_hi_oe || (eqb a timer_high || eqb a timer_low))))))
+
+data Which (a : ℕ) : Type 0 where
+  in_low : a ≡ gpio_in → Which a
+  in_high : a ≡ gpio_hi_in → Which a
+  out_low : a ≡ gpio_out → Which a
+  out_high : a ≡ gpio_hi_out → Which a
+  enable_low : a ≡ gpio_oe → Which a
+  enable_high : a ≡ gpio_hi_oe → Which a
+  time_high : a ≡ timer_high → Which a
+  time_low : a ≡ timer_low → Which a
+
+-- One of two, where the first is a register.
+first_or :
+    (a n : ℕ) {b : Bool} {P : Type 0} → (eqb a n || b) ≡ true → (a ≡ n → P) → (b ≡ true → P) → P
+first_or a n {b = b} {P = P} one this other = by_case (eqb a n) refl one
+  where
+    by_case : (c : Bool) → eqb a n ≡ c → (c || b) ≡ true → P
+    by_case true is _ = this ((eqb-eq-true_iff a n).0 is)
+    by_case false _ rest = other rest
+
+which : (a : ℕ) → listed a ≡ true → Which a
+which a one = first_or a gpio_in one in_low λ one. first_or a gpio_hi_in one in_high λ one.
+    first_or a gpio_out one out_low λ one. first_or a gpio_hi_out one out_high λ one.
+      first_or a gpio_oe one enable_low λ one. first_or a gpio_hi_oe one enable_high λ one.
+        first_or a timer_high one time_high λ one. time_low ((eqb-eq-true_iff a timer_low).0 one)
+
+-- All of them lie between the peripherals and the SIO.
+pub where_they_are : (a : ℕ) → listed a ≡ true → (0x40000000 ≤ a) × (a + 4 ≤ 0xd0040000)
+where_they_are a one = elim (which a one) [
+  | in_low is ↦ (omega is, omega is)
+  | in_high is ↦ (omega is, omega is)
+  | out_low is ↦ (omega is, omega is)
+  | out_high is ↦ (omega is, omega is)
+  | enable_low is ↦ (omega is, omega is)
+  | enable_high is ↦ (omega is, omega is)
+  | time_high is ↦ (omega is, omega is)
+  | time_low is ↦ (omega is, omega is)
+]
+
+-- It answers, with a number of that many bytes.
+abbrev pub Answered : (size : ℕ) → Reply ℕ → Type 0
+Answered size (Reply.answers v) = v < 256 ^ size
+Answered _ Reply.refuses = ⊥
+Answered _ Reply.stalls = ⊥
+Answered _ Reply.unmodelled = ⊥
+
+pub answer_is : {S : Type 0} {size : ℕ} (r : Reply ℕ × S)
+    → Answered size r.0
+    → (value : ℕ) × (value < 256 ^ size) × (r ≡ (Reply.answers value, r.1))
+answer_is (Reply.answers v, s) fits = (v, fits, refl)
+answer_is (Reply.refuses, s) never = absurd never
+answer_is (Reply.stalls, s) never = absurd never
+answer_is (Reply.unmodelled, s) never = absurd never
+
+-- Accesses as compiled code makes them.
+pub record Usual (x : Access) : Type 0 where
+  pub four : x.size ≡ 4
+  pub secure : x.to_secure ≡ true
+  pub privileged : x.privileged ≡ true
+  pub for_data : x.purpose ≡ Purpose.data_access
+
+small : (v : ℕ) → v % 256 ^ 4 < 256 ^ 4
+small v = omega
+
+module _ (crystal_hertz : ℕ) where
+  abbrev pub writing : Access → ℕ → World Devices → Reply Unit × World Devices
+  writing x v s = (Periphery.bus crystal_hertz).write (Requester.processor 0) x v s
+
+  abbrev pub reading : Access → World Devices → Reply ℕ × World Devices
+  reading x s = (Periphery.bus crystal_hertz).read (Requester.processor 0) x s
+
+  -- Such an access, written out.
+  plain : (address : ℕ) → MemoryType → Bool → Access
+  plain address kind ordered = record {
+    address = Bits.word address;
+    size = 4;
+    to_secure = true;
+    privileged = true;
+    purpose = Purpose.data_access;
+    kind = kind;
+    ordered = ordered;
+  }
+
+  abbrev pub Reads_well : Access → World Devices → Type 0
+  Reads_well x s = Answered x.size (reading x s).0 × ((reading x s).1 ≡ s)
+
+  -- A write changes nothing outside of the SIO.
+  abbrev pub Writes_well : Access → ℕ → World Devices → Type 0
+  Writes_well x v s = writing x v s ≡ (Reply.answers tt, record s { sio = (writing x v s).1.sio })
+
+  read_plain : (a : ℕ) (kind : MemoryType) (ordered : Bool) (s : World Devices)
+      → Settled s.devices
+      → Which a
+      → Reads_well (plain a kind ordered) s
+  unfolding plain Periphery.bus Periphery.read Periphery.place Periphery.read_place Periphery.admits
+      Bus.bus Bus.place Sio.read Sio.read_word Timer.read Block.at Bits.of
+  read_plain a kind ordered s settled (in_low is) =
+      subst (λ n. Reads_well (plain n kind ordered) s) (sym is) (small _, refl)
+  read_plain a kind ordered s settled (in_high is) =
+      subst (λ n. Reads_well (plain n kind ordered) s) (sym is) (small _, refl)
+  read_plain a kind ordered s settled (out_low is) =
+      subst (λ n. Reads_well (plain n kind ordered) s) (sym is) (small _, refl)
+  read_plain a kind ordered s settled (out_high is) =
+      subst (λ n. Reads_well (plain n kind ordered) s) (sym is) (small _, refl)
+  read_plain a kind ordered s settled (enable_low is) =
+      subst (λ n. Reads_well (plain n kind ordered) s) (sym is) (small _, refl)
+  read_plain a kind ordered s settled (enable_high is) =
+      subst (λ n. Reads_well (plain n kind ordered) s) (sym is) (small _, refl)
+  read_plain a kind ordered s settled (time_high is) =
+      subst (λ n. Reads_well (plain n kind ordered) s) (sym is)
+        (rw settled.ready (small _), rw settled.ready refl)
+  read_plain a kind ordered s settled (time_low is) =
+      subst (λ n. Reads_well (plain n kind ordered) s) (sym is)
+        (rw settled.ready (small _), rw settled.ready refl)
+
+  write_plain : (a : ℕ) (kind : MemoryType) (ordered : Bool) (v : ℕ) (s : World Devices)
+      → Settled s.devices
+      → Which a
+      → Writes_well (plain a kind ordered) v s
+  unfolding plain Periphery.bus Periphery.write Periphery.place Periphery.write_place
+      Periphery.admits Bus.bus Bus.place Sio.write Sio.write_word Timer.write Block.at Bits.of
+  write_plain a kind ordered v s settled (in_low is) =
+      subst (λ n. Writes_well (plain n kind ordered) v s) (sym is) refl
+  write_plain a kind ordered v s settled (in_high is) =
+      subst (λ n. Writes_well (plain n kind ordered) v s) (sym is) refl
+  write_plain a kind ordered v s settled (out_low is) =
+      subst (λ n. Writes_well (plain n kind ordered) v s) (sym is) refl
+  write_plain a kind ordered v s settled (out_high is) =
+      subst (λ n. Writes_well (plain n kind ordered) v s) (sym is) refl
+  write_plain a kind ordered v s settled (enable_low is) =
+      subst (λ n. Writes_well (plain n kind ordered) v s) (sym is) refl
+  write_plain a kind ordered v s settled (enable_high is) =
+      subst (λ n. Writes_well (plain n kind ordered) v s) (sym is) refl
+  write_plain a kind ordered v s settled (time_high is) =
+      subst (λ n. Writes_well (plain n kind ordered) v s) (sym is)
+        (rw (settled.ready, settled.unlocked) refl)
+  write_plain a kind ordered v s settled (time_low is) =
+      subst (λ n. Writes_well (plain n kind ordered) v s) (sym is)
+        (rw (settled.ready, settled.unlocked) refl)
+
+  written_out : (x : Access) → Usual x → plain x.address.val x.kind x.ordered ≡ x
+  unfolding plain
+  written_out x it = λ i. record x {
+    address = Bits.of-val x.address i;
+    size = sym it.four i;
+    to_secure = sym it.secure i;
+    privileged = sym it.privileged i;
+    purpose = sym it.for_data i;
+  }
+
+  pub reads_well : (x : Access) (s : World Devices)
+      → Usual x
+      → Settled s.devices
+      → listed x.address.val ≡ true
+      → Reads_well x s
+  reads_well x s it settled one =
+      subst (λ x. Reads_well x s) (written_out x it)
+        (read_plain x.address.val x.kind x.ordered s settled (which x.address.val one))
+
+  pub writes_well : (x : Access) (v : ℕ) (s : World Devices)
+      → Usual x
+      → Settled s.devices
+      → listed x.address.val ≡ true
+      → Writes_well x v s
+  writes_well x v s it settled one =
+      subst (λ x. Writes_well x v s) (written_out x it)
+        (write_plain x.address.val x.kind x.ordered v s settled (which x.address.val one))

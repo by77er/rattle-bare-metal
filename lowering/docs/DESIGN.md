@@ -87,7 +87,7 @@ The aim is all of MIR that a bare chip can run, on both Arm cores. Each step com
 1. **Bodies without calls:** integers, `bool`s and pointers, loads and stores, conditions, blocks, loops, `exit`, `return` and aborts. Done.
 2. **Device registers,** one load or store each, and the list of them in the theorem. Done.
 3. **Functions:** calls, arguments, results, frames and the check for room, and generic functions by copies. Done.
-4. **The chip's premises:** that the RP2350 with its memory map and devices meets what the theorem asks of a processor (`Ground`) and of its devices (`Fitted`).
+4. **The chip's premises:** that the RP2350 with its memory map and devices meets what the theorem asks of a processor (`Ground`) and of its devices (`Host`). Done for its flash, SRAM and first registers.
 5. **The rest of the values:** structs, enums and arrays, which are bytes too, the other operators, `switch`, storage on the stack, statics and tables, calls through pointers and `dyn`, and 128-bit integers and vectors as routines.
 6. **Whole programs:** the claim of Rattle's verdict, `IsVerified`, carried to the chip.
 7. **A bootable image:** startup code, and the block that the RP2350's boot ROM looks for.

@@ -9,7 +9,7 @@ use ArmM.Exception.Priority
 use ArmM.Machine.Memory
 use ArmM.Machine.Protection
 from ArmM.Machine.Protection use Attribution, Wish
-from ArmM.Machine.Request use Purpose
+from ArmM.Machine.Request use Access, Purpose
 from ArmM.Machine.Sem use Fixed
 use ArmM.Outside
 use ArmM.Reset
@@ -30,32 +30,34 @@ from std.Logic use inl
 from std.Option use none
 from std.Path use refl, ◌≡◌
 
--- Registers of devices are those that a program may use, out of all between the peripherals and the SIO.
-pub record Registers : Type 0 where
+-- The first window on the flash, without the 16 MB behind it that the chip's model leaves open.
+abbrev pub flash : Area
+flash = record { start = 0x10000000; end = 0x12000000 }
+
+-- What a program has of the chip.
+pub record Layout : Type 0 where
+  -- Its code is somewhere in flash. What starts it and what it stops at are outside of that.
+  pub code : Area
+  pub in_flash : (0x10000000 ≤ code.start) × (code.end ≤ 0x12000000)
+  -- The registers that it may use, out of all between the peripherals and the SIO.
   pub has : (address size : ℕ) → Bool
   pub there : (address size : ℕ)
       → has address size ≡ true
       → (0x40000000 ≤ address) × (address + size ≤ 0xd0040000)
 
--- The first window on the flash, without the 16 MB behind it that the chip's model leaves open.
-abbrev pub flash : Area
-flash = record { start = 0x10000000; end = 0x12000000 }
-
 -- Its ten banks together.
 abbrev pub sram : Area
 sram = record { start = 0x20000000; end = 0x20082000 }
 
-abbrev is_data : Purpose → Bool
+abbrev pub is_data : Purpose → Bool
 is_data why = elim why [ Purpose.data_access ↦ true | _ ↦ false ]
 
-abbrev pub places : Registers → Places
-places g = record {
-  code = flash;
-  ram = sram;
-  devices = g.has;
-  -- Those that no device refuses for what they are. Devices after a reset answer nothing else.
-  fits = λ x. x.to_secure && x.privileged && is_data x.purpose;
-}
+-- Accesses that no device refuses for what they are. Devices after a reset answer nothing else.
+abbrev pub fits : Access → Bool
+fits x = x.to_secure && x.privileged && is_data x.purpose
+
+abbrev pub places : Layout → Places
+places g = record { code = g.code; ram = sram; devices = g.has; fits = fits }
 
 -- What ends before all devices start has none of their registers in it.
 below : (a : Area) (at size : ℕ)
@@ -75,16 +77,17 @@ one_region at size inside =
     let here : at.val / 0x20000000 ≡ 1 = omega (low, high) in
     let there : (at.val + (size - 1)) / 0x20000000 ≡ 1 = omega (low, high) in rw (here, there) refl
 
-pub sites : (g : Registers) → Sites Chip.processor (places g)
+pub sites : (g : Layout) → Sites Chip.processor (places g)
 unfolding Chip.processor
 sites g = record {
   mainline = refl;
   ram_in_one_region = one_region;
-  code_fits = omega;
+  code_fits = omega g.in_flash;
   ram_fits = omega;
-  devices_apart = λ at size some inside. (below flash at size some omega (g.there at size inside).0,
-      below sram at size some omega (g.there at size inside).0);
-  apart = inl omega;
+  devices_apart = λ at size some inside.
+      (below g.code at size some (omega g.in_flash) (g.there at size inside).0,
+        below sram at size some omega (g.there at size inside).0);
+  apart = inl (omega g.in_flash);
 }
 
 -- How a processor is when it comes out of a reset, and compiled code leaves it. Interrupts may be
@@ -124,7 +127,7 @@ stands_aside : {A : Type 0} (a b : Bool) {x y : A} → cond (a || true || b) x y
 stands_aside true b = refl
 stands_aside false b = refl
 
-module _ (g : Registers) (s : System) (r : Regs) (plain : Plain s r) where
+module _ (g : Layout) (s : System) (r : Regs) (plain : Plain s r) where
   none_due : (now : ℕ) → Priority.preempts Chip.processor.arch s now ≡ none
   unfolding Chip.processor Priority.preempts Priority.due List.over
   none_due now =
@@ -164,7 +167,7 @@ module _ (g : Registers) (s : System) (r : Regs) (plain : Plain s r) where
   unfolding Protection.by_default Protection.default_kind
   ground = record {
     quiet = none_due _;
-    code_own = λ at inside. owned true at (omega (covered flash at.val 2 inside));
+    code_own = λ at inside. owned true at (omega (g.in_flash, covered g.code at.val 2 inside));
     code_open = λ at inside.
         rw
           (by_map
@@ -174,7 +177,8 @@ module _ (g : Registers) (s : System) (r : Regs) (plain : Plain s r) where
                 privileged = Regs.privileged_in r r.secure;
               })
               at,
-            (ltb-eq-true_iff at.val 0x40000000).1 (omega (covered flash at.val 2 inside)))
+            (ltb-eq-true_iff at.val 0x40000000).1
+              (omega (g.in_flash, covered g.code at.val 2 inside)))
           refl;
     ram = opens (covers sram) λ at size inside. omega (covered sram at.val size inside);
     devices = opens g.has λ at size inside. omega (g.there at.val size inside);

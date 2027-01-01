@@ -1,0 +1,392 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- The RP2350 with its devices keeps what compiled code asks of a chip.
+use ArmM.Base.Bits
+use ArmM.Exception.Faults
+from ArmM.Machine.Request use Access, Purpose
+use ArmM.Outside
+from ArmM.State.Core use Core
+from ArmM.State.System use System
+use ArmM.World.Board
+from ArmM.World.Board use Processor, Running
+use ArmM.World.Device
+from ArmM.World.Device use Reply, Requester, Transfer
+use ArmM.World.Store
+use BarePlatform.Calls
+from Prim.Native.Nat use bit_or, suc, zero, ℕ, ◌%◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+use RP2350.Bus
+from RP2350.Bus use World
+from RP2350.Chip use arch
+use RP2350Devices.Chip as Whole
+use RP2350Devices.Clocks
+use RP2350Devices.Devices as Periphery
+from RP2350Devices.Devices use Devices
+from ThumbLowering.Aboard use Host
+from ThumbLowering.Bytes use outside, read_number, same_read
+from ThumbLowering.Ground use Here, core_of
+from ThumbLowering.Reaching use covered, covering
+from ThumbLowering.Stores use Keeps, loaded, stored
+from ThumbLowering.World use Area, Touch, covers, is_size, is_whole
+from ThumbOnRp2350.Happenings use Settled, leaves
+use ThumbOnRp2350.Processor
+from ThumbOnRp2350.Processor use Plain, after_tick, fits, flash, ground, places, sram
+use ThumbOnRp2350.Registers
+from ThumbOnRp2350.Registers use answer_is, listed, reading, reads_well, where_they_are, writes_well
+from native.Bits use bit_and-zero
+from native.Bool use eqb, eqb-eq-true_iff, leb, leb-eq-false_iff, leb-eq-true_iff, ltb-eq-true_iff
+from std.Bool use Bool, and-false, cond, false, not, true, true≢false, ◌&&◌, ◌||◌
+from std.List use List
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- Each of the registers is a word. What a read gives isn't promised.
+abbrev pub has : (address size : ℕ) → Bool
+has address size = eqb size 4 && listed address
+
+pub some_value : (w : Calls.Width) → 0 < Calls.limit w
+some_value Calls.byte = omega
+some_value Calls.half = omega
+some_value Calls.word = omega
+
+abbrev pub platform : Calls.Chip
+platform = record {
+  has = λ r. has r.address r.width;
+  answers = λ _ _ _. true;
+  can_answer = λ _ w _. (0, some_value w, refl);
+}
+
+both : (a b : Bool) → (a && b) ≡ true → (a ≡ true) × (b ≡ true)
+both true b is = (refl, is)
+both false b is = absurd (true≢false (sym is))
+
+pub there : (address size : ℕ)
+    → has address size ≡ true
+    → (0x40000000 ≤ address) × (address + size ≤ 0xd0040000)
+there address size one =
+    let (four, known) = both _ _ one in
+    let (low, high) = where_they_are address known in
+    (low, omega (high, (eqb-eq-true_iff size 4).0 four))
+
+-- A program with its code here, and with those registers.
+abbrev pub layout :
+    (code : Area) → (0x10000000 ≤ code.start) × (code.end ≤ 0x12000000) → Processor.Layout
+layout code in_flash = record { code = code; in_flash = in_flash; has = has; there = there }
+
+-- The first 32 MB of the flash, as the chip keeps them.
+abbrev own_flash : Area
+own_flash = record { start = 0; end = 0x2000000 }
+
+pub record Shows (s : World Devices) (bytes : ℕ → ℕ) (log : List Touch) : Type 0 where
+  pub flash_is : Keeps own_flash s.flash λ at. bytes (0x10000000 + at)
+  pub sram_is : Keeps sram s.sram bytes
+  pub trusted : s.rcp.first.alarm ≡ false
+  pub not_urgent : s.private.first.nmi ≡ 0
+  pub settled : Settled s.devices
+
+abbrev pub Fit : Core → Type 0
+Fit b = Plain b.system b.regs
+
+-- ## What arrives between two instructions
+
+usual : (x : Access) → fits x ≡ true → x.size ≡ 4 → Registers.Usual x
+usual x right four =
+    let (one, main) = both (x.to_secure && x.privileged) _ right in
+    let (secure, privileged) = both x.to_secure x.privileged one in
+    record {
+      four = four;
+      secure = secure;
+      privileged = privileged;
+      for_data = by_purpose x.purpose main;
+    }
+  where
+    by_purpose : (why : Purpose) → Processor.is_data why ≡ true → why ≡ Purpose.data_access
+    by_purpose Purpose.data_access _ = refl
+    by_purpose Purpose.fetching never = absurd (true≢false (sym never))
+    by_purpose Purpose.stacking never = absurd (true≢false (sym never))
+    by_purpose Purpose.vector_read never = absurd (true≢false (sym never))
+
+-- ## Memory
+
+some_size : (at size : ℕ) → is_whole at size ≡ true → 0 < size
+unfolding is_whole
+some_size at zero whole = absurd (true≢false (sym whole))
+some_size at (suc size) whole = omega
+
+-- The flash is seen from 0x10000000 on.
+in_window : (at size : ℕ)
+    → (0x10000000 ≤ at) × (at + size ≤ 0x12000000)
+    → is_whole at size ≡ true
+    → (is_whole (at % 0x4000000) size ≡ true)
+      × (covers own_flash (at % 0x4000000) size ≡ true)
+      × (0x10000000 + at % 0x4000000 ≡ at)
+unfolding is_whole
+in_window at size inside whole =
+    (by_size (eqb size 1) (eqb size 2) (eqb size 4) (eqb (at % size) 0) refl refl refl refl whole,
+      covering own_flash _ size omega (omega inside), omega inside)
+  where
+    low : ℕ
+    low = at % 0x4000000
+
+    by_size : (one two four aligned : Bool)
+        → eqb size 1 ≡ one
+        → eqb size 2 ≡ two
+        → eqb size 4 ≡ four
+        → eqb (at % size) 0 ≡ aligned
+        → ((one || (two || four)) && aligned) ≡ true
+        → (is_size size && eqb (low % size) 0) ≡ true
+    by_size one two four true is1 is2 is4 even known =
+        rw (is1, is2, is4,
+            (eqb-eq-true_iff (low % size) 0).1
+              (by_known one two four is1 is2 is4 ((eqb-eq-true_iff _ _).0 even) (both _ _ known).0))
+          known
+      where
+        by_known : (one two four : Bool)
+            → eqb size 1 ≡ one
+            → eqb size 2 ≡ two
+            → eqb size 4 ≡ four
+            → at % size ≡ 0
+            → (one || (two || four)) ≡ true
+            → low % size ≡ 0
+        by_known true _ _ is _ _ even _ =
+            subst (λ n. low % n ≡ 0) (sym ((eqb-eq-true_iff size 1).0 is)) omega
+        by_known false true _ _ is _ even _ =
+            let two : size ≡ 2 = (eqb-eq-true_iff size 2).0 is in
+            subst (λ n. low % n ≡ 0) (sym two) (omega (ap (λ n. at % n) (sym two) ∙ even))
+        by_known false false true _ _ is even _ =
+            let four : size ≡ 4 = (eqb-eq-true_iff size 4).0 is in
+            subst (λ n. low % n ≡ 0) (sym four) (omega (ap (λ n. at % n) (sym four) ∙ even))
+        by_known false false false _ _ _ _ never = absurd (true≢false (sym never))
+    by_size one two four false _ _ _ _ never =
+        absurd (true≢false (sym never ∙ and-false (one || (two || four))))
+
+-- ## Where an address is on the bus
+
+beyond : (low high x : ℕ) → (x < low) ⊎ (high < x) → Device.within low high x ≡ false
+beyond low high x (inl less) = rw ((leb-eq-false_iff low x).1 less) refl
+beyond low high x (inr more) = rw ((leb-eq-false_iff x high).1 more) (and-false (leb low x))
+
+between : (low high x : ℕ) → low ≤ x → x ≤ high → Device.within low high x ≡ true
+between low high x from to = rw ((leb-eq-true_iff low x).1 from, (leb-eq-true_iff x high).1 to) refl
+
+at_flash : (x : ℕ) → 0x10000000 ≤ x → x < 0x12000000 → Bus.place x ≡ Bus.Place.flash
+unfolding Bus.place
+at_flash x from to =
+    rw (beyond 0 0x7fff x (inr omega), between 0x10000000 0x11ffffff x from omega) refl
+
+at_sram : (x : ℕ) → 0x20000000 ≤ x → x < 0x20082000 → Bus.place x ≡ Bus.Place.sram
+unfolding Bus.place
+at_sram x from to =
+    rw (beyond 0 0x7fff x (inr omega), beyond 0x10000000 0x11ffffff x (inr omega),
+        beyond 0x14000000 0x15ffffff x (inr omega), beyond 0x1c000000 0x1dffffff x (inr omega),
+        between 0x20000000 0x20081fff x from omega)
+      refl
+
+never_fetched : (b : Bool) → (b && not true) ≡ false
+never_fetched b = and-false b
+
+below_word : (x : ℕ) → x % 0x4000000 < 2 ^ 32
+below_word x = omega
+
+abbrev is_fetch : Purpose → Bool
+is_fetch why = elim why [ Purpose.fetching ↦ true | _ ↦ false ]
+
+-- What the program did with its registers and its memory leaves the rest as it was.
+here : {b : Core} (x : Here) → Fit b → Fit (core_of b x)
+here x fine = record {
+  secure = fine.secure;
+  privileged = fine.privileged;
+  no_protection = fine.no_protection;
+  no_attribution = fine.no_attribution;
+  unaligned = fine.unaligned;
+  no_interrupts = fine.no_interrupts;
+  no_timers = fine.no_timers;
+  no_faults = fine.no_faults;
+}
+
+-- What was done at the devices isn't told here.
+logged : {s : World Devices} {bytes : ℕ → ℕ} {log log' : List Touch}
+    → Shows s bytes log
+    → Shows s bytes log'
+logged shown = record {
+  flash_is = shown.flash_is;
+  sram_is = shown.sram_is;
+  trusted = shown.trusted;
+  not_urgent = shown.not_urgent;
+  settled = shown.settled;
+}
+
+known : (x : Access)
+    → has x.address.val x.size && fits x ≡ true
+    → (listed x.address.val ≡ true) × Registers.Usual x
+known x all =
+    let (it, right) = both (has x.address.val x.size) _ all in
+    let (four, one) = both (eqb x.size 4) _ it in
+    (one, usual x right ((eqb-eq-true_iff x.size 4).0 four))
+
+module _ (crystal_hertz : ℕ) where
+  abbrev pub chip : Board.Chip (World Devices)
+  chip = Whole.chip crystal_hertz
+
+  abbrev Delivers : Core → Here → Core → Type 0
+  Delivers b x c = (d : Core) × (c ≡ core_of d x) × Fit d
+
+  asked : (b : Core) (mask : ℕ) (x : Here)
+      → Fit b
+      → Delivers b x (Outside.interrupt_lines arch mask (core_of b x))
+  unfolding Outside.interrupt_lines
+  asked b mask x fine = by_change (eqb after b.system.interrupts.pending)
+    where
+      after : ℕ
+      after = bit_or b.system.interrupts.pending (mask % 2 ^ 52)
+
+      system : System
+      system = record b.system { interrupts = record b.system.interrupts { pending = after } }
+
+      event : Bool
+      event = b.event || Faults.signals arch b.system system
+
+      by_change : (same : Bool)
+          → Delivers b x
+              (cond same (core_of b x) (record (core_of b x) { system = system; event = event }))
+      by_change true = (b, refl, fine)
+      by_change false = (record b { system = system; event = event }, refl,
+          record {
+            secure = fine.secure;
+            privileged = fine.privileged;
+            no_protection = fine.no_protection;
+            no_attribution = fine.no_attribution;
+            unaligned = fine.unaligned;
+            no_interrupts = fine.no_interrupts;
+            no_timers = fine.no_timers;
+            no_faults = fine.no_faults;
+          })
+
+  woken : {b c : Core} {x : Here} (event : Bool)
+      → Delivers b x c
+      → Delivers b x (cond event (Outside.event c) c)
+  woken false it = it
+  woken true (d, is, fine) = (record d { event = true }, ap Outside.event is, fine)
+
+  delivers : (b : Core) (q : Processor) (x : Here)
+      → q.arrived % 2 ≡ 0
+      → Fit b
+      → Delivers b x (Board.deliver chip (chip.processor 0).arch q (core_of b x))
+  unfolding Whole.chip Board.deliver RP2350.Chip.chip RP2350.Chip.processor
+  delivers b q x even fine = rw even (woken {b = b} q.woken (asked b _ x fine))
+
+  reads_flash : {s : World Devices} {bytes : ℕ → ℕ} {log : List Touch} (x : Access)
+      → Shows s bytes log
+      → is_whole x.address.val x.size ≡ true
+      → covers flash x.address.val x.size ≡ true
+      → chip.device.read (Requester.processor 0) x s
+        ≡ (Reply.answers (read_number bytes x.address.val x.size), s)
+  unfolding Whole.chip Periphery.bus Bus.bus
+  reads_flash {s = s} {bytes = bytes} x shown whole inside =
+      let some = some_size _ _ whole in
+      let (low, high) = covered flash x.address.val x.size inside in
+      let (whole', inside', back) = in_window x.address.val x.size (low, high) whole in
+      rw (beyond 0x40000000 0x5fffffff x.address.val (inl (omega (some, high))),
+          (ltb-eq-true_iff x.address.val 0x40000000).1 (omega (some, high)),
+          never_fetched (is_fetch x.purpose), at_flash x.address.val low (omega (some, high)),
+          (leb-eq-false_iff 0x1c000000 x.address.val).1 (omega (some, high)),
+          Bits.val-of-small 32 (x.address.val % 0x4000000) (below_word _),
+          loaded own_flash s.flash _ (x.address.val % 0x4000000) x.size shown.flash_is whole'
+            inside')
+        (ap (λ v. (Reply.answers v, s))
+          (same_read {f = λ at. bytes (0x10000000 + at)} {g = bytes} (x.address.val % 0x4000000)
+            x.address.val x.size λ i _. ap bytes omega))
+
+  reads_sram : {s : World Devices} {bytes : ℕ → ℕ} {log : List Touch} (x : Access)
+      → Shows s bytes log
+      → is_whole x.address.val x.size ≡ true
+      → covers sram x.address.val x.size ≡ true
+      → chip.device.read (Requester.processor 0) x s
+        ≡ (Reply.answers (read_number bytes x.address.val x.size), s)
+  unfolding Whole.chip Periphery.bus Bus.bus
+  reads_sram {s = s} {bytes = bytes} x shown whole inside =
+      let some = some_size _ _ whole in
+      let (low, high) = covered sram x.address.val x.size inside in
+      rw (beyond 0x40000000 0x5fffffff x.address.val (inl (omega (some, high))),
+          (ltb-eq-true_iff x.address.val 0x40000000).1 (omega (some, high)),
+          never_fetched (is_fetch x.purpose), at_sram x.address.val low (omega (some, high)),
+          loaded sram s.sram bytes x.address.val x.size shown.sram_is whole inside)
+        refl
+
+  writes_sram : {s : World Devices} (x : Access) (v : ℕ)
+      → is_whole x.address.val x.size ≡ true
+      → covers sram x.address.val x.size ≡ true
+      → chip.device.write (Requester.processor 0) x v s
+        ≡ (Reply.answers tt, record s { sram = Store.write s.sram x.address.val x.size v })
+  unfolding Whole.chip Periphery.bus Bus.bus
+  writes_sram x v whole inside =
+      let some = some_size _ _ whole in
+      let (low, high) = covered sram x.address.val x.size inside in
+      rw (beyond 0x40000000 0x5fffffff x.address.val (inl (omega (some, high))),
+          at_sram x.address.val low (omega (some, high)))
+        refl
+
+  rests : {s : World Devices} (n : ℕ) → Settled s.devices → chip.device.wants n s ≡ none
+  unfolding Whole.chip Periphery.bus Periphery.dma_wants
+  rests {s} n settled =
+      rw settled.no_copies.1 (by_case (Clocks.system_runs crystal_hertz s.devices.clocks))
+    where
+      by_case : (b : Bool) → cond {A = Option Transfer} b none none ≡ none
+      by_case true = refl
+      by_case false = refl
+
+  pub host : (code : Area) (in_flash : (0x10000000 ≤ code.start) × (code.end ≤ 0x12000000))
+      → Host chip (places (layout code in_flash)) platform Fit Shows λ _. true
+  unfolding Whole.chip Periphery.bus RP2350.Chip.chip RP2350.Chip.processor Board.tick_once
+  host code in_flash = record {
+    ground = λ {b} fine. ground (layout code in_flash) b.system b.regs fine;
+    delivers = λ {b} q x even fine. delivers b q x even fine;
+    ticks = λ {b} secure x fine.
+        (b, ap Running.between (after_tick secure (core_of b x) (here {b = b} x fine)), fine);
+    loads = λ x shown whole inside. elim inside [
+      | inl inside ↦ (_,
+          reads_flash x shown whole (
+            covering flash x.address.val x.size (omega (in_flash, covered code _ _ inside))
+              (omega (in_flash, covered code _ _ inside))),
+          shown)
+      | inr inside ↦ (_, reads_sram x shown whole inside, shown)
+    ];
+    stores = λ {bytes = bytes} x v shown whole inside. (_, writes_sram x v whole inside,
+        record {
+          flash_is = λ at inside'.
+              let (low, high) = covered own_flash at 1 inside' in
+              let (from, _) = covered sram x.address.val x.size inside in
+              outside bytes x.address.val x.size v (0x10000000 + at) (inl omega)
+              ∙ shown.flash_is at inside';
+          sram_is = stored sram _ bytes x.address.val x.size v omega shown.sram_is whole inside;
+          trusted = shown.trusted;
+          not_urgent = shown.not_urgent;
+          settled = shown.settled;
+        });
+    takes = λ {s} x shown whole one.
+        let (one, usual) = known x one in
+        let (answers, same) = reads_well crystal_hertz x s usual shown.settled one in
+        let (value, low, is) = answer_is {size = x.size} (reading crystal_hertz x s) answers in
+        (value, s, is ∙ ap (λ s. (Reply.answers value, s)) same,
+          λ w width. (subst (λ n. value < 256 ^ n) (sym width) low, refl), logged shown);
+    gives = λ {s} x v shown whole one.
+        let (one, usual) = known x one in
+        (_, writes_well crystal_hertz x v s usual shown.settled one,
+          record {
+            flash_is = shown.flash_is;
+            sram_is = shown.sram_is;
+            trusted = shown.trusted;
+            not_urgent = shown.not_urgent;
+            settled = shown.settled;
+          });
+    advances = λ n _ shown.
+        let left = leaves crystal_hertz (Periphery.happening n) _ in
+        record {
+          flash_is = subst (λ t. Keeps own_flash t _) (sym left.flash) shown.flash_is;
+          sram_is = subst (λ t. Keeps sram t _) (sym left.sram) shown.sram_is;
+          trusted = ap (λ (r : Bus.Two _). r.first.alarm) left.rcp ∙ shown.trusted;
+          not_urgent = ap (λ (r : Bus.Two _). r.first.nmi) left.private ∙ shown.not_urgent;
+          settled = left.settled shown.settled;
+        };
+    calm = λ {s} shown. (rw (shown.trusted, shown.not_urgent, bit_and-zero _) refl,
+        λ n. rests {s = s} n shown.settled);
+  }
