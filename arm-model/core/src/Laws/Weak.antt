@@ -1,14 +1,14 @@
 -- SPDX-License-Identifier: Apache-2.0
--- The weak memory of `ArmM.World.Weak` allows what the board's one memory does: a processor whose view
--- is at the end of an address's order reads exactly what that memory holds there, and a processor always
--- reads back its own last write.
-from Prim.Native.Nat use suc, ℕ, ◌-◌, ◌%◌, ◌+◌, ◌<◌, ◌^◌
+-- What the weak memory of `ArmM.World.Weak` comes to: it allows what the board's one memory does, a
+-- processor reads back its own last write, a view never goes back, and a barrier is a barrier.
+from Prim.Native.Nat use max, ℕ, ◌<◌, ◌≤◌, ◌^◌
 use ArmM.World.Store
 from ArmM.World.Store use Tree
 from ArmM.World.Weak use Memory, View, Write
 use ArmM.World.Weak
 from ArmM.Laws.Store use get-set, get-set_other
-from native.Bool use eqb, eqb-eq-false_iff, eqb-eq-true_iff
+from native.Bool use eqb, eqb-eq-false_iff, eqb-eq-true_iff, leb, leb-eq-false_iff, leb-eq-true_iff
+from native.Nat use le-max_left, le-max_right, max-eq_right
 from std.Bool use Bool, cond, false, true
 from std.List use List, [], ◌∷◌
 from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
@@ -19,12 +19,19 @@ pub data Addressed : List Write → Type 0 where
   more : {w : Write} {rest : List Write} → w.address < 2 ^ Store.depth → Addressed rest
       → Addressed (w ∷ rest)
 
+-- Every write was taken in by the moment `s`.
+pub data Below : ℕ → List Write → Type 0 where
+  none_yet : {s : ℕ} → Below s []
+  and_then : {s : ℕ} {w : Write} {rest : List Write} → w.at ≤ s → Below s rest → Below s (w ∷ rest)
+
 -- The newest value of `a`, as its order gives it.
 abbrev newest : Tree → (a : ℕ) → List Write → ℕ
 newest t a l = elim l [ [] ↦ Store.get Store.depth t a | w ∷ _ ↦ w.value ]
 
+-- ## What the board's one memory holds
+
 -- What the settled memory holds at an address is what the writes to that address alone say: the writes
--- to other addresses leave it as it was.
+-- elsewhere leave it as it was.
 pub get-fold : (t : Tree) (l : List Write) (a : ℕ) → a < 2 ^ Store.depth → Addressed l
     → Store.get Store.depth (Weak.fold t l) a ≡ newest t a (Weak.order a l)
 unfolding Weak.fold Weak.order
@@ -48,38 +55,94 @@ get-fold t (w ∷ rest) a ha (more hw others) =
     go again false e =
         get-set_other Store.depth older w.address a w.value hw ha ((eqb-eq-false_iff _ _).0 e) ∙ again
 
--- A processor at the end of an address's order reads what the board's one memory holds there. So a run
--- of the weak memory in which every view stays at the end is a run of the present one.
-pub after-reached : (m : Memory) (a : ℕ) → a < 2 ^ Store.depth → Addressed m.writes
-    → Weak.after m a (Weak.reached m a) ≡ Store.get Store.depth (Weak.settled m) a
-unfolding Weak.behind Weak.dropped
-after-reached m a ha all = ap (Weak.behind m a) none_left ∙ sym (get-fold m.start m.writes a ha all)
+-- Keeping only one address's writes keeps them all taken in by the same moment.
+pub below-order : (s a : ℕ) (l : List Write) → Below s l → Below s (Weak.order a l)
+unfolding Weak.order
+below-order s a [] below = none_yet
+below-order s a (w ∷ rest) (and_then hw others) =
+    go (below-order s a rest others) (eqb w.address a) refl
   where
-    none_left : Weak.reached m a - Weak.reached m a ≡ 0
-    none_left = omega
+    Goal : Bool → Type 0
+    Goal b = Below s (cond b (w ∷ Weak.order a rest) (Weak.order a rest))
+    go : Below s (Weak.order a rest) → (b : Bool) → eqb w.address a ≡ b → Goal b
+    go again true e = and_then hw again
+    go again false e = again
 
--- A write puts its value at the end of its address's order, where its own processor's view then is.
-pub behind-written : (m : Memory) (v : View) (p a value : ℕ)
-    → Weak.behind (Weak.written m v p a value).0 a 0 ≡ value
-unfolding Weak.behind Weak.dropped Weak.order
-behind-written m v p a value = ap (λ b. newest m.start a (cond b (w ∷ Weak.order a m.writes) (Weak.order a m.writes))) here
+-- By a moment that every write is in by, memory has taken in all of them.
+pub by_stamp-all : (s : ℕ) (l : List Write) → Below s l → Weak.by_stamp s l ≡ l
+unfolding Weak.by_stamp
+by_stamp-all s [] below = refl
+by_stamp-all s (w ∷ rest) (and_then hw others) = go (by_stamp-all s rest others) (leb w.at s) refl
+  where
+    Goal : Bool → Type 0
+    Goal b = cond b (w ∷ Weak.by_stamp s rest) (Weak.by_stamp s rest) ≡ w ∷ rest
+    go : (Weak.by_stamp s rest ≡ rest) → (b : Bool) → leb w.at s ≡ b → Goal b
+    go again true e = ap (λ l. w ∷ l) again
+    go again false e = absurd (omega ((leb-eq-false_iff w.at s).0 e, hw))
+
+-- A processor that looks at the present moment reads what the board's one memory holds. It is the first
+-- step towards showing that the weak memory allows every run of the present board.
+pub held-now : (m : Memory) (a : ℕ) → a < 2 ^ Store.depth → Addressed m.writes → Below m.now m.writes
+    → Weak.held m a m.now ≡ Store.get Store.depth (Weak.settled m) a
+unfolding Weak.held
+held-now m a ha all below =
+    ap (newest m.start a) (by_stamp-all m.now (Weak.order a m.writes) (below-order m.now a m.writes below))
+      ∙ sym (get-fold m.start m.writes a ha all)
+
+-- ## A processor and its own writes
+
+-- A write is the newest one at its address from its own moment on.
+pub held-written : (m : Memory) (v : View) (p a value s : ℕ) → m.now ≤ s
+    → Weak.held (Weak.written m v p a value).0 a s ≡ value
+unfolding Weak.held Weak.order Weak.by_stamp
+held-written m v p a value s hs =
+    ap (λ b. newest m.start a (Weak.by_stamp s (cond b (w ∷ older) older))) here
+      ∙ ap (λ b. newest m.start a (cond b (w ∷ kept) kept)) in_by
   where
     w : Write
-    w = record { address = a; value = value; by = p }
+    w = record { address = a; value = value; by = p; at = m.now }
+    older : List Write
+    older = Weak.order a m.writes
+    kept : List Write
+    kept = Weak.by_stamp s older
     here : eqb a a ≡ true
     here = (eqb-eq-true_iff a a).1 refl
+    in_by : leb m.now s ≡ true
+    in_by = (leb-eq-true_iff m.now s).1 hs
 
--- However luck falls, a processor reads back the value it wrote last: its view is at the end of that
--- address's order, so there is nothing newer for it to see.
-pub reads-written : (m : Memory) (v : View) (p a value luck : ℕ)
+-- However luck falls, a processor reads back the value it wrote last: its view at that address is at the
+-- moment of its own write, so there is nothing of its own left for it to miss.
+pub reads-written : (m : Memory) (v : View) (p a value luck : ℕ) → v.frontier ≤ m.now
     → (Weak.reads (Weak.written m v p a value).0 (Weak.written m v p a value).1 a luck).0 ≡ value
-reads-written m v p a value luck = ap (Weak.behind with_it a) settles ∙ behind-written m v p a value
+reads-written m v p a value luck hv =
+    held-written m v p a value (Weak.looks_at with_it mine a luck) (omega at_a)
   where
     with_it : Memory
     with_it = (Weak.written m v p a value).0
-    from : ℕ
-    from = Weak.seen (Weak.written m v p a value).1 a
-    at_end : from ≡ Weak.reached with_it a
-    at_end = get-set Store.depth v a (Weak.reached with_it a)
-    settles : Weak.reached with_it a - (from + luck % suc (Weak.reached with_it a - from)) ≡ 0
-    settles = omega at_end
+    mine : View
+    mine = (Weak.written m v p a value).1
+    at_a : Weak.position mine a ≡ m.now
+    at_a = ap (max v.frontier) (get-set Store.depth v.ahead a m.now) ∙ max-eq_right hv
+
+-- ## A view never goes back, and a barrier is a barrier
+
+position-looked : (v : View) (a s : ℕ) → Store.get Store.depth (Weak.looked v a s).ahead a ≡ s
+position-looked v a s = get-set Store.depth v.ahead a s
+
+-- A read never takes a view back: what a processor has seen at an address it has seen for good, which is
+-- the coherence that DDI 0553 asks for at one address.
+pub reads-not_back : (m : Memory) (v : View) (a luck : ℕ)
+    → Weak.position v a ≤ Weak.position (Weak.reads m v a luck).1 a
+reads-not_back m v a luck =
+    omega (position-looked v a (Weak.looks_at m v a luck),
+      le-max_right v.frontier (Weak.looks_at m v a luck))
+
+-- After a barrier, a read at any address looks at a moment no earlier than everything this processor had
+-- observed anywhere before it. That is what a barrier is for: nothing of what it has seen can go stale.
+pub barrier-position : (v : View) (a : ℕ) → v.most ≤ Weak.position (Weak.barrier v) a
+barrier-position v a = omega (le-max_right v.frontier v.most,
+    le-max_left (max v.frontier v.most) (Store.get Store.depth v.ahead a))
+
+pub barrier-looks_at : (m : Memory) (v : View) (a luck : ℕ)
+    → v.most ≤ Weak.looks_at m (Weak.barrier v) a luck
+barrier-looks_at m v a luck = omega (barrier-position v a)

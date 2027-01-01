@@ -15,8 +15,11 @@ AnTT checks each of these, with no axiom. They are statements about the model, n
 | `read-write_other` | A write changes nothing in any other word. |
 | **Memory as weak as Arm allows**, `ArmM.Laws.Weak` | |
 | `get-fold` | What the board's one memory holds at an address is what the writes to that address alone say; the writes elsewhere leave it as it was. |
-| `after-reached` | A processor whose view is at the end of an address's coherence order reads exactly what that one memory holds there. It is the first step towards showing that the weak memory allows every run of the present board, which is not proved yet (`SCOPE.md`). |
-| `behind-written`, `reads-written` | A write goes to the end of its address's order, and the processor that made it reads that value back whatever luck does. |
+| `below-order`, `by_stamp-all` | Keeping one address's writes keeps them all taken in by the same moment, and by a moment every write is in by, memory has taken in all of them. |
+| `held-now` | A processor that looks at the present moment reads exactly what the board's one memory holds. It is the first step towards showing that the weak memory allows every run of the present board, which is not proved yet (`SCOPE.md`). |
+| `held-written`, `reads-written` | A write is the newest one at its address from its own moment on, so the processor that made it reads that value back whatever luck does. |
+| `reads-not_back` | A read never takes a view back: what a processor has seen at an address it has seen for good, which is the coherence the manual asks for at one address. |
+| `barrier-position`, `barrier-looks_at` | After a barrier, a read at any address looks at a moment no earlier than everything that processor had observed anywhere before it. |
 | **Programs that make requests**, `ArmM.Laws.Logic` | |
 | `after`, `weaken`, `unless_fault`, `unless_stuck`, `either` | Rules for showing that every request of a program fits a condition, and that its result does. |
 | **Security**, `ArmM.Laws.Security` | |
