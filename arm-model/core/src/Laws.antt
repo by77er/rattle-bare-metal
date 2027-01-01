@@ -8,3 +8,4 @@ pub mod Watching
 pub mod Security
 pub mod Isolation
 pub mod Weak
+pub mod WeakBoard

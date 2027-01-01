@@ -2,7 +2,7 @@
 -- A processor's move leaves the registers of every other processor as they were. They meet only in
 -- memory and devices, in marks, in events and interrupts, and where a device lets one debug another
 -- (`Choice.inspect`). A processor takes in events and interrupts when it starts its next step.
-from Prim.Native.Nat use suc, zero, ℕ
+from Prim.Native.Nat use suc, zero, ℕ, ◌<◌
 use ArmM.Base.List
 use ArmM.Exception.Priority
 use ArmM.Step
@@ -20,6 +20,13 @@ from std.Option use Option, none, some
 from std.Path use ap, refl, ◌∙◌, ◌≡◌
 
 -- ## Lists of processors
+
+pub nth-replace : {A : Type 0} (l : List A) (p : ℕ) (x d : A) → p < List.length l
+    → List.nth (List.replace l p x) p d ≡ x
+unfolding List.nth List.replace List.length
+nth-replace [] p x d h = absurd (omega h)
+nth-replace (a ∷ l) zero x d h = refl
+nth-replace (a ∷ l) (suc p) x d h = nth-replace l p x d (omega h)
 
 pub nth-replace_other : {A : Type 0} (l : List A) (p q : ℕ) (x d : A) → ¬ (p ≡ q)
     → List.nth (List.replace l p x) q d ≡ List.nth l q d

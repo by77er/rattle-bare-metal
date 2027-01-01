@@ -28,6 +28,9 @@ AnTT checks each of these, with no axiom. They are statements about the model, n
 | `depends-frontier`, `depends-position_other` | And it reaches that one access and no further: a plain dependent read leaves its processor's position at every other address exactly as free as it was, so an address dependency is not a barrier. |
 | `message_passing_by_address` | MP carried by an address dependency instead of a barrier pair: one processor writes a word and then publishes a pointer to it, another reads the pointer and reads through it, every access is plain, and the dependency alone is what makes the second read see the word. |
 | `message_passing-no_order` | The same two writes go wrong for a reader with no barrier and no dependency: its position at the word has not moved, so it may look at moment zero and find what the word held at the start. MP without ordering fails, exactly as the architecture allows it to. |
+| `reads_part-writes_part`, `reads_part-now` | The same two at the size the machine asks in: a processor reads back the bytes it stored, and a processor that looks at the present moment reads the bytes the board's one memory holds. |
+| **The machine with the weak memory**, `ArmM.Laws.WeakBoard` | |
+| `reads-writes` | A processor of `ArmM.World.WeakBoard` reads back the bytes it stored last, through the view its own store left behind, whatever luck does. |
 | **Programs that make requests**, `ArmM.Laws.Logic` | |
 | `after`, `weaken`, `unless_fault`, `unless_stuck`, `either` | Rules for showing that every request of a program fits a condition, and that its result does. |
 | **Security**, `ArmM.Laws.Security` | |

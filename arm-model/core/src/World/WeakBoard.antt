@@ -1,0 +1,133 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- The machine with a memory as weak as Armv8-M allows, beside the one that `ArmM.World.Board` serves.
+--
+-- `Board` sends every access to the chip's devices, of which memory is one, and a device answers with
+-- `Reply` and a new state of its own. That is why the weak memory cannot be a device: which write a
+-- read sees depends on `luck`, and so therefore does what the reader has then observed, but a device
+-- settles its new state before `luck` is known (`Device.read` gives `Reply A × S`, and
+-- `Board.from_device` applies `luck` to the answer alone). So the weak memory and the view of each
+-- processor on it sit here, beside the ordinary machine, and this serves the accesses that reach them.
+--
+-- `answers` says which addresses this memory holds; the chip's devices answer the rest, exactly as
+-- before, and `beside` puts the ordinary machine back when they do.
+--
+-- What is not served here yet, and must not be taken for served: exclusive accesses at an address this
+-- memory holds, which want the mark and the monitor as well as a view, and which answer `unknown` for
+-- now; and accesses that a device makes itself, which have a `Requester` but no view. `docs/SCOPE.md`
+-- says what is left.
+from Prim.Native.Nat use ℕ
+from ArmM.Machine.Request use Access, Answer, Request
+from ArmM.Syntax.Instr use Barrier
+use ArmM.Base.List
+use ArmM.World.Board
+from ArmM.World.Board use Chip
+use ArmM.World.Weak
+from std.Bool use Bool, cond, true
+from std.List use List
+from std.Option use Option, some
+
+module _ {S : Type 0} (chip : Chip S) (answers : ℕ → Bool) where
+  -- The ordinary machine, and beside it one memory as weak as the architecture allows with a view for
+  -- each processor of how much of it that processor has observed.
+  pub record Machine : Type 0 where
+    pub board : Board.Machine S
+    pub memory : Weak.Memory
+    pub views : List Weak.View
+
+  -- A processor that has no view of its own has observed nothing.
+  abbrev pub view : Machine → ℕ → Weak.View
+  view m p = List.nth m.views p Weak.fresh
+
+  abbrev pub with_view : (p : ℕ) → (Weak.View → Weak.View) → Machine → Machine
+  with_view p f m = record m { views = List.replace m.views p (f (view m p)) }
+
+  pub data Served (A : Type 0) : Type 0 where
+    answer : (a : A) (after : Machine) → Served A
+    again : (after : Machine) → Served A  -- ask again at the next move
+    abandoned : (after : Machine) → Served A  -- wait until an exception
+    unknown : Served A
+
+  -- What the ordinary board made of a request, with this memory and these views put back beside it.
+  unfoldable pub beside : {A : Type 0} → Machine → Board.Served chip A → Served A
+  beside m r = elim r [
+    | Board.Served.answer a after ↦ Served.answer a (record m { board = after })
+    | Board.Served.again after ↦ Served.again (record m { board = after })
+    | Board.Served.abandoned after ↦ Served.abandoned (record m { board = after })
+    | Board.Served.unknown ↦ Served.unknown
+  ]
+
+  -- ## The accesses this memory holds
+
+  -- A read answers at once, since `Prog` asks and waits: what `luck` leaves open is which write it
+  -- sees, not when it happens. `Access.ordered` is what makes it a load-acquire.
+  abbrev pub reads : (p luck : ℕ) → Access → Machine → ℕ × Machine
+  reads p luck x m =
+      let got : ℕ × Weak.View =
+        Weak.reads_part m.memory (view m p) x.address.val x.size luck x.ordered in
+      (got.0, record m { views = List.replace m.views p got.1 })
+
+  -- A write takes the next moment, and takes the marks that other processors hold on its block, as a
+  -- write to the chip's memory does. `Access.ordered` is what makes it a store-release.
+  abbrev pub writes : (p luck : ℕ) → Access → ℕ → Machine → Machine
+  writes p luck x v m =
+      let put : Weak.Memory × Weak.View =
+        Weak.writes_part m.memory (view m p) p x.address.val x.size v luck x.ordered in
+      record m {
+        board = Board.after_store chip p x m.board;
+        memory = put.0;
+        views = List.replace m.views p put.1;
+      }
+
+  -- DMB and DSB put everything this processor has observed into its frontier, so that nothing it has
+  -- seen can go stale at any address. ISB is about fetching instructions, which this memory says
+  -- nothing about, so it does nothing here.
+  abbrev pub barrier_weak : (p : ℕ) → Barrier → Machine → Served Unit
+  barrier_weak p which m = Served.answer tt (elim which [
+    | Barrier.isb ↦ m
+    | Barrier.dmb ↦ with_view p Weak.barrier m
+    | Barrier.dsb ↦ with_view p Weak.barrier m
+  ])
+
+  -- ## Serving a request
+
+  -- An address this memory holds is served here; every other address, and every request that is not an
+  -- access, goes to the ordinary board, which reaches the chip's devices as before. A barrier is not at
+  -- an address and is always served here.
+  unfoldable pub serve : (p luck : ℕ) → (q : Request) → Machine → Served (Answer q)
+  serve p luck (Request.read x) m = cond (answers x.address.val) (here m) (elsewhere m)
+    where
+      here : Machine → Served (Option ℕ)
+      here n = let got : ℕ × Machine = reads p luck x n in Served.answer (some got.0) got.1
+      elsewhere : Machine → Served (Option ℕ)
+      elsewhere n = beside n (Board.serve chip p luck (Request.read x) n.board)
+  serve p luck (Request.write x v) m =
+      cond (answers x.address.val) (Served.answer true (writes p luck x v m)) (elsewhere m)
+    where
+      elsewhere : Machine → Served Bool
+      elsewhere n = beside n (Board.serve chip p luck (Request.write x v) n.board)
+  serve p luck (Request.read_exclusive x) m =
+      cond (answers x.address.val) Served.unknown (elsewhere m)
+    where
+      elsewhere : Machine → Served (Option ℕ)
+      elsewhere n = beside n (Board.serve chip p luck (Request.read_exclusive x) n.board)
+  serve p luck (Request.write_exclusive x v) m =
+      cond (answers x.address.val) Served.unknown (elsewhere m)
+    where
+      elsewhere : Machine → Served (Option Bool)
+      elsewhere n = beside n (Board.serve chip p luck (Request.write_exclusive x v) n.board)
+  serve p luck (Request.barrier which option) m = barrier_weak p which m
+  serve p luck Request.clear_exclusive m =
+      beside m (Board.serve chip p luck Request.clear_exclusive m.board)
+  serve p luck Request.send_event m =
+      beside m (Board.serve chip p luck Request.send_event m.board)
+  serve p luck (Request.any bound) m = beside m (Board.serve chip p luck (Request.any bound) m.board)
+  serve p luck (Request.unknown r usual) m =
+      beside m (Board.serve chip p luck (Request.unknown r usual) m.board)
+  serve p luck (Request.unknown_float r usual) m =
+      beside m (Board.serve chip p luck (Request.unknown_float r usual) m.board)
+  serve p luck (Request.coprocessor secure op crd) m =
+      beside m (Board.serve chip p luck (Request.coprocessor secure op crd) m.board)
+  serve p luck (Request.to_coprocessor secure op values) m =
+      beside m (Board.serve chip p luck (Request.to_coprocessor secure op values) m.board)
+  serve p luck (Request.from_coprocessor secure op count) m =
+      beside m (Board.serve chip p luck (Request.from_coprocessor secure op count) m.board)
