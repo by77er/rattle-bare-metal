@@ -22,7 +22,7 @@ Nothing is parked on another branch.
 ## What is left, in order
 
 1. **Finish the boot ROM.**
-   - A secure boot with a signature is written (`SIGNED=1 tests/bootrom.py`), but no run of it has ended yet. It stood at over a quarter of an hour. Find out whether it is only slow, by printing where processor 0 is, or whether it hangs. Until it has passed, don't claim it.
+   - A secure boot with a signature is written (`SIGNED=1 tests/bootrom.py`), but no run of it has ended yet. The last one was stopped after more than eight minutes. Find out whether it is only slow, by printing where processor 0 is, or whether it hangs. Until it has passed, don't claim it.
    - Run it with the real models of the devices once they exist, in place of the stand-ins in `tests/bootrom/devices.js`: one-time memory, boot RAM, flash and its cache, SHA-256, random numbers, watchdog, power manager, access control, clocks and resets. The power-on state machine and the watchdog should then drive `Device.holds`.
    - Images in partitions and in the second slot need the flash's address translation.
    - The ROM's own USB and UART boot (`nsboot`) isn't compiled, as Raspberry Pi's build makes it with a program of its own, and it needs the USB device. The exact image of the chip would do as well: `bootrom.py` takes a file of 32 KB, which the owner could read from a Pico 2 (`picotool save -r 0 0x8000 rom.bin`). Ours comes from another compiler, so its bytes differ.

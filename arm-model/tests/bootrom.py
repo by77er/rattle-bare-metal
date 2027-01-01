@@ -7,8 +7,8 @@
 SOURCES is a folder with checkouts of Raspberry Pi's pico-bootrom-rp2350 (as `pico-bootrom`), and of the
 pico-sdk and sweet-b that it names (as `rom-libs/sdk` and `rom-libs/rpi-sweet-b`). The ROM is compiled
 from them for each run, without its USB and RISC-V parts. ROM is a file of 32 KB with the ROM itself, such
-as one read from a chip. SIGNED=1 in the environment adds a secure boot with a signature, which takes a
-quarter of an hour.
+as one read from a chip. SIGNED=1 in the environment adds a secure boot with a signature, which takes
+many minutes and has not been seen to end yet.
 """
 import hashlib, json, os, pathlib, struct, subprocess, sys, tempfile
 
