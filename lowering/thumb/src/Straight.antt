@@ -91,12 +91,12 @@ mod _ (s : Setting) (little : s.context.declarations.target.endianness ≡ littl
   abbrev pub Agrees : Tree (Op ⊕ Call) Flow → Command → (ℕ → ℕ) → Memory → Type 0
   Agrees tree c bytes blocks = ((m : Memory) × Reaches target blocks tree m faulted) ⊎ Did tree c bytes blocks
 
-  shows_all : {bytes : ℕ → ℕ} {locals : Locals} {blocks : Memory} (used : Local → Bool) → Matches s bytes locals blocks
+  pub shows_all : {bytes : ℕ → ℕ} {locals : Locals} {blocks : Memory} (used : Local → Bool) → Matches s bytes locals blocks
       → Shows s little used bytes locals
   shows_all used matches = record { small = matches.small; shown = λ x home v _. matches.shown x home v }
 
   -- An assignment, once its value is at the local's home.
-  finishes : {bytes : ℕ → ℕ} {locals : Locals} {blocks : Memory} (target_local : Local) (home : Home) (v : Value) (c : Command)
+  pub finishes : {bytes : ℕ → ℕ} {locals : Locals} {blocks : Memory} (target_local : Local) (home : Home) (v : Value) (c : Command)
       → IsHome s (suc target_local) home
       → Matches s bytes locals blocks
       → PutsValue s little (s.base + home.offset) home.layout v bytes c
@@ -133,7 +133,7 @@ mod _ (s : Setting) (little : s.context.declarations.target.endianness ≡ littl
   -- The address of a home is always the same.
   nothing_moves : (x : Local) (home : Home) (o : Operand) → is_read o x ≡ false → IsHome s (suc x) home
       → Elsewhere s little o (s.base + home.offset) home.layout.size
-  nothing_moves x home o other home_is y another used another_is filled =
+  nothing_moves x home o other home_is y another used another_is filled _ =
       elim (home_apart s (suc x) (suc y) home another
         (λ same. true≢false (sym used ∙ ap (is_read o) (sym (suc_inj same)) ∙ other)) home_is another_is) [
           | inl before ↦ inl (omega before)

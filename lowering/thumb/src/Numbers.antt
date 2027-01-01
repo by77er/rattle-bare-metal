@@ -69,7 +69,7 @@ digits_are (suc i) n p =
     digits_are i (n / 256) p
     ∙ ap (λ k. byte (k % 256) p) (div-div-eq-div-mul n 256 (256 ^ i) ∙ ap (λ k. n / k) (sym (pow-suc 256 i ∙ mul_comm (256 ^ i) 256)))
 
-abbrev number_of : Byte → ℕ
+abbrev pub number_of : Byte → ℕ
 number_of b = elim b [ byte n _ ↦ n | _ ↦ 0 ]
 
 pub read_shown : (g : ℕ → ℕ) (a size m : ℕ) (p : Provenance)

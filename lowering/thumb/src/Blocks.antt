@@ -179,7 +179,7 @@ accessed blocks pointer size = by_id (block_id pointer) refl
                     })
 
 
-never_byte : (n : ℕ) (p : Provenance) → ¬ (uninit ≡ byte n p)
+pub never_byte : (n : ℕ) (p : Provenance) → ¬ (uninit ≡ byte n p)
 never_byte n p same = subst (λ b. elim b [ uninit ↦ Unit | byte _ _ ↦ ⊥ ]) same tt
 
 -- Memory shows these bytes, where they say what they are.

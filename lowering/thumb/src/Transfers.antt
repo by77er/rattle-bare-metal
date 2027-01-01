@@ -1,0 +1,247 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Loads and stores of MIR, as commands.
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleDenotation.Context use Action, Context, performs, with_layout
+from RattleDenotation.Denotation use Flow, choose_nans, finish_with, normally, or_fault, run_action, run_statement
+from RattleDenotation.Expressions use Locals, evaluate, needed_align, read, store_action, with_place
+from RattleDenotation.Operations use Call, Op, on_memory
+from RattleLanguage.Bytes use Bytes
+from RattleLanguage.Layout use layout_of
+from RattleLanguage.Layout.Scalars use Layout, is_byte
+use RattleLanguage.MemoryOp
+from RattleLanguage.Options use bind, is_some, only_if
+from RattleLanguage.Proofs.Bytes use same_type_iff
+from RattleLanguage.Proofs.Copying use copies_lose, ignores_nans
+from RattleLanguage.Proofs.Information use ByteBelow
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
+use RattleLanguage.Syntax
+from RattleLanguage.Syntax use Local, Operand, Place, Rvalue, Statement, Ty
+from RattleLanguage.Target use Target, little_endian
+from RattleLanguage.Types use Concrete, same_type
+from RattleLanguage.Value use Byte, Pointer, Provenance, Value, byte, has_nan, uninit, unit
+from RattleMemory.Memory use Memory, perform_memory
+from RattleMemory.Result use done, undefined
+from RattleTrees.Node use choose, fault, op, ret, ω, ◌⊕◌
+from RattleTrees.Proofs.Tree use node-bind, pure-bind, root-node
+from RattleTrees.Tree use Tree, node, pure, root, ◌>>=◌
+from ThumbLowering.Blocks use Holds, Loads, Reachable, Shown, loads, never_byte, stores
+use ThumbLowering.Blocks
+from ThumbLowering.Bytes use Apart, byte_of_read, read_number, read_small
+from ThumbLowering.Commands use CanRun, Command, Roomy, after, nothing
+from ThumbLowering.Copies use Keeps, Steady, copy, copying
+from ThumbLowering.Homes use HasValue, Home, Placed, at_home, end_of_home, has_still
+from ThumbLowering.Matching use IsHome, Matches, Setting, Taken, home_apart, home_steady, plan
+from ThumbLowering.Numbers use Span, length_of, number_of, numeric, of_scalar
+from ThumbLowering.Putting use Elsewhere, Points, PutsValue, away, numeric_size, is_from, place_right, place_terms, put, put_right, steady_points
+from ThumbLowering.Reaches use Reaches, ends, faulted, faults, faults-bind, misuses, reaches-bind, remembers, returned, chooses
+from ThumbLowering.Reading use Shows, is_read
+from ThumbLowering.Straight use Agrees, Did, compute, finishes, shows_all, straight
+from ThumbLowering.Terms use Term
+from ThumbLowering.Wides use fetch, fetches, number_at, put_number, puts
+from native.Nat use mod-eq_of_lt, suc_inj
+from std.Bool use Bool, cond, false, false≢true, not, true
+from std.List use List, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- Two numbers that are the same have the same bytes.
+same_bytes : (f g : ℕ → ℕ) (a b n : ℕ) → ((k : ℕ) → f k < 256) → ((k : ℕ) → g k < 256)
+    → read_number f a n ≡ read_number g b n
+    → (i : ℕ) → i < n → f (a + i) ≡ g (b + i)
+same_bytes f g a b n f_small g_small same i less =
+    sym (byte_of_read f a n i f_small less) ∙ ap (λ k. k / 256 ^ i % 256) same ∙ byte_of_read g b n i g_small less
+
+-- What a byte of less information says, the other says too.
+below_says : (less more : Byte) (n : ℕ) (p : Provenance) → ByteBelow less more → less ≡ byte n p
+    → (q : Provenance) × (more ≡ byte n q)
+below_says uninit more n p _ is = absurd (never_byte n p is)
+below_says (byte k r) (byte l q) n p (same, _) is = (q, ap (λ m. byte m q) (sym same ∙ ap number_of is))
+below_says (byte k r) uninit n p never is = absurd never
+
+mod _ (s : Setting) (little : s.context.declarations.target.endianness ≡ little_endian) where
+  abbrev target : Target
+  target = s.context.declarations.target
+
+  -- The command makes `size` bytes at `a` the same as those at `b`.
+  record Brings (a b size : ℕ) (bytes : ℕ → ℕ) (c : Command) : Type 0 where
+    roomy : Roomy c
+    can : CanRun s.base s.places c bytes
+    kept : Keeps s.base s.places a size bytes (after s.base c bytes)
+    small : (k : ℕ) → after s.base c bytes k < 256
+    same : (i : ℕ) → i < size → after s.base c bytes (a + i) ≡ bytes (b + i)
+
+  brings_number : {bytes : ℕ → ℕ} (span : Span) (to from : ℕ → Term) (a b : ℕ)
+      → ((k : ℕ) → bytes k < 256)
+      → Steady s.base s.places to a (length_of span) a (length_of span) bytes
+      → Steady s.base s.places from b (length_of span) 0 0 bytes
+      → Brings a b (length_of span) bytes (put_number span to (fetch span from))
+  brings_number {bytes} span to from a b small to_steady from_steady =
+      let fetched = fetches s.base s.places span from b 0 0 bytes small from_steady in
+      let it = puts s.base s.places span to a (fetch span from) bytes small fetched.usable to_steady in
+      record {
+        roomy = it.roomy; can = it.can; kept = it.kept; small = it.small;
+        same = same_bytes (after s.base (put_number span to (fetch span from)) bytes) bytes a b (length_of span) it.small small
+          (it.is ∙ ap (λ n. n % 256 ^ length_of span) fetched.is ∙ mod-eq_of_lt (read_small bytes b (length_of span) small));
+      }
+
+  brings_copy : {bytes : ℕ → ℕ} (size : ℕ) (to from : ℕ → Term) (a b : ℕ)
+      → ((k : ℕ) → bytes k < 256)
+      → Steady s.base s.places to a size a size bytes
+      → Steady s.base s.places from b size a size bytes
+      → (0 < size → Apart a size b size)
+      → Brings a b size bytes (copy size to from)
+  brings_copy {bytes} size to from a b small to_steady from_steady apart =
+      let (roomy, can, copied) = copying s.base s.places to from a b size bytes to_steady from_steady apart small in
+      record { roomy = roomy; can = can; kept = copied.kept; small = copied.small; same = copied.same }
+
+  -- The bytes of a value that was loaded are a value's bytes wherever they are brought.
+  brought_value : {bytes : ℕ → ℕ} (own : Concrete) (layout : Layout) (a b : ℕ) (found : Bytes) (v : Value) (c : Command)
+      → layout_of s.context.declarations own ≡ some layout
+      → Brings a b layout.size bytes c
+      → Shown bytes b layout.size found
+      → ((i : ℕ) → is_byte (found i) ≡ true)
+      → layout.decode found ≡ some v
+      → PutsValue s little a layout v bytes c
+  brought_value own layout a b found v c laid it shown valid decoded =
+      let (nans, (encoded, is, below)) = copies_lose s.context.declarations own layout laid found v valid decoded in
+      record {
+        roomy = it.roomy; can = it.can; kept = it.kept; small = it.small;
+        shows = λ _ _ _. record {
+          nans = nans; encoded = encoded; is = is;
+          shown = λ i n p less same.
+            let (q, here) = below_says (encoded i) (found i) n p (below i less) same in
+            it.same i less ∙ shown i n q less here;
+        };
+      }
+
+  -- The code of a load: numbers are at hand before anything is written.
+  loads_bytes : {bytes : ℕ → ℕ} {locals : Locals} {blocks : Memory} (x : Local) (home : Home) (place : Place) (terms : ℕ → Term)
+      (c : Command) (n : ℕ)
+      → IsHome s (suc x) home
+      → (elim (numeric target home.type) [
+          | some span ↦ some (put_number span (at_home home) (fetch span terms))
+          | none ↦ only_if (not (is_from place x)) (copy home.layout.size (at_home home) terms)
+        ]) ≡ some c
+      → Matches s bytes locals blocks
+      → Points s little (is_from place) terms n bytes locals
+      → Reachable s.places.ram (Taken s) n home.layout.size
+      → Brings (s.base + home.offset) n home.layout.size bytes c
+  loads_bytes {bytes} {locals} {blocks} x home place terms c n home_is compiled matches points reach = by_kind (numeric target home.type) refl compiled
+    where
+      laid : layout_of s.context.declarations home.type ≡ some home.layout
+      laid = ((plan s).each (suc x) home home_is).laid
+      to_steady : Steady s.base s.places (at_home home) (s.base + home.offset) home.layout.size (s.base + home.offset) home.layout.size bytes
+      to_steady = home_steady s (suc x) home (s.base + home.offset) home.layout.size bytes home_is
+
+      by_kind : (kind : Option Span) → numeric target home.type ≡ kind
+          → elim kind [
+            | some span ↦ some (put_number span (at_home home) (fetch span terms))
+            | none ↦ only_if (not (is_from place x)) (copy home.layout.size (at_home home) terms)
+          ] ≡ some c
+          → Brings (s.base + home.offset) n home.layout.size bytes c
+      by_kind (some span) is compiled =
+          let size_is = numeric_size s little home.type home.layout span is laid in
+          subst (Brings (s.base + home.offset) n home.layout.size bytes) (some-injective _ _ compiled)
+            (subst (λ m. Brings (s.base + home.offset) n m bytes (put_number span (at_home home) (fetch span terms))) (sym size_is)
+              (brings_number {bytes = bytes} span (at_home home) terms (s.base + home.offset) n matches.small
+                (subst (λ m. Steady s.base s.places (at_home home) (s.base + home.offset) m (s.base + home.offset) m bytes) size_is to_steady)
+                (subst (λ m. Steady s.base s.places terms n m 0 0 bytes) size_is
+                  (steady_points s little {bytes = bytes} {locals = locals} (is_from place) terms n home.layout.size 0 0 points
+                    (shows_all s little {blocks = blocks} (is_from place) matches) reach
+                    (λ _ _ _ _ never. absurd (omega never))))))
+      by_kind none is compiled =
+          let (clear, command_is) = only_if_found (not (is_from place x)) _ compiled in
+          subst (Brings (s.base + home.offset) n home.layout.size bytes) command_is
+            (brings_copy {bytes = bytes} home.layout.size (at_home home) terms (s.base + home.offset) n matches.small to_steady
+              (steady_points s little {bytes = bytes} {locals = locals} (is_from place) terms n home.layout.size (s.base + home.offset) home.layout.size points
+                (shows_all s little {blocks = blocks} (is_from place) matches) reach
+                (λ y another used another_is filled _. elim (home_apart s (suc x) (suc y) home another
+                  (λ same. false≢true (sym (not_true (is_from place x) clear) ∙ ap (is_from place) (suc_inj same) ∙ used)) home_is another_is) [
+                    | inl before ↦ inl (omega before)
+                    | inr past ↦ inr (omega past)
+                  ]))
+              (λ filled. elim (away s little (suc x) home n home.layout.size home_is reach filled filled) [
+                | inl before ↦ inr before
+                | inr past ↦ inl past
+              ]))
+        where
+          not_true : (b : Bool) → not b ≡ true → b ≡ false
+          not_true true never = absurd (false≢true never)
+          not_true false _ = refl
+
+  assigns_load : {bytes : ℕ → ℕ} {locals : Locals} {blocks : Memory} (x : Local) (home : Home) (place : Place) (c : Command)
+      → IsHome s (suc x) home
+      → compute s.context s.homes home x (Rvalue.load place) ≡ some c
+      → Matches s bytes locals blocks
+      → Agrees s little (run_statement s.context s.types (Statement.assign x (Rvalue.load place)) locals) c bytes blocks
+  assigns_load {bytes} {locals} {blocks} x home place c home_is compiled matches =
+      let ((own, terms), terms_is, more) = bind_found (place_terms s.context s.homes place) _ compiled in
+      let (_, alike, loading) = bind_found (only_if (same_type home.type own) tt) _ more in
+      let own_is : home.type ≡ own = (same_type_iff home.type own).0 (only_if_found (same_type home.type own) tt alike).0 in
+      let laid : layout_of s.context.declarations own ≡ some home.layout =
+        ap (layout_of s.context.declarations) (sym own_is) ∙ ((plan s).each (suc x) home home_is).laid in
+      by_place own terms laid loading
+        (place_right s little {bytes = bytes} {locals = locals} place own terms terms_is (shows_all s little {blocks = blocks} (is_from place) matches))
+    where
+      finish : Value → Tree (Op ⊕ Call) Flow
+      finish = finish_with s.context s.types locals x
+      next : Pointer → Concrete → Option Action
+      next pointer ty = with_layout s.context ty λ layout.
+          performs (on_memory (MemoryOp.load pointer layout.size (needed_align place layout.align))) layout.decode
+      align : ℕ
+      align = needed_align place home.layout.align
+
+      loaded : Pointer → Tree (Op ⊕ Call) Value
+      loaded p = node (op (inl (on_memory (MemoryOp.load p home.layout.size align))) λ found. or_fault (home.layout.decode found))
+
+      by_place : (own : Concrete) (terms : ℕ → Term)
+          → layout_of s.context.declarations own ≡ some home.layout
+          → (elim (numeric target home.type) [
+            | some span ↦ some (put_number span (at_home home) (fetch span terms))
+            | none ↦ only_if (not (is_from place x)) (copy home.layout.size (at_home home) terms)
+          ]) ≡ some c
+          → ((next : Pointer → Concrete → Option Action) → with_place s.context locals place next ≡ none)
+            ⊎ ((p : Pointer)
+              × ((next : Pointer → Concrete → Option Action) → with_place s.context locals place next ≡ next p own)
+              × Points s little (is_from place) terms p.address bytes locals)
+          → Agrees s little (run_action (with_place s.context locals place next) >>= finish) c bytes blocks
+      by_place own terms laid loading (inl wrong) =
+          inl (blocks, faults-bind finish (faults (ap (λ a. root (run_action a)) (wrong next) ∙ root-node fault)))
+      by_place own terms laid loading (inr (p, placed, points)) =
+          subst (λ t. Agrees s little (t >>= finish) c bytes blocks) (sym tree_is)
+            (by_load (loads s.places.ram (Taken s) target {blocks = blocks} {bytes = bytes} matches.holds p home.layout.size align))
+        where
+          tree_is : run_action (with_place s.context locals place next) ≡ loaded p
+          tree_is = ap run_action (placed next)
+            ∙ ap (λ (o : Option Layout). run_action (elim o [
+              | some layout ↦ performs (on_memory (MemoryOp.load p layout.size (needed_align place layout.align))) layout.decode
+              | none ↦ performs (RattleDenotation.Operations.abort RattleLanguage.Syntax.type_overflow) absurd
+            ])) laid
+
+          by_load : (perform_memory target (MemoryOp.load p home.layout.size align) tt blocks ≡ undefined)
+                ⊎ Loads s.places.ram (Taken s) target {blocks = blocks} {bytes = bytes} matches.holds p home.layout.size align
+              → Agrees s little (loaded p >>= finish) c bytes blocks
+          by_load (inl wrong) = inl (blocks, faults-bind finish (misuses (root-node _) wrong))
+          by_load (inr it) = by_value (home.layout.decode it.found) refl
+            where
+              by_value : (v : Option Value) → home.layout.decode it.found ≡ v → Agrees s little (loaded p >>= finish) c bytes blocks
+              by_value none decoded = inl (blocks, faults-bind finish
+                (remembers {o = MemoryOp.load p home.layout.size align} {choice = tt} (root-node _) it.is
+                  (faults (ap (λ v. root (or_fault v)) decoded ∙ root-node fault))))
+              by_value (some v) decoded = elim rest [
+                | inl (m, wrong) ↦ inl (m, reaches-bind finish gets wrong)
+                | inr did ↦ inr (record {
+                  locals = did.locals; new_blocks = did.new_blocks; reaches = reaches-bind finish gets did.reaches;
+                  roomy = did.roomy; can = did.can; matches = did.matches;
+                })
+              ]
+                where
+                  gets : Reaches target blocks (loaded p) blocks (returned v)
+                  gets = remembers {o = MemoryOp.load p home.layout.size align} {choice = tt} (root-node _) it.is
+                    (ends (ap (λ v. root (or_fault v)) decoded ∙ root-node (ret v)))
+                  rest : Agrees s little (finish v) c bytes blocks
+                  rest = finishes s little {bytes = bytes} {locals = locals} {blocks = blocks} x home v c home_is matches
+                    (brought_value {bytes = bytes} own home.layout (s.base + home.offset) p.address it.found v c laid
+                      (loads_bytes {bytes = bytes} {locals = locals} {blocks = blocks} x home place terms c p.address home_is loading matches points it.reach)
+                      it.shown (it.valid matches.small) decoded)

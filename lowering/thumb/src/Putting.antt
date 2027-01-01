@@ -85,7 +85,7 @@ mod _ (s : Setting) (little : s.context.declarations.target.endianness ≡ littl
     pub shows : (nans : ℕ) (encoded : Bytes) → layout.encode nans v ≡ some encoded
         → HasValue (after s.base c bytes) a layout v
 
-  numeric_scalar : (c : Concrete) (span : Span) → numeric target c ≡ some span → (ty : Ty) × (c ≡ scalar ty)
+  pub numeric_scalar : (c : Concrete) (span : Span) → numeric target c ≡ some span → (ty : Ty) × (c ≡ scalar ty)
   numeric_scalar (scalar ty) span _ = (ty, refl)
   numeric_scalar _ span never = absurd (none-ne-some _ never)
 
@@ -127,9 +127,37 @@ mod _ (s : Setting) (little : s.context.declarations.target.endianness ≡ littl
           };
       }
 
+  -- Nothing that an access of MIR may touch is in a home.
+  pub away : (x : ℕ) (home : Home) (n size : ℕ) → IsHome s x home → Reachable s.places.ram (Taken s) n size
+      → 0 < size → 0 < home.layout.size → Apart n size (s.base + home.offset) home.layout.size
+  away x home n size home_is reach some_size some_home =
+      by_order (compare n (s.base + home.offset + home.layout.size)) (compare (s.base + home.offset) (n + size))
+    where
+      taken : (o : ℕ) → s.base + home.offset ≤ o → o < s.base + home.offset + home.layout.size → Taken s o
+      taken o from_it to_it = (omega from_it, omega (to_it, ((plan s).each x home home_is).high))
+      by_order : (n < s.base + home.offset + home.layout.size) ⊎ (s.base + home.offset + home.layout.size ≤ n)
+          → (s.base + home.offset < n + size) ⊎ (n + size ≤ s.base + home.offset)
+          → Apart n size (s.base + home.offset) home.layout.size
+      by_order (inr past) _ = inr past
+      by_order _ (inr before) = inl before
+      by_order (inl first) (inl second) = absurd (by_start (compare n (s.base + home.offset)))
+        where
+          by_start : (n < s.base + home.offset) ⊎ (s.base + home.offset ≤ n) → ⊥
+          by_start (inl before) =
+              let (_, _, free) = reach (s.base + home.offset - n) omega in
+              free (subst (Taken s) omega (taken (s.base + home.offset) omega omega))
+          by_start (inr past) = let (_, _, free) = reach 0 omega in free (subst (Taken s) omega (taken n past first))
+
+  pub numeric_size : (c : Concrete) (layout : Layout) (span : Span) → numeric target c ≡ some span
+      → layout_of s.context.declarations c ≡ some layout → layout.size ≡ length_of span
+  numeric_size c layout span is laid =
+      let (ty, c_is) = numeric_scalar c span is in
+      (of_scalar target little ty layout span (ap (numeric target) (sym c_is) ∙ is)
+        (ap (layout_of s.context.declarations) (sym c_is) ∙ laid)).0
+
   -- What `v` needs to be put at `a`: nothing of it is where it goes.
   abbrev pub Elsewhere : (o : Operand) (a size : ℕ) → Type 0
-  Elsewhere o a size = (x : Local) (home : Home) → is_read o x ≡ true → IsHome s (suc x) home → 0 < size
+  Elsewhere o a size = (x : Local) (home : Home) → is_read o x ≡ true → IsHome s (suc x) home → 0 < size → 0 < home.layout.size
       → Apart a size (s.base + home.offset) home.layout.size
 
   from_bytes : {bytes : ℕ → ℕ} {locals : Locals} (c : Concrete) (layout : Layout) (to : ℕ → Term) (a : ℕ) (o : Operand)
@@ -153,7 +181,7 @@ mod _ (s : Setting) (little : s.context.declarations.target.endianness ≡ littl
       let (roomy, can, copied) = copying s.base s.places to (at_home home) a (s.base + home.offset) layout.size bytes steady
         (subst (λ n. Steady s.base s.places (at_home home) (s.base + home.offset) n a layout.size bytes) size_is
           (home_steady s (suc x) home a layout.size bytes home_is))
-        (λ some. subst (λ n. Apart a layout.size (s.base + home.offset) n) size_is (elsewhere x home used home_is some))
+        (λ some. subst (λ n. Apart a layout.size (s.base + home.offset) n) size_is (elsewhere x home used home_is some (subst (λ n. 0 < n) (sym size_is) some)))
         shows.small in
       subst (PutsValue a layout v bytes) command_is (record {
         roomy = roomy;
@@ -265,7 +293,7 @@ mod _ (s : Setting) (little : s.context.declarations.target.endianness ≡ littl
       → Points used terms n bytes locals
       → Shows s little used bytes locals
       → Reachable s.places.ram (Taken s) n size
-      → ((x : Local) (home : Home) → used x ≡ true → IsHome s (suc x) home → 0 < length
+      → ((x : Local) (home : Home) → used x ≡ true → IsHome s (suc x) home → 0 < length → 0 < home.layout.size
         → Apart b length (s.base + home.offset) home.layout.size)
       → Steady s.base s.places terms n size b length bytes
   steady_points {bytes} {locals} used terms n size b length points shows reach apart = record {
@@ -280,7 +308,8 @@ mod _ (s : Setting) (little : s.context.declarations.target.endianness ≡ littl
         shown = λ x home v is_used home_is given.
           has_still {bytes = bytes} {changed = changed}
             (λ j inside. kept (s.base + home.offset + j)
-              (elsewhere (s.base + home.offset + j) (s.base + home.offset) home.layout.size (apart x home is_used home_is) omega omega))
+              (elsewhere (s.base + home.offset + j) (s.base + home.offset) home.layout.size
+                (λ filled. apart x home is_used home_is filled omega) omega omega))
             (shows.shown x home v is_used home_is given);
       }) in
       let (_, high, _) = reach i less in
