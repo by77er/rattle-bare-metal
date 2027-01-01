@@ -1,8 +1,8 @@
 # Devices of the RP2350
 
-What a program needs to start the chip, tell the time, switch pins and talk over a wire: clocks, resets, GPIO, timers, UARTs and the PIO, as models that the chip in [`..`](..) can run with. Each device is a module of its own, and the chip's model is left as it is.
+What a program needs to start the chip, tell the time, switch pins and talk over a wire: clocks, resets, GPIO, timers, UARTs, the PIO and the DMA, as models that the chip in [`..`](..) can run with. Each device is a module of its own, and the chip's model is left as it is.
 
-With them come a small program in machine code that boots, prints a line and blinks an LED, and a program of the PIO that sends over a serial line, each with a proof.
+With them come proofs: about a small program in machine code that boots, prints a line and blinks an LED, about a program of the PIO that sends over a serial line, and about copies and paced transfers by the DMA.
 
 | Folder | Library | Holds |
 |---|---|---|
@@ -40,6 +40,22 @@ The time in all of these is counted in cycles of the PIO. That a processor sets 
 
 **Tested:** [`tests/pio.js`](tests/pio.js) runs 14 small programs through the registers, most of them from the datasheet's own examples and figures, and compares them cycle by cycle. [`pio.s`](examples/pio.s) has processor 0 start the block and print a line through it, in five random orders.
 
+## The DMA, and what is proved of it
+
+[`Machines/Dma`](src/Machines/Dma) has the controller: 16 channels, each a machine of its own, and what connects them, which are chains, pacing timers, the checksum sniffer, interrupts, levels of security and the protection unit. It moves data while the processors run. Each transfer is a read and a later write, and any other move may come in between.
+
+**Proved**, for every order of moves:
+
+- [`Copy.copied`](src/Machines/Dma/Copy.antt): when a channel that copies memory stops without an error, the target holds what the source held at the start. Meanwhile the processors and the other channels may do anything else: write elsewhere in memory, or start, stop and set up other channels. Source and target must not overlap, and nobody may write to either or set up this channel anew.
+- [`Credits.never_too_much`](src/Machines/Dma/Credits.antt): a channel that a device paces never writes to it when it is full. This holds through pauses, aborts, errors of the bus and new sequences, for a device of any size that only this channel writes to.
+- [`Parts.part`](src/Machines/Dma/Parts.antt): each channel does only what it can do alone, whatever the other 15 do. So a theorem about one channel holds in the whole controller.
+
+[`Example.ends_right`](src/Machines/Dma/Example.antt) is one whole copy of three words, which AnTT's kernel works out step by step. That a copy comes to its end in every run is not proved: nothing in the model forces a transfer to happen.
+
+The two theorems are about the controller beside a memory or a device that stands for any. That a processor's program sets a channel up is not part of them.
+
+**Tested:** [`tests/dma.js`](tests/dma.js) runs 17 cases through the registers, each in many random orders, with known values for the checksums. In [`dma.s`](examples/dma.s) a channel carries a line of text from the flash to the PIO, which prints it, in five random orders.
+
 ## The first program, and what is proved of it
 
 [`hello.s`](examples/hello.s) is 90 instructions long. It switches the crystal on, brings the processor to 150 MHz through the PLL, sets up the timer, UART 0 on GPIO 0 and the LED on GPIO 25, sends `Hello, RP2350`, and then changes the LED every 500000 ticks of the timer.
@@ -60,7 +76,7 @@ One thing is asked of the world outside: that it doesn't drive these two pins it
 - How late the LED may be, and that the line rests for a millisecond before the first character. Both need a common time.
 - Anything about the boot ROM, which comes first on a real chip and wants a block of its own in the image. The image here has none.
 
-**Tested**: the chip compiled to JavaScript ran the same image in random orders, with the LED's period set to 50 ticks. Each of the three runs, made with version 0.1.0, heard the whole line and saw the LED change on time.
+**Tested**: the chip compiled to JavaScript ran the same image in random orders, with the LED's period set to 50 ticks. Each of the three runs, made with version 0.1.0, and one with 0.2.0 heard the whole line and saw the LED change on time.
 
 **What the proof trusts:** AnTT's kernel with its built-in arithmetic on numbers, the model of the processor, and this model of the devices. There are no axioms.
 
@@ -73,11 +89,13 @@ ANTT_HOME=/path/to/rattle/antt ./build.sh          # check, then compile for the
 ANTT_HOME=/path/to/rattle/antt ./build.sh check --no-cache
 node tests/run.js out/hello.bin 1 15 4 0x118=50    # image, seed, characters, changes, a changed word
 node tests/pio.js
+node tests/dma.js 30                               # how many orders of each
 BY_CYCLE=1 node tests/run.js out/pio.bin 1 12 0    # after examples/build.sh
+DMA=1 BY_CYCLE=1 node tests/run.js out/dma.bin 1 12 0
 ```
 
 `examples/build.sh` assembles the programs again, with LLVM, and writes the words of the first into its proof.
 
 ## Version
 
-0.2.0, for this folder as a whole, by [the rules of this repository](../../../../README.md#versioning). It needs `arm-model` 0.2 and `arm-model/peripherals` 0.1. Licence: Apache-2.0. Nothing of the datasheet is copied.
+0.2.0, for this folder as a whole, by [the rules of this repository](../../../../README.md#versioning). It needs `arm-model` 0.2 and `arm-model/peripherals` 0.1. The DMA came after it and has no version yet, as it stands beside changes of `arm-model` that have none either. Licence: Apache-2.0. Nothing of the datasheet is copied.

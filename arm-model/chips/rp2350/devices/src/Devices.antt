@@ -1,9 +1,10 @@
 -- SPDX-License-Identifier: Apache-2.0
 -- The devices together, and how they are connected with each other, with the pins and with the SIO.
+use ArmM.Base.Bits
 use ArmM.Base.List
-from ArmM.Machine.Request use Access, Purpose
+from ArmM.Machine.Request use Access, MemoryType, Purpose
 use ArmM.World.Device
-from ArmM.World.Device use Device, Reply, Requester
+from ArmM.World.Device use Device, Reply, Requester, Transfer
 from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
 use RP2350.Bus
 from RP2350.Bus use World
@@ -17,13 +18,19 @@ use RP2350Devices.Clocks
 from RP2350Devices.Clocks use Clocks
 use RP2350Devices.Crystal
 use RP2350Devices.Face
+from RP2350Devices.Machines.Dma.Channel use Channel, Pace
+use RP2350Devices.Machines.Dma.Controller
+from RP2350Devices.Machines.Dma.Controller use Dma
 use RP2350Devices.Machines.Pio.Blocks
 from RP2350Devices.Machines.Pio.Blocks use Pios, Scene, What
+use RP2350Devices.Machines.Pio.StateMachine
+from RP2350Devices.Machines.Pio.StateMachine use StateMachine
 use RP2350Devices.Machines.Pio.Unit
 from RP2350Devices.Machines.Pio.Unit use Pio
 use RP2350Devices.Pins
 from RP2350Devices.Pins use Pins, Signal
 use RP2350Devices.Pll
+use RP2350Devices.Registers.Dma as DmaRegisters
 use RP2350Devices.Registers.Pio as PioRegisters
 from RP2350Devices.Registers.Pio use Gates
 use RP2350Devices.Resets
@@ -55,6 +62,8 @@ pub record Devices : Type 0 where
   -- Nothing once one of them has done what isn't defined, until all three have been reset.
   pub pios : Option Pios
   pub pio_gates : PioGates
+  pub dma : Option Dma  -- the same, until its own reset
+  pub dma_beside : DmaRegisters.Beside
 
 abbrev pub initial : Devices
 initial = record {
@@ -68,6 +77,8 @@ initial = record {
   uart1 = Uart.initial;
   pios = some Blocks.initial;
   pio_gates = record { g0 = PioRegisters.shut; g1 = PioRegisters.shut; g2 = PioRegisters.shut };
+  dma = some Controller.initial;
+  dma_beside = DmaRegisters.initial;
 }
 
 -- ## Resets
@@ -99,6 +110,8 @@ restart d = record d {
     g1 = held Name.pio1 d.pio_gates.g1 PioRegisters.shut;
     g2 = held Name.pio2 d.pio_gates.g2 PioRegisters.shut;
   };
+  dma = held Name.dma d.dma (some Controller.initial);
+  dma_beside = held Name.dma d.dma_beside DmaRegisters.initial;
 }
   where
     held : {A : Type 0} → Name → (now fresh : A) → A
@@ -167,6 +180,7 @@ pub data Place : Type 0 where
   timer timer1 : Place
   uart0 uart1 : Place
   pio0 pio1 pio2 : Place
+  dma : Place
   missing : Place  -- not modelled
 
 unfoldable pub place : (address : ℕ) → Place
@@ -185,8 +199,9 @@ place a =
                         cond (eqb b 0x1002e) Place.timer1 (
                           cond (eqb b 0x10042) Place.ticks (
                             cond (eqb b 0x14080) Place.pio0 (
-                              cond (eqb b 0x140c0) Place.pio1
-                                (cond (eqb b 0x14100) Place.pio2 Place.missing))))))))))))))
+                              cond (eqb b 0x140c0) Place.pio1 (
+                                cond (eqb b 0x14100) Place.pio2
+                                  (cond (eqb b 0x14000) Place.dma Place.missing)))))))))))))))
 
 -- The reset that a place has to have left before it can be used.
 abbrev needs : Place → Option Name
@@ -202,6 +217,7 @@ needs = elim [
   | Place.pio0 ↦ some Name.pio0
   | Place.pio1 ↦ some Name.pio1
   | Place.pio2 ↦ some Name.pio2
+  | Place.dma ↦ some Name.dma
   | _ ↦ none
 ]
 
@@ -272,6 +288,121 @@ with_pio d u (g, p) = record d {
         (cond (eqb u 1) (record d.pio_gates { g1 = g }) (record d.pio_gates { g2 = g }));
 }
 
+-- ## The DMA
+
+-- What a channel has to do with the device that paces it: the level it needs to hear it, how much the
+-- device offers now, and whether to be read. Devices that aren't modelled may offer anything.
+pub record Offer : Type 0 where
+  pub level : ℕ
+  pub amount : ℕ
+  pub reads : Bool
+
+unfoldable pub offer : (number : ℕ) → Devices → Offer
+offer n d =
+    cond (ltb n 24)
+      (let u : ℕ = n / 8 in
+        let reads : Bool = eqb (n / 4 % 2) 1 in
+        cond (List.has (usable_pios d) u)
+          (elim d.pios [
+            | none ↦ record { level = 2; amount = 64; reads = reads }
+            | some p ↦
+                let m : StateMachine = Unit.machine (Blocks.pio p u) (n % 4) in
+                record {
+                  level = 2;
+                  amount =
+                      cond reads (List.length m.received)
+                        (StateMachine.sending_room m - List.length m.to_send);
+                  reads = reads;
+                }
+          ])
+          (record { level = 2; amount = 0; reads = reads }))
+      (cond (leb 28 n && ltb n 32)
+        (let u : ℕ = n / 2 % 2 in
+          let reads : Bool = eqb (n % 2) 1 in
+          let name : Name = cond (eqb u 0) Name.uart0 Name.uart1 in
+          record {
+            level = 2;
+            amount =
+                cond (Resets.is_ready name d.resets)
+                  (cond reads (Uart.holds (uart d u)) (Uart.room (uart d u))) 0;
+            reads = reads;
+          })
+        (record { level = 0; amount = 64; reads = false }))
+
+abbrev dma_noise : Devices → ℕ
+dma_noise d = d.pins.noise / 2 ^ 448
+
+abbrev pub dma_moves : Controller.What → Devices → Devices
+dma_moves w d = elim d.dma [
+  | none ↦ d
+  | some x ↦ record d { dma = Controller.step (record { noise = dma_noise d; what = w }) x }
+]
+
+-- Everything that it may do on its own, by number.
+unfoldable pub dma_what : ℕ → Devices → Dma → Controller.What
+unfolding offer
+dma_what n d x =
+    let k : ℕ = n / 4 % 16 in
+    let c : Channel = Controller.channel x k in
+    cond (eqb (n % 4) 0) (Controller.What.issues k) (
+      cond (eqb (n % 4) 1)
+        (elim c.settings.pace [
+          | Pace.device i ↦
+              let o : Offer = offer i d in
+              cond (leb o.level (Controller.level x k)) (Controller.What.offers k o.amount o.reads)
+                (Controller.What.issues k)
+          | _ ↦ Controller.What.issues k
+        ])
+        (cond (eqb (n % 4) 2) (Controller.What.ends k) (
+          cond (eqb (n / 64 % 2) 0) (Controller.What.forbids_read k)
+            (Controller.What.forbids_write k))))
+
+abbrev dma_lines : Devices → ℕ
+dma_lines d =
+    cond (not (Resets.is_ready Name.dma d.resets)) 0
+      (elim d.dma [ none ↦ dma_noise d % 2 ^ 4 | some x ↦ DmaRegisters.lines d.dma_beside.lines x ])
+
+-- An address about which nothing is known, so that a DMA that may do anything stops the model.
+abbrev anywhere : ℕ
+anywhere = 0xd0040000
+
+abbrev access : (address scale level : ℕ) → Access
+access a k l = record {
+  address = Bits.word a;
+  size = 2 ^ k;
+  to_secure = leb 2 l;
+  privileged = eqb (l % 2) 1;
+  purpose = Purpose.data_access;
+  kind = MemoryType.device;
+  ordered = false;
+}
+
+-- The next read of each channel for even numbers, and its next write for odd ones.
+unfoldable pub dma_wants : ℕ → Devices → Option Transfer
+unfolding Controller.wants_read Controller.wants_write
+dma_wants n d = cond (not (Resets.is_ready Name.dma d.resets)) none (elim d.dma [
+  | none ↦ some (Transfer.fetch (access anywhere 2 3))
+  | some x ↦
+      let k : ℕ = n / 2 % 16 in
+      let l : ℕ = Controller.level x k in
+      cond (eqb (n % 2) 0)
+        (elim (Controller.wants_read x k) [
+          | none ↦ none
+          | some f ↦ some (Transfer.fetch (access f.from f.scale l))
+        ])
+        (elim (Controller.wants_write x k) [
+          | none ↦ none
+          | some f ↦ some (Transfer.store (access f.to f.scale l) f.word)
+        ])
+])
+
+abbrev pub dma_served : ℕ → Option ℕ → Devices → Devices
+dma_served n a =
+    let k : ℕ = n / 2 % 16 in
+    dma_moves (
+      cond (eqb (n % 2) 0) (Controller.What.was_read k a)
+        (Controller.What.was_written k (elim a [ none ↦ false | some _ ↦ true ])))
+
 -- ## What happens by itself
 
 pub data Happening : Type 0 where
@@ -290,6 +421,7 @@ pub data Happening : Type 0 where
   alarm_rings : (timer : ℕ) → Happening
   modem : (number lines : ℕ) → Happening
   noise : (mask : ℕ) → Happening
+  controller : (number : ℕ) → Happening  -- of the DMA
   -- What is connected outside drives other pins now, or other levels.
   outside : (driven high : ℕ) → Happening
 
@@ -314,12 +446,17 @@ happening n =
                       cond (eqb k 9) (pll_slips (a % 2) (a / 2)) (
                         cond (eqb k 10) (generator_follows (a % 8) (a / 8)) (
                           cond (eqb k 11) (alarm_rings a) (
-                            cond (eqb k 12) (modem (a % 2) (a / 2))
-                              (cond (eqb k 13) (noise a) (outside x y))))))))))))))
+                            cond (eqb k 12) (modem (a % 2) (a / 2)) (
+                              cond (eqb k 13) (noise a)
+                                (cond (eqb k 14) (controller a) (outside x y)))))))))))))))
+
+-- Secure and privileged is 3, Secure 2, privileged 1, and neither 0.
+abbrev pub level_of : Access → ℕ
+level_of x = flag x.to_secure 2 + flag x.privileged 1
 
 module _ (crystal_hertz : ℕ) where
-  unfoldable pub read_place : Place → (offset : ℕ) → Sio → Devices → Read Devices
-  read_place p o sio d = elim p [
+  unfoldable pub read_place : (level : ℕ) → Place → (offset : ℕ) → Sio → Devices → Read Devices
+  read_place level p o sio d = elim p [
     | Place.resets ↦ reading (λ x. record d { resets = x }) (Resets.read o d.resets)
     | Place.clocks ↦ reading (λ x. record d { clocks = x }) (Clocks.read crystal_hertz o d.clocks)
     | Place.ticks ↦ reading (λ x. record d { ticks = x }) (Ticks.read o d.ticks)
@@ -341,6 +478,12 @@ module _ (crystal_hertz : ℕ) where
     | Place.pio0 ↦ of_pio 0
     | Place.pio1 ↦ of_pio 1
     | Place.pio2 ↦ of_pio 2
+    | Place.dma ↦ elim d.dma [
+      | none ↦ none
+      | some x ↦
+          reading (λ r. record d { dma_beside = r.0; dma = some r.1 })
+            (Face.reads (DmaRegisters.face (dma_noise d) level) o (d.dma_beside, x))
+    ]
     | Place.missing ↦ none
   ]
     where
@@ -359,9 +502,10 @@ module _ (crystal_hertz : ℕ) where
     | some d ↦ Block.only_if (Clocks.sound crystal_hertz d.clocks) (some d)
   ]
 
-  unfoldable pub write_place : Place → Way → (offset value : ℕ) → Sio → Devices → Write Devices
+  unfoldable pub write_place :
+      (level : ℕ) → Place → Way → (offset value : ℕ) → Sio → Devices → Write Devices
   unfolding restart
-  write_place p w o v sio d = elim p [
+  write_place level p w o v sio d = elim p [
     | Place.resets ↦
         steady (writing (λ x. restart (record d { resets = x })) (Resets.write w o v d.resets))
     | Place.clocks ↦
@@ -385,6 +529,12 @@ module _ (crystal_hertz : ℕ) where
     | Place.pio0 ↦ of_pio 0
     | Place.pio1 ↦ of_pio 1
     | Place.pio2 ↦ of_pio 2
+    | Place.dma ↦ elim d.dma [
+      | none ↦ none
+      | some x ↦
+          writing (λ r. record d { dma_beside = r.0; dma = some r.1 })
+            (Face.writes (DmaRegisters.face (dma_noise d) level) w o v (d.dma_beside, x))
+    ]
     | Place.missing ↦ none
   ]
     where
@@ -396,28 +546,40 @@ module _ (crystal_hertz : ℕ) where
               (Face.writes (PioRegisters.face (scene d sio) u) w o v (gates_of d u, p))
       ]
 
+  -- Registers of the DMA that want a higher level. Nothing is known of one that has gone astray.
+  unfoldable pub forbids : (writes : Bool) → Access → Place → Devices → Bool
+  forbids writes x p d = elim p [
+    | Place.dma ↦ elim d.dma [
+      | none ↦ false
+      | some m ↦ not (DmaRegisters.permits (level_of x) (Registers.offset x) writes d.dma_beside m)
+    ]
+    | _ ↦ false
+  ]
+
   unfoldable pub read : Requester → Access → World Devices → Reply ℕ × World Devices
-  unfolding read_place admits
+  unfolding read_place admits forbids
   read who x s =
       let p : Place = place x.address.val in
       cond (not (admits who x p)) (Reply.refuses, s)
         (cond (not (is_open s.devices p)) (Reply.unmodelled, s)
-          (elim (read_place p (Registers.offset x) s.sio s.devices) [
-            | none ↦ (Reply.unmodelled, s)
-            | some r ↦ (Reply.answers (Registers.narrow x r.0), record s { devices = r.1 })
-          ]))
+          (cond (forbids false x p s.devices) (Reply.refuses, s)
+            (elim (read_place (level_of x) p (Registers.offset x) s.sio s.devices) [
+              | none ↦ (Reply.unmodelled, s)
+              | some r ↦ (Reply.answers (Registers.narrow x r.0), record s { devices = r.1 })
+            ])))
 
   unfoldable pub write : Requester → Access → ℕ → World Devices → Reply Unit × World Devices
-  unfolding write_place admits
+  unfolding write_place admits forbids
   write who x v s =
       let p : Place = place x.address.val in
       cond (not (admits who x p)) (Reply.refuses, s)
         (cond (not (is_open s.devices p)) (Reply.unmodelled, s)
-          (elim (write_place p (Registers.way_of x.address.val) (Registers.offset x)
-            (Registers.widen x.size v) s.sio s.devices) [
-              | none ↦ (Reply.unmodelled, s)
-              | some d ↦ (Device.accepts, record s { devices = d })
-            ]))
+          (cond (forbids true x p s.devices) (Reply.refuses, s)
+            (elim (write_place (level_of x) p (Registers.way_of x.address.val) (Registers.offset x)
+              (Registers.widen x.size v) s.sio s.devices) [
+                | none ↦ (Reply.unmodelled, s)
+                | some d ↦ (Device.accepts, record s { devices = d })
+              ])))
 
   -- The modem's lines, where CTS may come from a pin, which asks by showing 0. A UART that listens to
   -- itself has its own outputs there. Which is connected to which isn't covered, so they may be anything.
@@ -463,6 +625,7 @@ module _ (crystal_hertz : ℕ) where
           timer0 = tick_if (ready Name.timer0 d && d.timer0.counts_system) d.timer0;
           timer1 = tick_if (ready Name.timer1 d && d.timer1.counts_system) d.timer1;
           pios = pio_cycle s.sio d;
+          dma = cond (ready Name.dma d) (dma_moves Controller.What.cycle d).dma d.dma;
         };
         -- The pins of USB and of the flash, which come after these, may show anything.
         sio = record (Sio.tick true s.sio) { inputs = pins.seen % 2 ^ 48 + d.pins.noise / 2 ^ 56 % 2 ^ 8 * 2 ^ 56 };
@@ -519,6 +682,9 @@ module _ (crystal_hertz : ℕ) where
             with_uart d (u % 2)
               (Uart.new_modem (modem_lines (u % 2) lines s.sio d) (uart d (u % 2))))
         | noise m ↦ to (record d { pins = record d.pins { noise = m } })
+        | controller n ↦ to (
+            cond (ready Name.dma d && Clocks.system_runs crystal_hertz d.clocks)
+              (elim d.dma [ none ↦ d | some x ↦ dma_moves (dma_what n d x) d ]) d)
         | outside driven high ↦
             to (record d { pins = record d.pins { driven = driven; driven_high = high } })
       ]
@@ -531,6 +697,7 @@ module _ (crystal_hertz : ℕ) where
       Sio.lines p s.sio
       + Timer.lines d.timer0
       + Timer.lines d.timer1 * 2 ^ 4
+      + dma_lines d * 2 ^ 10
       + pio_lines s.sio d * 2 ^ 15
       + flag (Pins.asks (signals d s.sio) p d.pins) (2 ^ 21)
       + flag (Clocks.asks d.clocks) (2 ^ 30)
@@ -550,15 +717,25 @@ module _ (crystal_hertz : ℕ) where
   abbrev is_code : Access → Bool
   is_code x = elim x.purpose [ Purpose.fetching ↦ true | _ ↦ false ]
 
+  -- The SIO stands beside the processors, where nothing else gets to.
+  abbrev is_apart : Requester → Access → Bool
+  is_apart who x =
+      elim who [ Requester.processor _ ↦ false | Requester.device _ ↦ true ]
+      && Device.within 0xd0000000 0xd003ffff x.address.val
+
   unfoldable pub bus : Device (World Devices)
-  unfolding read write happens happening lines
+  unfolding read write happens happening lines dma_wants
   bus = record {
     -- Nobody finds code at a device.
     read = λ who x s.
-        cond (is_here x.address.val && not (is_code x)) (read who x s) (rest.read who x s);
-    write = λ who x v s. cond (is_here x.address.val) (write who x v s) (rest.write who x v s);
+        cond (is_here x.address.val && not (is_code x)) (read who x s)
+          (cond (is_apart who x) (Reply.refuses, s) (rest.read who x s));
+    write = λ who x v s.
+        cond (is_here x.address.val) (write who x v s)
+          (cond (is_apart who x) (Reply.refuses, s) (rest.write who x v s));
     lines = lines;
     advance = λ n. happens (happening n);
-    wants = λ _ _. none;
-    served = λ _ _ s. s;
+    wants = λ n s.
+        cond (Clocks.system_runs crystal_hertz s.devices.clocks) (dma_wants n s.devices) none;
+    served = λ n a s. record s { devices = dma_served n a s.devices };
   }

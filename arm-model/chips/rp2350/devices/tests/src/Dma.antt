@@ -1,0 +1,71 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Entry points for running the DMA controller alone, through its registers, with what it wants from the
+-- bus and gets from it as numbers.
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌
+use RP2350.Registers as Chip
+use RP2350Devices.Face
+from RP2350Devices.Machines.Dma.Channel use Flight
+use RP2350Devices.Machines.Dma.Controller
+from RP2350Devices.Machines.Dma.Controller use Dma, What
+use RP2350Devices.Registers.Dma as Registers
+from RP2350Devices.Registers.Dma use Beside
+from native.Bool use eqb
+from std.Bool use cond, false, not, true
+from std.Option use Option, none, some
+
+pub record State : Type 0 where
+  pub dma : Dma
+  pub beside : Beside
+
+-- 2 ^ 32 stands for a stop, and one more for an error of the bus.
+pub record Entry : Type 0 where
+  pub initial : State
+  pub step : (kind noise channel value : ℕ) → State → ℕ × State
+  pub read : (noise level offset : ℕ) → State → ℕ × State
+  pub write : (noise level address value : ℕ) → State → ℕ × State
+  pub lines : State → ℕ
+  pub reads : (channel : ℕ) → State → ℕ × (ℕ × ℕ)  -- the size or 0, and the address
+  pub writes : (channel : ℕ) → State → ℕ × (ℕ × ℕ)
+
+wanted : Option Flight → (Flight → ℕ) → ℕ × (ℕ × ℕ)
+wanted f address = elim f [
+  | none ↦ (0, (0, 0))
+  | some f ↦ (cond (eqb f.scale 0) 1 (f.scale * 2), (address f, f.word))
+]
+
+what : (kind channel value : ℕ) → What
+what n k v = cond (eqb n 0) What.cycle (
+    cond (eqb n 1) (What.issues k) (
+      cond (eqb n 2) (What.offers k v false) (
+        cond (eqb n 3) (What.offers k v true) (
+          cond (eqb n 4) (What.ends k) (
+            cond (eqb n 5) (What.forbids_read k) (
+              cond (eqb n 6) (What.forbids_write k) (
+                cond (eqb n 7) (What.was_read k (some v))
+                  (cond (eqb n 8) (What.was_read k none) (What.was_written k (eqb n 9))))))))))
+
+pub entry : Entry
+entry = record {
+  initial = record { dma = Controller.initial; beside = Registers.initial };
+  step = λ n noise k v s.
+      elim (Controller.step (record { noise = noise; what = what n k v }) s.dma) [
+        | none ↦ (0x100000000, s)
+        | some d ↦ (0, record s { dma = d })
+      ];
+  read = λ noise level o s.
+      cond (not (Registers.permits level o false s.beside s.dma)) (0x100000001, s)
+        (elim (Face.reads (Registers.face noise level) o (s.beside, s.dma)) [
+          | none ↦ (0x100000000, s)
+          | some r ↦ (r.0, record { beside = r.1.0; dma = r.1.1 })
+        ]);
+  write = λ noise level a v s.
+      cond (not (Registers.permits level (a % 0x1000) true s.beside s.dma)) (0x100000001, s)
+        (elim (Face.writes (Registers.face noise level) (Chip.way_of a) (a % 0x1000) v
+          (s.beside, s.dma)) [
+            | none ↦ (0x100000000, s)
+            | some r ↦ (0, record { beside = r.0; dma = r.1 })
+          ]);
+  lines = λ s. Registers.lines s.beside.lines s.dma;
+  reads = λ k s. wanted (Controller.wants_read s.dma k) λ f. f.from;
+  writes = λ k s. wanted (Controller.wants_write s.dma k) λ f. f.to;
+}

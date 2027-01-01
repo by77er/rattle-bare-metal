@@ -1,0 +1,270 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- The DMA controller (12.6): 16 channels, which share the bus, and what connects them: interrupts, chains,
+-- pacing timers, the sniffer and the protection of memory.
+--
+-- Which channel does something next, and when, is a choice. The datasheet promises an order only among the
+-- transfers of one channel.
+use ArmM.Base.List
+from Peripherals.Machine use Machine
+use Peripherals.Words
+from Prim.Native.Nat use bit_or, suc, ℕ, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+use RP2350Devices.Machines.Dma.Channel
+from RP2350Devices.Machines.Dma.Channel use Channel, Event, Flight, Pace, Settings
+use RP2350Devices.Machines.Dma.Sniffer
+from RP2350Devices.Machines.Dma.Sniffer use Sniffer
+from native.Bool use eqb, leb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+
+-- A region of the memory protection unit, in blocks of 32 bytes.
+pub record Region : Type 0 where
+  pub enabled : Bool
+  pub first : ℕ
+  pub last : ℕ
+  pub needs : ℕ  -- the level
+
+pub record Timer : Type 0 where
+  pub x : ℕ
+  pub y : ℕ
+  pub sum : ℕ
+  pub level : ℕ
+
+pub record Dma : Type 0 where
+  pub channels : List Channel
+  -- Of security, one for each channel: 3 for Secure and privileged, 2 for Secure, 1 for privileged and 0
+  -- for neither.
+  pub levels : List ℕ
+  pub interrupts : ℕ
+  pub last_writer : Option ℕ  -- the channel that wrote last, on which errata E5 and E8 depend
+  pub timers : List Timer
+  pub sniffer : Sniffer
+  pub regions : List Region
+  pub needs : ℕ  -- the level where no region is
+
+abbrev pub initial : Dma
+initial = record {
+  channels = List.repeat 16 Channel.initial;
+  levels = List.repeat 16 3;
+  interrupts = 0;
+  last_writer = none;
+  timers = List.repeat 4 (record { x = 0; y = 0; sum = 0; level = 3 });
+  sniffer = Sniffer.initial;
+  regions = List.repeat 8 (record { enabled = false; first = 0; last = 0; needs = 0 });
+  needs = 0;
+}
+
+abbrev pub channel : Dma → ℕ → Channel
+channel d k = List.nth d.channels k Channel.initial
+
+abbrev pub level : Dma → ℕ → ℕ
+level d k = List.nth d.levels k 3
+
+-- ## What an event at one channel does to all
+
+-- The next channel, unless the two are one or its level is higher.
+abbrev pub follows : Dma → ℕ → ℕ → Bool
+follows d k to = not (eqb to k) && leb (level d to) (level d k)
+
+abbrev pub interrupt : Bool → ℕ → ℕ → ℕ
+interrupt b k i = cond b (bit_or i (2 ^ k)) i
+
+unfoldable pub at : (noise : ℕ) → ℕ → Event → Dma → Option Dma
+unfolding Channel.act
+at noise k e d = elim (Channel.act noise e (channel d k)) [
+  | none ↦ none
+  | some a ↦
+      let after : Dma = record d {
+        channels = List.replace d.channels k a.channel;
+        interrupts = interrupt a.interrupts k d.interrupts;
+      } in
+      let to : ℕ = a.channel.settings.chain in
+      cond (not (a.chains && follows d k to)) (some after)
+        (elim (Channel.act (noise / 2 ^ 8) Event.triggered (channel after to)) [
+          | none ↦ none
+          | some b ↦ some (record after { channels = List.replace after.channels to b.channel })
+        ])
+]
+
+-- ## The memory protection unit
+
+-- The first region that an address is in decides.
+unfoldable pub needed_at : (address : ℕ) → List Region → (otherwise : ℕ) → ℕ
+needed_at a [] n = n
+needed_at a (r ∷ rest) n =
+    cond (r.enabled && leb r.first (a / 32) && leb (a / 32) r.last) r.needs (needed_at a rest n)
+
+abbrev pub may_reach : Dma → (level address : ℕ) → Bool
+may_reach d level a = leb (needed_at a d.regions d.needs) level
+
+-- ## The pacing timers
+
+-- Each gives x credits in y cycles, and at most one in a cycle.
+abbrev fires : Timer → Bool
+fires t = not (eqb t.x 0) && leb t.y (t.sum + t.x)
+
+abbrev ticked : Timer → Timer
+ticked t = record t {
+  sum = cond (fires t) (cond (leb t.y t.x) 0 (t.sum + t.x - t.y)) (t.sum + t.x);
+}
+
+unfoldable pub all_ticked : List Timer → List Timer
+all_ticked [] = []
+all_ticked (t ∷ rest) = ticked t ∷ all_ticked rest
+
+-- Whether the timer that a channel listens to, if it may, gives a credit now.
+abbrev pub is_paid : List Timer → ℕ → Settings → Bool
+is_paid ts l s = elim s.pace [
+  | Pace.timer i ↦
+      let t : Timer = List.nth ts i (record { x = 0; y = 0; sum = 0; level = 0 }) in
+      fires t && leb t.level l
+  | _ ↦ false
+]
+
+unfoldable pub paid :
+    (noise number : ℕ) → List Timer → (levels : List ℕ) → List Channel → List Channel
+unfolding Channel.pay
+paid noise k ts ls [] = []
+paid noise k ts ls (c ∷ rest) =
+    cond (is_paid ts (List.nth ls k 3) c.settings) (Channel.pay (noise / 2 ^ k) c) c
+    ∷ paid noise (suc k) ts ls rest
+
+unfoldable pub are_idle : List Timer → Bool
+are_idle [] = true
+are_idle (t ∷ rest) = eqb t.x 0 && are_idle rest
+
+unfoldable pub tick : (noise : ℕ) → Dma → Dma
+unfolding all_ticked paid are_idle
+tick noise d = cond (are_idle d.timers) d (record d {
+  timers = all_ticked d.timers;
+  channels = paid noise 0 d.timers d.levels d.channels;
+})
+
+-- ## Orders
+
+pub data Order : Type 0 where
+  to : (channel : ℕ) → Event → Order
+  null : (channel : ℕ) → Order  -- a trigger that only interrupts
+  secure : (channel level : ℕ) → Order
+  acknowledge : (mask : ℕ) → Order
+  set_timer : (number x y phase : ℕ) → Order
+  secure_timer : (number level : ℕ) → Order
+  watch : (enabled : Bool) (channel kind : ℕ) (swaps : Bool) → Order  -- what the sniffer does
+  seed : (word : ℕ) → Order
+  secure_sniffer : (level : ℕ) → Order
+  region : (number : ℕ) → Region → Order
+  elsewhere : (level : ℕ) → Order
+
+unfoldable pub obey : (noise : ℕ) → Order → Dma → Option Dma
+unfolding at
+obey noise o d = elim o [
+  | Order.to k e ↦ at noise k e d
+  | Order.null k ↦
+      some (record d { interrupts = interrupt (channel d k).settings.quiet k d.interrupts })
+  | Order.secure k l ↦ some (record d { levels = List.replace d.levels k l })
+  | Order.acknowledge m ↦ some (record d { interrupts = Words.clear d.interrupts m })
+  | Order.set_timer i x y p ↦ timer i λ t. record t { x = x; y = y; sum = p }
+  | Order.secure_timer i l ↦ timer i λ t. record t { level = l }
+  | Order.watch on k kind swaps ↦ some (record d {
+    sniffer = record d.sniffer { enabled = on; watches = k; kind = kind; swaps = swaps };
+  })
+  | Order.seed w ↦ some (record d { sniffer = record d.sniffer { result = some w } })
+  | Order.secure_sniffer l ↦ some (record d { sniffer = record d.sniffer { level = l } })
+  | Order.region i r ↦ some (record d { regions = List.replace d.regions i r })
+  | Order.elsewhere l ↦ some (record d { needs = l })
+]
+  where
+    timer : ℕ → (Timer → Timer) → Option Dma
+    timer i f = some (record d {
+      timers =
+          List.replace d.timers i
+            (f (List.nth d.timers i (record { x = 0; y = 0; sum = 0; level = 3 })));
+    })
+
+-- ## The machine
+
+pub data What : Type 0 where
+  cycle : What
+  issues : (channel : ℕ) → What
+  -- The device that a channel listens to has `offered` words for it, or so much room.
+  offers : (channel offered : ℕ) (reads : Bool) → What
+  ends : (channel : ℕ) → What  -- a sequence without a write
+  forbids_read : (channel : ℕ) → What  -- by the protection unit, if it has to
+  forbids_write : (channel : ℕ) → What
+  was_read : (channel : ℕ) (answer : Option ℕ) → What  -- or an error of the bus
+  was_written : (channel : ℕ) (fine : Bool) → What
+  order : Order → What
+
+pub record Input : Type 0 where
+  pub noise : ℕ
+  pub what : What
+
+-- What a channel wants from the bus: the read and the write that are next, unless they are forbidden.
+pub record Output : Type 0 where
+  pub reads : (channel : ℕ) → Option Flight
+  pub writes : (channel : ℕ) → Option Flight
+  pub interrupts : ℕ
+
+unfoldable pub wants_read : Dma → ℕ → Option Flight
+wants_read d k = elim (Channel.first (channel d k).to_read) [
+  | none ↦ none
+  | some f ↦ Words.only_if (may_reach d (level d k) f.from) (some f)
+]
+
+unfoldable pub wants_write : Dma → ℕ → Option Flight
+wants_write d k = elim (Channel.first (channel d k).to_write) [
+  | none ↦ none
+  | some f ↦ Words.only_if (may_reach d (level d k) f.to) (some f)
+]
+
+-- The sniffer hears what the read that is next gives.
+unfoldable pub heard : ℕ → (word : ℕ) → Dma → Dma
+unfolding Sniffer.hear
+heard k w d =
+    let c : Channel = channel d k in
+    let s : Sniffer = d.sniffer in
+    cond (not (s.enabled && c.settings.sniffed && eqb s.watches k && leb (level d k) s.level)) d
+      (elim c.to_read [
+        | [] ↦ d
+        | f ∷ _ ↦ record d {
+          sniffer = Sniffer.hear f.scale (Channel.carried c.settings f w) f.dropped s;
+        }
+      ])
+
+abbrev pub wrote_last : Dma → ℕ → Bool
+wrote_last d k = elim d.last_writer [ none ↦ false | some j ↦ eqb j k ]
+
+unfoldable pub step : Input → Dma → Option Dma
+unfolding at tick obey heard
+step i d = elim i.what [
+  | What.cycle ↦ some (tick i.noise d)
+  | What.issues k ↦ at i.noise k Event.issues d
+  | What.offers k n reads ↦ at i.noise k (Event.offers n reads) d
+  | What.ends k ↦ at i.noise k (Event.ends (wrote_last d k)) d
+  | What.forbids_read k ↦ elim (Channel.first (channel d k).to_read) [
+    | none ↦ some d
+    | some f ↦ cond (may_reach d (level d k) f.from) (some d) (at i.noise k Event.read_fails d)
+  ]
+  | What.forbids_write k ↦ elim (Channel.first (channel d k).to_write) [
+    | none ↦ some d
+    | some f ↦ cond (may_reach d (level d k) f.to) (some d) (at i.noise k Event.write_fails d)
+  ]
+  | What.was_read k a ↦ elim a [
+    | none ↦ at i.noise k Event.read_fails d
+    | some w ↦ at i.noise k (Event.read_gives w) (heard k w d)
+  ]
+  | What.was_written k fine ↦
+      cond fine (at i.noise k Event.write_ends (record d { last_writer = some k }))
+        (at i.noise k Event.write_fails d)
+  | What.order o ↦ obey i.noise o d
+]
+
+abbrev pub machine : Machine
+machine = record {
+  State = Dma;
+  Input = Input;
+  Output = Output;
+  initial = initial;
+  step = step;
+  output = λ d. record { reads = wants_read d; writes = wants_write d; interrupts = d.interrupts };
+}

@@ -12,6 +12,7 @@ use RP2350Devices.Ticks
 use RP2350Devices.Uart
 from RP2350Devices.Uart use Sending, Uart
 use RP2350Hello.Engine
+use RP2350Hello.Facts
 from RP2350Hello.Facts use
     Base, Few, Flight, Known, Line, Mute, Sane, Seen, Talk, Time, Wired, hertz
 from RP2350Hello.Open use Model
@@ -23,7 +24,7 @@ from native.Bits use test_bit-bit_or, test_bit-two-pow, test_bit_def
 from native.Bool use eqb, eqb-eq-false_iff, eqb-eq-true_iff, leb, ltb, ltb-eq-false_iff
 from native.Nat use add-zero, mod-add-mod, mod-lt
 from std.Bool use Bool, and-false, cond, false, not, true, ◌&&◌, ◌||◌
-from std.List use List, [], ◌++◌
+from std.List use List, [], ◌++◌, ◌∷◌
 from std.Logic use inl, inr, ◌⊎◌
 from std.Option use Option, none, some
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
@@ -35,18 +36,28 @@ either n a b e = go (eqb n a) refl e
     go true h _ = inl ((eqb-eq-true_iff n a).0 h)
     go false _ h = inr ((eqb-eq-true_iff n b).0 h)
 
--- The PIO blocks, which the program never uses, stay in their reset.
+-- The blocks that the program never uses stay in their reset.
+unfoldable pub Off : List ℕ → (ready : ℕ) → Type 0
+Off [] r = Unit
+Off (i ∷ rest) r = (List.has r i ≡ false) × Off rest r
+
 abbrev pub Spare : Moving → Type 0
-Spare d =
-    (List.has d.ready 11 ≡ false) × ((List.has d.ready 12 ≡ false) × (List.has d.ready 13 ≡ false))
+Spare d = Off Facts.spares d.ready
+
+all_off : (l : List ℕ) (held ready : ℕ)
+    → Facts.are_held l held ≡ true
+    → ((i : ℕ) → List.has held i ≡ true → List.has ready i ≡ false)
+    → Off l ready
+unfolding Off Facts.are_held
+all_off [] h r _ _ = tt
+all_off (i ∷ rest) h r e down =
+    let (one, more) = Engine.parts _ _ e in (down i one, all_off rest h r more down)
 
 pub spared : {s : Settings} {d : Moving}
-    → (List.has s.held 11 && List.has s.held 12 && List.has s.held 13) ≡ true
+    → Facts.are_held Facts.spares s.held ≡ true
     → ((i : ℕ) → List.has s.held i ≡ true → List.has d.ready i ≡ false)
     → Spare d
-spared held down =
-    let three = Engine.parts _ _ held in
-    let two = Engine.parts _ _ three.0 in (down 11 two.0, (down 12 two.1, down 13 three.1))
+spared {s} {d} held down = all_off Facts.spares s.held d.ready held down
 
 -- ## What the two pins show
 
@@ -589,17 +600,23 @@ module _ (m : Memory) (text : List ℕ) (f : Seen) (s : Settings) (sane : Sane f
             λ _. split (λ c. with_clocks c) false false (eqb n 2) _ _ (λ _. kept) λ _. kept
 
   system_cycle : Next false false (Devices.happens hertz Happening.system_cycle (build m s d))
-  unfolding Model
+  unfolding Model Off
   system_cycle =
       split (λ w. w) false false (not (Clocks.system_runs hertz clocks)) _ _ (λ _. kept)
         λ _.
           rw (and-false (List.has d.ready 23), and-false (List.has d.ready 24), off.0, off.1.0,
-              off.1.1)
+              off.1.1.0, off.1.1.1.0)
             (plain false _ (record d { stage = _; seen = _; edges = _; inputs = _ }) refl k.base
               timed k.line)
     where
       off : Spare d
       off = spared {s = s} {d = d} sane.spare k.base.down
+
+  controller : (n : ℕ) → Next false false (Devices.happens hertz (Happening.controller n) (build m s d))
+  unfolding Model Off
+  controller n =
+      rw ((spared {s = s} {d = d} sane.spare k.base.down).0)
+        (plain false _ d refl k.base timed k.line)
 
   -- `first`: whether it is the UART that the program uses.
   new_modem : (first : Bool) (lines : ℕ)
@@ -909,4 +926,5 @@ module _ (m : Memory) (text : List ℕ) (f : Seen) (s : Settings) (sane : Sane f
   after (Happening.alarm_rings n) _ = alarm_rings n
   after (Happening.modem u lines) _ = modem u lines
   after (Happening.noise n) _ = noise n
+  after (Happening.controller n) _ = controller n
   after (Happening.outside driven high) fair = outside driven high fair

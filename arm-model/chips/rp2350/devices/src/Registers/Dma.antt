@@ -1,0 +1,387 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- The registers of the DMA controller (12.6.10).
+use ArmM.Base.List
+use Peripherals.Words
+from Peripherals.Words use bit, field, flag
+from Prim.Native.Nat use bit_and, bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+use RP2350.Registers as Chip
+from RP2350.Registers use Way
+use RP2350Devices.Block
+from RP2350Devices.Block use Gate
+from RP2350Devices.Face use Face
+use RP2350Devices.Machines.Dma.Channel
+from RP2350Devices.Machines.Dma.Channel use Channel, Event, Pace, Settings, Step
+use RP2350Devices.Machines.Dma.Controller
+from RP2350Devices.Machines.Dma.Controller use Dma, Input, Order, Region, Timer, What
+from RP2350Devices.Machines.Dma.Sniffer use Sniffer
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+
+-- ## Settings as words
+
+abbrev step_field : Step → ℕ
+step_field s = elim s [ Step.still ↦ 0 | Step.up ↦ 1 | Step.by_two ↦ 2 | Step.down ↦ 3 ]
+
+abbrev step_of : ℕ → Step
+step_of n =
+    cond (eqb n 0) Step.still (cond (eqb n 1) Step.up (cond (eqb n 2) Step.by_two Step.down))
+
+abbrev pace_field : Pace → ℕ
+pace_field p = elim p [ Pace.always ↦ 63 | Pace.timer i ↦ 59 + i | Pace.device i ↦ i ]
+
+abbrev pace_of : ℕ → Pace
+pace_of n = cond (eqb n 63) Pace.always (cond (leb 59 n) (Pace.timer (n - 59)) (Pace.device n))
+
+abbrev control_word : Settings → ℕ
+control_word s =
+    flag s.enabled 1
+    + flag s.urgent 2
+    + s.scale * 2 ^ 2
+    + step_field s.read_step * 2 ^ 4
+    + step_field s.write_step * 2 ^ 6
+    + s.ring * 2 ^ 8
+    + flag s.ring_writes (2 ^ 12)
+    + s.chain * 2 ^ 13
+    + pace_field s.pace * 2 ^ 17
+    + flag s.quiet (2 ^ 23)
+    + flag s.swaps (2 ^ 24)
+    + flag s.sniffed (2 ^ 25)
+
+abbrev settings_of : ℕ → Settings
+settings_of w = record {
+  enabled = bit w 0;
+  urgent = bit w 1;
+  scale = field w 2 2;
+  read_step = step_of (field w 4 2);
+  write_step = step_of (field w 6 2);
+  ring = field w 8 4;
+  ring_writes = bit w 12;
+  chain = field w 13 4;
+  pace = pace_of (field w 17 6);
+  quiet = bit w 23;
+  swaps = bit w 24;
+  sniffed = bit w 25;
+}
+
+-- ## What stands beside the machine
+
+-- One of the four interrupts.
+pub record Line : Type 0 where
+  pub gate : Gate
+  pub level : ℕ
+
+pub record Beside : Type 0 where
+  pub lines : List Line
+  pub inverted : Bool  -- how the sniffer shows its result
+  pub reversed : Bool
+  -- The channels whose level is fixed, which the first write to one of the registers does.
+  pub locked : ℕ
+
+abbrev pub closed : Line
+closed = record { gate = Block.shut; level = 3 }
+
+abbrev pub initial : Beside
+initial = record { lines = List.repeat 4 closed; inverted = false; reversed = false; locked = 0 }
+
+abbrev line : Beside → ℕ → Line
+line b i = List.nth b.lines i closed
+
+abbrev with_line : Beside → ℕ → Line → Beside
+with_line b i l = record b { lines = List.replace b.lines i l }
+
+-- The channels of a list that a level reaches, as a mask.
+unfoldable pub within : (level : ℕ) (levels : List ℕ) → ℕ
+within l [] = 0
+within l (n ∷ rest) = flag (leb n l) 1 + 2 * within l rest
+
+abbrev passes : Line → Dma → ℕ
+passes l d = bit_and (within l.level d.levels) (Block.passed l.gate d.interrupts)
+
+-- The four interrupts as a mask.
+unfoldable pub lines : List Line → Dma → ℕ
+unfolding within
+lines [] d = 0
+lines (l ∷ rest) d = flag (not (eqb (passes l d) 0)) 1 + 2 * lines rest d
+
+-- ## Who may use what
+
+-- Whether the bus answers at all. Less than a register asks for is an error, without an effect.
+unfoldable pub permits : (level offset : ℕ) (writes : Bool) → Beside → Dma → Bool
+permits l o writes b d =
+    cond (ltb o 0x400 || leb 0x800 o && ltb o 0xc00) (leb (Controller.level d (o / 0x40 % 16)) l) (
+      cond (ltb 0x403 o && ltb o 0x440) (leb (line b ((o - 0x400) / 16)).level l) (
+        cond (leb 0x440 o && ltb o 0x450)
+          (leb
+            (List.nth d.timers ((o - 0x440) / 4)
+              (record { x = 0; y = 0; sum = 0; level = 3 })).level
+            l)
+          (cond (eqb o 0x454 || eqb o 0x458) (leb d.sniffer.level l) (
+            cond (leb 0x480 o && ltb o 0x4d4) (not writes || eqb (l % 2) 1)
+              (not (leb 0x500 o && ltb o 0x544) || eqb (l % 2) 1)))))
+
+-- ## Reading
+
+abbrev channel_word : Dma → ℕ → ℕ
+channel_word d k =
+    let c : Channel = Controller.channel d k in
+    control_word c.settings
+    + flag (Channel.is_busy c) (2 ^ 26)
+    + flag c.write_error (2 ^ 29)
+    + flag c.read_error (2 ^ 30)
+    + flag (Channel.has_error c) (2 ^ 31)
+
+-- The four registers stand in four orders, and a write to the last of each is a trigger.
+pub data Register : Type 0 where
+  source target count control : Register
+
+unfoldable pub register : (offset : ℕ) → Register
+register o =
+    let n : ℕ = o / 4 in
+    cond (eqb n 0 || eqb n 5 || eqb n 10 || eqb n 15) Register.source (
+      cond (eqb n 1 || eqb n 6 || eqb n 11 || eqb n 13) Register.target
+        (cond (eqb n 2 || eqb n 7 || eqb n 9 || eqb n 14) Register.count Register.control))
+
+abbrev triggers : (offset : ℕ) → Bool
+triggers o = eqb (o % 16) 12
+
+-- The mode that a channel shows before it has started with a new one isn't explained.
+unfoldable pub read_channel : Register → Dma → ℕ → Option ℕ
+read_channel r d k =
+    let c : Channel = Controller.channel d k in
+    elim r [
+      | Register.source ↦ some c.read_at
+      | Register.target ↦ some c.write_at
+      | Register.count ↦
+          Words.only_if (c.running || eqb c.mode (c.reload / 2 ^ 28))
+            (some (c.mode * 2 ^ 28 + c.left))
+      | Register.control ↦ some (channel_word d k)
+    ]
+
+unfoldable aborting : List Channel → ℕ
+aborting [] = 0
+aborting (c ∷ rest) = flag c.aborting 1 + 2 * aborting rest
+
+unfoldable pub turned_around : (bits word : ℕ) → ℕ
+turned_around zero w = 0
+turned_around (suc n) w = w % 2 * 2 ^ n + turned_around n (w / 2)
+
+abbrev shown : Beside → ℕ → ℕ
+shown b w =
+    let r : ℕ = cond b.reversed (turned_around 32 w) w in cond b.inverted (bit_xor r 0xffffffff) r
+
+abbrev sniffer_word : Beside → Sniffer → ℕ
+sniffer_word b s =
+    flag s.enabled 1
+    + s.watches * 2
+    + s.kind * 2 ^ 5
+    + flag s.swaps (2 ^ 9)
+    + flag b.reversed (2 ^ 10)
+    + flag b.inverted (2 ^ 11)
+
+abbrev no_region : Region
+no_region = record { enabled = false; first = 0; last = 0; needs = 0 }
+
+-- Only the highest level sees the rest as it is, as some bits hide from the others.
+unfoldable pub read : (level offset : ℕ) → Beside → Dma → Option ℕ
+unfolding read_channel aborting turned_around within
+read l o b d = cond (ltb o 0x400) (read_channel (register (o % 0x40)) d (o / 0x40)) (
+    cond (leb 0x404 o && ltb o 0x440)
+      (let i : Line = line b ((o - 0x400) / 16) in
+        Block.at (o % 16)
+          [ (4, some i.gate.enabled), (8, some i.gate.forced), (12, some (passes i d)) ])
+      (cond (leb 0x440 o && ltb o 0x450)
+        (let t : Timer =
+            List.nth d.timers ((o - 0x440) / 4) (record { x = 0; y = 0; sum = 0; level = 3 }) in
+          some (t.x * 2 ^ 16 + t.y))
+        (cond (leb 0x480 o && ltb o 0x4c0)
+          (let k : ℕ = (o - 0x480) / 4 in
+            some (Controller.level d k + flag (List.has b.locked k) 4))
+          (cond (leb 0x4c0 o && ltb o 0x4d0) (some (line b ((o - 0x4c0) / 4)).level) (
+            cond (leb 0x504 o && ltb o 0x544)
+              (let r : Region = List.nth d.regions ((o - 0x504) / 8) no_region in
+                Words.only_if (eqb l 3) (
+                  some (
+                    cond (eqb (o / 4 % 2) 1) (r.first * 32)
+                      (r.last * 32 + r.needs * 2 + flag r.enabled 1))))
+              (cond (leb 0x800 o && ltb o 0xc00)
+                (let c : Channel = Controller.channel d ((o - 0x800) / 0x40) in
+                  Block.at (o % 0x40) [ (0, some c.credits), (4, some c.reload) ])
+                (Block.at o [
+                  (0x400, some (bit_and d.interrupts (within l d.levels))),
+                  (0x450, some 0),
+                  (0x454, some (sniffer_word b d.sniffer)),
+                  (0x458, elim d.sniffer.result [ none ↦ none | some w ↦ some (shown b w) ]),
+                  (0x464, some (bit_and (aborting d.channels) (within l d.levels))),
+                  (0x468, some 16),
+                  (0x4d0, some (misc d)),
+                  (0x500, Words.only_if (eqb l 3) (some (d.needs * 2))),
+                ])))))))
+  where
+    levels : List Timer → ℕ
+    levels [] = 0
+    levels (t ∷ rest) = t.level + 4 * levels rest
+
+    misc : Dma → ℕ
+    misc d = d.sniffer.level + 4 * levels d.timers
+
+-- ## Writing
+
+-- Orders for each channel of a mask, as far as the level reaches.
+unfoldable for_each : (levels : List ℕ) (number level mask : ℕ) → (ℕ → Order) → List Order
+for_each [] k l m f = []
+for_each (n ∷ rest) k l m f =
+    cond (eqb (m % 2) 1 && leb n l) (f k ∷ for_each rest (suc k) l (m / 2) f)
+      (for_each rest (suc k) l (m / 2) f)
+
+-- A trigger of 0 doesn't start the channel. What counts where the address says to set, clear or flip
+-- bits, and only one of the two words is 0, isn't explained. An error is forgotten by a 1, which for
+-- the same reason has to come with a plain write.
+unfoldable pub write_channel :
+    (noise : ℕ) → Way → (offset value : ℕ) → Dma → ℕ → Option (List Order)
+unfolding read_channel register
+write_channel noise w o v d k =
+    let c : Channel = Controller.channel d k in
+    let end : ℕ → Option (List Order) = λ new. cond (not (triggers o)) (some []) (
+      cond (eqb new 0 && eqb v 0) (some [ Order.null k ])
+        (Words.only_if (not (eqb new 0) && not (eqb v 0)) (some [ Order.to k Event.triggered ]))) in
+    let set : (old : ℕ) → (ℕ → Order) → Option (List Order) = λ old f.
+      let new : ℕ = Chip.apply w old v in
+      elim (end new) [ none ↦ none | some l ↦ some (f new ∷ l) ] in
+    elim (register o) [
+      | Register.source ↦ set c.read_at λ a. Order.to k (Event.read_from a)
+      | Register.target ↦ set c.write_at λ a. Order.to k (Event.write_to a)
+      | Register.count ↦ set c.reload λ n. Order.to k (Event.counted n)
+      | Register.control ↦
+          let new : ℕ = Chip.apply w (control_word c.settings) v in
+          let configure : Order =
+            Order.to k
+              (Event.configured (settings_of new) (flag (bit v 30) 1 + flag (bit v 29) 2)) in
+          Words.only_if (not (Channel.has_error c) || is_plain w)
+            -- Whether such a null trigger sees the new settings or the old ones isn't said.
+            (elim (end (cond (is_plain w) v (bit_and new 0x3ffffff))) [
+              | none ↦ none
+              | some l ↦
+                  some (cond (eqb v 0 && eqb (noise % 2) 1) (l ++ [ configure ]) (configure ∷ l))
+            ])
+    ]
+  where
+    is_plain : Way → Bool
+    is_plain w = elim w [ Way.put ↦ true | _ ↦ false ]
+
+-- Who may change which of these isn't clear below the highest level, so there it stops.
+unfoldable pub write :
+    (noise level : ℕ) → Way → (offset value : ℕ) → Beside → Dma → Option (Beside × List Order)
+unfolding write_channel for_each within
+write noise l w o v b d =
+    cond (ltb o 0x400)
+      (elim (write_channel noise w (o % 0x40) v d (o / 0x40)) [
+        | none ↦ none
+        | some l ↦ some (record b { locked = List.with b.locked (o / 0x40) }, l)
+      ])
+      (cond (leb 0x404 o && ltb o 0x440)
+        (let n : ℕ = (o - 0x400) / 16 in
+          let i : Line = line b n in
+          Block.at (o % 16) [
+            (4, gate n i (record i.gate { enabled = Block.stored w 0xffff i.gate.enabled v })),
+            (8, gate n i (record i.gate { forced = Block.stored w 0xffff i.gate.forced v })),
+            (12, Block.plainly w (order (Order.acknowledge (bit_and v (within i.level d.levels))))),
+          ])
+        (cond (leb 0x440 o && ltb o 0x450)
+          (let n : ℕ = (o - 0x440) / 4 in
+            let t : Timer = List.nth d.timers n (record { x = 0; y = 0; sum = 0; level = 3 }) in
+            let new : ℕ = Block.stored w 0xffffffff (t.x * 2 ^ 16 + t.y) v in
+            -- It goes on from any point of its period.
+            order (
+              Order.set_timer n (new / 2 ^ 16) (new % 2 ^ 16)
+                (cond (eqb (new % 2 ^ 16) 0) 0 (noise % (new % 2 ^ 16)))))
+          (cond (leb 0x480 o && ltb o 0x4c0)
+            (let n : ℕ = (o - 0x480) / 4 in
+              let old : Bool = List.has b.locked n in
+              let new : ℕ = Block.stored w 7 (Controller.level d n + flag old 4) v in
+              highest (
+                cond old (some (b, [])) (
+                  some (record b { locked = cond (bit new 2) (List.with b.locked n) b.locked },
+                    [ Order.secure n (new % 4) ]))))
+            (cond (leb 0x4c0 o && ltb o 0x4d0)
+              (let n : ℕ = (o - 0x4c0) / 4 in
+                let i : Line = line b n in
+                highest
+                  (some (with_line b n (record i { level = Block.stored w 3 i.level v }), [])))
+              (cond (leb 0x504 o && ltb o 0x544) (highest (protect ((o - 0x504) / 8))) (
+                cond (leb 0x800 o && ltb o 0xc00)
+                  (Block.at (o % 0x40) [
+                    (0, order (Order.to ((o - 0x800) / 0x40) Event.uncredited)),
+                    (4, some (b, [])),
+                  ])
+                  (Block.at o [
+                    (0x400,
+                        Block.plainly w
+                          (order (Order.acknowledge (bit_and v (within l d.levels))))),
+                    (0x450,
+                        Block.plainly w
+                          (some (b, for_each d.levels 0 l v λ k. Order.to k Event.triggered))),
+                    (0x454, sniffs),
+                    (0x458, Block.plainly w (order (Order.seed v))),
+                    (0x460, some (b, [])),
+                    (0x464,
+                        Block.plainly w
+                          (some (b, for_each d.levels 0 l v λ k. Order.to k Event.aborted))),
+                    (0x468, some (b, [])),
+                    (0x4d0, highest (Block.plainly w (some (b, levels v)))),
+                    (0x500,
+                        highest
+                          let new : ℕ = Block.stored w 0xe (d.needs * 2) v in
+                            order (Order.elsewhere (field new 1 2))),
+                  ])))))))
+  where
+    order : Order → Option (Beside × List Order)
+    order x = some (b, [ x ])
+
+    highest : Option (Beside × List Order) → Option (Beside × List Order)
+    highest x = Words.only_if (eqb l 3) x
+
+    -- The datasheet says in one place that forcing needs the enable bit and in another that it doesn't.
+    gate : ℕ → Line → Gate → Option (Beside × List Order)
+    gate n i g =
+        Words.only_if (eqb (bit_and g.forced g.enabled) g.forced)
+          (some (with_line b n (record i { gate = g }), []))
+
+    sniffs : Option (Beside × List Order)
+    sniffs =
+        let new : ℕ = Block.stored w 0xfff (sniffer_word b d.sniffer) v in
+        some (record b { reversed = bit new 10; inverted = bit new 11 },
+          [ Order.watch (bit new 0) (field new 1 4) (field new 5 4) (bit new 9) ])
+
+    levels : ℕ → List Order
+    levels v = [ Order.secure_sniffer (field v 0 2), Order.secure_timer 0 (field v 2 2),
+        Order.secure_timer 1 (field v 4 2), Order.secure_timer 2 (field v 6 2),
+        Order.secure_timer 3 (field v 8 2) ]
+
+    protect : ℕ → Option (Beside × List Order)
+    protect n =
+        let r : Region = List.nth d.regions n no_region in
+        order (
+          Order.region n (
+            cond (eqb (o / 4 % 2) 1)
+              (record r { first = Block.stored w 0xffffffe0 (r.first * 32) v / 32 })
+              let new : ℕ =
+                  Block.stored w 0xffffffe7 (r.last * 32 + r.needs * 2 + flag r.enabled 1) v in
+                record r { enabled = bit new 0; needs = field new 1 2; last = new / 32 }))
+
+module _ (noise level : ℕ) where
+  unfoldable inputs : List Order → List Input
+  inputs [] = []
+  inputs (o ∷ rest) = record { noise = noise; what = What.order o } ∷ inputs rest
+
+  pub face : Face Controller.machine Beside
+  unfolding read write
+  face = record {
+    before = [];
+    read = λ o b d. elim (read level o b d) [ none ↦ none | some v ↦ some (v, []) ];
+    write = λ w o v b d. elim (write noise level w o v b d) [
+      | none ↦ none
+      | some r ↦ some (r.0, inputs r.1)
+    ];
+  }

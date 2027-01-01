@@ -1,0 +1,446 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- A channel that copies memory copies it right. That holds for every order in which its reads and its
+-- writes happen, and whatever the processors and the other channels do in the rest of memory meanwhile.
+from ArmM.Laws.Store use Fits, byte, half, word
+use ArmM.World.Store
+from ArmM.World.Store use Tree
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌<◌, ◌^◌
+use RP2350Devices.Machines.Dma.Channel
+from RP2350Devices.Machines.Dma.Channel use After, Event, Flight
+use RP2350Devices.Machines.Dma.Controller
+from RP2350Devices.Machines.Dma.Controller use Dma
+use RP2350Devices.Machines.Dma.Copying
+from RP2350Devices.Machines.Dma.Copying use Apart, Copying, Job, Outcome, Sound, place, size
+use RP2350Devices.Machines.Dma.Parts
+from native.Bool use eqb, eqb-eq-true_iff, leb, leb-eq-true_iff, ltb, ltb-eq-true_iff
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+none_is : {A : Type 0} {x : A} → none ≡ some x → ⊥
+none_is e = cc only e
+
+some_is : {A : Type 0} {x y : A} → some x ≡ some y → x ≡ y
+some_is e = cc only e
+
+parts : {a b : Bool} → (a && b) ≡ true → (a ≡ true) × (b ≡ true)
+parts {a = true} h = (refl, h)
+parts {a = false} h = absurd (cc only h)
+
+one_of : {a b : Bool} → (a || b) ≡ true → (a ≡ true) ⊎ (b ≡ true)
+one_of {a = true} h = inl refl
+one_of {a = false} h = inr h
+
+-- ## Beside everything else
+
+pub record Pair : Type 0 where
+  pub dma : Dma
+  pub memory : Tree
+
+pub data Move : Type 0 where
+  loads : (channel noise : ℕ) → Move  -- a channel gets what the memory holds
+  saves : (channel noise : ℕ) → Move
+  stores : (address size value : ℕ) → Move  -- a processor writes
+  otherwise : Controller.Input → Move  -- anything that the controller does without the memory
+
+first_is : {l : List Flight} {f : Flight}
+    → Channel.first l ≡ some f
+    → (rest : List Flight) × (l ≡ f ∷ rest)
+first_is {l = []} h = absurd (none_is h)
+first_is {l = g ∷ rest} h = (rest, ap (λ f. f ∷ rest) (some_is h))
+
+module _ (j : Job) (k : ℕ) where
+  abbrev apart_from : (address size base : ℕ) → Bool
+  apart_from a other base = leb (a + other) base || leb (place (size j) base j.count) a
+
+  -- A write that touches neither the source nor the target, as the bus makes it.
+  unfoldable pub is_clear : (address size : ℕ) → Bool
+  is_clear a other =
+      ltb a 0x100000000
+      && (eqb other 1 || eqb other 2 && eqb (a % 2) 0 || eqb other 4 && eqb (a % 4) 0)
+      && apart_from a other j.source
+      && apart_from a other j.target
+
+  -- What may be told to the controller: nothing about channel `k`, but for triggers, which it ignores.
+  unfoldable pub is_aside : Controller.Input → Bool
+  is_aside i = elim i.what [
+    | Controller.What.was_read _ (some _) ↦ false
+    | Controller.What.was_written _ true ↦ false
+    | Controller.What.order (Controller.Order.to c e) ↦
+        not (eqb c k) || elim e [ Event.triggered ↦ true | _ ↦ false ]
+    | _ ↦ true
+  ]
+
+  abbrev moved : Tree → Option Dma → Option Pair
+  moved m x = elim x [ none ↦ none | some d ↦ some (record { dma = d; memory = m }) ]
+
+  unfoldable pub step : Move → Pair → Option Pair
+  unfolding is_clear is_aside
+  step w p = elim w [
+    | Move.loads c n ↦ elim (Channel.first (Controller.channel p.dma c).to_read) [
+      | none ↦ some p
+      | some f ↦ moved p.memory (
+          Controller.step
+            (record {
+              noise = n;
+              what = Controller.What.was_read c (some (Store.read p.memory f.from (2 ^ f.scale)));
+            })
+            p.dma)
+    ]
+    | Move.saves c n ↦ elim (Channel.first (Controller.channel p.dma c).to_write) [
+      | none ↦ some p
+      | some f ↦
+          cond (eqb c k || is_clear f.to (2 ^ f.scale))
+            (moved (Store.write p.memory f.to (2 ^ f.scale) f.word) (
+              Controller.step (record { noise = n; what = Controller.What.was_written c true })
+                p.dma))
+            none
+    ]
+    | Move.stores a other v ↦
+        cond (is_clear a other) (some (record p { memory = Store.write p.memory a other v })) none
+    | Move.otherwise i ↦ cond (is_aside i) (moved p.memory (Controller.step i p.dma)) none
+  ]
+
+  module _ (start : Tree) (sound : Sound j) where
+    abbrev Goes : Pair → Type 0
+    Goes p = Copying j start (Controller.channel p.dma k) p.memory
+
+    abbrev Comes : Dma → Tree → Type 0
+    Comes d m = Outcome j start (Controller.channel d k) m
+
+    -- A step of the controller that keeps the memory as it is now.
+    runs : (i : Controller.Input) (d d' : Dma) (m : Tree)
+        → Copying j start (Controller.channel d k) m
+        → ((n : ℕ) (e : Event)
+            → Parts.Brings k i d e
+            → (a : After) → Channel.act n e (Controller.channel d k) ≡ some a
+            → Outcome j start a.channel m)
+        → Controller.step i d ≡ some d'
+        → Comes d' m
+    unfolding Copying.Plain
+    runs i d d' m c acts h =
+        Parts.keeps k (λ c. Outcome j start c m) i d d' (Copying.goes_on c)
+          (λ n a t.
+            Copying.plainly j start sound n Event.triggered (Controller.channel d k) m a tt c t)
+          acts h
+
+    clear : (a other : ℕ)
+        → is_clear a other ≡ true
+        → (a < 0x100000000)
+          × (Fits a other
+              × (((i : ℕ) → i < j.count → Apart a other (place (size j) j.source i) (size j))
+                  × ((i : ℕ) → i < j.count → Apart a other (place (size j) j.target i) (size j))))
+    unfolding is_clear
+    clear a other h =
+        let (rest, target) = parts h in
+        let (most, source) = parts rest in
+        let (low, fits) = parts most in
+        ((ltb-eq-true_iff a 0x100000000).0 low, (fitting (one_of fits),
+          (λ i l. off j.source i l (one_of source), λ i l. off j.target i l (one_of target))))
+      where
+        fitting :
+            ((eqb other 1 || eqb other 2 && eqb (a % 2) 0) ≡ true)
+              ⊎ ((eqb other 4 && eqb (a % 4) 0) ≡ true)
+            → Fits a other
+        fitting (inr h) =
+            let (size, even) = parts h in
+            rw ((eqb-eq-true_iff other 4).0 size) (word ((eqb-eq-true_iff (a % 4) 0).0 even))
+        fitting (inl h) = elim (one_of h) [
+          | inl one ↦ rw ((eqb-eq-true_iff other 1).0 one) byte
+          | inr two ↦
+              let (size, even) = parts two in
+              rw ((eqb-eq-true_iff other 2).0 size) (half ((eqb-eq-true_iff (a % 2) 0).0 even))
+        ]
+
+        off : (base i : ℕ)
+            → i < j.count
+            → (leb (a + other) base ≡ true) ⊎ (leb (place (size j) base j.count) a ≡ true)
+            → Apart a other (place (size j) base i) (size j)
+        off base i l (inl h) =
+            inl (omega ((leb-eq-true_iff (a + other) base).0 h, Copying.from_base (size j) base i))
+        off base i l (inr h) = inr (
+            omega ((leb-eq-true_iff (place (size j) base j.count) a).0 h,
+              Copying.after_it (size j) base l))
+
+    beside_it : (p : Pair) (a other v : ℕ)
+        → is_clear a other ≡ true
+        → Goes p
+        → Copying j start (Controller.channel p.dma k) (Store.write p.memory a other v)
+    beside_it p a other v h g =
+        let (low, (fits, (source, target))) = clear a other h in
+        Copying.survives j start sound g a other v low fits source
+          λ i l. target i (omega (l, g.left))
+
+    aside : (i : Controller.Input) (d : Dma) (e : Event)
+        → is_aside i ≡ true
+        → Parts.Brings k i d e
+        → Copying.Plain j start e
+    unfolding is_aside Parts.Brings Copying.Plain
+    aside (record { noise = n; what = Controller.What.cycle }) d e h (is, _) = rw is tt
+    aside (record { noise = n; what = Controller.What.issues c }) d e h (_, is) = rw is tt
+    aside (record { noise = n; what = Controller.What.offers c _ _ }) d e h (_, is) = rw is tt
+    aside (record { noise = n; what = Controller.What.ends c }) d e h (_, is) = rw is tt
+    aside (record { noise = n; what = Controller.What.forbids_read c }) d e h (_, is) = rw is tt
+    aside (record { noise = n; what = Controller.What.forbids_write c }) d e h (_, is) = rw is tt
+    aside (record { noise = n; what = Controller.What.was_read c none }) d e h (_, is) = rw is tt
+    aside (record { noise = n; what = Controller.What.was_written c false }) d e h (_, is) =
+        rw is tt
+    aside (record { noise = n; what = Controller.What.was_read c (some _) }) d e h _ =
+        absurd (cc only h)
+    aside (record { noise = n; what = Controller.What.was_written c true }) d e h _ =
+        absurd (cc only h)
+    aside (record { noise = n; what = Controller.What.order (Controller.Order.null _) }) d e h b =
+        absurd b
+    aside (record { noise = n; what = Controller.What.order (Controller.Order.secure _ _) }) d e h
+          b =
+        absurd b
+    aside (record { noise = n; what = Controller.What.order (Controller.Order.acknowledge _) }) d e
+          h b =
+        absurd b
+    aside (record { noise = n; what = Controller.What.order (Controller.Order.set_timer _ _ _ _) })
+          d e h b =
+        absurd b
+    aside (record { noise = n; what = Controller.What.order (Controller.Order.secure_timer _ _) }) d
+          e h b =
+        absurd b
+    aside (record { noise = n; what = Controller.What.order (Controller.Order.watch _ _ _ _) }) d e
+          h b =
+        absurd b
+    aside (record { noise = n; what = Controller.What.order (Controller.Order.seed _) }) d e h b =
+        absurd b
+    aside (record { noise = n; what = Controller.What.order (Controller.Order.secure_sniffer _) }) d
+          e h b =
+        absurd b
+    aside (record { noise = n; what = Controller.What.order (Controller.Order.region _ _) }) d e h
+          b =
+        absurd b
+    aside (record { noise = n; what = Controller.What.order (Controller.Order.elsewhere _) }) d e h
+          b =
+        absurd b
+    aside (record { noise = n; what = Controller.What.order (Controller.Order.to c e') }) d e h
+          (same, is) =
+        rw is (go e' (rw ((eqb-eq-true_iff c k).1 same) at h))
+      where
+        go : (e : Event)
+            → (elim e [ Event.triggered ↦ true | _ ↦ false ]) ≡ true
+            → Copying.Plain j start e
+        go Event.triggered h = tt
+        go Event.issues h = absurd (cc only h)
+        go (Event.offers _ _) h = absurd (cc only h)
+        go Event.paid h = absurd (cc only h)
+        go (Event.read_gives _) h = absurd (cc only h)
+        go Event.read_fails h = absurd (cc only h)
+        go Event.write_ends h = absurd (cc only h)
+        go Event.write_fails h = absurd (cc only h)
+        go (Event.ends _) h = absurd (cc only h)
+        go Event.aborted h = absurd (cc only h)
+        go (Event.configured _ _) h = absurd (cc only h)
+        go (Event.read_from _) h = absurd (cc only h)
+        go (Event.write_to _) h = absurd (cc only h)
+        go (Event.counted _) h = absurd (cc only h)
+        go Event.uncredited h = absurd (cc only h)
+
+    -- The controller moves, and then the memory is `m`.
+    came : (x : Option Dma) (m : Tree) (p' : Pair)
+        → moved m x ≡ some p'
+        → ((d : Dma) → x ≡ some d → Comes d m)
+        → Comes p'.dma p'.memory
+    came none m p' h f = absurd (none_is h)
+    came (some d) m p' h f = rw (← some_is h) (f d refl)
+
+    loaded : (c n : ℕ) (p p' : Pair) (f : Flight)
+        → Channel.first (Controller.channel p.dma c).to_read ≡ some f
+        → Goes p
+        → moved p.memory (
+            Controller.step
+              (record {
+                noise = n;
+                what = Controller.What.was_read c (some (Store.read p.memory f.from (2 ^ f.scale)));
+              })
+              p.dma)
+          ≡ some p'
+        → Comes p'.dma p'.memory
+    unfolding Parts.Brings Channel.act
+    loaded c n p p' f s g h = came _ p.memory p' h λ d e.
+        runs _ p.dma d p.memory g
+          (λ n e' (same, is) a t.
+            let (rest, l) =
+              first_is {l = (Controller.channel p.dma k).to_read} {f = f} (rw (← same) s) in
+            rw (← some_is (rw is at t))
+              (Copying.goes_on (Copying.reads j start sound _ p.memory f rest l g)))
+          e
+
+    saved : (c n : ℕ) (p p' : Pair) (f : Flight)
+        → Channel.first (Controller.channel p.dma c).to_write ≡ some f
+        → (eqb c k || is_clear f.to (2 ^ f.scale)) ≡ true
+        → Goes p
+        → moved (Store.write p.memory f.to (2 ^ f.scale) f.word) (
+            Controller.step (record { noise = n; what = Controller.What.was_written c true }) p.dma)
+          ≡ some p'
+        → Comes p'.dma p'.memory
+    unfolding Parts.Brings Channel.act
+    saved c n p p' f s may g h = came _ m' p' h λ d e.
+        runs _ p.dma d m' (still (eqb c k) refl)
+          (λ n e' (same, is) a t.
+            let (rest, l) = mine same in
+            Copying.writes j start sound n _ p.memory f rest a l g (rw is at t))
+          e
+      where
+        m' : Tree
+        m' = Store.write p.memory f.to (2 ^ f.scale) f.word
+
+        mine : c ≡ k → (rest : List Flight) × ((Controller.channel p.dma k).to_write ≡ f ∷ rest)
+        mine same = first_is {l = (Controller.channel p.dma k).to_write} {f = f} (rw (← same) s)
+
+        still : (b : Bool) → eqb c k ≡ b → Copying j start (Controller.channel p.dma k) m'
+        still true e =
+            let (rest, l) = mine ((eqb-eq-true_iff c k).0 e) in
+            Copying.stays j start sound _ p.memory f rest l g
+        still false e = beside_it p f.to (2 ^ f.scale) f.word (rw e at may) g
+
+    pub kept_by : (w : Move) (p p' : Pair) → Goes p → step w p ≡ some p' → Comes p'.dma p'.memory
+    unfolding step
+    kept_by (Move.loads c n) p p' g h =
+        go (Channel.first (Controller.channel p.dma c).to_read) refl h
+      where
+        go : (x : Option Flight)
+            → Channel.first (Controller.channel p.dma c).to_read ≡ x
+            → (elim x [
+              | none ↦ some p
+              | some f ↦ moved p.memory (
+                  Controller.step
+                    (record {
+                      noise = n;
+                      what =
+                          Controller.What.was_read c
+                            (some (Store.read p.memory f.from (2 ^ f.scale)));
+                    })
+                    p.dma)
+            ])
+              ≡ some p'
+            → Comes p'.dma p'.memory
+        go none s h = rw (← some_is h) (Copying.goes_on g)
+        go (some f) s h = loaded c n p p' f s g h
+    kept_by (Move.saves c n) p p' g h =
+        go (Channel.first (Controller.channel p.dma c).to_write) refl h
+      where
+        allow : (f : Flight) (b : Bool)
+            → Channel.first (Controller.channel p.dma c).to_write ≡ some f
+            → (eqb c k || is_clear f.to (2 ^ f.scale)) ≡ b
+            → cond b
+                (moved (Store.write p.memory f.to (2 ^ f.scale) f.word) (
+                  Controller.step
+                    (record { noise = n; what = Controller.What.was_written c true })
+                    p.dma))
+                none
+              ≡ some p'
+            → Comes p'.dma p'.memory
+        allow f true s may h = saved c n p p' f s may g h
+        allow f false s may h = absurd (none_is h)
+
+        go : (x : Option Flight)
+            → Channel.first (Controller.channel p.dma c).to_write ≡ x
+            → (elim x [
+              | none ↦ some p
+              | some f ↦
+                  cond
+                    (eqb c k || is_clear f.to (2 ^ f.scale))
+                    (moved (Store.write p.memory f.to (2 ^ f.scale) f.word) (
+                      Controller.step
+                        (record { noise = n; what = Controller.What.was_written c true })
+                        p.dma))
+                    none
+            ])
+              ≡ some p'
+            → Comes p'.dma p'.memory
+        go none s h = rw (← some_is h) (Copying.goes_on g)
+        go (some f) s h = allow f _ s refl h
+    kept_by (Move.stores a other v) p p' g h = go (is_clear a other) refl h
+      where
+        go : (b : Bool)
+            → is_clear a other ≡ b
+            → cond b (some (record p { memory = Store.write p.memory a other v })) none ≡ some p'
+            → Comes p'.dma p'.memory
+        go true c h = rw (← some_is h) (Copying.goes_on (beside_it p a other v c g))
+        go false c h = absurd (none_is h)
+    kept_by (Move.otherwise i) p p' g h = go (is_aside i) refl h
+      where
+        go : (b : Bool)
+            → is_aside i ≡ b
+            → cond b (moved p.memory (Controller.step i p.dma)) none ≡ some p'
+            → Comes p'.dma p'.memory
+        go true b h = came _ p.memory p' h λ d e.
+            runs i p.dma d p.memory g
+              (λ n e' brings a t.
+                Copying.plainly j start sound n e' _ p.memory a (aside i p.dma e' b brings) g t)
+              e
+        go false b h = absurd (none_is h)
+
+  -- ## From the start to the end
+
+  abbrev pub is_running : Pair → Bool
+  is_running p = (Controller.channel p.dma k).running
+
+  -- A history, up to the moment when the channel stops.
+  unfoldable pub watch : List Move → Pair → Option Pair
+  unfolding step
+  watch [] p = some p
+  watch (w ∷ rest) p = elim (step w p) [
+    | none ↦ none
+    | some p' ↦ cond (is_running p') (watch rest p') (some p')
+  ]
+
+  -- Once the channel has stopped, without an error, the target holds what the source held at the start.
+  pub copied : (start : Tree)
+      → Sound j
+      → (history : List Move) (p p' : Pair) → Copying j start (Controller.channel p.dma k) p.memory
+      → watch history p ≡ some p'
+      → is_running p' ≡ false
+      → Channel.has_error (Controller.channel p'.dma k) ≡ false
+      → (i : ℕ) → i < j.count
+      → Store.read p'.memory (place (size j) j.target i) (size j)
+        ≡ Store.read start (place (size j) j.source i) (size j)
+  unfolding watch
+  copied start sound [] p p' g h stopped fine =
+      absurd (cc only (sym g.running ∙ ap is_running (some_is h) ∙ stopped))
+  copied start sound (w ∷ rest) p p' g h stopped fine =
+      go (step w p) refl h λ q g h. copied start sound rest q p' g h stopped fine
+    where
+      Right : Type 0
+      Right =
+          (i : ℕ)
+          → i < j.count
+          → Store.read p'.memory (place (size j) j.target i) (size j)
+            ≡ Store.read start (place (size j) j.source i) (size j)
+
+      on : (q : Pair) (b : Bool)
+          → is_running q ≡ b
+          → Outcome j start (Controller.channel q.dma k) q.memory
+          → cond b (watch rest q) (some q) ≡ some p'
+          → ((q : Pair)
+              → Copying j start (Controller.channel q.dma k) q.memory
+              → watch rest q ≡ some p'
+              → Right)
+          → Right
+      on q true r (Copying.goes_on g) h later = later q g h
+      on q true r (Copying.ends rests _) h later = absurd (cc only (sym r ∙ rests))
+      on q true r (Copying.fails rests _) h later = absurd (cc only (sym r ∙ rests))
+      on q false r (Copying.goes_on g) h later = absurd (cc only (sym r ∙ g.running))
+      on q false r (Copying.ends _ right) h later = rw (← some_is h) right
+      on q false r (Copying.fails _ bad) h later = absurd (
+          cc only
+            (sym bad ∙ ap (λ p. Channel.has_error (Controller.channel p.dma k)) (some_is h) ∙ fine))
+
+      go : (x : Option Pair)
+          → step w p ≡ x
+          → (elim x [ none ↦ none | some q ↦ cond (is_running q) (watch rest q) (some q) ])
+            ≡ some p'
+          → ((q : Pair)
+              → Copying j start (Controller.channel q.dma k) q.memory
+              → watch rest q ≡ some p'
+              → Right)
+          → Right
+      go none s h later = absurd (none_is h)
+      go (some q) s h later = on q _ refl (kept_by start sound w p q g s) h later

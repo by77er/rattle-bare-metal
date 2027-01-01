@@ -1,0 +1,11 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- The DMA controller (12.6), without its registers: 16 channels that move data by themselves, and what
+-- connects them.
+pub mod Channel
+pub mod Sniffer
+pub mod Controller
+pub mod Parts
+pub mod Credits
+pub mod Copying
+pub mod Copy
+pub mod Example

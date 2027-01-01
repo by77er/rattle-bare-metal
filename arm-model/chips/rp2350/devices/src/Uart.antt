@@ -4,7 +4,7 @@
 --
 -- Infrared is left out. What the modem's lines do is not said, but for CTS and RTS.
 use ArmM.Base.List
-from Prim.Native.Nat use bit_or, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from Prim.Native.Nat use bit_and, bit_or, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
 from RP2350.Registers use Way
 use RP2350Devices.Block
 from RP2350Devices.Block use Read, Write, flag
@@ -413,3 +413,19 @@ write w o v s = Block.at o (
     ∷ (0x44, Block.plainly w (some (record s { raised = Block.clear s.raised (v % 0x800) })))
     ∷ (0x48, some (record s { requests = Block.stored w 7 s.requests v }))
     ∷ [])
+
+-- ## For the DMA
+
+-- How much room its queues offer, and how many characters, as far as DMACR lets it ask.
+abbrev pub room : Uart → ℕ
+room s = cond (List.has s.control 0 && List.has s.requests 1) (depth s - List.length s.queue) 0
+
+-- Errors that interrupt can keep it from asking.
+abbrev pub holds : Uart → ℕ
+holds s =
+    let errors : ℕ = bit_and (bit_and s.raised s.mask) 0x780 in
+    cond
+      (List.has s.control 0
+        && List.has s.requests 0
+        && not (List.has s.requests 2 && not (eqb errors 0)))
+      (List.length s.received) 0

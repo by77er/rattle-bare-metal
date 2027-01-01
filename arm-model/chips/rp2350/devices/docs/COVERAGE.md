@@ -13,9 +13,10 @@
 | Bank 0 of the pins | functions, overrides, pads with pulls and isolation, interrupts for both processors | 9 | overridden interrupts, isolating a pad again |
 | UARTs | sending and receiving with queues, parity, errors, loopback, CTS and RTS, interrupts | 12.1 | infrared, a read from an empty queue, a write to a full one |
 | PIO | all three blocks: the nine instructions, side-set, delays, queues, autopush and autopull, dividers, flags, interrupts, both synchronised and direct inputs | 11 | whatever the datasheet calls undefined or reserved, a read from an empty queue, and a few orders in the middle of something else (below) |
+| DMA | all 16 channels: sizes, steps, rings, byte swaps, chains, null triggers, modes, requests and pacing timers, aborts, bus errors, interrupts, the sniffer, levels of security and the protection unit | 12.6, D.4 | reserved modes and checksums, addresses that don't fit the size, and what the datasheet doesn't explain (below) |
 | Access control | that only privileged Secure code, as after a reset, reaches a device | 10.6.2 | `ACCESSCTRL` itself |
 
-A device that isn't in the table stops the model when a program touches it. No device makes an access to memory yet.
+A device that isn't in the table stops the model when a program touches it. Only the DMA makes accesses to memory by itself.
 
 ## Choices that the datasheet leaves open
 
@@ -27,6 +28,18 @@ The model lets any of them happen, whenever it likes:
 - what a pin shows that nobody drives, or that two drive against each other
 - what the modem's other lines do
 - for a PIO state machine: when its divider's first period ends after a new setting or a restart, whether a stalled instruction from the processor tries again in every cycle, whether autopull goes on while it is off, whether a `push` that loses its word clears the count, and what the status shows of a queue that serves as registers
+- for the DMA: which channel does something next, how long after its read a write follows, when a device's request becomes a credit, whether a channel that isn't running gathers credits from a pacing timer, how far an address has gone on when an error of the bus halts its channel, and whether a channel that is being aborted interrupts or takes a trigger (erratum RP2350-E5)
+
+## Where the DMA stops
+
+- a channel whose addresses, steps, size or pace change while it is busy
+- a trigger register that is written by an address that sets, clears or flips bits, where only one of the two words, the one written and the one that results, is 0
+- an error flag that stands while `CTRL` is written in one of those ways
+- `INTF` for an interrupt that `INTE` doesn't let through, where two places of the datasheet differ
+- reading `TRANS_COUNT` after a new mode has been written and before it is in use, `FIFO_LEVELS`, and a checksum that the datasheet doesn't define or that an error has overtaken
+- changes to the levels of security, and to the protection unit, by anything but privileged Secure code
+
+A channel may also be paced by a device that isn't modelled. The model then lets its requests come at any time.
 
 ## Where the PIO stops
 
@@ -54,9 +67,14 @@ Each is a place where the datasheet says less than the model needs:
 - **clk_peri may be at most 5/3 as fast as clk_sys** for the UART (12.1). The model doesn't check it. In the example they are the same.
 - **clk_ref runs from the ring oscillator after a reset**, as its status register says. The datasheet leaves the field that asks for it open.
 - **clk_sys starts on the setting of chip revision A3** after a reset. Revision A2 starts with another. The example's first write sets both to the same.
+- **The DMA's count of credits starts anew** when a channel turns to another device. The datasheet speaks of a handshake at that point and doesn't say when it happens. Without this, nothing could be promised about a channel's first use.
+- **A UART's requests to the DMA** come one for each character or place, and no more than there are. The datasheet describes the signals of the UART's design, and not how they become credits.
+- **A bit-reversed checksum** takes each transfer from its lowest bit on.
 - **The receive timeout** of a UART comes once, after 32 bits of silence.
 - **The pull-down of a pad isn't relied on** while the chip looks at the pin, because of erratum RP2350-E9 (appendix D).
 
 ## Against the processor model
 
 The bus of `RP2350.Bus` passes a device only its own state. Pins also need that of the SIO, so `Devices.bus` stands in its place for addresses of devices and hands everything else on.
+
+The SIO is beside the processors and out of the DMA's reach (12.6.7), so a transfer there is an error of the bus. `RP2350.Bus` stops the model there, which is safe and says less.

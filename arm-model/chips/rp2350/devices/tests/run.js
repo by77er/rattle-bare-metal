@@ -44,10 +44,13 @@ const listen = v => {
   if (++at === 160) { at = -1; if (bits[0] !== 0 || bits[9] !== 1) garbled = true; heard += String.fromCharCode(bits.slice(1, 9).reduce((a, b, i) => a + b * 2 ** i, 0)); }
 };
 const by_cycle = process.env.BY_CYCLE === '1';
+// What the DMA does takes time to work out, so only those who use it ask for it with DMA=1.
+const with_dma = process.env.DMA === '1' ? 20 : 0;
 const weights = [[30, () => move(call(e._run, 0, random(65536)))], [20, () => move(event(0))], [20, () => move(event(1))], [by_cycle ? 40 : random(6), () => { move(event(2)); if (by_cycle) listen(shows(0)); }],
   [20, () => { const d = devices(), ready = F(F(F(d._uart0)._control)) % 2 === 1; move(event(3, 2 * random(2))); if (ready && !by_cycle) listen(shows(0)); }],
   [4, () => move(event(4, random(29)))], [1, () => move(event(5))], [1, () => move(event(6))], [1, () => move(event(7, random(4)))], [1, () => move(event(8, random(2)))],
-  [1, () => move(event(9, random(8)))], [1, () => move(event(10, random(8) + 8 * random(600)))], [1, () => move(event(11, random(2)))], [1, () => move(event(12, random(1024)))], [1, () => move(event(13, random(2 ** 30)))]];
+  [1, () => move(event(9, random(8)))], [1, () => move(event(10, random(8) + 8 * random(600)))], [1, () => move(event(11, random(2)))], [1, () => move(event(12, random(1024)))], [1, () => move(event(13, random(2 ** 30)))],
+  [with_dma, () => move(event(14, random(128)))], [with_dma, () => move(call(e._transfer, random(4)))]];
 const total = weights.reduce((a, w) => a + w[0], 0);
 const running = () => F(list(F(s)._processors)[0]._running).name;
 while (moves < (+process.env.MOVES || 5e6) && (heard.length < +characters || times.length < +switches)) {

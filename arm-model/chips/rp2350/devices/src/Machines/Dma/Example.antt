@@ -1,0 +1,113 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- One whole copy of three words, step by step, so that what `Copy` proves is about something that
+-- happens. Meanwhile a processor writes elsewhere.
+use ArmM.Base.List
+from ArmM.Laws.Store use word
+use ArmM.World.Store
+from ArmM.World.Store use Tree
+from Prim.Native.Nat use suc
+use RP2350Devices.Machines.Dma.Channel
+from RP2350Devices.Machines.Dma.Channel use Channel, Pace, Settings, Step
+use RP2350Devices.Machines.Dma.Controller
+from RP2350Devices.Machines.Dma.Controller use What
+use RP2350Devices.Machines.Dma.Copy
+from RP2350Devices.Machines.Dma.Copy use Move, Pair
+use RP2350Devices.Machines.Dma.Copying
+from RP2350Devices.Machines.Dma.Copying use Job, Ready, Sound
+from native.Bool use eqb
+from std.Bool use Bool, false, not, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl
+from std.Option use Option, none, some
+from std.Path use refl, ◌≡◌
+
+abbrev pub job : Job
+job = record { source = 0x20000000; target = 0x20000100; count = 3; scale = 2 }
+
+abbrev pub memory : Tree
+memory = Store.load Tree.blank 0x20000000 [ 0x11223344, 0x55667788, 0x99aabbcc ]
+
+abbrev pub settings : Settings
+settings = record Channel.defaults {
+  enabled = true;
+  scale = 2;
+  read_step = Step.up;
+  write_step = Step.up;
+  pace = Pace.always;
+}
+
+abbrev pub idle : Channel
+idle = record Channel.initial {
+  settings = settings;
+  read_at = 0x20000000;
+  write_at = 0x20000100;
+  next_read = 0x20000000;
+  next_write = 0x20000100;
+  reload = 3;
+}
+
+unfoldable pub running : Channel
+unfolding Channel.trigger
+running = elim (Channel.trigger 0 idle) [ none ↦ idle | some c ↦ c ]
+
+abbrev pub begin : Pair
+begin = record {
+  dma = record Controller.initial { channels = List.replace Controller.initial.channels 5 running };
+  memory = memory;
+}
+
+abbrev pub history : List Move
+history = [ Move.otherwise (record { noise = 0; what = What.issues 5 }),
+    Move.otherwise (record { noise = 0; what = What.issues 5 }), Move.loads 5 0,
+    Move.stores 0x20000080 4 7, Move.loads 5 0, Move.saves 5 0,
+    Move.otherwise (record { noise = 0; what = What.issues 5 }),
+    Move.otherwise (record { noise = 0; what = What.ends 5 }), Move.saves 5 0, Move.loads 5 0,
+    Move.saves 5 0 ]
+
+-- It has stopped, without an error, with the last word in its place.
+abbrev pub is_right : Option Pair → Bool
+is_right p = elim p [
+  | none ↦ false
+  | some p ↦
+      not (Copy.is_running job 5 p)
+      && not (Channel.has_error (Controller.channel p.dma 5))
+      && eqb (Store.read p.memory 0x20000108 4) 0x99aabbcc
+]
+
+pub ends_right : is_right (Copy.watch job 5 history begin) ≡ true
+unfolding running Copy.watch Copy.step Copy.is_clear Copy.is_aside Controller.step Controller.at
+    Controller.tick Controller.obey Controller.heard Channel.act Channel.issue Channel.grant
+    Channel.pay Channel.was_read Channel.was_written Channel.complete Channel.finish Channel.trigger
+    Channel.advanced Channel.appended Channel.swapped List.nth List.replace List.repeat List.length
+    Store.read Store.write Store.get Store.set Store.load Copying.place
+ends_right = refl
+
+-- What the theorem asks for holds at its beginning.
+pub sound : Sound job
+unfolding Copying.place
+sound = record {
+  from_fits = word refl;
+  to_fits = word refl;
+  from_ends = omega;
+  to_ends = omega;
+  separate = inl omega;
+}
+
+pub ready : Ready job idle
+ready = record {
+  copies = record { scale = refl; reads_on = refl; writes_on = refl; ring = refl; swaps = refl };
+  on = refl;
+  rests = refl;
+  aborting = refl;
+  read_error = refl;
+  write_error = refl;
+  to_read = refl;
+  to_write = refl;
+  read_at = refl;
+  write_at = refl;
+  next_read = refl;
+  next_write = refl;
+  count = refl;
+  some_left = omega;
+  few = omega;
+}

@@ -1,0 +1,456 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- One channel of the DMA controller (12.6): a sequence of transfers, each a read and then a write of
+-- what was read.
+--
+-- A transfer is issued once whatever paces the channel has given a credit for it. The reads happen in
+-- the order of issue, and so do the writes, each at some time after its read. How long any of it takes
+-- isn't said, so each is an event of its own. `noise` picks what else the datasheet leaves open.
+use ArmM.Base.List
+from Peripherals.Machine use Machine
+use Peripherals.Words
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from native.Bool use eqb, ltb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+
+-- ## Settings
+
+-- Where an address goes after a transfer, in units of its size.
+pub data Step : Type 0 where
+  still up by_two down : Step
+
+-- What gives a channel its credits. A device's request has a number, which the machine doesn't explain.
+pub data Pace : Type 0 where
+  always : Pace
+  timer : (number : ℕ) → Pace
+  device : (number : ℕ) → Pace
+
+pub record Settings : Type 0 where
+  pub enabled : Bool
+  pub urgent : Bool
+  pub scale : ℕ  -- a transfer has 2 ^ scale bytes
+  pub read_step : Step
+  pub write_step : Step
+  pub ring : ℕ  -- only so many bits of an address change, or all for 0
+  pub ring_writes : Bool  -- of the address to write to, in place of the one to read from
+  pub chain : ℕ  -- the channel to trigger at the end, or the channel itself for none
+  pub pace : Pace
+  pub quiet : Bool  -- interrupts at a null trigger, in place of each end
+  pub swaps : Bool  -- the order of the bytes
+  pub sniffed : Bool
+
+-- A transfer on its way.
+pub record Flight : Type 0 where
+  pub from : ℕ
+  pub to : ℕ
+  pub scale : ℕ
+  pub word : ℕ  -- what was read
+  pub dropped : Bool  -- it isn't written any more
+
+pub record Channel : Type 0 where
+  pub settings : Settings
+  pub read_at : ℕ  -- after the transfers that are done
+  pub write_at : ℕ
+  pub next_read : ℕ  -- after those that are issued
+  pub next_write : ℕ
+  pub reload : ℕ  -- the next sequence: how many transfers, and the mode from bit 28 on
+  pub mode : ℕ  -- of this one
+  pub left : ℕ  -- to be done
+  pub unissued : ℕ
+  pub running : Bool
+  pub credits : ℕ
+  pub to_read : List Flight  -- issued
+  pub to_write : List Flight  -- read too
+  pub aborting : Bool
+  pub caught : Bool  -- it was triggered while it was being aborted
+  pub read_error : Bool
+  pub write_error : Bool
+
+abbrev pub defaults : Settings
+defaults = record {
+  enabled = false;
+  urgent = false;
+  scale = 0;
+  read_step = Step.still;
+  write_step = Step.still;
+  ring = 0;
+  ring_writes = false;
+  chain = 0;
+  pace = Pace.device 0;
+  quiet = false;
+  swaps = false;
+  sniffed = false;
+}
+
+abbrev pub initial : Channel
+initial = record {
+  settings = defaults;
+  read_at = 0;
+  write_at = 0;
+  next_read = 0;
+  next_write = 0;
+  reload = 0;
+  mode = 0;
+  left = 0;
+  unissued = 0;
+  running = false;
+  credits = 0;
+  to_read = [];
+  to_write = [];
+  aborting = false;
+  caught = false;
+  read_error = false;
+  write_error = false;
+}
+
+-- ## Addresses
+
+-- The lowest `ring` bits change, if there is a ring.
+abbrev wrapped : (ring old new : ℕ) → ℕ
+wrapped r old new = cond (eqb r 0) (new % 0x100000000) (old / 2 ^ r * 2 ^ r + new % 2 ^ r)
+
+unfoldable pub advanced : (ring : ℕ) → Step → (scale address : ℕ) → ℕ
+advanced r s k a = elim s [
+  | Step.still ↦ a
+  | Step.up ↦ wrapped r a (a + 2 ^ k)
+  | Step.by_two ↦ wrapped r a (a + 2 * 2 ^ k)
+  | Step.down ↦ wrapped r a (a + 0x100000000 - 2 ^ k)
+]
+
+abbrev pub after_read : Settings → ℕ → ℕ
+after_read s a = advanced (cond s.ring_writes 0 s.ring) s.read_step s.scale a
+
+abbrev pub after_write : Settings → ℕ → ℕ
+after_write s a = advanced (cond s.ring_writes s.ring 0) s.write_step s.scale a
+
+unfoldable pub times : ℕ → (ℕ → ℕ) → ℕ → ℕ
+times zero f a = a
+times (suc n) f a = times n f (f a)
+
+-- ## What is on its way
+
+abbrev pub in_flight : Channel → ℕ
+in_flight c = List.length c.to_read + List.length c.to_write
+
+-- It may still be busy with transfers that it can't take back.
+abbrev pub is_busy : Channel → Bool
+is_busy c = c.running || not (eqb (in_flight c) 0)
+
+abbrev pub has_error : Channel → Bool
+has_error c = c.read_error || c.write_error
+
+unfoldable pub appended : {A : Type 0} → List A → A → List A
+appended [] a = [ a ]
+appended (b ∷ rest) a = b ∷ appended rest a
+
+-- ## Triggers
+
+-- A channel after an event, and what the event does beyond it.
+pub record After : Type 0 where
+  pub channel : Channel
+  pub interrupts : Bool
+  pub chains : Bool  -- the channel that is to follow is triggered
+
+abbrev pub quietly : Channel → Option After
+quietly c = some (record { channel = c; interrupts = false; chains = false })
+
+abbrev is_aligned : Channel → Bool
+is_aligned c =
+    let n : ℕ = 2 ^ c.settings.scale in
+    ltb c.settings.scale 3 && eqb (c.read_at % n) 0 && eqb (c.write_at % n) 0
+
+-- A channel that is off, busy, or halted by an error takes no notice. Whether one that is being aborted
+-- does isn't sure (erratum E5). Modes other than 0, 1 and 15 aren't defined, and neither are transfers
+-- at addresses that aren't a multiple of their size.
+unfoldable pub trigger : (noise : ℕ) → Channel → Option Channel
+trigger noise c =
+    let mode : ℕ = c.reload / 2 ^ 28 in
+    cond (not c.settings.enabled || has_error c) (some c) (
+      cond c.aborting (some (record c { caught = eqb (noise % 2) 1 })) (
+        cond (is_busy c) (some c) (
+          Words.only_if ((eqb mode 0 || eqb mode 1 || eqb mode 15) && is_aligned c) (
+            some (record c {
+              mode = mode;
+              left = c.reload % 2 ^ 28;
+              unissued = c.reload % 2 ^ 28;
+              running = true;
+            })))))
+
+-- The end of a sequence: an interrupt, the channel that is next, and the same again.
+unfoldable pub complete : (noise : ℕ) (chains : Bool) → Channel → Option After
+unfolding trigger
+complete noise chains c =
+    let over : Channel = record c { running = false } in
+    elim (cond (eqb c.mode 1) (trigger noise over) (some over)) [
+      | none ↦ none
+      | some after ↦
+          some (record { channel = after; interrupts = not c.settings.quiet; chains = chains })
+    ]
+
+-- ## Issuing
+
+abbrev pub may_issue : Channel → Bool
+may_issue c =
+    c.settings.enabled
+    && c.running
+    && not c.aborting
+    && not (has_error c)
+    && not (eqb c.unissued 0)
+    && elim c.settings.pace [ Pace.always ↦ true | _ ↦ not (eqb c.credits 0) ]
+
+unfoldable pub issue : Channel → Channel
+issue c = cond (not (may_issue c)) c (record c {
+  next_read = after_read c.settings c.next_read;
+  next_write = after_write c.settings c.next_write;
+  unissued = cond (eqb c.mode 15) c.unissued (c.unissued - 1);
+  credits = elim c.settings.pace [ Pace.always ↦ c.credits | _ ↦ c.credits - 1 ];
+  to_read = appended c.to_read (record {
+    from = c.next_read;
+    to = c.next_write;
+    scale = c.settings.scale;
+    word = 0;
+    dropped = false;
+  });
+})
+
+-- A credit from a device with `offered` words, or so much room. It never gives more than that, counted
+-- with the transfers that haven't reached it yet: those still to be read, or still to be written.
+unfoldable pub grant : (offered : ℕ) (reads : Bool) → Channel → Channel
+grant offered reads c =
+    let pending : ℕ = cond reads (List.length c.to_read) (in_flight c) in
+    cond (ltb (c.credits + pending) offered && ltb c.credits 63)
+      (record c { credits = c.credits + 1 }) c
+
+-- One from a pacing timer. Whether a channel that isn't running gathers them isn't said.
+unfoldable pub pay : (noise : ℕ) → Channel → Channel
+pay noise c =
+    cond (ltb c.credits 63 && (c.running || eqb (noise % 2) 1))
+      (record c { credits = c.credits + 1 }) c
+
+-- ## The reads and the writes
+
+unfoldable pub swapped : (scale word : ℕ) → ℕ
+swapped k w = cond (eqb k 1) (w / 256 % 256 + w % 256 * 256) (
+    cond (eqb k 2)
+      (w / 2 ^ 24 % 256 + w / 2 ^ 16 % 256 * 2 ^ 8 + w / 2 ^ 8 % 256 * 2 ^ 16 + w % 256 * 2 ^ 24) w)
+
+-- Without the last `n`.
+unfoldable pub without_last : {A : Type 0} (n : ℕ) → List A → List A
+without_last n [] = []
+without_last n (f ∷ rest) =
+    cond (ltb (List.length rest) n) (without_last n rest) (f ∷ without_last n rest)
+
+unfoldable pub all_dropped : List Flight → List Flight
+all_dropped [] = []
+all_dropped (f ∷ rest) = record f { dropped = true } ∷ all_dropped rest
+
+-- An error halts the channel. Where its addresses end up is known only to within a few transfers.
+abbrev pub halted : (noise : ℕ) → Channel → Channel
+halted noise c =
+    let r : ℕ = times (noise % 4) (after_read c.settings) c.read_at in
+    let w : ℕ = times (noise / 4 % 8) (after_write c.settings) c.write_at in
+    record c {
+      running = false;
+      unissued = 0;
+      read_at = r;
+      next_read = r;
+      write_at = w;
+      next_write = w;
+    }
+
+-- The word as it goes on.
+abbrev pub carried : Settings → Flight → ℕ → ℕ
+carried s f w = cond s.swaps (swapped f.scale w) w
+
+unfoldable pub was_read : (word : ℕ) → Channel → Channel
+unfolding swapped
+was_read w c = elim c.to_read [
+  | [] ↦ c
+  | f ∷ rest ↦
+      cond f.dropped (record c { to_read = rest })
+        (record c {
+          read_at = after_read c.settings c.read_at;
+          to_read = rest;
+          to_write = appended c.to_write (record f { word = carried c.settings f w });
+        })
+]
+
+-- Nothing after it is read, and up to three writes before it may be lost with it.
+unfoldable pub failed_to_read : (noise : ℕ) → Channel → Option After
+unfolding without_last
+failed_to_read noise c = elim c.to_read [
+  | [] ↦ quietly c
+  | _ ∷ _ ↦ some (record {
+    channel = record (halted noise c) {
+      read_error = true;
+      to_read = [];
+      to_write = without_last (noise / 32 % 4) c.to_write;
+    };
+    interrupts = true;
+    chains = false;
+  })
+]
+
+-- The last write of a sequence ends it.
+unfoldable pub was_written : (noise : ℕ) → Channel → Option After
+unfolding complete
+was_written noise c = elim c.to_write [
+  | [] ↦ quietly c
+  | f ∷ rest ↦
+      let left : ℕ = cond (eqb c.mode 15) c.left (c.left - 1) in
+      let after : Channel = record c {
+        write_at = after_write c.settings c.write_at;
+        left = left;
+        to_write = rest;
+      } in
+      cond (c.running && not c.aborting && eqb left 0) (complete noise true after) (quietly after)
+]
+
+-- Nothing after it is written. Up to two of the reads that wait may be left out, and the others happen
+-- and come to nothing.
+unfoldable pub failed_to_write : (noise : ℕ) → Channel → Option After
+unfolding without_last all_dropped
+failed_to_write noise c = elim c.to_write [
+  | [] ↦ quietly c
+  | _ ∷ _ ↦ some (record {
+    channel = record (halted noise c) {
+      write_error = true;
+      to_read = all_dropped (without_last (noise / 32 % 3) c.to_read);
+      to_write = [];
+    };
+    interrupts = true;
+    chains = false;
+  })
+]
+
+-- ## Ends without a write
+
+-- A sequence of no transfers, where the next channel starts only if this one was the last of all to
+-- write (erratum E8), and an abort, which may also start the next channel (E5).
+unfoldable pub finish : (noise : ℕ) (wrote_last : Bool) → Channel → Option After
+unfolding complete
+finish noise wrote_last c = cond (not (eqb (in_flight c) 0)) (quietly c) (
+    cond c.aborting
+      (some (record {
+        channel = record c {
+          aborting = false;
+          caught = false;
+          running = c.caught;
+          left = 0;
+          unissued = 0;
+          mode = 0;
+        };
+        interrupts = eqb (noise % 2) 1;
+        chains = wrote_last;
+      }))
+      (cond (c.running && eqb c.left 0) (complete noise wrote_last c) (quietly c)))
+
+-- ## All that can happen to a channel
+
+pub data Event : Type 0 where
+  issues : Event
+  offers : (amount : ℕ) (reads : Bool) → Event
+  paid : Event
+  read_gives : (word : ℕ) → Event
+  read_fails : Event
+  write_ends : Event
+  write_fails : Event
+  ends : (wrote_last : Bool) → Event
+  triggered : Event
+  aborted : Event
+  -- New settings. `forgives` names the errors to forget, 1 for that of a read and 2 for that of a write.
+  configured : Settings → (forgives : ℕ) → Event
+  read_from : (address : ℕ) → Event
+  write_to : (address : ℕ) → Event
+  counted : (word : ℕ) → Event  -- how many next time, and the mode
+  uncredited : Event
+
+-- What may change while a channel is busy is only read at its end, or stops it for a while. A change of
+-- anything else isn't explained. Neither is one of the credits when a channel turns to another device.
+-- The model takes it that the count starts anew with it.
+abbrev same_step : Step → Step → Bool
+same_step a b = eqb (number a) (number b)
+  where
+    number : Step → ℕ
+    number s = elim s [ Step.still ↦ 0 | Step.up ↦ 1 | Step.by_two ↦ 2 | Step.down ↦ 3 ]
+
+abbrev pub same_pace : Pace → Pace → Bool
+same_pace a b = elim a [
+  | Pace.always ↦ elim b [ Pace.always ↦ true | _ ↦ false ]
+  | Pace.timer i ↦ elim b [ Pace.timer j ↦ eqb i j | _ ↦ false ]
+  | Pace.device i ↦ elim b [ Pace.device j ↦ eqb i j | _ ↦ false ]
+]
+
+abbrev same : Bool → Bool → Bool
+same a b = cond a b (not b)
+
+abbrev pub same_way : Settings → Settings → Bool
+same_way s t =
+    eqb s.scale t.scale
+    && same_step s.read_step t.read_step
+    && same_step s.write_step t.write_step
+    && eqb s.ring t.ring
+    && same s.ring_writes t.ring_writes
+    && same_pace s.pace t.pace
+    && same s.swaps t.swaps
+
+-- An event that does nothing beyond the channel.
+abbrev alone : Option Channel → Option After
+alone x = elim x [ none ↦ none | some c ↦ quietly c ]
+
+unfoldable pub act : (noise : ℕ) → Event → Channel → Option After
+unfolding issue grant pay was_read failed_to_read was_written failed_to_write finish
+act noise e c = elim e [
+  | Event.issues ↦ quietly (issue c)
+  | Event.offers n reads ↦ quietly (grant n reads c)
+  | Event.paid ↦ quietly (pay noise c)
+  | Event.read_gives w ↦ quietly (was_read w c)
+  | Event.read_fails ↦ failed_to_read noise c
+  | Event.write_ends ↦ was_written noise c
+  | Event.write_fails ↦ failed_to_write noise c
+  | Event.ends wrote_last ↦ finish noise wrote_last c
+  | Event.triggered ↦ alone (trigger noise c)
+  | Event.aborted ↦ quietly (record c { aborting = true; running = false; left = 0; unissued = 0 })
+  | Event.configured s e ↦ Words.only_if (not (is_busy c) || same_way s c.settings) (
+      quietly (record c {
+        settings = s;
+        credits = cond (same_pace s.pace c.settings.pace) c.credits 0;
+        read_error = c.read_error && not (List.has e 0);
+        write_error = c.write_error && not (List.has e 1);
+      }))
+  | Event.read_from a ↦
+      Words.only_if (not (is_busy c)) (quietly (record c { read_at = a; next_read = a }))
+  | Event.write_to a ↦
+      Words.only_if (not (is_busy c)) (quietly (record c { write_at = a; next_write = a }))
+  | Event.counted w ↦ quietly (record c { reload = w })
+  | Event.uncredited ↦ quietly (record c { credits = 0 })
+]
+
+-- ## The machine
+
+abbrev pub first : List Flight → Option Flight
+first l = elim l [ [] ↦ none | f ∷ _ ↦ some f ]
+
+pub record Input : Type 0 where
+  pub noise : ℕ
+  pub event : Event
+
+-- The read and the write that are next.
+pub record Output : Type 0 where
+  pub reads : Option Flight
+  pub writes : Option Flight
+
+unfoldable pub step : Input → Channel → Option Channel
+unfolding act
+step i c = elim (act i.noise i.event c) [ none ↦ none | some a ↦ some a.channel ]
+
+abbrev pub machine : Machine
+machine = record {
+  State = Channel;
+  Input = Input;
+  Output = Output;
+  initial = initial;
+  step = step;
+  output = λ c. record { reads = first c.to_read; writes = first c.to_write };
+}

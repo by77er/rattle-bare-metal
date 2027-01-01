@@ -1,0 +1,999 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- A channel that copies memory: what is true of it and of the memory between any two events. `Copy` has
+-- what follows.
+--
+-- The memory is the one that the model of the chip has for its SRAM.
+use ArmM.Base.List
+use ArmM.Laws.Store as Laws
+from ArmM.Laws.Store use Fits, byte, half, word
+use ArmM.World.Store
+from ArmM.World.Store use Tree
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+use RP2350Devices.Machines.Dma.Channel
+from RP2350Devices.Machines.Dma.Channel use After, Channel, Event, Flight, Pace, Settings, Step
+from native.Bool use eqb, eqb-eq-false_iff, eqb-eq-true_iff
+from native.Nat use add-zero, mod-mod
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+none_is : {A : Type 0} {x : A} → none ≡ some x → ⊥
+none_is e = cc only e
+
+some_is : {A : Type 0} {x y : A} → some x ≡ some y → x ≡ y
+some_is e = cc only e
+
+parts : {a b : Bool} → (a && b) ≡ true → (a ≡ true) × (b ≡ true)
+parts {a = true} h = (refl, h)
+parts {a = false} h = absurd (cc only h)
+
+-- ## Writes beside what is read
+
+-- Two stretches without a common byte.
+abbrev pub Apart : (a size b other : ℕ) → Type 0
+Apart a size b other = (a + size ≤ b) ⊎ (b + other ≤ a)
+
+-- At bytes `r` and `s` of a word.
+abbrev Left : (w v size r other s : ℕ) → Type 0
+Left w v size r other s =
+    let below : ℕ = 256 ^ r in
+    (w % below + v % 256 ^ size * below + w / (below * 256 ^ size) * (below * 256 ^ size))
+      / 256 ^ s
+      % 256 ^ other
+    ≡ w / 256 ^ s % 256 ^ other
+
+left_11 : (w v r s : ℕ) → r < 4 → s < 4 → Apart r 1 s 1 → Left w v 1 r 1 s
+left_11 w v zero zero _ _ (inl h) = absurd (omega h)
+left_11 w v zero zero _ _ (inr h) = absurd (omega h)
+left_11 w v zero (suc zero) _ _ _ = omega
+left_11 w v zero (suc (suc zero)) _ _ _ = omega
+left_11 w v zero (suc (suc (suc zero))) _ _ _ = omega
+left_11 w v (suc zero) zero _ _ _ = omega
+left_11 w v (suc zero) (suc zero) _ _ (inl h) = absurd (omega h)
+left_11 w v (suc zero) (suc zero) _ _ (inr h) = absurd (omega h)
+left_11 w v (suc zero) (suc (suc zero)) _ _ _ = omega
+left_11 w v (suc zero) (suc (suc (suc zero))) _ _ _ = omega
+left_11 w v (suc (suc zero)) zero _ _ _ = omega
+left_11 w v (suc (suc zero)) (suc zero) _ _ _ = omega
+left_11 w v (suc (suc zero)) (suc (suc zero)) _ _ (inl h) = absurd (omega h)
+left_11 w v (suc (suc zero)) (suc (suc zero)) _ _ (inr h) = absurd (omega h)
+left_11 w v (suc (suc zero)) (suc (suc (suc zero))) _ _ _ = omega
+left_11 w v (suc (suc (suc zero))) zero _ _ _ = omega
+left_11 w v (suc (suc (suc zero))) (suc zero) _ _ _ = omega
+left_11 w v (suc (suc (suc zero))) (suc (suc zero)) _ _ _ = omega
+left_11 w v (suc (suc (suc zero))) (suc (suc (suc zero))) _ _ (inl h) = absurd (omega h)
+left_11 w v (suc (suc (suc zero))) (suc (suc (suc zero))) _ _ (inr h) = absurd (omega h)
+left_11 w v (suc (suc (suc (suc r)))) s h _ _ = absurd (omega h)
+left_11 w v zero (suc (suc (suc (suc s)))) _ h _ = absurd (omega h)
+left_11 w v (suc zero) (suc (suc (suc (suc s)))) _ h _ = absurd (omega h)
+left_11 w v (suc (suc zero)) (suc (suc (suc (suc s)))) _ h _ = absurd (omega h)
+left_11 w v (suc (suc (suc zero))) (suc (suc (suc (suc s)))) _ h _ = absurd (omega h)
+
+left_12 : (w v r s : ℕ) → r < 4 → s < 4 → s % 2 ≡ 0 → Apart r 1 s 2 → Left w v 1 r 2 s
+left_12 w v zero zero _ _ f (inl h) = absurd (omega h)
+left_12 w v zero zero _ _ f (inr h) = absurd (omega h)
+left_12 w v zero (suc zero) _ _ f _ = absurd (omega f)
+left_12 w v zero (suc (suc zero)) _ _ f _ = omega
+left_12 w v zero (suc (suc (suc zero))) _ _ f _ = absurd (omega f)
+left_12 w v (suc zero) zero _ _ f (inl h) = absurd (omega h)
+left_12 w v (suc zero) zero _ _ f (inr h) = absurd (omega h)
+left_12 w v (suc zero) (suc zero) _ _ f _ = absurd (omega f)
+left_12 w v (suc zero) (suc (suc zero)) _ _ f _ = omega
+left_12 w v (suc zero) (suc (suc (suc zero))) _ _ f _ = absurd (omega f)
+left_12 w v (suc (suc zero)) zero _ _ f _ = omega
+left_12 w v (suc (suc zero)) (suc zero) _ _ f _ = absurd (omega f)
+left_12 w v (suc (suc zero)) (suc (suc zero)) _ _ f (inl h) = absurd (omega h)
+left_12 w v (suc (suc zero)) (suc (suc zero)) _ _ f (inr h) = absurd (omega h)
+left_12 w v (suc (suc zero)) (suc (suc (suc zero))) _ _ f _ = absurd (omega f)
+left_12 w v (suc (suc (suc zero))) zero _ _ f _ = omega
+left_12 w v (suc (suc (suc zero))) (suc zero) _ _ f _ = absurd (omega f)
+left_12 w v (suc (suc (suc zero))) (suc (suc zero)) _ _ f (inl h) = absurd (omega h)
+left_12 w v (suc (suc (suc zero))) (suc (suc zero)) _ _ f (inr h) = absurd (omega h)
+left_12 w v (suc (suc (suc zero))) (suc (suc (suc zero))) _ _ f _ = absurd (omega f)
+left_12 w v (suc (suc (suc (suc r)))) s h _ f _ = absurd (omega h)
+left_12 w v zero (suc (suc (suc (suc s)))) _ h f _ = absurd (omega h)
+left_12 w v (suc zero) (suc (suc (suc (suc s)))) _ h f _ = absurd (omega h)
+left_12 w v (suc (suc zero)) (suc (suc (suc (suc s)))) _ h f _ = absurd (omega h)
+left_12 w v (suc (suc (suc zero))) (suc (suc (suc (suc s)))) _ h f _ = absurd (omega h)
+
+left_21 : (w v r s : ℕ) → r < 4 → s < 4 → r % 2 ≡ 0 → Apart r 2 s 1 → Left w v 2 r 1 s
+left_21 w v zero zero _ _ e (inl h) = absurd (omega h)
+left_21 w v zero zero _ _ e (inr h) = absurd (omega h)
+left_21 w v zero (suc zero) _ _ e (inl h) = absurd (omega h)
+left_21 w v zero (suc zero) _ _ e (inr h) = absurd (omega h)
+left_21 w v zero (suc (suc zero)) _ _ e _ = omega
+left_21 w v zero (suc (suc (suc zero))) _ _ e _ = omega
+left_21 w v (suc zero) s _ _ e _ = absurd (omega e)
+left_21 w v (suc (suc zero)) zero _ _ e _ = omega
+left_21 w v (suc (suc zero)) (suc zero) _ _ e _ = omega
+left_21 w v (suc (suc zero)) (suc (suc zero)) _ _ e (inl h) = absurd (omega h)
+left_21 w v (suc (suc zero)) (suc (suc zero)) _ _ e (inr h) = absurd (omega h)
+left_21 w v (suc (suc zero)) (suc (suc (suc zero))) _ _ e (inl h) = absurd (omega h)
+left_21 w v (suc (suc zero)) (suc (suc (suc zero))) _ _ e (inr h) = absurd (omega h)
+left_21 w v (suc (suc (suc zero))) s _ _ e _ = absurd (omega e)
+left_21 w v (suc (suc (suc (suc r)))) s h _ e _ = absurd (omega h)
+left_21 w v zero (suc (suc (suc (suc s)))) _ h e _ = absurd (omega h)
+left_21 w v (suc (suc zero)) (suc (suc (suc (suc s)))) _ h e _ = absurd (omega h)
+
+left_22 : (w v r s : ℕ) → r < 4 → s < 4 → r % 2 ≡ 0 → s % 2 ≡ 0 → Apart r 2 s 2 → Left w v 2 r 2 s
+left_22 w v zero zero _ _ e f (inl h) = absurd (omega h)
+left_22 w v zero zero _ _ e f (inr h) = absurd (omega h)
+left_22 w v zero (suc zero) _ _ e f _ = absurd (omega f)
+left_22 w v zero (suc (suc zero)) _ _ e f _ = omega
+left_22 w v zero (suc (suc (suc zero))) _ _ e f _ = absurd (omega f)
+left_22 w v (suc zero) s _ _ e f _ = absurd (omega e)
+left_22 w v (suc (suc zero)) zero _ _ e f _ = omega
+left_22 w v (suc (suc zero)) (suc zero) _ _ e f _ = absurd (omega f)
+left_22 w v (suc (suc zero)) (suc (suc zero)) _ _ e f (inl h) = absurd (omega h)
+left_22 w v (suc (suc zero)) (suc (suc zero)) _ _ e f (inr h) = absurd (omega h)
+left_22 w v (suc (suc zero)) (suc (suc (suc zero))) _ _ e f _ = absurd (omega f)
+left_22 w v (suc (suc (suc zero))) s _ _ e f _ = absurd (omega e)
+left_22 w v (suc (suc (suc (suc r)))) s h _ e f _ = absurd (omega h)
+left_22 w v zero (suc (suc (suc (suc s)))) _ h e f _ = absurd (omega h)
+left_22 w v (suc (suc zero)) (suc (suc (suc (suc s)))) _ h e f _ = absurd (omega h)
+
+closer :
+    {a size b other : ℕ} → a / 4 ≡ b / 4 → Apart a size b other → Apart (a % 4) size (b % 4) other
+closer e (inl h) = inl (omega (e, h))
+closer e (inr h) = inr (omega (e, h))
+
+same_word : (w a size v b other : ℕ)
+    → a / 4 ≡ b / 4
+    → Fits a size
+    → Fits b other
+    → Apart a size b other
+    → Left w v size (a % 4) other (b % 4)
+same_word w a _ v b _ e byte byte h = left_11 w v (a % 4) (b % 4) omega omega (closer e h)
+same_word w a _ v b _ e byte (half f) h =
+    left_12 w v (a % 4) (b % 4) omega omega (omega f) (closer e h)
+same_word w a _ v b _ e (half f) byte h =
+    left_21 w v (a % 4) (b % 4) omega omega (omega f) (closer e h)
+same_word w a _ v b _ e (half f) (half g) h =
+    left_22 w v (a % 4) (b % 4) omega omega (omega f) (omega g) (closer e h)
+same_word w a _ v b _ e (word f) fb (inl h) = absurd (omega (e, f, h))
+same_word w a _ v b _ e (word f) byte (inr h) = absurd (omega (e, f, h))
+same_word w a _ v b _ e (word f) (half g) (inr h) = absurd (omega (e, f, g, h))
+same_word w a _ v b _ e (word f) (word g) (inr h) = absurd (omega (e, f, g, h))
+same_word w a _ v b _ e byte (word g) (inl h) = absurd (omega (e, g, h))
+same_word w a _ v b _ e byte (word g) (inr h) = absurd (omega (e, g, h))
+same_word w a _ v b _ e (half f) (word g) (inl h) = absurd (omega (e, f, g, h))
+same_word w a _ v b _ e (half f) (word g) (inr h) = absurd (omega (e, f, g, h))
+
+-- What stands beside a write is as before, in the same word too.
+pub beside : (t : Tree) (a size v b other : ℕ)
+    → a < 0x100000000
+    → b < 0x100000000
+    → Fits a size
+    → Fits b other
+    → Apart a size b other
+    → Store.read (Store.write t a size v) b other ≡ Store.read t b other
+unfolding Store.read Store.write
+beside t a size v b other ha hb fa fb apart = go (eqb (a / 4) (b / 4)) refl
+  where
+    go : (x : Bool)
+        → eqb (a / 4) (b / 4) ≡ x
+        → Store.read (Store.write t a size v) b other ≡ Store.read t b other
+    go true e =
+        let h : a / 4 ≡ b / 4 = (eqb-eq-true_iff (a / 4) (b / 4)).0 e in
+        rw (← h, Laws.get-set Store.depth t (a / 4) _)
+          (rw h (same_word (Store.get Store.depth t (b / 4)) a size v b other h fa fb apart))
+    go false e =
+        Laws.read-write_other t a size v b other ha hb ((eqb-eq-false_iff (a / 4) (b / 4)).0 e)
+
+-- ## The transfers of a copy
+
+pub record Job : Type 0 where
+  pub source : ℕ
+  pub target : ℕ
+  pub count : ℕ
+  pub scale : ℕ
+
+abbrev pub size : Job → ℕ
+size j = 2 ^ j.scale
+
+-- The address of number `i`.
+unfoldable pub place : (size base i : ℕ) → ℕ
+place z base zero = base
+place z base (suc i) = place z base i + z
+
+grows : (z base i more : ℕ) → place z base i ≤ place z base (i + more)
+unfolding place
+grows z base i zero = rw (add-zero i) omega
+grows z base i (suc more) =
+    let e : i + suc more ≡ suc (i + more) = omega in rw e (omega (grows z base i more))
+
+up_to : (z base : ℕ) {i k : ℕ} → i ≤ k → place z base i ≤ place z base k
+up_to z base {i} {k} h = let e : i + (k - i) ≡ k = omega h in rw e at (grows z base i (k - i))
+
+pub from_base : (z base i : ℕ) → base ≤ place z base i
+unfolding place
+from_base z base zero = omega
+from_base z base (suc i) = omega (from_base z base i)
+
+pub after_it : (z base : ℕ) {i k : ℕ} → i < k → place z base i + z ≤ place z base k
+unfolding place
+after_it z base {i} {k} h = up_to z base {i = suc i} {k = k} h
+
+all_fit : (z base i : ℕ) → Fits base z → Fits (place z base i) z
+unfolding place
+all_fit z base zero f = f
+all_fit z base (suc i) f = next (all_fit z base i f)
+  where
+    next : {a z : ℕ} → Fits a z → Fits (a + z) z
+    next byte = byte
+    next (half e) = half (omega e)
+    next (word e) = word (omega e)
+
+-- A copy that can be: within the addresses, aligned, and onto other bytes than it takes.
+pub record Sound (j : Job) : Type 0 where
+  pub from_fits : Fits j.source (size j)
+  pub to_fits : Fits j.target (size j)
+  pub from_ends : place (size j) j.source j.count < 0x100000000
+  pub to_ends : place (size j) j.target j.count < 0x100000000
+  pub separate :
+      (place (size j) j.source j.count ≤ j.target) ⊎ (place (size j) j.target j.count ≤ j.source)
+
+-- The settings for it. Anything paces the channel, and it may be off for a while.
+pub record Copies (j : Job) (s : Settings) : Type 0 where
+  pub scale : s.scale ≡ j.scale
+  pub reads_on : s.read_step ≡ Step.up
+  pub writes_on : s.write_step ≡ Step.up
+  pub ring : s.ring ≡ 0
+  pub swaps : s.swaps ≡ false
+
+-- What is to be copied.
+abbrev pub item : Job → Tree → ℕ → ℕ
+item j m i = Store.read m (place (size j) j.source i) (size j)
+
+abbrev pub issued : Job → ℕ → Flight
+issued j i = record {
+  from = place (size j) j.source i;
+  to = place (size j) j.target i;
+  scale = j.scale;
+  word = 0;
+  dropped = false;
+}
+
+abbrev pub carried : Job → Tree → ℕ → Flight
+carried j m i = record (issued j i) { word = item j m i }
+
+unfoldable pub rows : (ℕ → Flight) → (first count : ℕ) → List Flight
+rows f i zero = []
+rows f i (suc n) = f i ∷ rows f (suc i) n
+
+one_more : (f : ℕ → Flight) (i n at : ℕ)
+    → at ≡ i + n
+    → Channel.appended (rows f i n) (f at) ≡ rows f i (suc n)
+unfolding rows Channel.appended
+one_more f i zero at e = rw (e, add-zero i) refl
+one_more f i (suc n) at e = ap (λ l. f i ∷ l) (one_more f (suc i) n at (omega e))
+
+-- ## The channel and the memory during a copy
+
+module _ (j : Job) (start : Tree) where
+  abbrev pub z : ℕ
+  z = size j
+
+  -- Of the `count` items, `done` have been written, `waiting` more have been read, and `reading` more
+  -- are on their way.
+  pub record Copying (c : Channel) (m : Tree) : Type 0 where
+    pub done : ℕ
+    pub waiting : ℕ
+    pub reading : ℕ
+    pub copies : Copies j c.settings
+    pub running : c.running ≡ true
+    pub aborting : c.aborting ≡ false
+    pub read_error : c.read_error ≡ false
+    pub write_error : c.write_error ≡ false
+    pub mode : c.mode ≡ 0
+    pub left : done + c.left ≡ j.count
+    pub more : 1 ≤ c.left
+    pub unissued : done + (waiting + (reading + c.unissued)) ≡ j.count
+    pub read_at : c.read_at ≡ place z j.source (done + waiting)
+    pub write_at : c.write_at ≡ place z j.target done
+    pub next_read : c.next_read ≡ place z j.source (done + (waiting + reading))
+    pub next_write : c.next_write ≡ place z j.target (done + (waiting + reading))
+    pub to_read : c.to_read ≡ rows (issued j) (done + waiting) reading
+    pub to_write : c.to_write ≡ rows (carried j start) done waiting
+    pub kept : (i : ℕ) → i < j.count → item j m i ≡ item j start i
+    pub copied : (i : ℕ) → i < done → Store.read m (place z j.target i) z ≡ item j start i
+
+  -- What comes of it.
+  pub data Outcome (c : Channel) (m : Tree) : Type 0 where
+    goes_on : Copying c m → Outcome c m
+    ends :
+        c.running ≡ false
+        → ((i : ℕ) → i < j.count → Store.read m (place z j.target i) z ≡ item j start i)
+        → Outcome c m
+    fails : c.running ≡ false → Channel.has_error c ≡ true → Outcome c m
+
+  -- ## Each event
+
+  next_up : (sound : Sound j) (s : Settings)
+      → Copies j s
+      → (i : ℕ) → i < j.count
+      → (Channel.after_read s (place z j.source i) ≡ place z j.source (suc i))
+        × (Channel.after_write s (place z j.target i) ≡ place z j.target (suc i))
+  unfolding Channel.advanced place
+  next_up sound s k i h = (rw (k.scale, k.reads_on, k.ring) (go_read s.ring_writes),
+      rw (k.scale, k.writes_on, k.ring) (go_write s.ring_writes))
+    where
+      here : place z j.source i + z < 0x100000000
+      here = omega (after_it z j.source h, sound.from_ends)
+
+      there : place z j.target i + z < 0x100000000
+      there = omega (after_it z j.target h, sound.to_ends)
+
+      go_read : (b : Bool)
+          → cond (eqb (cond b 0 0) 0) ((place z j.source i + 2 ^ j.scale) % 0x100000000) (
+              place z j.source i / 2 ^ cond b 0 0 * 2 ^ cond b 0 0
+              + (place z j.source i + 2 ^ j.scale) % 2 ^ cond b 0 0)
+            ≡ place z j.source i + z
+      go_read true = omega here
+      go_read false = omega here
+
+      go_write : (b : Bool)
+          → cond (eqb (cond b 0 0) 0) ((place z j.target i + 2 ^ j.scale) % 0x100000000) (
+              place z j.target i / 2 ^ cond b 0 0 * 2 ^ cond b 0 0
+              + (place z j.target i + 2 ^ j.scale) % 2 ^ cond b 0 0)
+            ≡ place z j.target i + z
+      go_write true = omega there
+      go_write false = omega there
+
+  -- An event that only moves credits.
+  same_but_credits :
+      {c : Channel} {m : Tree} → Copying c m → (n : ℕ) → Copying (record c { credits = n }) m
+  same_but_credits k n = record {
+    done = k.done;
+    waiting = k.waiting;
+    reading = k.reading;
+    copies = k.copies;
+    running = k.running;
+    aborting = k.aborting;
+    read_error = k.read_error;
+    write_error = k.write_error;
+    mode = k.mode;
+    left = k.left;
+    more = k.more;
+    unissued = k.unissued;
+    read_at = k.read_at;
+    write_at = k.write_at;
+    next_read = k.next_read;
+    next_write = k.next_write;
+    to_read = k.to_read;
+    to_write = k.to_write;
+    kept = k.kept;
+    copied = k.copied;
+  }
+
+  grants : (n : ℕ) (reads : Bool) (c : Channel) (m : Tree)
+      → Copying c m
+      → Copying (Channel.grant n reads c) m
+  unfolding Channel.grant
+  grants n reads c m k = go _
+    where
+      go : (b : Bool) → Copying (cond b (record c { credits = c.credits + 1 }) c) m
+      go true = same_but_credits k _
+      go false = k
+
+  pays : (n : ℕ) (c : Channel) (m : Tree) → Copying c m → Copying (Channel.pay n c) m
+  unfolding Channel.pay
+  pays n c m k = go _
+    where
+      go : (b : Bool) → Copying (cond b (record c { credits = c.credits + 1 }) c) m
+      go true = same_but_credits k _
+      go false = k
+
+  issues : Sound j → (c : Channel) (m : Tree) → Copying c m → Copying (Channel.issue c) m
+  unfolding Channel.issue
+  issues sound c m k = go (Channel.may_issue c) refl
+    where
+      i : ℕ
+      i = k.done + (k.waiting + k.reading)
+
+      some_left : (b : Bool) → eqb c.unissued 0 ≡ b → not b ≡ true → 1 ≤ c.unissued
+      some_left true e h = absurd (cc only h)
+      some_left false e h = omega ((eqb-eq-false_iff c.unissued 0).0 e)
+
+      wants : Channel.may_issue c ≡ true → 1 ≤ c.unissued
+      wants h = some_left _ refl (parts (parts h).0).1
+
+      go : (b : Bool)
+          → Channel.may_issue c ≡ b
+          → Copying
+              (cond (not b) c (record c {
+                next_read = Channel.after_read c.settings c.next_read;
+                next_write = Channel.after_write c.settings c.next_write;
+                unissued = cond (eqb c.mode 15) c.unissued (c.unissued - 1);
+                credits = elim c.settings.pace [ Pace.always ↦ c.credits | _ ↦ c.credits - 1 ];
+                to_read = Channel.appended c.to_read (record {
+                  from = c.next_read;
+                  to = c.next_write;
+                  scale = c.settings.scale;
+                  word = 0;
+                  dropped = false;
+                });
+              }))
+              m
+      go false h = k
+      go true h =
+          let less : 1 ≤ c.unissued = wants h in
+          let on : i < j.count = omega (less, k.unissued) in
+          let (r, w) = next_up sound c.settings k.copies i on in
+          let after : k.done + (k.waiting + suc k.reading) ≡ suc i = omega in
+          record {
+            done = k.done;
+            waiting = k.waiting;
+            reading = suc k.reading;
+            copies = k.copies;
+            running = k.running;
+            aborting = k.aborting;
+            read_error = k.read_error;
+            write_error = k.write_error;
+            mode = k.mode;
+            left = k.left;
+            more = k.more;
+            unissued = rw k.mode (omega (less, k.unissued));
+            read_at = k.read_at;
+            write_at = k.write_at;
+            next_read = rw (k.next_read, after) r;
+            next_write = rw (k.next_write, after) w;
+            to_read =
+                rw (k.to_read, k.next_read, k.next_write, k.copies.scale)
+                  (one_more (issued j) (k.done + k.waiting) k.reading i omega);
+            to_write = k.to_write;
+            kept = k.kept;
+            copied = k.copied;
+          }
+
+  still_sound : Sound j → (i : ℕ) → i ≤ j.count → place z j.source i < 0x100000000
+  still_sound sound i h = omega (up_to z j.source h, sound.from_ends)
+
+  -- A read that gives what the memory holds.
+  pub reads :
+      Sound j
+      → (c : Channel) (m : Tree) (f : Flight) (rest : List Flight) → c.to_read ≡ f ∷ rest
+      → Copying c m
+      → Copying (Channel.was_read (Store.read m f.from (2 ^ f.scale)) c) m
+  unfolding Channel.was_read rows
+  reads sound c m f rest e k = go k.reading refl
+    where
+      at : ℕ
+      at = k.done + k.waiting
+
+      go : (r : ℕ)
+          → k.reading ≡ r
+          → Copying (Channel.was_read (Store.read m f.from (2 ^ f.scale)) c) m
+      go zero h = absurd (cc only (sym e ∙ k.to_read ∙ ap (rows (issued j) at) h))
+      go (suc r) h =
+          let split : c.to_read ≡ issued j at ∷ rows (issued j) (suc at) r =
+            k.to_read ∙ ap (rows (issued j) at) h in
+          let first : f ≡ issued j at = cc only (sym e ∙ split) in
+          let on : at < j.count = omega (h, k.unissued) in
+          let (up, _) = next_up sound c.settings k.copies at on in
+          let after : k.done + suc k.waiting ≡ suc at = omega in
+          rw (split, first)
+            record {
+              done = k.done;
+              waiting = suc k.waiting;
+              reading = r;
+              copies = k.copies;
+              running = k.running;
+              aborting = k.aborting;
+              read_error = k.read_error;
+              write_error = k.write_error;
+              mode = k.mode;
+              left = k.left;
+              more = k.more;
+              unissued = omega (h, k.unissued);
+              read_at = rw (k.read_at, after) up;
+              write_at = k.write_at;
+              next_read =
+                  let same : k.done + (suc k.waiting + r) ≡ k.done + (k.waiting + k.reading) =
+                    omega h in
+                  rw same k.next_read;
+              next_write =
+                  let same : k.done + (suc k.waiting + r) ≡ k.done + (k.waiting + k.reading) =
+                    omega h in
+                  rw same k.next_write;
+              to_read = rw after refl;
+              to_write =
+                  rw (k.to_write, k.copies.swaps, k.kept at on)
+                    (one_more (carried j start) k.done k.waiting at refl);
+              kept = k.kept;
+              copied = k.copied;
+            }
+
+  -- A write that leaves the source and what is copied so far alone.
+  pub survives : {c : Channel} {m : Tree}
+      → Sound j
+      → (k : Copying c m) (a other v : ℕ) → a < 0x100000000
+      → Fits a other
+      → ((i : ℕ) → i < j.count → Apart a other (place z j.source i) z)
+      → ((i : ℕ) → i < k.done → Apart a other (place z j.target i) z)
+      → Copying c (Store.write m a other v)
+  survives {c} {m} sound k a other v low fits source target = record {
+    done = k.done;
+    waiting = k.waiting;
+    reading = k.reading;
+    copies = k.copies;
+    running = k.running;
+    aborting = k.aborting;
+    read_error = k.read_error;
+    write_error = k.write_error;
+    mode = k.mode;
+    left = k.left;
+    more = k.more;
+    unissued = k.unissued;
+    read_at = k.read_at;
+    write_at = k.write_at;
+    next_read = k.next_read;
+    next_write = k.next_write;
+    to_read = k.to_read;
+    to_write = k.to_write;
+    kept = λ i h.
+        beside m a other v (place z j.source i) z low
+          (omega (up_to z j.source {i = i} {k = j.count} (omega h), sound.from_ends)) fits
+          (all_fit z j.source i sound.from_fits) (source i h)
+        ∙ k.kept i h;
+    copied = λ i h.
+        beside m a other v (place z j.target i) z low
+          (omega (up_to z j.target {i = i} {k = j.count} (omega (h, k.left)), sound.to_ends)) fits
+          (all_fit z j.target i sound.to_fits) (target i h)
+        ∙ k.copied i h;
+  }
+
+  -- The write of item `done` itself.
+  module _ (sound : Sound j) {c : Channel} {m : Tree} (k : Copying c m) where
+    abbrev pub here : ℕ
+    here = place z j.target k.done
+
+    on : k.done < j.count
+    on = omega (k.left, k.more)
+
+    here_ends : here + z ≤ place z j.target j.count
+    here_ends = after_it z j.target on
+
+    low : here < 0x100000000
+    low = omega (here_ends, sound.to_ends)
+
+    fits_here : Fits here z
+    fits_here = all_fit z j.target k.done sound.to_fits
+
+    pub own_write : (v : ℕ) → Copying c (Store.write m here z v)
+    own_write v = survives sound k here z v low fits_here source λ i h. inr (after_it z j.target h)
+      where
+        source : (i : ℕ) → i < j.count → Apart here z (place z j.source i) z
+        source i h = elim sound.separate [
+          | inl before ↦ inr (omega (after_it z j.source h, before, from_base z j.target k.done))
+          | inr after ↦ inl (omega (here_ends, after, from_base z j.source i))
+        ]
+
+    written_right :
+        Store.read (Store.write m here z (item j start k.done)) here z ≡ item j start k.done
+    unfolding Store.read
+    written_right = Laws.read-write m here z (item j start k.done) fits_here ∙ mod-mod _ _
+
+  -- What a write that is done leaves of a channel whose sequence doesn't repeat itself.
+  abbrev after_write : Channel → List Flight → Channel
+  after_write c rest = record c {
+    write_at = Channel.after_write c.settings c.write_at;
+    left = c.left - 1;
+    to_write = rest;
+  }
+
+  data Wrote (c : Channel) (rest : List Flight) (c' : Channel) : Type 0 where
+    the_last :
+        c.left - 1 ≡ 0 → c' ≡ record (after_write c rest) { running = false } → Wrote c rest c'
+    not_yet : ¬ (c.left - 1 ≡ 0) → c' ≡ after_write c rest → Wrote c rest c'
+
+  wrote : (n : ℕ) (c : Channel) (f : Flight) (rest : List Flight) (a : After)
+      → c.to_write ≡ f ∷ rest
+      → c.mode ≡ 0
+      → c.running ≡ true
+      → c.aborting ≡ false
+      → Channel.was_written n c ≡ some a
+      → Wrote c rest a.channel
+  unfolding Channel.was_written Channel.complete
+  wrote n c f rest a e mode running aborting h = one c.to_write e h
+    where
+      over : List Flight → Channel
+      over l = record (after_write c l) { running = false }
+
+      three : (l : List Flight) (x : Bool)
+          → x ≡ false
+          → (elim (cond x (Channel.trigger n (over l)) (some (over l))) [
+            | none ↦ none
+            | some c' ↦
+                some (record { channel = c'; interrupts = not c.settings.quiet; chains = true })
+          ])
+            ≡ some a
+          → a.channel ≡ over l
+      three l true z h = absurd (cc only z)
+      three l false z h = ap (λ a. a.channel) (sym (some_is h))
+
+      now : (b : Bool) → (c.running && not c.aborting && b) ≡ b
+      now b = rw (running, aborting) refl
+
+      two : (l : List Flight) (x y : Bool)
+          → x ≡ false
+          → (c.running && not c.aborting && eqb (c.left - 1) 0) ≡ y
+          → (let after : Channel = record c {
+            write_at = Channel.after_write c.settings c.write_at;
+            left = cond x c.left (c.left - 1);
+            to_write = l;
+          } in
+              cond
+                (c.running && not c.aborting && eqb (cond x c.left (c.left - 1)) 0)
+                (elim (cond
+                  (eqb c.mode 1)
+                  (Channel.trigger n (record after { running = false }))
+                  (some (record after { running = false }))) [
+                    | none ↦ none
+                    | some c' ↦
+                        some (record {
+                          channel = c';
+                          interrupts = not c.settings.quiet;
+                          chains = true;
+                        })
+                  ])
+                (Channel.quietly after))
+            ≡ some a
+          → Wrote c l a.channel
+      two l true y z t h = absurd (cc only z)
+      two l false true z t h =
+          the_last ((eqb-eq-true_iff (c.left - 1) 0).0 (sym (now _) ∙ t))
+            (three l (eqb c.mode 1) (rw mode refl) (rw t at h))
+      two l false false z t h =
+          not_yet ((eqb-eq-false_iff (c.left - 1) 0).0 (sym (now _) ∙ t))
+            (ap (λ a. a.channel) (sym (some_is (rw t at h))))
+
+      one : (l : List Flight)
+          → l ≡ f ∷ rest
+          → (elim l [
+            | [] ↦ Channel.quietly c
+            | f ∷ rest ↦
+                let left : ℕ = cond (eqb c.mode 15) c.left (c.left - 1) in
+                let after : Channel = record c {
+                  write_at = Channel.after_write c.settings c.write_at;
+                  left = left;
+                  to_write = rest;
+                } in
+                cond
+                  (c.running && not c.aborting && eqb left 0)
+                  (elim (cond
+                    (eqb c.mode 1)
+                    (Channel.trigger n (record after { running = false }))
+                    (some (record after { running = false }))) [
+                      | none ↦ none
+                      | some c' ↦ some (record {
+                        channel = c';
+                        interrupts = not c.settings.quiet;
+                        chains = true;
+                      })
+                    ])
+                  (Channel.quietly after)
+          ])
+            ≡ some a
+          → Wrote c rest a.channel
+      one [] e h = absurd (cc only e)
+      one (g ∷ l) e h =
+          let same : l ≡ rest = cc only e in
+          rw (← same) (two l (eqb c.mode 15) _ (rw mode refl) refl h)
+
+  -- The write that is next leaves the copy as it is, until the channel hears of it.
+  pub stays :
+      Sound j
+      → (c : Channel) (m : Tree) (f : Flight) (rest : List Flight) → c.to_write ≡ f ∷ rest
+      → Copying c m
+      → Copying c (Store.write m f.to (2 ^ f.scale) f.word)
+  unfolding rows
+  stays sound c m f rest e k = go k.waiting refl
+    where
+      go : (w : ℕ) → k.waiting ≡ w → Copying c (Store.write m f.to (2 ^ f.scale) f.word)
+      go zero s = absurd (cc only (sym e ∙ k.to_write ∙ ap (rows (carried j start) k.done) s))
+      go (suc w) s =
+          let first : f ≡ carried j start k.done =
+            cc only (sym e ∙ k.to_write ∙ ap (rows (carried j start) k.done) s) in
+          rw first (own_write sound k (item j start k.done))
+
+  -- A write that is done, with the memory after it.
+  pub writes :
+      Sound j
+      → (n : ℕ) (c : Channel) (m : Tree) (f : Flight) (rest : List Flight) (a : After)
+      → c.to_write ≡ f ∷ rest
+      → Copying c m
+      → Channel.was_written n c ≡ some a
+      → Outcome a.channel (Store.write m f.to (2 ^ f.scale) f.word)
+  unfolding rows own_write survives
+  writes sound n c m f rest a e k h = go k.waiting refl
+    where
+      go : (w : ℕ) → k.waiting ≡ w → Outcome a.channel (Store.write m f.to (2 ^ f.scale) f.word)
+      go zero s = absurd (cc only (sym e ∙ k.to_write ∙ ap (rows (carried j start) k.done) s))
+      go (suc w) s = rw first (how (wrote n c f rest a e k.mode k.running k.aborting h))
+        where
+          split : c.to_write ≡ carried j start k.done ∷ rows (carried j start) (suc k.done) w
+          split = k.to_write ∙ ap (rows (carried j start) k.done) s
+
+          first : f ≡ carried j start k.done
+          first = cc only (sym e ∙ split)
+
+          others : rest ≡ rows (carried j start) (suc k.done) w
+          others = cc only (sym e ∙ split)
+
+          m' : Tree
+          m' = Store.write m (place z j.target k.done) z (item j start k.done)
+
+          new : Copying c m'
+          new = own_write sound k (item j start k.done)
+
+          more_copied :
+              (i : ℕ) → i < suc k.done → Store.read m' (place z j.target i) z ≡ item j start i
+          more_copied i h = which (eqb i k.done) refl
+            where
+              which : (b : Bool)
+                  → eqb i k.done ≡ b
+                  → Store.read m' (place z j.target i) z ≡ item j start i
+              which true e = rw ((eqb-eq-true_iff i k.done).0 e) (written_right sound k)
+              which false e = new.copied i (omega (h, (eqb-eq-false_iff i k.done).0 e))
+
+          how : Wrote c rest a.channel → Outcome a.channel m'
+          how (the_last l same) =
+              rw same (ends refl λ i h. more_copied i (omega (h, l, k.more, k.left)))
+          how (not_yet l same) =
+              let (_, up) = next_up sound c.settings k.copies k.done (on sound k) in
+              rw same (
+                goes_on record {
+                  done = suc k.done;
+                  waiting = w;
+                  reading = k.reading;
+                  copies = k.copies;
+                  running = k.running;
+                  aborting = k.aborting;
+                  read_error = k.read_error;
+                  write_error = k.write_error;
+                  mode = k.mode;
+                  left = omega (k.left, l);
+                  more = omega l;
+                  unissued = omega (k.unissued, s);
+                  read_at = let e : suc k.done + w ≡ k.done + k.waiting = omega s in rw e k.read_at;
+                  write_at = rw k.write_at up;
+                  next_read =
+                      let e : suc k.done + (w + k.reading) ≡ k.done + (k.waiting + k.reading) =
+                        omega s in
+                      rw e k.next_read;
+                  next_write =
+                      let e : suc k.done + (w + k.reading) ≡ k.done + (k.waiting + k.reading) =
+                        omega s in
+                      rw e k.next_write;
+                  to_read = let e : suc k.done + w ≡ k.done + k.waiting = omega s in rw e k.to_read;
+                  to_write = others;
+                  kept = new.kept;
+                  copied = more_copied;
+                })
+
+  -- What may happen without the memory.
+  unfoldable pub Plain : Event → Type 0
+  Plain e = elim e [
+    | Event.issues ↦ Unit
+    | Event.offers _ _ ↦ Unit
+    | Event.paid ↦ Unit
+    | Event.read_fails ↦ Unit
+    | Event.write_fails ↦ Unit
+    | Event.ends _ ↦ Unit
+    | Event.triggered ↦ Unit
+    | _ ↦ ⊥
+  ]
+
+  quiet : {c : Channel} {m : Tree} {a : After}
+      → Copying c m
+      → Channel.quietly c ≡ some a
+      → Outcome a.channel m
+  quiet k h = rw (← some_is h) (goes_on k)
+
+  read_lost : (n : ℕ) (c : Channel) (m : Tree) (a : After)
+      → Copying c m
+      → Channel.failed_to_read n c ≡ some a
+      → Outcome a.channel m
+  unfolding Channel.failed_to_read
+  read_lost n c m a k h = go c.to_read h
+    where
+      go : (l : List Flight)
+          → (elim l [
+            | [] ↦ Channel.quietly c
+            | _ ∷ _ ↦ some (record {
+              channel = record (Channel.halted n c) {
+                read_error = true;
+                to_read = [];
+                to_write = Channel.without_last (n / 32 % 4) c.to_write;
+              };
+              interrupts = true;
+              chains = false;
+            })
+          ])
+            ≡ some a
+          → Outcome a.channel m
+      go [] h = quiet k h
+      go (_ ∷ _) h = rw (← some_is h) (fails refl refl)
+
+  write_lost : (n : ℕ) (c : Channel) (m : Tree) (a : After)
+      → Copying c m
+      → Channel.failed_to_write n c ≡ some a
+      → Outcome a.channel m
+  unfolding Channel.failed_to_write
+  write_lost n c m a k h = go c.to_write h
+    where
+      go : (l : List Flight)
+          → (elim l [
+            | [] ↦ Channel.quietly c
+            | _ ∷ _ ↦ some (record {
+              channel = record (Channel.halted n c) {
+                write_error = true;
+                to_read = Channel.all_dropped (Channel.without_last (n / 32 % 3) c.to_read);
+                to_write = [];
+              };
+              interrupts = true;
+              chains = false;
+            })
+          ])
+            ≡ some a
+          → Outcome a.channel m
+      go [] h = quiet k h
+      go (_ ∷ _) h = rw (← some_is h) (fails refl (rw k.read_error refl))
+
+  -- It isn't at its end, as something is left.
+  no_end : (n : ℕ) (last : Bool) (c : Channel) (m : Tree) (a : After)
+      → Copying c m
+      → Channel.finish n last c ≡ some a
+      → Outcome a.channel m
+  unfolding Channel.finish
+  no_end n last c m a k h =
+      go (not (eqb (Channel.in_flight c) 0)) c.aborting (c.running && eqb c.left 0) k.aborting
+        (rw k.running ((eqb-eq-false_iff c.left 0).1 (omega k.more))) h
+    where
+      go : (x y w : Bool)
+          → y ≡ false
+          → w ≡ false
+          → cond x (Channel.quietly c) (
+              cond y
+                (some (record {
+                  channel = record c {
+                    aborting = false;
+                    caught = false;
+                    running = c.caught;
+                    left = 0;
+                    unissued = 0;
+                    mode = 0;
+                  };
+                  interrupts = eqb (n % 2) 1;
+                  chains = last;
+                }))
+                (cond w (Channel.complete n last c) (Channel.quietly c)))
+            ≡ some a
+          → Outcome a.channel m
+      go true _ _ _ _ h = quiet k h
+      go false true _ y _ h = absurd (cc only y)
+      go false false true _ w h = absurd (cc only w)
+      go false false false _ _ h = quiet k h
+
+  -- It takes no trigger, as it is busy.
+  no_trigger : (n : ℕ) (c : Channel) (m : Tree) → Copying c m → Channel.trigger n c ≡ some c
+  unfolding Channel.trigger
+  no_trigger n c m k =
+      go (not c.settings.enabled || Channel.has_error c) c.aborting (Channel.is_busy c) _ _
+        k.aborting (rw k.running refl)
+    where
+      go : (x y w : Bool) (r t : Option Channel)
+          → y ≡ false
+          → w ≡ true
+          → cond x (some c) (cond y r (cond w (some c) t)) ≡ some c
+      go true _ _ r t _ _ = refl
+      go false true _ r t y _ = absurd (cc only y)
+      go false false true r t _ _ = refl
+      go false false false r t _ w = absurd (cc only w)
+
+  pub plainly : (sound : Sound j) (n : ℕ) (e : Event) (c : Channel) (m : Tree) (a : After)
+      → Plain e
+      → Copying c m
+      → Channel.act n e c ≡ some a
+      → Outcome a.channel m
+  unfolding Plain Channel.act
+  plainly sound n Event.issues c m a _ k h = quiet (issues sound c m k) h
+  plainly sound n (Event.offers o r) c m a _ k h = quiet (grants o r c m k) h
+  plainly sound n Event.paid c m a _ k h = quiet (pays n c m k) h
+  plainly sound n Event.read_fails c m a _ k h = read_lost n c m a k h
+  plainly sound n Event.write_fails c m a _ k h = write_lost n c m a k h
+  plainly sound n (Event.ends last) c m a _ k h = no_end n last c m a k h
+  plainly sound n Event.triggered c m a _ k h = quiet k (rw (no_trigger n c m k) at h)
+  plainly sound n (Event.read_gives _) c m a x _ _ = absurd x
+  plainly sound n Event.write_ends c m a x _ _ = absurd x
+  plainly sound n Event.aborted c m a x _ _ = absurd x
+  plainly sound n (Event.configured _ _) c m a x _ _ = absurd x
+  plainly sound n (Event.read_from _) c m a x _ _ = absurd x
+  plainly sound n (Event.write_to _) c m a x _ _ = absurd x
+  plainly sound n (Event.counted _) c m a x _ _ = absurd x
+  plainly sound n Event.uncredited c m a x _ _ = absurd x
+
+-- ## The start
+
+-- A channel that is set up for the copy, and rests.
+pub record Ready (j : Job) (c : Channel) : Type 0 where
+  pub copies : Copies j c.settings
+  pub on : c.settings.enabled ≡ true
+  pub rests : c.running ≡ false
+  pub aborting : c.aborting ≡ false
+  pub read_error : c.read_error ≡ false
+  pub write_error : c.write_error ≡ false
+  pub to_read : c.to_read ≡ []
+  pub to_write : c.to_write ≡ []
+  pub read_at : c.read_at ≡ j.source
+  pub write_at : c.write_at ≡ j.target
+  pub next_read : c.next_read ≡ j.source
+  pub next_write : c.next_write ≡ j.target
+  pub count : c.reload ≡ j.count
+  pub some_left : 1 ≤ j.count
+  pub few : j.count < 2 ^ 28
+
+-- A trigger begins it.
+pub starts : (j : Job) (m : Tree) (n : ℕ) (c c' : Channel)
+    → Ready j c
+    → Channel.trigger n c ≡ some c'
+    → Copying j m c' m
+unfolding Channel.trigger List.length rows place
+starts j m n c c' r h =
+    go (not c.settings.enabled || Channel.has_error c) c.aborting (Channel.is_busy c) _
+      (rw (r.on, r.read_error, r.write_error) refl) r.aborting
+      (rw (r.rests, r.to_read, r.to_write) refl) h
+  where
+    after : Channel
+    after = record c {
+      mode = c.reload / 2 ^ 28;
+      left = c.reload % 2 ^ 28;
+      unissued = c.reload % 2 ^ 28;
+      running = true;
+    }
+
+    all : c.reload % 2 ^ 28 ≡ j.count
+    all = rw r.count (omega r.few)
+
+    begun : Copying j m after m
+    begun = record {
+      done = 0;
+      waiting = 0;
+      reading = 0;
+      copies = r.copies;
+      running = refl;
+      aborting = r.aborting;
+      read_error = r.read_error;
+      write_error = r.write_error;
+      mode = rw r.count (omega r.few);
+      left = omega all;
+      more = omega (all, r.some_left);
+      unissued = omega all;
+      read_at = r.read_at;
+      write_at = r.write_at;
+      next_read = r.next_read;
+      next_write = r.next_write;
+      to_read = r.to_read;
+      to_write = r.to_write;
+      kept = λ i _. refl;
+      copied = λ i l. absurd (omega l);
+    }
+
+    go : (off aborting busy fine : Bool)
+        → off ≡ false
+        → aborting ≡ false
+        → busy ≡ false
+        → cond off (some c) (
+            cond aborting
+              (some (record c { caught = eqb (n % 2) 1 }))
+              (cond busy (some c) (cond fine (some after) none)))
+          ≡ some c'
+        → Copying j m c' m
+    go true _ _ _ o _ _ h = absurd (cc only o)
+    go false true _ _ _ a _ h = absurd (cc only a)
+    go false false true _ _ _ b h = absurd (cc only b)
+    go false false false true _ _ _ h = rw (← some_is h) begun
+    go false false false false _ _ _ h = absurd (none_is h)

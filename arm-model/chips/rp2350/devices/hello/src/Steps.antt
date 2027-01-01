@@ -15,6 +15,7 @@ from RP2350Devices.Devices use Devices
 from RP2350Devices.Pins use Level
 use RP2350Devices.Pll
 use RP2350Hello.Engine
+use RP2350Hello.Facts
 from RP2350Hello.Facts use Base, Few, Known, Sane, Seen, Wired, hertz
 from RP2350Hello.Phase use Memory, Moving, Settings, build
 use RP2350Hello.Promise
@@ -55,7 +56,7 @@ checks f s = [ imp f.stable s.on, eqb s.system 0 || eqb s.system 1,
         leb 64 s.divisor, s.feeds, List.has f.ready 26 ])
       (eqb s.first_pad 0x116),
     eqb s.reference 0 || eqb s.reference 2,
-    List.has s.held 11 && List.has s.held 12 && List.has s.held 13 ]
+    Facts.are_held Facts.spares s.held ]
 
 use_imp : (a b : Bool) → imp a b ≡ true → a ≡ true → b ≡ true
 unfolding imp

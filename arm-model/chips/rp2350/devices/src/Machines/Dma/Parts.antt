@@ -1,0 +1,679 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Each channel of the controller does only what it can do alone. So what is proved about one channel
+-- holds for it beside the others, whatever those do.
+use ArmM.Base.List
+use Peripherals.Machine
+from Peripherals.Machine use Part
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌/◌, ◌^◌
+use Prim.Native.Nat.compare
+use RP2350Devices.Machines.Dma.Channel
+from RP2350Devices.Machines.Dma.Channel use After, Channel, Event, Flight
+use RP2350Devices.Machines.Dma.Controller
+from RP2350Devices.Machines.Dma.Controller use Dma, Order, Timer, What
+use RP2350Devices.Machines.Dma.Sniffer
+from native.Bool use eqb, eqb-eq-false_iff, eqb-eq-true_iff, leb
+from native.Nat use add-zero
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- ## Lists that stand for arrays
+
+unfoldable pub reaches : {A : Type 0} → List A → ℕ → Bool
+reaches [] k = false
+reaches (a ∷ rest) zero = true
+reaches (a ∷ rest) (suc k) = reaches rest k
+
+pub nth_replace : {A : Type 0} (l : List A) (j : ℕ) (x : A) (k : ℕ) (d : A)
+    → List.nth (List.replace l j x) k d ≡ cond (eqb j k && reaches l k) x (List.nth l k d)
+unfolding List.nth List.replace reaches
+nth_replace {A = A} [] j x k d = go (eqb j k)
+  where
+    go : (b : Bool) → List.nth {A = A} [] k d ≡ cond (b && false) x (List.nth [] k d)
+    go true = refl
+    go false = refl
+nth_replace (a ∷ rest) zero x zero d = refl
+nth_replace (a ∷ rest) zero x (suc k) d = rw ((eqb-eq-false_iff zero (suc k)).1 omega) refl
+nth_replace (a ∷ rest) (suc j) x zero d = rw ((eqb-eq-false_iff (suc j) zero).1 omega) refl
+nth_replace (a ∷ rest) (suc j) x (suc k) d = rw (compare.suc-suc j k) (nth_replace rest j x k d)
+
+pub reaches_replace :
+    {A : Type 0} (l : List A) (j : ℕ) (x : A) (k : ℕ) → reaches (List.replace l j x) k ≡ reaches l k
+unfolding List.replace reaches
+reaches_replace [] j x k = refl
+reaches_replace (a ∷ rest) zero x zero = refl
+reaches_replace (a ∷ rest) zero x (suc k) = refl
+reaches_replace (a ∷ rest) (suc j) x zero = refl
+reaches_replace (a ∷ rest) (suc j) x (suc k) = reaches_replace rest j x k
+
+none_is : {A : Type 0} {x : A} → none ≡ some x → ⊥
+none_is e = cc only e
+
+some_is : {A : Type 0} {x y : A} → some x ≡ some y → x ≡ y
+some_is e = cc only e
+
+clash : {b : Bool} → b ≡ false → b ≡ true → ⊥
+clash p q = cc only (p, q)
+
+-- ## One event
+
+abbrev input : ℕ → Event → Channel.Input
+input noise e = record { noise = noise; event = e }
+
+-- What channel `k` notices of an event at channel `j`: the event, or the trigger that follows it.
+unfoldable pub events : (k noise j : ℕ) → Event → Dma → List Channel.Input
+events k noise j e d = elim (Channel.act noise e (Controller.channel d j)) [
+  | none ↦ []
+  | some a ↦
+      let to : ℕ = a.channel.settings.chain in
+      cond (eqb j k && reaches d.channels k) [ input noise e ] (
+        cond (a.chains && Controller.follows d j to && (eqb to k && reaches d.channels k))
+          [ input (noise / 2 ^ 8) Event.triggered ] [])
+]
+
+abbrev run : List Channel.Input → Channel → Option Channel
+run = Machine.run Channel.machine
+
+ran : (noise : ℕ) (e : Event) (c : Channel) (a : After)
+    → Channel.act noise e c ≡ some a
+    → run [ input noise e ] c ≡ some a.channel
+unfolding Machine.run Channel.step
+ran noise e c a h = rw h refl
+
+module _ (k noise j : ℕ) (e : Event) (d d' : Dma) where
+  nothing : (c : Channel) → run [] c ≡ some c
+  unfolding Controller.at events Machine.run
+  nothing c = refl
+
+  abbrev l : List Channel
+  l = d.channels
+
+  -- Two events, of which the second is at another channel.
+  both : (a b : After) (to : ℕ) (y z : Bool)
+      → Channel.act noise e (Controller.channel d j) ≡ some a
+      → eqb to j ≡ false
+      → Channel.act
+          (noise / 2 ^ 8)
+          Event.triggered
+          (List.nth (List.replace l j a.channel) to Channel.initial)
+        ≡ some b
+      → eqb j k ≡ y
+      → eqb to k ≡ z
+      → run
+          (cond
+            (y && reaches l k)
+            [ input noise e ]
+            (cond (z && reaches l k) [ input (noise / 2 ^ 8) Event.triggered ] []))
+          (List.nth l k Channel.initial)
+        ≡ some (
+            cond
+              (z && reaches l k)
+              b.channel
+              (cond (y && reaches l k) a.channel (List.nth l k Channel.initial)))
+  unfolding Controller.at events Machine.run
+  both a b to true true h apart _ y z = absurd (clash apart (rw ((eqb-eq-true_iff j k).0 y) z))
+  both a b to true false h _ _ y _ = mine (reaches l k)
+    where
+      mine : (r : Bool)
+          → run (cond r [ input noise e ] []) (List.nth l k Channel.initial)
+            ≡ some (cond r a.channel (List.nth l k Channel.initial))
+      mine true = ran noise e _ a (rw (← (eqb-eq-true_iff j k).0 y) h)
+      mine false = nothing _
+  both a b to false true h apart t y z = next (reaches l k)
+    where
+      next : (r : Bool)
+          → run (cond r [ input (noise / 2 ^ 8) Event.triggered ] []) (List.nth l k Channel.initial)
+            ≡ some (cond r b.channel (List.nth l k Channel.initial))
+      next true = ran _ _ _ b (rw (← (eqb-eq-true_iff to k).0 z) (rw (← same) t))
+        where
+          same :
+              List.nth (List.replace l j a.channel) to Channel.initial
+              ≡ List.nth l to Channel.initial
+          same =
+              rw (nth_replace l j a.channel to Channel.initial, (eqb-eq-true_iff to k).0 z, y) refl
+      next false = nothing _
+  both a b to false false h _ _ _ _ = nothing _
+
+  abbrev after : After → Dma
+  after a = record d {
+    channels = List.replace l j a.channel;
+    interrupts = Controller.interrupt a.interrupts j d.interrupts;
+  }
+
+  shown : (a : After)
+      → Controller.channel (after a) k
+        ≡ cond (eqb j k && reaches l k) a.channel (List.nth l k Channel.initial)
+  shown a = nth_replace l j a.channel k Channel.initial
+
+  shown_again : (a b : After) (to : ℕ)
+      → List.nth (List.replace (List.replace l j a.channel) to b.channel) k Channel.initial
+        ≡ cond
+            (eqb to k && reaches l k)
+            b.channel
+            (cond (eqb j k && reaches l k) a.channel (List.nth l k Channel.initial))
+  shown_again a b to =
+      rw (nth_replace (List.replace l j a.channel) to b.channel k Channel.initial,
+          reaches_replace l j a.channel k, nth_replace l j a.channel k Channel.initial)
+        refl
+
+  chained : (a : After)
+      → Channel.act noise e (Controller.channel d j) ≡ some a
+      → (b : Bool) → (a.chains && Controller.follows d j a.channel.settings.chain) ≡ b
+      → (y : Option After)
+      → Channel.act
+          (noise / 2 ^ 8)
+          Event.triggered
+          (Controller.channel (after a) a.channel.settings.chain)
+        ≡ y
+      → cond (not b) (some (after a)) (elim y [
+        | none ↦ none
+        | some b ↦ some (record (after a) {
+          channels = List.replace (List.replace l j a.channel) a.channel.settings.chain b.channel;
+        })
+      ])
+        ≡ some d'
+      → run
+          (cond (eqb j k && reaches l k) [ input noise e ] (
+            cond
+              (b && (eqb a.channel.settings.chain k && reaches l k))
+              [ input (noise / 2 ^ 8) Event.triggered ]
+              []))
+          (Controller.channel d k)
+        ≡ some (Controller.channel d' k)
+  unfolding Controller.at events Machine.run
+  chained a h false _ y _ w = rw (← some_is w, shown a) (only (eqb j k) refl (reaches l k))
+    where
+      only : (x : Bool)
+          → eqb j k ≡ x
+          → (r : Bool)
+          → run (cond (x && r) [ input noise e ] []) (List.nth l k Channel.initial)
+            ≡ some (cond (x && r) a.channel (List.nth l k Channel.initial))
+      only true x true = ran noise e _ a (rw (← (eqb-eq-true_iff j k).0 x) h)
+      only true x false = nothing _
+      only false x r = nothing _
+  chained a h true c none _ w = absurd (none_is w)
+  chained a h true c (some b) t w =
+      rw (← some_is w, shown_again a b a.channel.settings.chain)
+        (both a b a.channel.settings.chain (eqb j k) (eqb a.channel.settings.chain k) h
+          (apart a.chains _ _ c) t refl refl)
+    where
+      apart : (p q r : Bool) → (p && (not q && r)) ≡ true → q ≡ false
+      apart true false r _ = refl
+      apart true true r e = absurd (cc only e)
+      apart false q r e = absurd (cc only e)
+
+  one : (x : Option After)
+      → Channel.act noise e (Controller.channel d j) ≡ x
+      → (elim x [
+        | none ↦ none
+        | some a ↦
+            cond
+              (not (a.chains && Controller.follows d j a.channel.settings.chain))
+              (some (after a))
+              (elim (Channel.act
+                (noise / 2 ^ 8)
+                Event.triggered
+                (Controller.channel (after a) a.channel.settings.chain)) [
+                  | none ↦ none
+                  | some b ↦ some (record (after a) {
+                    channels =
+                        List.replace
+                          (List.replace l j a.channel)
+                          a.channel.settings.chain b.channel;
+                  })
+                ])
+      ])
+        ≡ some d'
+      → run
+          (elim x [
+            | none ↦ []
+            | some a ↦
+                let to : ℕ = a.channel.settings.chain in
+                cond (eqb j k && reaches d.channels k) [ input noise e ] (
+                  cond
+                    (a.chains && Controller.follows d j to && (eqb to k && reaches d.channels k))
+                    [ input (noise / 2 ^ 8) Event.triggered ]
+                    [])
+          ])
+          (Controller.channel d k)
+        ≡ some (Controller.channel d' k)
+  one none h w = absurd (none_is w)
+  one (some a) h w = chained a h _ refl _ refl w
+
+  pub at_one :
+      Controller.at noise j e d ≡ some d'
+      → run (events k noise j e d) (Controller.channel d k) ≡ some (Controller.channel d' k)
+  unfolding Controller.at events
+  at_one h = one (Channel.act noise e (Controller.channel d j)) refl h
+
+-- ## Every input
+
+-- What channel `k` gets in a cycle, where the list begins with channel `from`.
+unfoldable pub wages :
+    (k noise from : ℕ) → List Timer → (levels : List ℕ) → List Channel → List Channel.Input
+wages k noise from ts ls [] = []
+wages zero noise from ts ls (c ∷ rest) =
+    cond (Controller.is_paid ts (List.nth ls from 3) c.settings)
+      [ input (noise / 2 ^ from) Event.paid ] []
+wages (suc k) noise from ts ls (c ∷ rest) = wages k noise (suc from) ts ls rest
+
+paid_one : (k noise from : ℕ) (ts : List Timer) (ls : List ℕ) (l : List Channel)
+    → run (wages k noise from ts ls l) (List.nth l k Channel.initial)
+      ≡ some (List.nth (Controller.paid noise from ts ls l) k Channel.initial)
+unfolding wages List.nth Controller.paid Machine.run Channel.step Channel.act
+paid_one k noise from ts ls [] = refl
+paid_one zero noise from ts ls (c ∷ rest) =
+    go (Controller.is_paid ts (List.nth ls from 3) c.settings)
+  where
+    go : (b : Bool)
+        → run (cond b [ input (noise / 2 ^ from) Event.paid ] []) c
+          ≡ some (cond b (Channel.pay (noise / 2 ^ from) c) c)
+    go true = refl
+    go false = refl
+paid_one (suc k) noise from ts ls (c ∷ rest) = paid_one k noise (suc from) ts ls rest
+
+-- What an input of the controller is for channel `k`.
+unfoldable pub means : (k : ℕ) → Controller.Input → Dma → List Channel.Input
+means k i d =
+    let n : ℕ = i.noise in
+    elim i.what [
+      | What.cycle ↦
+          cond (Controller.are_idle d.timers) [] (wages k n 0 d.timers d.levels d.channels)
+      | What.issues j ↦ events k n j Event.issues d
+      | What.offers j m reads ↦ events k n j (Event.offers m reads) d
+      | What.ends j ↦ events k n j (Event.ends (Controller.wrote_last d j)) d
+      | What.forbids_read j ↦ elim (Channel.first (Controller.channel d j).to_read) [
+        | none ↦ []
+        | some f ↦
+            cond (Controller.may_reach d (Controller.level d j) f.from) []
+              (events k n j Event.read_fails d)
+      ]
+      | What.forbids_write j ↦ elim (Channel.first (Controller.channel d j).to_write) [
+        | none ↦ []
+        | some f ↦
+            cond (Controller.may_reach d (Controller.level d j) f.to) []
+              (events k n j Event.write_fails d)
+      ]
+      | What.was_read j a ↦ elim a [
+        | none ↦ events k n j Event.read_fails d
+        | some w ↦ events k n j (Event.read_gives w) (Controller.heard j w d)
+      ]
+      | What.was_written j fine ↦
+          cond fine (events k n j Event.write_ends (record d { last_writer = some j }))
+            (events k n j Event.write_fails d)
+      | What.order o ↦ elim o [ Order.to j e ↦ events k n j e d | _ ↦ [] ]
+    ]
+
+same_channels : (j w : ℕ) (d : Dma) → (Controller.heard j w d).channels ≡ d.channels
+unfolding Controller.heard
+same_channels j w d =
+    go
+      (not (
+        d.sniffer.enabled
+        && (Controller.channel d j).settings.sniffed
+        && eqb d.sniffer.watches j
+        && leb (Controller.level d j) d.sniffer.level))
+      (Controller.channel d j).to_read
+  where
+    go : (b : Bool) (l : List Flight)
+        → (cond b d (elim l [
+          | [] ↦ d
+          | f ∷ _ ↦ record d {
+            sniffer =
+                Sniffer.hear f.scale
+                  (Channel.carried (Controller.channel d j).settings f w)
+                  f.dropped d.sniffer;
+          }
+        ])).channels
+          ≡ d.channels
+    go true l = refl
+    go false [] = refl
+    go false (f ∷ _) = refl
+
+-- An input that the protection unit may make of nothing.
+guarded : (k n j : ℕ) (e : Event) (address : Flight → ℕ) (d d' : Dma) (f : Option Flight)
+    → (elim f [
+      | none ↦ some d
+      | some f ↦
+          cond
+            (Controller.may_reach d (Controller.level d j) (address f))
+            (some d)
+            (Controller.at n j e d)
+    ])
+      ≡ some d'
+    → run
+        (elim f [
+          | none ↦ []
+          | some f ↦
+              cond (Controller.may_reach d (Controller.level d j) (address f)) [] (events k n j e d)
+        ])
+        (Controller.channel d k)
+      ≡ some (Controller.channel d' k)
+unfolding Machine.run
+guarded k n j e address d d' none h = rw (some_is h) refl
+guarded k n j e address d d' (some f) h =
+    go (Controller.may_reach d (Controller.level d j) (address f)) h
+  where
+    go : (b : Bool)
+        → cond b (some d) (Controller.at n j e d) ≡ some d'
+        → run (cond b [] (events k n j e d)) (Controller.channel d k)
+          ≡ some (Controller.channel d' k)
+    go true h = rw (some_is h) refl
+    go false h = at_one k n j e d d' h
+
+ordered : (k n : ℕ) (o : Order) (d d' : Dma)
+    → Controller.obey n o d ≡ some d'
+    → run (elim o [ Order.to j e ↦ events k n j e d | _ ↦ [] ]) (Controller.channel d k)
+      ≡ some (Controller.channel d' k)
+unfolding Controller.obey Machine.run
+ordered k n (Order.to j e) d d' h = at_one k n j e d d' h
+ordered k n (Order.null _) d d' h = rw (← some_is h) refl
+ordered k n (Order.secure _ _) d d' h = rw (← some_is h) refl
+ordered k n (Order.acknowledge _) d d' h = rw (← some_is h) refl
+ordered k n (Order.set_timer _ _ _ _) d d' h = rw (← some_is h) refl
+ordered k n (Order.secure_timer _ _) d d' h = rw (← some_is h) refl
+ordered k n (Order.watch _ _ _ _) d d' h = rw (← some_is h) refl
+ordered k n (Order.seed _) d d' h = rw (← some_is h) refl
+ordered k n (Order.secure_sniffer _) d d' h = rw (← some_is h) refl
+ordered k n (Order.region _ _) d d' h = rw (← some_is h) refl
+ordered k n (Order.elsewhere _) d d' h = rw (← some_is h) refl
+
+from_same : (k : ℕ) (l l' : List Channel) (x : List Channel.Input) (r : Option Channel)
+    → l ≡ l'
+    → run x (List.nth l k Channel.initial) ≡ r
+    → run x (List.nth l' k Channel.initial) ≡ r
+from_same k l l' x r e h = rw (← e) h
+
+follow : (k : ℕ) (i : Controller.Input) (d d' : Dma)
+    → Controller.step i d ≡ some d'
+    → run (means k i d) (Controller.channel d k) ≡ some (Controller.channel d' k)
+unfolding Controller.step means Machine.run Controller.obey Controller.tick
+follow k (record { noise = n; what = What.cycle }) d d' h =
+    rw (← some_is h) (go (Controller.are_idle d.timers))
+  where
+    go : (b : Bool)
+        → run (cond b [] (wages k n 0 d.timers d.levels d.channels)) (Controller.channel d k)
+          ≡ some (
+              Controller.channel
+                (cond b d (record d {
+                  timers = Controller.all_ticked d.timers;
+                  channels = Controller.paid n 0 d.timers d.levels d.channels;
+                }))
+                k)
+    go true = refl
+    go false = paid_one k n 0 d.timers d.levels d.channels
+follow k (record { noise = n; what = What.issues j }) d d' h = at_one k n j _ d d' h
+follow k (record { noise = n; what = What.offers j m r }) d d' h = at_one k n j _ d d' h
+follow k (record { noise = n; what = What.ends j }) d d' h = at_one k n j _ d d' h
+follow k (record { noise = n; what = What.forbids_read j }) d d' h =
+    guarded k n j Event.read_fails (λ f. f.from) d d' _ h
+follow k (record { noise = n; what = What.forbids_write j }) d d' h =
+    guarded k n j Event.write_fails (λ f. f.to) d d' _ h
+follow k (record { noise = n; what = What.was_read j none }) d d' h = at_one k n j _ d d' h
+follow k (record { noise = n; what = What.was_read j (some w) }) d d' h =
+    from_same k _ _ _ _ (same_channels j w d)
+      (at_one k n j (Event.read_gives w) (Controller.heard j w d) d' h)
+follow k (record { noise = n; what = What.was_written j true }) d d' h =
+    at_one k n j _ (record d { last_writer = some j }) d' h
+follow k (record { noise = n; what = What.was_written j false }) d d' h = at_one k n j _ d d' h
+follow k (record { noise = n; what = What.order o }) d d' h = ordered k n o d d' h
+
+pub part : (k : ℕ) → Part Controller.step Channel.machine (λ d. Controller.channel d k) (means k)
+part k = record { follows = follow k }
+
+-- ## What one step can do to a channel
+
+-- The events that an input may bring to channel `k`, beside a trigger.
+unfoldable pub Brings : (k : ℕ) → Controller.Input → Dma → Event → Type 0
+Brings k i d e = elim i.what [
+  | What.cycle ↦
+      (e ≡ Event.paid)
+      × (Controller.is_paid d.timers (List.nth d.levels k 3) (Controller.channel d k).settings
+          ≡ true)
+  | What.issues j ↦ (j ≡ k) × (e ≡ Event.issues)
+  | What.offers j m reads ↦ (j ≡ k) × (e ≡ Event.offers m reads)
+  | What.ends j ↦ (j ≡ k) × (e ≡ Event.ends (Controller.wrote_last d j))
+  | What.forbids_read j ↦ (j ≡ k) × (e ≡ Event.read_fails)
+  | What.forbids_write j ↦ (j ≡ k) × (e ≡ Event.write_fails)
+  | What.was_read j a ↦
+      (j ≡ k) × (e ≡ elim a [ none ↦ Event.read_fails | some w ↦ Event.read_gives w ])
+  | What.was_written j fine ↦ (j ≡ k) × (e ≡ cond fine Event.write_ends Event.write_fails)
+  | What.order o ↦ elim o [ Order.to j e' ↦ (j ≡ k) × (e ≡ e') | _ ↦ ⊥ ]
+]
+
+module _ (k : ℕ) (P : Channel → Type 0) where
+  one_keeps : (noise j : ℕ) (e : Event) (d d' : Dma)
+      → P (Controller.channel d k)
+      → ((n : ℕ) (a : After)
+          → Channel.act n Event.triggered (Controller.channel d k) ≡ some a
+          → P a.channel)
+      → (j ≡ k → (a : After) → Channel.act noise e (Controller.channel d k) ≡ some a → P a.channel)
+      → run (events k noise j e d) (Controller.channel d k) ≡ some (Controller.channel d' k)
+      → P (Controller.channel d' k)
+  unfolding events Machine.run Channel.step
+  one_keeps noise j e d d' stays triggers acts h =
+      go (Channel.act noise e (Controller.channel d j)) h
+    where
+      nothing :
+          some (Controller.channel d k) ≡ some (Controller.channel d' k)
+          → P (Controller.channel d' k)
+      nothing h = rw (← some_is h) stays
+
+      event : (n : ℕ) (e : Event)
+          → ((a : After) → Channel.act n e (Controller.channel d k) ≡ some a → P a.channel)
+          → run [ input n e ] (Controller.channel d k) ≡ some (Controller.channel d' k)
+          → P (Controller.channel d' k)
+      event n e f h = at (Channel.act n e (Controller.channel d k)) refl h
+        where
+          at : (x : Option After)
+              → Channel.act n e (Controller.channel d k) ≡ x
+              → Machine.and_then (elim x [ none ↦ none | some a ↦ some a.channel ]) (run [])
+                ≡ some (Controller.channel d' k)
+              → P (Controller.channel d' k)
+          at none _ h = absurd (none_is h)
+          at (some a) s h = rw (← some_is h) (f a s)
+
+      pick : (x r c : Bool) (to : ℕ)
+          → eqb j k ≡ x
+          → run
+              (cond
+                (x && r)
+                [ input noise e ]
+                (cond c [ input (noise / 2 ^ 8) Event.triggered ] []))
+              (Controller.channel d k)
+            ≡ some (Controller.channel d' k)
+          → P (Controller.channel d' k)
+      pick true true c to s h = event noise e (acts ((eqb-eq-true_iff j k).0 s)) h
+      pick true false true to s h = event (noise / 2 ^ 8) Event.triggered (triggers _) h
+      pick false r true to s h = event (noise / 2 ^ 8) Event.triggered (triggers _) h
+      pick true false false to s h = nothing h
+      pick false r false to s h = nothing h
+
+      go : (x : Option After)
+          → run
+              (elim x [
+                | none ↦ []
+                | some a ↦
+                    let to : ℕ = a.channel.settings.chain in
+                    cond (eqb j k && reaches d.channels k) [ input noise e ] (
+                      cond
+                        (a.chains
+                          && Controller.follows d j to
+                          && (eqb to k && reaches d.channels k))
+                        [ input (noise / 2 ^ 8) Event.triggered ]
+                        [])
+              ])
+              (Controller.channel d k)
+            ≡ some (Controller.channel d' k)
+          → P (Controller.channel d' k)
+      go none h = nothing h
+      go (some a) h = pick (eqb j k) _ _ a.channel.settings.chain refl h
+
+  wage_keeps : (at k noise from : ℕ) (ts : List Timer) (ls : List ℕ) (l : List Channel)
+      → at ≡ from + k
+      → P (List.nth l k Channel.initial)
+      → ((n : ℕ)
+          → Controller.is_paid ts (List.nth ls at 3) (List.nth l k Channel.initial).settings ≡ true
+          → P (Channel.pay n (List.nth l k Channel.initial)))
+      → P (List.nth (Controller.paid noise from ts ls l) k Channel.initial)
+  unfolding List.nth Controller.paid
+  wage_keeps at k noise from ts ls [] e s f = s
+  wage_keeps at zero noise from ts ls (c ∷ rest) e s f =
+      go (Controller.is_paid ts (List.nth ls from 3) c.settings)
+        λ n p. f n (rw (e, add-zero from) p)
+    where
+      go : (b : Bool)
+          → ((n : ℕ) → b ≡ true → P (Channel.pay n c))
+          → P (cond b (Channel.pay (noise / 2 ^ from) c) c)
+      go true f = f _ refl
+      go false f = s
+  wage_keeps at (suc k) noise from ts ls (c ∷ rest) e s f =
+      wage_keeps at k noise (suc from) ts ls rest omega s f
+
+  -- One step keeps what is true of a channel if each event that it may bring does.
+  pub keeps : (i : Controller.Input) (d d' : Dma)
+      → P (Controller.channel d k)
+      → ((n : ℕ) (a : After)
+          → Channel.act n Event.triggered (Controller.channel d k) ≡ some a
+          → P a.channel)
+      → ((n : ℕ) (e : Event)
+          → Brings k i d e
+          → (a : After) → Channel.act n e (Controller.channel d k) ≡ some a
+          → P a.channel)
+      → Controller.step i d ≡ some d'
+      → P (Controller.channel d' k)
+  unfolding Brings Controller.step Controller.obey Controller.tick Channel.act
+  keeps i d d' stays triggers acts h = go i acts h
+    where
+      at : (d0 : Dma)
+          → d0.channels ≡ d.channels
+          → (n j : ℕ) (e : Event)
+          → (j ≡ k → (a : After) → Channel.act n e (Controller.channel d k) ≡ some a → P a.channel)
+          → Controller.at n j e d0 ≡ some d'
+          → P (Controller.channel d' k)
+      at d0 same n j e f h =
+          one_keeps n j e d0 d' (rw here stays) (λ n a s. triggers n a (rw (← here) s))
+            (λ q a s. f q a (rw (← here) s)) (at_one k n j e d0 d' h)
+        where
+          here : Controller.channel d0 k ≡ Controller.channel d k
+          here = ap (λ l. List.nth l k Channel.initial) same
+
+      Gives : Controller.Input → Type 0
+      Gives i =
+          (n : ℕ) (e : Event)
+          → Brings k i d e
+          → (a : After) → Channel.act n e (Controller.channel d k) ≡ some a
+          → P a.channel
+
+      cycle : (n : ℕ) (b : Bool)
+          → Gives (record { noise = n; what = What.cycle })
+          → P (
+              Controller.channel
+                (cond b d (record d {
+                  timers = Controller.all_ticked d.timers;
+                  channels = Controller.paid n 0 d.timers d.levels d.channels;
+                }))
+                k)
+      cycle n true f = stays
+      cycle n false f =
+          wage_keeps k k n 0 d.timers d.levels d.channels omega stays
+            λ n paid. f n Event.paid (refl, paid) _ refl
+
+      guard : (b : Bool) (n j : ℕ) (e : Event)
+          → (j ≡ k → (a : After) → Channel.act n e (Controller.channel d k) ≡ some a → P a.channel)
+          → cond b (some d) (Controller.at n j e d) ≡ some d'
+          → P (Controller.channel d' k)
+      guard true n j e f h = rw (← some_is h) stays
+      guard false n j e f h = at d refl n j e f h
+
+      guarded_by : (x : Option Flight) (address : Flight → ℕ) (n j : ℕ) (e : Event)
+          → (j ≡ k → (a : After) → Channel.act n e (Controller.channel d k) ≡ some a → P a.channel)
+          → (elim x [
+            | none ↦ some d
+            | some g ↦
+                cond
+                  (Controller.may_reach d (Controller.level d j) (address g))
+                  (some d)
+                  (Controller.at n j e d)
+          ])
+            ≡ some d'
+          → P (Controller.channel d' k)
+      guarded_by none address n j e f h = rw (← some_is h) stays
+      guarded_by (some g) address n j e f h = guard _ n j e f h
+
+      order : (n : ℕ) (o : Order)
+          → Gives (record { noise = n; what = What.order o })
+          → Controller.obey n o d ≡ some d'
+          → P (Controller.channel d' k)
+      order n (Order.to j e) f h = at d refl n j e (λ s. f n e (s, refl)) h
+      order n (Order.null _) f h = rw (← some_is h) stays
+      order n (Order.secure _ _) f h = rw (← some_is h) stays
+      order n (Order.acknowledge _) f h = rw (← some_is h) stays
+      order n (Order.set_timer _ _ _ _) f h = rw (← some_is h) stays
+      order n (Order.secure_timer _ _) f h = rw (← some_is h) stays
+      order n (Order.watch _ _ _ _) f h = rw (← some_is h) stays
+      order n (Order.seed _) f h = rw (← some_is h) stays
+      order n (Order.secure_sniffer _) f h = rw (← some_is h) stays
+      order n (Order.region _ _) f h = rw (← some_is h) stays
+      order n (Order.elsewhere _) f h = rw (← some_is h) stays
+
+      go : (i : Controller.Input)
+          → Gives i
+          → Controller.step i d ≡ some d'
+          → P (Controller.channel d' k)
+      go (record { noise = n; what = What.cycle }) f h =
+          rw (← some_is h) (cycle n (Controller.are_idle d.timers) f)
+      go (record { noise = n; what = What.issues j }) f h =
+          at d refl n j Event.issues (λ s. f n Event.issues (s, refl)) h
+      go (record { noise = n; what = What.offers j m r }) f h =
+          at d refl n j (Event.offers m r) (λ s. f n (Event.offers m r) (s, refl)) h
+      go (record { noise = n; what = What.ends j }) f h =
+          let e : Event = Event.ends (Controller.wrote_last d j) in
+          at d refl n j e (λ s. f n e (s, refl)) h
+      go (record { noise = n; what = What.forbids_read j }) f h =
+          guarded_by _ (λ g. g.from) n j Event.read_fails (λ s. f n Event.read_fails (s, refl)) h
+      go (record { noise = n; what = What.forbids_write j }) f h =
+          guarded_by _ (λ g. g.to) n j Event.write_fails (λ s. f n Event.write_fails (s, refl)) h
+      go (record { noise = n; what = What.was_read j none }) f h =
+          at d refl n j Event.read_fails (λ s. f n Event.read_fails (s, refl)) h
+      go (record { noise = n; what = What.was_read j (some w) }) f h =
+          at (Controller.heard j w d) (same_channels j w d) n j (Event.read_gives w)
+            (λ s. f n (Event.read_gives w) (s, refl)) h
+      go (record { noise = n; what = What.was_written j true }) f h =
+          at (record d { last_writer = some j }) refl n j Event.write_ends
+            (λ s. f n Event.write_ends (s, refl)) h
+      go (record { noise = n; what = What.was_written j false }) f h =
+          at d refl n j Event.write_fails (λ s. f n Event.write_fails (s, refl)) h
+      go (record { noise = n; what = What.order o }) f h = order n o f h
+
+-- ## The channel where something happens
+
+pub beyond : {A : Type 0} (l : List A) (k : ℕ) (d : A) → reaches l k ≡ false → List.nth l k d ≡ d
+unfolding reaches List.nth
+beyond [] k d _ = refl
+beyond (a ∷ rest) zero d e = absurd (cc only e)
+beyond (a ∷ rest) (suc k) d e = beyond rest k d e
+
+pub record Acts (noise k : ℕ) (e : Event) (d d' : Dma) : Type 0 where
+  pub after : After
+  pub acts : Channel.act noise e (Controller.channel d k) ≡ some after
+  pub same : Controller.channel d' k ≡ after.channel
+
+pub at_itself : (noise k : ℕ) (e : Event) (d d' : Dma)
+    → reaches d.channels k ≡ true
+    → Controller.at noise k e d ≡ some d'
+    → Acts noise k e d d'
+unfolding Controller.at events
+at_itself noise k e d d' r h = go (Channel.act noise e (Controller.channel d k)) refl
+  where
+    itself : eqb k k ≡ true
+    itself = (eqb-eq-true_iff k k).1 refl
+
+    go : (x : Option After) → Channel.act noise e (Controller.channel d k) ≡ x → Acts noise k e d d'
+    go none s = absurd (none_is (rw s at h))
+    go (some a) s = record {
+      after = a;
+      acts = s;
+      same = some_is (sym (rw (s, itself, r) at (at_one k noise k e d d' h)) ∙ ran noise e _ a s);
+    }

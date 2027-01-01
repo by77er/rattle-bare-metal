@@ -5,7 +5,7 @@
 set -eu
 cd "$(dirname "$0")"
 mkdir -p ../out
-for name in hello pio; do
+for name in hello pio dma; do
   clang --target=thumbv8m.main-none-eabi -c $name.s -o ../out/$name.o
   ld.lld -Ttext 0x10000000 -e 0x10000000 ../out/$name.o -o ../out/$name.elf
   llvm-objcopy -O binary ../out/$name.elf ../out/$name.bin

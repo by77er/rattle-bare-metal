@@ -143,6 +143,15 @@ pub record Wired (f : Seen) (s : Settings) : Type 0 where
   pub feeds : s.feeds ≡ true
   pub ready : List.has f.ready 26 ≡ true
 
+-- The numbers of the blocks that the program never uses, in the order of the reset controller: the DMA
+-- and the PIO.
+abbrev pub spares : List ℕ
+spares = [ 2, 11, 12, 13 ]
+
+unfoldable pub are_held : List ℕ → (held : ℕ) → Bool
+are_held [] h = true
+are_held (i ∷ rest) h = List.has h i && are_held rest h
+
 pub record Sane (f : Seen) (s : Settings) : Type 0 where
   pub on : f.stable ≡ true → s.on ≡ true
   pub source : Few (some s.system)
@@ -160,5 +169,5 @@ pub record Sane (f : Seen) (s : Settings) : Type 0 where
   pub lamp : (eqb s.last 5 || eqb s.last 31) ≡ true
   pub slack : f.slack ≤ 500000
   pub deaf : (List.has s.control 0 && List.has s.control 9) ≡ false
-  pub spare : (List.has s.held 11 && List.has s.held 12 && List.has s.held 13) ≡ true  -- the PIO
+  pub spare : are_held spares s.held ≡ true
   pub wired : cond f.talks (Wired f s) (s.first_pad ≡ 0x116)

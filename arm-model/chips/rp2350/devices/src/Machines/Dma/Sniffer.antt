@@ -1,0 +1,68 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- The sniffer of the DMA controller (12.6.8.2): a checksum of all words that one channel reads.
+use ArmM.Base.List
+use Peripherals.Words
+from Prim.Native.Nat use bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+use RP2350Devices.Machines.Dma.Channel
+from native.Bool use eqb, ltb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.Option use Option, none, some
+
+pub record Sniffer : Type 0 where
+  pub enabled : Bool
+  pub watches : ℕ  -- a channel
+  pub kind : ℕ
+  pub swaps : Bool
+  pub level : ℕ
+  pub result : Option ℕ  -- nothing if the datasheet doesn't say what it is
+
+abbrev pub initial : Sniffer
+initial = record {
+  enabled = false;
+  watches = 0;
+  kind = 0;
+  swaps = false;
+  level = 3;
+  result = some 0;
+}
+
+-- One bit into a remainder of `width` bits.
+abbrev divided : (width polynomial : ℕ) (b : Bool) → ℕ → ℕ
+divided n p b r =
+    let top : Bool = List.has r (n - 1) in
+    cond (cond top (not b) b) (bit_xor (r * 2 % 2 ^ n) p) (r * 2 % 2 ^ n)
+
+-- The bits of a word from the highest on, or from the lowest.
+unfoldable pub over_bits : (width polynomial : ℕ) (lowest_first : Bool) (bits word r : ℕ) → ℕ
+over_bits n p l zero w r = r
+over_bits n p true (suc k) w r = over_bits n p true k (w / 2) (divided n p (eqb (w % 2) 1) r)
+over_bits n p false (suc k) w r = over_bits n p false k w (divided n p (List.has w k) r)
+
+unfoldable pub parity : (bits word : ℕ) → ℕ
+parity zero w = 0
+parity (suc k) w = bit_xor (w % 2) (parity k (w / 2))
+
+-- What a word of 8 * 2 ^ scale bits makes of the result. A sum of less than whole words isn't
+-- explained, and neither are the upper bits beside a checksum of 16.
+unfoldable pub summed : (kind scale word r : ℕ) → Option ℕ
+unfolding over_bits parity
+summed kind k w r =
+    let bits : ℕ = 8 * 2 ^ k in
+    cond (eqb kind 0) (some (over_bits 32 0x04c11db7 false bits w r)) (
+      cond (eqb kind 1) (some (over_bits 32 0x04c11db7 true bits w r)) (
+        cond (eqb kind 2)
+          (Words.only_if (ltb r 0x10000) (some (over_bits 16 0x1021 false bits w r)))
+          (cond (eqb kind 3)
+            (Words.only_if (ltb r 0x10000) (some (over_bits 16 0x1021 true bits w r)))
+            (cond (eqb kind 14) (some (bit_xor r (parity bits w)))
+              (cond (eqb kind 15 && eqb k 2) (some ((r + w) % 0x100000000)) none)))))
+
+-- A word of 8 * 2 ^ scale bits goes by. What one counts that an error has overtaken isn't said.
+unfoldable pub hear : (scale word : ℕ) (dropped : Bool) → Sniffer → Sniffer
+unfolding summed
+hear k w dropped s = record s {
+  result = elim s.result [
+    | none ↦ none
+    | some r ↦ cond dropped none (summed s.kind k (cond s.swaps (Channel.swapped k w) w) r)
+  ];
+}
