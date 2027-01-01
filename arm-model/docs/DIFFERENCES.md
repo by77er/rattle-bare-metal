@@ -43,6 +43,14 @@ LLVM:
 - reads coprocessor loads and stores with numbers 10 and 11 in the second space, where no float instruction is
 - takes BXNS, BLXNS and TT for processors without the Security Extension
 
+## Open: where code may run
+
+With the MPU on, the model never runs code from 0x40000000 to 0x5FFFFFFF or from 0xA0000000 up, even where a region allows it (`default_runs` in `ArmM.Machine.Protection`). QEMU refuses only from 0xE0000000 up. None of the tests above tries this, so they say nothing about it.
+
+It isn't settled which is right. The model may be too strict: these ranges may be closed only in the default map, so that a region can open them below 0xE0000000. Whether code can run from a region of device memory belongs to the same question. Only Arm's manual can answer both, and it is the first thing to check there. Until then, don't rest a proof on either answer. A proof that a fetch is refused in these ranges may have to change.
+
+The RP2350 has its devices in the first range and no memory for code there, so this matters more for other chips.
+
 ## What the comparisons found
 
 Some of the mistakes that they turned up, all fixed: compiled C showed that subtractions of some constants were read as float instructions, which the random tests had excused as floats without access; and one run of `board.py` that never ended was right, since the test program could sleep through its last interrupt.
