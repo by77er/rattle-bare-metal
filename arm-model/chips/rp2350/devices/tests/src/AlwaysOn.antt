@@ -15,7 +15,9 @@ pub record State : Type 0 where
 abbrev yes : Bool → ℕ
 yes b = cond b 1 0
 
--- 0 the oscillator, 1 clk_ref, 2 the pin.
+-- The orders: 0 run, 1 clear, 2 the time to load, 3 the alarm, 4 arm, 5 forget, 6 a divisor, 7 the
+-- source, and anything else the correction by a pulse each second. The sources: 0 the oscillator,
+-- 1 clk_ref, 2 the pin.
 abbrev source_of : ℕ → Source
 source_of k = cond (eqb k 1) Source.reference (cond (eqb k 2) Source.pin Source.slow)
 
@@ -30,7 +32,7 @@ order_of what a b = cond (eqb what 0) (Order.run (eqb a 1)) (
           cond (eqb what 4) (Order.arm (eqb a 1)) (
             cond (eqb what 5) Order.forget (
               cond (eqb what 6) (Order.divide (source_of a) b)
-                (Order.choose (source_of a) (eqb b 1))))))))
+                (cond (eqb what 7) (Order.choose (source_of a)) (Order.correct (eqb a 1)))))))))
 
 -- What to look at: 0 the time, 1 what is left until the next tick, 2 whether the alarm has rung,
 -- 3 whether it runs, 4 the source in use, 5 whether the alarm is on, 6 the source asked for, 7 the

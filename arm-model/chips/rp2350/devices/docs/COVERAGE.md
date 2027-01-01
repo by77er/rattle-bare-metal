@@ -23,11 +23,13 @@
 
 A device that isn't in the table stops the model when a program touches it. Only the DMA makes accesses to memory by itself.
 
-The always-on timer (12.10) has a machine of its own but no registers yet, so its addresses are among those that stop the model. What the machine itself stops at: the correction by a pulse each second, since two places of the datasheet differ on whether the bit that asks for it clears itself, and so on whether the count is pulled straight once or at every second; writing what it counts from while it counts, or the alarm's time while the alarm is on; and a period under two cycles of its clock.
+The always-on timer (12.10) has a machine of its own but no registers yet, so its addresses are among those that stop the model. What the machine itself stops at: a pin that drives the timer and corrects it at once, which is nowhere described; writing what it counts from while it counts, or the alarm's time while the alarm is on; and a period under two cycles of its clock, which 6.4 forbids.
 
 ## Choices that the datasheet leaves open
 
-The model lets any of them happen, whenever it likes:
+The model lets any of them happen, whenever it likes. That is what the owner asked for on 1 January 2027: where the datasheet leaves a device's behaviour unclear, or contradicts itself, the model is to allow every reading it permits, so that a proof covers all of them, rather than stop. Leaving one reading out would make the proofs unsound, so a choice has to cover them all; a stop is for where the outcomes themselves are nowhere described, and that is where the "Stops at" column above still stands. Instructions that Arm calls unpredictable go on stopping the model, so that a proof has to show a program never reaches one, and faults out of nowhere, such as bit flips, stay out of scope.
+
+The choices:
 
 - when a cycle of a clock comes, and how the clocks interleave
 - when a block is out of its reset, a clock has changed its source, or a PLL has locked
@@ -40,8 +42,12 @@ The model lets any of them happen, whenever it likes:
 - for I2C: when a START, a second START and a STOP come once their least times are over, and how long after data came late the clock line is let go; what a bit is if the data line changes under it; when a received byte reaches the queue; whether the bus waits for room before or after a byte; whether the abort is told before or after the STOP; whether a master that turns from writing to reading at 10 bits sends its whole address again; up to two more cycles before a slave moves the data line; what reading an empty queue and the clearing registers gives
 - for SPI: when a master starts once a word waits, whether it sees a word that is newer than one frame when it looks whether to go on without a pause, when a word that came reaches the queue, when the timeout comes and whether an emptied queue or a new word ends it, and what the data line of a master shows between words
 - for the watchdog: whether a tick is lost while a bit that pauses it for a debugger is set, since a device can't see that a debugger has halted a processor
-- for the always-on timer: how late the first tick of a source that has just taken over comes, up to two cycles of its own, and whether taking over a pin costs a millisecond, since the oscillator begins to sample it part way through a pulse
+- for the always-on timer: how late the first tick of a source that has just taken over comes, up to two cycles of its own; whether taking over a pin costs a millisecond, since the oscillator begins to sample it part way through a pulse; and which side of a one-second step the count waits on for the pulse that corrects it, since 12.10.6 says it waits at the step without saying whether it has taken it
 - for PWM: whether a slice that is off uses a new level at once or only after a wrap, where its divider stands when it begins, which way a counter goes after it has been set, whether a counter above its limit wraps or goes on to its last value, and what an input is that no pin serves
+
+## Where the datasheet contradicts itself
+
+- The bit that asks the always-on timer for the correction by a pulse each second: 12.10.6 has it clear itself once the change has taken effect, while 6.4's table marks it as a bit that holds what is written, and marks its three neighbours as self-clearing. Either way the feature stays on, and a read-only bit beside them shows that it is, so only the read-back of that one bit differs. The machine holds the feature plainly; it is the registers, when they are written, that have to let a read of the bit give either answer.
 
 ## Where the DMA stops
 

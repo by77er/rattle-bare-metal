@@ -1,18 +1,20 @@
 -- SPDX-License-Identifier: Apache-2.0
 -- The always-on timer (12.10): a clock of 64 bits that counts milliseconds off the low-power
--- oscillator, off clk_ref or off a pin, with one alarm. Its registers (6.4) are not written yet, and
--- nor is the correction by a pulse each second: an order that asks for it stops the model, since two
--- places of the datasheet tell it differently and nothing here rests on a guess.
+-- oscillator, off clk_ref or off a pin, with one alarm, and the correction that a pulse each second
+-- makes to it. Its registers (6.4) are not written yet. Where the datasheet leaves a thing open, a
+-- bit of the noise picks among the readings it allows, so that a proof here covers every one of
+-- them; it stops only where the outcomes themselves are nowhere described.
 use ArmM.Base.List
 from Peripherals.Machine use Machine
 from Peripherals.Words use only_if
-from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌^◌
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌
 use RP2350Devices.Machines.AlwaysOn.Pace
 from RP2350Devices.Machines.AlwaysOn.Pace use one
-from native.Bool use leb, leb-eq-false_iff
+from native.Bool use eqb, leb, leb-eq-false_iff, leb-eq-true_iff
+from native.Nat use mod-add-mod, mod-eq_of_lt, mod-lt
 from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
 from std.Option use Option, none, some
-from std.Path use refl, ◌≡◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
 pub data Source : Type 0 where
   slow : Source  -- the low-power oscillator, some 32 kHz
@@ -45,8 +47,12 @@ pub record Timer : Type 0 where
   pub level : Bool  -- what the chosen pin last showed
   pub left : ℕ  -- until the next tick, in the same 65536ths
 
--- 32.768 kHz to the nearest 65536th of a cycle, and 12 MHz exactly. What 6.4 gives these registers
--- after a reset has still to be read there.
+-- What the two frequency registers of 6.4 hold after a reset, as cycles in a millisecond. Each is a
+-- whole number of kilohertz and a fraction of one in 65536ths, and these are the two halves put
+-- together: 32 and 50332 for the oscillator, 12000 and none for clk_ref. So the oscillator's
+-- frequency after a reset is not 32.768 kHz but 32.76800537… kHz, which is why the fraction is kept
+-- as it is written and never as a decimal: a rounded one would hide itself from every proof here,
+-- since both sides of them would be rounded alike.
 abbrev pub slow_period : ℕ
 slow_period = 32 * one + 50332
 
@@ -87,6 +93,34 @@ tick s =
     let t : ℕ = (s.time + 1) % span in
     record s { time = t; rang = s.rang || (s.armed && leb s.alarm t) }
 
+unfoldable pub ticked : ℕ → Timer → Timer
+ticked zero s = s
+ticked (suc n) s = ticked n (tick s)
+
+-- ## The correction by a pulse each second
+
+-- A second of the count.
+abbrev pub thousand : ℕ
+thousand = 1000
+
+-- 12.10.6: with the correction on, the count is held at a one-second step of its own until the pulse
+-- comes, and a pulse that finds it still short of the step drives it up to there. Whether it waits
+-- on the step or one millisecond short of it is not said, so a bit of the noise picks and a proof
+-- covers both.
+abbrev pub waits_at : (noise : ℕ) → ℕ
+waits_at noise = cond (List.has noise 2) 0 (thousand - 1)
+
+-- Whether the count stands where the correction will not let it pass without a pulse.
+abbrev pub held : (noise : ℕ) → Timer → Bool
+held noise s = s.second && eqb (s.time % thousand) (waits_at noise)
+
+-- What a pulse has to count off: up to the millisecond just past where the count waits, and a whole
+-- second if it waits there already. Each of them is counted in turn, so none goes by uncounted.
+abbrev pub owed : (noise : ℕ) → Timer → ℕ
+owed noise s =
+    let far : ℕ = (waits_at noise + 1 + thousand - s.time % thousand) % thousand in
+    cond (eqb far 0) thousand far
+
 -- ## One cycle of the clock that drives it
 
 -- The oscillator samples the pin, and a falling edge of what it sees is a tick.
@@ -114,18 +148,24 @@ taken noise beat s = cond (same s.asked s.source) (divided s) (
     onto : Timer → Timer
     onto t = record t { source = t.asked }
 
--- `none` where nobody has said what happens: the correction by a pulse each second, which two places
--- of the datasheet tell differently.
+-- A pulse each second corrects the count, a pin drives it, and both are falling edges of a pin that
+-- the oscillator samples. A pin that did the two at once is nowhere described, so that stops the
+-- model; everything else here is said.
 unfoldable pub cycle : (noise : ℕ) (level : Bool) → Timer → Option Timer
 unfolding tick taken
 cycle noise level s0 =
     let was : Bool = s0.level in
     let s : Timer = record s0 { level = level } in
-    cond s.second none (
+    cond (s.second && (same s.source Source.pin || same s.asked Source.pin)) none (
       cond s.clearing
         (some (record s { time = s.start; clearing = false; left = period s.source s }))
-        (cond (not s.running) (some s)
-          (some (cond (beats was s) (taken noise true (tick s)) (taken noise false s)))))
+        (cond (not s.running) (some s) (
+          some (
+            cond (s.second && falls was level)
+              -- The pulse counts off what the second still owes, whatever the divider says.
+              (ticked (owed noise s) (taken noise (beats was s) s))
+              (cond (beats was s) (taken noise true (cond (held noise s) s (tick s)))
+                (taken noise false s))))))
 
 -- ## Orders
 
@@ -137,7 +177,8 @@ pub data Order : Type 0 where
   arm : (on : Bool) → Order
   forget : Order  -- the alarm has rung no more
   divide : (which : Source) (divisor : ℕ) → Order
-  choose : (which : Source) (sync : Bool) → Order
+  choose : (which : Source) → Order
+  correct : (on : Bool) → Order  -- the correction by a pulse each second, which is a bit of its own
 
 -- Starting loads the time that was written and begins on the oscillator. Setting the bit again while
 -- it runs loads nothing, since programs set the other bits of the same register that way; 12.10
@@ -169,10 +210,11 @@ obey noise o s = elim o [
         | reference ↦ record s { reference_divisor = d }
         | pin ↦ s
       ]))
-  -- The correction by a pulse each second isn't modelled: two places of the datasheet differ on
-  -- whether the bit that asks for it clears itself, which decides whether the count is pulled
-  -- straight once or at every second, so a program that asks for it stops the model.
-  | Order.choose which sync ↦ only_if (not sync) (some (record s { asked = which }))
+  | Order.choose which ↦ some (record s { asked = which })
+  -- 12.10.6 has the correction pull the count straight at every second, not once, so the machine
+  -- simply holds whether it is wanted. Whether a program can take it back again is the one thing
+  -- 6.4 and 12.10.6 differ on, and the registers are where that is held open.
+  | Order.correct on ↦ some (record s { second = on })
 ]
 
 -- ## The machine
@@ -240,6 +282,29 @@ pub pin_counts : (noise : ℕ) (level : Bool) (s : Timer)
     → cycle noise level (on_pin s) ≡ some (tick (seen level (on_pin s)))
 pin_counts noise level s fell = rw fell at (pin_ticks noise level s)
 
+-- ## The pulse each second
+
+-- Set to run on the oscillator with the correction on and the pin's level high, so that the next
+-- cycle showing it low is the pulse. The rest of the state is as it was.
+abbrev pub on_second : Timer → Timer
+on_second s = record s {
+  running = true;
+  clearing = false;
+  second = true;
+  level = true;
+  source = Source.slow;
+  asked = Source.slow;
+}
+
+-- What a pulse does: it counts off what the second still owes, one millisecond at a time, while the
+-- divider runs on as it would have. Nothing is set and nothing is jumped over, which is what lets
+-- `alarm_met` say that an alarm on any of those milliseconds is met.
+pub pulse_counts : (noise : ℕ) (s : Timer)
+    → cycle noise false (on_second s)
+      ≡ some (ticked (owed noise (seen false (on_second s))) (divided (seen false (on_second s))))
+unfolding cycle
+pulse_counts noise s = refl
+
 -- ## The alarm
 
 -- An alarm that is on and whose time is still ahead.
@@ -265,13 +330,74 @@ keeps s w = record { armed = w.armed; ahead = λ quiet. soon (rang quiet) }
     soon : leb s.alarm now ≡ false → now < s.alarm
     soon e = omega ((leb-eq-false_iff s.alarm now).0 e)
 
-unfoldable pub ticked : ℕ → Timer → Timer
-ticked zero s = s
-ticked (suc n) s = ticked n (tick s)
-
 -- As long as it hasn't rung, its time hasn't come: however many milliseconds go by, an alarm that
 -- was on and still ahead either has rung or is ahead yet.
 pub not_yet : (n : ℕ) (s : Timer) → Waiting s → Waiting (ticked n s)
 unfolding ticked
 not_yet zero s w = w
 not_yet (suc n) s w = not_yet n (tick s) (keeps s w)
+
+-- ## Every millisecond counted
+
+-- The count reaches a number by taking it, not by passing over it. 12.10.6 gives that as its reason
+-- for pulling the count straight a millisecond at a time rather than by setting it: an alarm on any
+-- millisecond between where the count stood and where a pulse leaves it is still met.
+
+pub onward : (n : ℕ) (s : Timer) → ticked (suc n) s ≡ tick (ticked n s)
+unfolding ticked
+onward zero s = refl
+onward (suc n) s = onward n (tick s)
+
+pub kept_armed : (n : ℕ) (s : Timer) → (ticked n s).armed ≡ s.armed
+unfolding ticked tick
+kept_armed zero s = refl
+kept_armed (suc n) s = kept_armed n (tick s)
+
+-- After `n` of the milliseconds that are counted off, the count shows exactly `n` more than it did,
+-- to the last of the 64 bits. So each of them is a number it takes in turn.
+pub counts_each : (n : ℕ) (s : Timer) → s.time < span → (ticked n s).time ≡ (s.time + n) % span
+unfolding ticked tick
+counts_each zero s small =
+    let none : (s.time + 0) % span ≡ s.time % span = ap (λ x. x % span) omega in
+    sym (none ∙ mod-eq_of_lt small)
+counts_each (suc n) s small =
+    let big : 0 < span = omega in
+    let step = counts_each n (tick s) (mod-lt (s.time + 1) big) in
+    let shift : ((s.time + 1) % span + n) % span ≡ (s.time + 1 + n) % span =
+      mod-add-mod (s.time + 1) span n in
+    let same : (s.time + 1 + n) % span ≡ (s.time + suc n) % span = ap (λ x. x % span) omega in
+    step ∙ shift ∙ same
+
+pub kept_alarm : (n : ℕ) (s : Timer) → (ticked n s).alarm ≡ s.alarm
+unfolding ticked tick
+kept_alarm zero s = refl
+kept_alarm (suc n) s = kept_alarm n (tick s)
+
+-- An alarm that is on rings with the millisecond that is its own, wherever in a stretch of them that
+-- is counted off it falls. So the correction can pass none of them by.
+pub alarm_met : (n : ℕ) (s : Timer)
+    → s.armed ≡ true
+    → s.time < span
+    → s.alarm ≡ (s.time + suc n) % span
+    → (ticked (suc n) s).rang ≡ true
+unfolding tick
+alarm_met n s on small due =
+    let shifted : s.time + n + 1 ≡ s.time + suc n = omega in
+    let here : (ticked (suc n) s).rang ≡ (tick (ticked n s)).rang = ap (λ t. t.rang) (onward n s) in
+    let now : ((ticked n s).time + 1) % span ≡ s.alarm =
+      ap (λ x. (x + 1) % span) (counts_each n s small)
+      ∙ mod-add-mod (s.time + n) span 1
+      ∙ ap (λ x. x % span) shifted
+      ∙ sym due in
+    here
+    ∙ rings (ticked n s).rang (ticked n s).armed (ticked n s).alarm (((ticked n s).time + 1) % span)
+        (kept_armed n s ∙ on) (now ∙ sym (kept_alarm n s))
+  where
+    -- It is on, and the millisecond it was waiting for has come, so nothing is left to decide.
+    go : (b : Bool) (a : ℕ) → (b || (true && leb a a)) ≡ true
+    go true a = refl
+    go false a = (leb-eq-true_iff a a).1 omega
+
+    rings : (was armed : Bool) (a t : ℕ) → armed ≡ true → t ≡ a → (was || (armed && leb a t)) ≡ true
+    rings was true a t _ e = subst (λ x. (was || (true && leb a x)) ≡ true) (sym e) (go was a)
+    rings was false a t e _ = absurd (cc only e)

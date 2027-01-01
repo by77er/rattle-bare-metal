@@ -131,10 +131,11 @@ Which blocks a watchdog that fires would reset is set outside it, in `RESETS.WDS
 - [`Pace.no_drift`](src/Machines/AlwaysOn/Pace.antt): a tick takes a period counted in 65536ths of a cycle, and every cycle takes a whole one off while every tick puts a period back, so no fraction is ever rounded away. After any number of cycles the ticks and the cycles stand for the same time to the exact 65536th, and by `steady` they never part by a whole period.
 - [`Timer.not_yet`](src/Machines/AlwaysOn/Timer.antt): an alarm that is on and whose time is still ahead has, after any number of milliseconds, either rung or its time still ahead.
 - [`Timer.pin_ticks`](src/Machines/AlwaysOn/Timer.antt): on a pin, which the oscillator samples, the millisecond goes up by one exactly when the level it sees has fallen, and nothing else about the timer changes, whatever the open choices are. `pin_waits` and `pin_counts` are its two halves.
+- [`Timer.counts_each`](src/Machines/AlwaysOn/Timer.antt): after any number of the milliseconds that the correction counts off, the count shows exactly that many more than it did, to the last of its 64 bits. So each of them is a number the count takes in turn, and by `alarm_met` an alarm on any one of them is met. That is 12.10.6's own reason for pulling the count straight a millisecond at a time instead of setting it, and `pulse_counts` is what ties the machine's own cycle to it.
 
-The correction by a pulse each second stops the model, so that nothing rests on a guess about it: two places of the datasheet differ on whether the bit that asks for it clears itself, and so on whether the count is pulled straight once or at every second.
+**The correction by a pulse each second** (12.10.6) holds the count at a one-second step of its own until the pulse comes, and a pulse that finds the count still short of the step drives it up to there. The pulse is a falling edge of the chosen pin, the same edge that serves a pin as a source. Which side of the step the count waits on is not said, so a bit of the noise picks, and the proofs above hold either way. A pin that drove the timer and corrected it at once is nowhere described, and stops the model.
 
-**Tested:** [`tests/alwayson.js`](tests/alwayson.js) runs 14 cases through the machine, cycle by cycle.
+**Tested:** [`tests/alwayson.js`](tests/alwayson.js) runs 19 cases through the machine, cycle by cycle.
 
 ## The first program, and what is proved of it
 

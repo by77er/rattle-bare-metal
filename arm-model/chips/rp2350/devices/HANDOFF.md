@@ -9,14 +9,14 @@ Model **every device of the RP2350 except its RISC-V cores**, with nothing left 
 - Proved, with well-defined semantics. The most provable form comes first, and speed later.
 - Each peripheral is a clean state machine of its own, apart from its registers.
 - Say plainly what is proved, what is tested and what is assumed.
-- Where the datasheet is silent, let every outcome happen, or stop the model. Never guess. List either in [`docs/COVERAGE.md`](docs/COVERAGE.md), and mark what rests on memory.
+- Where the datasheet is silent or at odds with itself, let every reading it allows happen, and stop the model only where the outcomes themselves are nowhere described. Never guess, and never leave a reading out: a choice that misses one makes the proofs unsound. The owner asked for that plainly on 1 January 2027, of the devices above all. Instructions that Arm calls unpredictable go on stopping the model; faults out of nowhere, such as bit flips, stay out of scope. List either in [`docs/COVERAGE.md`](docs/COVERAGE.md), and mark what rests on memory.
 - Analogue and physical effects, such as noise, glitches and brownouts, are events that may come at any moment.
 - Close the "Stops at" column of `docs/COVERAGE.md` for the devices that are there already.
 - Updates stay short, at real milestones.
 
 ## What is done
 
-All of it is on `main`, and everything passes: 1074 declarations in `src`, 461 in `hello`, 40 in `tests`, 330 in `peripherals`, and 325 in `lowering/rp2350`, which builds on this. What each theorem says is in [`README.md`](README.md).
+All of it is on `main`, and everything passes: 1085 declarations in `src`, 461 in `hello`, 40 in `tests`, 330 in `peripherals`, and 325 in `lowering/rp2350`, which builds on this. What each theorem says is in [`README.md`](README.md).
 
 | Device | State machine | Registers | Proved | Version |
 |---|---|---|---|---|
@@ -35,17 +35,16 @@ All of it is on `main`, and everything passes: 1074 declarations in `src`, 461 i
 
 The watchdog is done and connected: machine, registers, `tests/watchdog.js`, and every check green. It has no reset in the controller, so `hello` only had to name its two new fields of `Devices`. What is still open there: a watchdog that has fired turns unknown and stops the model, and `Resets.write` takes no set of blocks for it to reset. Lifting that is the work described under ["What a firing watchdog still needs"](#what-a-firing-watchdog-still-needs).
 
-The **always-on timer** has its machine, in `src/Machines/AlwaysOn`, and no registers. It follows the design in ["Design: the always-on timer"](#design-the-always-on-timer) at the end of this file, which is still the brief for the rest of it. What is there:
+The **always-on timer** has its machine, in `src/Machines/AlwaysOn`, and no registers. It follows the design in ["Design: the always-on timer"](#design-the-always-on-timer) at the end of this file, which is still the brief for the rest of it; ["What 6.4 and 12.10 say"](#what-64-and-1210-say) below has what a later reading of the datasheet itself added. What is there:
 
 - `Pace.antt`: cycles of the source clock become ticks of a millisecond, by counting a whole cycle down and a period back up in 65536ths, so that no fraction is lost. `no_drift` and `steady` are the theorems that the count never parts from the clock by a whole period, however long it runs.
-- `Timer.antt`: the state as the design lists it, the millisecond, one cycle of whichever clock drives it, the three sources, the orders, and two theorems. `not_yet`: an alarm that is on and still ahead has either rung or is ahead yet, however many milliseconds go by. `pin_ticks`: on a pin, which the oscillator samples, the millisecond goes up by one exactly when the level it sees has fallen, and nothing else changes, whatever the open choices are.
-- `tests/src/AlwaysOn.antt` with [`tests/alwayson.js`](tests/alwayson.js): 14 cases through the machine, cycle by cycle, since there are no registers to go through yet.
+- `Timer.antt`: the state as the design lists it, the millisecond, one cycle of whichever clock drives it, the three sources, the correction by a pulse each second, the orders, and the theorems. `not_yet`: an alarm that is on and still ahead has either rung or is ahead yet, however many milliseconds go by. `pin_ticks`: on a pin, which the oscillator samples, the millisecond goes up by one exactly when the level it sees has fallen, and nothing else changes, whatever the open choices are. `counts_each` with `alarm_met` and `pulse_counts`: the correction counts a millisecond at a time and passes none of them by, so an alarm on any of them is met.
+- `tests/src/AlwaysOn.antt` with [`tests/alwayson.js`](tests/alwayson.js): 19 cases through the machine, cycle by cycle, since there are no registers to go through yet.
 
 What is left there, in order:
 
-1. The **registers** (6.4). The layout isn't in this file: read it off the datasheet before writing `src/Registers/AlwaysOn.antt`. The reset values of the two divisors (`slow_period` and `reference_period` in `Timer.antt`, 32.768 and 12000.0) were taken from the design note, not read, and have to be checked there too. So was the rest of the machine, which the design note describes in full; a reading of 12.10 should check it over.
-2. **The correction by a pulse each second**, which stops the model: `obey` refuses `Order.choose` with the sync asked for. Two places of the datasheet differ on whether the bit that asks for it clears itself, and so on whether the count is pulled straight once or at every second, which is a difference in what it counts, not only in what a read of the bit gives. Settle that against the datasheet before modelling it. The design says the rest: the count waits at a full second for the pulse, or runs fast to it, and whether it waits just before or just after the step is open, so that part is a bit of `noise`.
-3. Then connect it as ["Adding a device, step by step"](#adding-a-device-step-by-step) says, with a bit of `noise` for the cycle of the oscillator, which runs when clk_ref doesn't, and interrupt 45. The bits of the machine's own `noise`, which the wiring has to hand it, are listed above `Input` in `Timer.antt`. The pin is GPIO 12, 20, 14 or 22, so `Devices.signals` has to bring the level of the chosen one in.
+1. The **registers** (6.4), in `src/Registers/AlwaysOn.antt`. The layout is in ["What 6.4 and 12.10 say"](#what-64-and-1210-say) below, which is the only part of this that has not been written yet. The one thing the registers have to hold open is the read-back of the bit that asks for the correction, since 6.4 and 12.10.6 disagree on it: see `docs/COVERAGE.md` under "Where the datasheet contradicts itself".
+2. Then connect it as ["Adding a device, step by step"](#adding-a-device-step-by-step) says, with a bit of `noise` for the cycle of the oscillator, which runs when clk_ref doesn't, and interrupt 45. The bits of the machine's own `noise`, which the wiring has to hand it, are listed above `Input` in `Timer.antt`. The pin is GPIO 12, 20, 14 or 22, so `Devices.signals` has to bring the level of the chosen one in.
 
 **The one thing to do next:** the always-on timer's registers, step 1 above.
 
@@ -205,7 +204,45 @@ Base 0x40100000, in the power manager, Secure and privileged processors only. Of
 - **Clearing** goes through a pending time that the next cycle of either clock takes over.
 - **Another source** takes over at a tick of the old one. Its first tick comes up to two of its own cycles late. A pin takes over at once and may add up to one tick.
 - **The pin** is GPIO 12, 20, 14 or 22, and ticks on falling edges that the slow clock samples.
-- **With a pulse each second,** the count waits at a full second for the pulse, or runs fast to it. Whether it waits just before or just after the step is open. Two places differ on whether the bit that asks for it clears itself, so stop where that matters.
+- **With a pulse each second,** the count waits at a full second for the pulse, or runs fast to it. Whether it waits just before or just after the step is open. Written, now that 12.10.6 has been read: see ["What 6.4 and 12.10 say"](#what-64-and-1210-say), which settles what this bullet left open.
 - **The alarm** rings for sure at the tick that reaches its time. If the time is already past when it is switched on, it may ring at any moment. Theorem: as long as it hasn't rung, its time hasn't come.
 - **Settings** that must not change while in use stop the model when they do: start times and divisors while it runs on them, and the alarm's time while the alarm is on. A divisor below 2 stops it too.
 - **The slow clock** runs even when clk_ref doesn't. So hang its cycle on a new bit of `noise` in the happening `noise m`, which may come at any time. That needs no new constructor.
+
+## What 6.4 and 12.10 say
+
+The datasheet was read on 1 January 2027, after the design note above was written from an earlier
+reading. It is at `~/rbm-docs/rp2350-datasheet.pdf` in WSL, outside this repository, with its text
+beside it. **It is copyrighted: never commit it, its text, or anything copied from it.** What
+follows is in the repository's own words, and cites the sections to look at; a session that needs
+more should read them itself. One caution on what is here: it came from the text of the register
+tables, not from the diagrams, so check anything that looks wrong against the document.
+
+**The registers are the power manager's** (6.4), from its base 0x40100000. The frequency of each
+source is a whole number of kilohertz and a fraction of one in 65536ths, in two registers each:
+`LPOSC_FREQ_KHZ_INT` at 0x050 with six bits, which must be above 1, and `LPOSC_FREQ_KHZ_FRAC` at
+0x054 with sixteen; `XOSC_FREQ_KHZ_INT` at 0x058 with sixteen bits and `XOSC_FREQ_KHZ_FRAC` at 0x05c
+with sixteen. Either source has to be 2 kHz or more, which is what `Pace.Sound` and the refusal in
+`Order.divide` stand for. The two of clk_ref may only be written while the timer doesn't run on it.
+The time a start loads is four words from 0x060 down, the count is read at 0x070 and 0x074, the
+alarm's time is four words from 0x078 down, and `TIMER` itself is at 0x088. `EXT_TIME_REF` at 0x04c
+picks the pin that serves as a time reference.
+
+**After a reset** the oscillator's frequency is 32 kHz and 50332 in 65536ths of one, and clk_ref's is
+12000 kHz and no fraction. That is where `Timer.slow_period` and `Timer.reference_period` come from.
+The oscillator's is *not* 32.768 kHz: 50332 in 65536ths is 0.768005…, so writing the number as a
+decimal anywhere would be wrong, and wrong where no proof here could see it, since both sides of them
+would be rounded alike.
+
+**`TIMER`'s bits,** which the register side has to take apart: the alarm's own bit is 6 and is
+cleared by writing a one. Bits 8, 9 and 10 ask for the oscillator, for clk_ref and for a pin at a
+thousand pulses a second, and all three clear themselves. Bit 13 asks for the correction by a pulse
+each second, and is the bit that 6.4 and 12.10.6 disagree about. Bits 16 to 19 are read only and say
+which of the four is in use. Everything is 0 after a reset, and the rest of the bits are reserved.
+
+**The correction** (12.10.6) pulls the count straight at every second, not once: the count is held at
+a one-second step of its own until the pulse comes, and a pulse that finds it short of the step
+drives it up to there. Every millisecond on the way is counted, so that an alarm set on any of them
+cannot be missed, which is what `Timer.counts_each` and `alarm_met` are about. The pulse is a falling
+edge of the chosen pin, and for the oscillator to sample it the pulse and the gap between pulses both
+have to be longer than one of its cycles, about 31 µs. It works in every mode of power.

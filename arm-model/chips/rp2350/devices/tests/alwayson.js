@@ -7,7 +7,8 @@ const assert = require('assert'), model = require('./model.js');
 const { finish, call, e } = model('alwayson', 'DeviceTests.AlwaysOn.entry');
 // The sources, the orders, and what `look` can be asked for.
 const SLOW = 0, REF = 1, PIN = 2;
-const RUN = 0, CLEAR = 1, WRITE_TIME = 2, WRITE_ALARM = 3, ARM = 4, FORGET = 5, DIVIDE = 6, CHOOSE = 7;
+const RUN = 0, CLEAR = 1, WRITE_TIME = 2, WRITE_ALARM = 3, ARM = 4, FORGET = 5, DIVIDE = 6;
+const CHOOSE = 7, CORRECT = 8;
 const TIME = 0, LEFT = 1, RANG = 2, RUNNING = 3, SOURCE = 4, ARMED = 5, ASKED = 6, START = 7,
   ALARM = 8, LEVEL = 9, SLOW_DIVISOR = 10, REF_DIVISOR = 11, CLEARING = 12;
 // One cycle in 65536ths, and the two periods after a reset: 32.768 and 12000.0 cycles.
@@ -33,6 +34,11 @@ class Board {
     return 0;
   }
   start(at = 0) { return this.order(WRITE_TIME, at).order(RUN, 1); }
+  // Two cycles a millisecond, the count just short of a second, and the correction on. The chosen
+  // pin idles high, so one cycle showing it low is the pulse.
+  second(noise = 0, at = 990) {
+    return this.order(DIVIDE, SLOW, 2 * ONE).start(at).order(CORRECT, 1).cycles(40, 1, noise);
+  }
 }
 
 const cases = {
@@ -139,6 +145,42 @@ const cases = {
     b.order(ARM, 0).order(ARM, 1, 0, 1); assert.strictEqual(b.look(RANG), 1);
     assert(b.known);
   },
+  'with the correction on, the count waits at a second for its pulse'(b) {
+    b.second();
+    assert.strictEqual(b.time, 999);  // one short of the step, where this reading of it waits
+    b.cycles(30 + b.random(50), 1); assert.strictEqual(b.time, 999);  // and there it stays
+    b.cycle(0); assert.strictEqual(b.time, 1000);  // the pulse lets it take the step
+    b.cycles(4, 1); assert.strictEqual(b.time, 1002); assert(b.known);
+  },
+  'which side of the step it waits on is open'(b) {
+    b.second(4);  // the other reading: bit 2 of the noise has it wait on the step itself
+    assert.strictEqual(b.time, 1000);
+    b.cycles(30 + b.random(50), 1, 4); assert.strictEqual(b.time, 1000);
+    b.cycle(0, 4); assert.strictEqual(b.time, 1001);
+    b.cycles(4, 1, 4); assert.strictEqual(b.time, 1003); assert(b.known);
+  },
+  'a pulse that comes early drives the count up to the step'(b) {
+    const short = 1 + b.random(300);
+    b.order(DIVIDE, SLOW, 2 * ONE).start(1000 - short).order(CORRECT, 1).cycles(2, 1);
+    assert(b.time < 1000);
+    b.cycle(0);  // the pulse counts off all that the second still owes
+    assert.strictEqual(b.time, 1000); assert(b.known);
+  },
+  'between one pulse and the next the count advances by exactly a thousand'(b) {
+    b.second().cycle(0);
+    assert.strictEqual(b.time, 1000);
+    b.cycles(2100, 1); assert.strictEqual(b.time, 1999);  // held one short again
+    b.cycle(0); assert.strictEqual(b.time, 2000);
+    b.cycles(2100, 1); b.cycle(0); assert.strictEqual(b.time, 3000); assert(b.known);
+  },
+  'an alarm on a millisecond that a pulse counts off still rings'(b) {
+    const on = 1000 - 1 - b.random(8);  // a millisecond inside the stretch it will count off
+    b.order(WRITE_ALARM, on).order(ARM, 1);
+    b.order(DIVIDE, SLOW, 2 * ONE).start(990 - b.random(5)).order(CORRECT, 1).cycles(2, 1);
+    assert.strictEqual(b.look(RANG), 0);  // not yet: the count is still short of it
+    b.cycle(0);
+    assert.strictEqual(b.time, 1000); assert.strictEqual(b.look(RANG), 1); assert(b.known);
+  },
   'the time, the alarm and the start are 64 bits'(b) {
     b.order(WRITE_TIME, 2n ** 64n + 5n); assert.strictEqual(b.look(START), 5);
     b.order(WRITE_ALARM, 2n ** 64n - 1n);
@@ -150,7 +192,9 @@ const cases = {
     assert(b.stops(x => x.order(WRITE_TIME, 9)));  // what it counts from, while it counts
     assert(b.stops(x => x.order(DIVIDE, SLOW, 20 * ONE)));  // the period it runs on
     assert(b.stops(x => x.order(DIVIDE, REF, ONE)));  // under two cycles
-    assert(b.stops(x => x.order(CHOOSE, REF, 1)));  // the correction by a pulse each second
+    // A pin that drives it and corrects it at once is nowhere described.
+    assert(b.stops(x => x.order(CORRECT, 1).order(CHOOSE, PIN).cycle()));
+    assert(b.stops(x => x.order(CHOOSE, PIN).cycle().order(CORRECT, 1).cycle(1)));
     b.order(ARM, 1);
     assert(b.stops(x => x.order(WRITE_ALARM, 9)));  // the alarm's time, while it is on
     b.order(DIVIDE, REF, 20 * ONE);  // one it doesn't run on is free
