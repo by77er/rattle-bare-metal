@@ -408,3 +408,55 @@ message_passing-no_order m writer p word value pointer luck_p hw hp elsewhere ab
     at_zero = ap (λ k. Weak.from_moment both k zero) floor ∙ looks_at-zero both
     all_later : Above zero both.writes
     all_later = later (omega here) (later here above)
+
+-- ## Store buffering
+--
+-- SB. One processor writes x and then reads y; another writes y and then reads x; and both reads may
+-- return what those addresses held before either wrote. Arm allows it -- without a barrier nothing
+-- orders a store before a load of a different address (DDI 0553, B7.2, on the absence of order between
+-- accesses to different addresses), and a store not yet visible to the other processor is what a store
+-- buffer holds. This memory allows it by the same mechanism as the relaxed message passing above: a
+-- processor's own store puts a moment into its view at that one address, so its position at every
+-- other address is still zero, and at moment zero an address holds what it held at the start.
+--
+-- Stated for one side. SB is this applied to both processors with x and y exchanged, which is why the
+-- other processor's view is left arbitrary: the reader's answer does not depend on what that processor
+-- has observed, only on what the reader itself has. It is also why this is weaker than it looks -- it
+-- says the relaxed outcome is *permitted*, which is the claim that matters, since a memory that
+-- forbade it would be promising more than the architecture does.
+pub store_buffering : (m : Memory) (other : View) (p q x y value_x value_y : ℕ)
+    → x < 2 ^ Store.depth → y < 2 ^ Store.depth → eqb x y ≡ false
+    → Above zero m.writes → zero < m.now
+    → (Weak.reads (Weak.written (Weak.written m Weak.fresh p x value_x false).0
+            other q y value_y false).0
+          (Weak.written m Weak.fresh p x value_x false).1 y zero false).0
+      ≡ Store.get Store.depth m.start y
+store_buffering m other p q x y value_x value_y hx hy elsewhere above here =
+    ap (Weak.held both y) at_zero ∙ held-above both y zero all_later
+  where
+    seen : View
+    seen = (Weak.written m Weak.fresh p x value_x false).1
+    both : Memory
+    both = (Weak.written (Weak.written m Weak.fresh p x value_x false).0
+              other q y value_y false).0
+    at_y : Store.get Store.depth seen.ahead y ≡ zero
+    at_y =
+        get-set_other Store.depth Tree.blank x y m.now hx hy
+            ((eqb-eq-false_iff x y).0 elsewhere)
+          ∙ get-blank Store.depth y
+    floor : Weak.position seen y ≡ zero
+    floor = zero-max (Store.get Store.depth seen.ahead y) ∙ at_y
+    at_zero : Weak.looks_at both seen y zero ≡ zero
+    at_zero = ap (λ k. Weak.from_moment both k zero) floor ∙ looks_at-zero both
+    all_later : Above zero both.writes
+    all_later = later (omega here) (later here above)
+
+-- LB has no companion here, and the reason is worth keeping. SB's relaxed outcome needs only that each
+-- processor's read looks *early* -- at a moment before the other's store -- and how early a read may
+-- look is a fact about views, which is what this memory is. LB's relaxed outcome needs the opposite:
+-- each read must return the other processor's store, so both stores must already be in memory when
+-- either read is served, while each program has its read first. That is a claim about the order the
+-- accesses are served in rather than about what a view permits, and this memory has no notion of
+-- program order at all -- it answers whatever the driver asks, in the order the driver asks it. LB
+-- therefore belongs to `ArmM.World.WeakBoard`'s moves, over a run that interleaves the two processors,
+-- and not here. Arm permits it (DDI 0553, B7.2); nothing below should be read as saying otherwise.
