@@ -1,0 +1,271 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- A loop that runs a command a number of times that the code does not know. The count lives in one of
+-- the frame's words for temporaries, so the loop needs no register of its own and no new instruction:
+-- its test is an ordinary term, taking one off the count is an ordinary command, and only the jump
+-- back makes it more than straight-line code. What is proved here is a run of the processor, in the
+-- shape that `Commands.runs` has, and not a piece of compiled code: MIR has no statement of this kind,
+-- and whatever is compiled to a loop of this sort has its own reason for the count being right.
+from ArmM.Machine.Sem use Implementation
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌<◌, ◌^◌
+use ThumbLowering.Assembly
+from ThumbLowering.Branching use as_leads, jumps, test_to, tests
+from ThumbLowering.Bytes use read_back, read_number, read_small, write_number
+from ThumbLowering.Commands use
+    CanRun, Command, Roomy, after, after_loaded, code_of, runs, with_bytes, ◌⨾◌
+from ThumbLowering.Computing use Computed
+from ThumbLowering.Evaluating use code, evaluates
+from ThumbLowering.Ground use Here, Sites
+from ThumbLowering.Ops use Loaded, Op, jump
+from ThumbLowering.Registers use upper
+from ThumbLowering.Spares use keep, kept_in, spare_at
+use ThumbLowering.Terms
+from ThumbLowering.Terms use Binary, Readable, Term, value
+from ThumbLowering.Walking use
+    Leads, Ready, all_bytes, arriving, bytes_joined, first_then, holding, onward, ready_apart
+from ThumbLowering.World use Places, World, covers
+from native.Bool use ltb, ltb-eq-false_iff, ltb-eq-true_iff
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- The test: 1 while a round is left to run, and 0 once the count has run out. `Branching.tests`
+-- wants a 1 or a 0 and nothing else, so the count itself will not do.
+abbrev pub left_in : ℕ → Term
+left_in n = Terms.binary Binary.is_below (Terms.number 0) (kept_in n)
+
+-- Taking one off the count, which is an ordinary command on an ordinary word of the frame.
+abbrev pub down : ℕ → Command
+down n = keep n (Terms.binary Binary.subtract (kept_in n) (Terms.number 1))
+
+-- One round: the body, and then one off the count.
+abbrev pub round : ℕ → Command → Command
+round n body = body ⨾ down n
+
+-- The code of the loop, at `at` and leaving at `out`. The test goes to R0, the jump over the body is
+-- taken when that is zero, and the last jump is back to the top.
+abbrev pub loop_ops : (n : ℕ) (body : Command) (at out : ℕ) → List Op
+loop_ops n body at out =
+    code Assembly.t0 (left_in n)
+    ++ (test_to out ++ (code_of body ++ (code_of (down n) ++ [ jump at ])))
+
+-- How much of that code there is: the test's 8 bytes and the jump's 4 are read off, and the two
+-- commands' are however long their code is. It depends neither on where the loop lies nor on where it
+-- goes, which is what a piece of compiled code has to promise.
+abbrev pub loop_bytes : (n : ℕ) (body : Command) → ℕ
+loop_bytes n body =
+    all_bytes (code Assembly.t0 (left_in n))
+    + (8 + (all_bytes (code_of body) + (all_bytes (code_of (down n)) + 4)))
+
+-- Only `code_of body` stands in the way of reading that off, so the joins are taken apart first.
+joined_five : (a b c d e : List Op)
+    → all_bytes (a ++ (b ++ (c ++ (d ++ e))))
+        ≡ all_bytes a + (all_bytes b + (all_bytes c + (all_bytes d + all_bytes e)))
+joined_five a b c d e =
+    bytes_joined a (b ++ (c ++ (d ++ e)))
+    ∙ ap (λ (m : ℕ). all_bytes a + m)
+        (bytes_joined b (c ++ (d ++ e))
+          ∙ ap (λ (m : ℕ). all_bytes b + m)
+              (bytes_joined c (d ++ e) ∙ ap (λ (m : ℕ). all_bytes c + m) (bytes_joined d e)))
+
+pub loop_sized : (n : ℕ) (body : Command) (at out : ℕ)
+    → all_bytes (loop_ops n body at out) ≡ loop_bytes n body
+loop_sized n body at out =
+    joined_five (code Assembly.t0 (left_in n)) (test_to out) (code_of body) (code_of (down n))
+      [ jump at ]
+    ∙ omega
+
+mod _ (base : ℕ) where
+  -- Memory once `k` rounds have run.
+  abbrev pub rounds : (n : ℕ) (body : Command) (k : ℕ) (bytes : ℕ → ℕ) → ℕ → ℕ
+  rounds n body zero bytes = bytes
+  rounds n body (suc k) bytes = rounds n body k (after base (round n body) bytes)
+
+mod _ {i : Implementation} {places : Places} {image : ℕ → ℕ} (sites : Sites i places) (w : World)
+    (base : ℕ) (n : ℕ) (body : Command) (Good : (ℕ → ℕ) → Type 0) where
+  -- What the loop asks of whoever uses it. `Good` is the caller's own invariant: everything the run
+  -- needs of memory at the top of a round, which a round has to leave standing. Carrying it as one
+  -- name rather than as a list of arguments is what keeps the induction below readable, since every
+  -- one of these has to hold again of the bytes after each round.
+  pub record Turning : Type 0 where
+    pub here : covers places.ram (base + spare_at n) 4 ≡ true
+    pub same : (base + spare_at n) % 2 ^ 32 ≡ base + spare_at n
+    pub roomy : Roomy body
+    pub loaded : (bytes : ℕ → ℕ) → Good bytes → Loaded places image (with_bytes w bytes)
+    pub can : (bytes : ℕ → ℕ) → Good bytes → CanRun base places body bytes
+    -- The body leaves the count alone. Nothing else of what it writes matters here.
+    pub keeps : (bytes : ℕ → ℕ)
+        → Good bytes
+        → read_number (after base body bytes) (base + spare_at n) 4
+            ≡ read_number bytes (base + spare_at n) 4
+    pub again : (bytes : ℕ → ℕ) → Good bytes → Good (after base (round n body) bytes)
+
+  mod _ (it : Turning) where
+    -- The count's four bytes are in the chip's memory for data, at an address that needs no
+    -- wrapping round.
+    spot : covers places.ram ((base + spare_at n) % 2 ^ 32) 4 ≡ true
+    spot = ap (λ (a : ℕ). covers places.ram a 4) it.same ∙ it.here
+
+    -- So reading it is a load that is allowed, and the test is a term that may be evaluated.
+    pub readable : (f : ℕ → ℕ) → Readable base f places.ram (left_in n)
+    readable f = (tt, (tt, spot))
+
+    pub roomy_down : Roomy (down n)
+    roomy_down = (omega, omega)
+
+    pub can_down : (f : ℕ → ℕ) → CanRun base places (down n) f
+    can_down f = (tt, ((tt, spot), tt), spot)
+
+    -- What the count says, as the 1 or 0 that the test leaves in R0.
+    said : (f : ℕ → ℕ) (k : ℕ)
+        → read_number f (base + spare_at n) 4 ≡ k
+        → value base f (left_in n) ≡ cond (ltb 0 k) 1 0
+    said f k is =
+        ap (λ (m : ℕ). cond (ltb 0 m) 1 0) (ap (λ (a : ℕ). read_number f a 4) it.same ∙ is)
+
+    pub at_zero : (f : ℕ → ℕ)
+        → read_number f (base + spare_at n) 4 ≡ 0
+        → value base f (left_in n) ≡ cond false 1 0
+    at_zero f is = said f 0 is ∙ ap (λ (t : Bool). cond t 1 0) ((ltb-eq-false_iff 0 0).1 omega)
+
+    pub more_left : (f : ℕ → ℕ) (k : ℕ)
+        → read_number f (base + spare_at n) 4 ≡ suc k
+        → value base f (left_in n) ≡ cond true 1 0
+    more_left f k is =
+        said f (suc k) is ∙ ap (λ (t : Bool). cond t 1 0) ((ltb-eq-true_iff 0 (suc k)).1 omega)
+
+    -- Four bytes hold a word, so a count that memory holds is one.
+    words_fit : 256 ^ 4 ≡ 2 ^ 32
+    words_fit = refl
+
+    one_less : (f : ℕ → ℕ) (k : ℕ)
+        → read_number f (base + spare_at n) 4 ≡ suc k
+        → k < 2 ^ 32
+        → value base f (Terms.binary Binary.subtract (kept_in n) (Terms.number 1)) ≡ k
+    one_less f k is fits =
+        ap (λ (m : ℕ). Terms.apply Binary.subtract m (1 % 2 ^ 32))
+          (ap (λ (a : ℕ). read_number f a 4) it.same ∙ is)
+        ∙ omega fits
+
+    -- And so the second command of a round takes the count from `suc k` to `k`.
+    pub counted : (f : ℕ → ℕ) (k : ℕ)
+        → ((j : ℕ) → f j < 256)
+        → read_number f (base + spare_at n) 4 ≡ suc k
+        → read_number (after base (down n) f) (base + spare_at n) 4 ≡ k
+    counted f k small is =
+        let fits : k < 2 ^ 32 =
+          omega (read_small f (base + spare_at n) 4 small, words_fit, is) in
+        ap (λ (g : ℕ → ℕ). read_number g (base + spare_at n) 4)
+          (ap
+              (λ (a : ℕ).
+                write_number f a 4
+                  (value base f (Terms.binary Binary.subtract (kept_in n) (Terms.number 1))))
+              it.same
+            ∙ ap (λ (v : ℕ). write_number f (base + spare_at n) 4 v) (one_less f k is fits))
+        ∙ read_back f (base + spare_at n) k fits
+
+    mod _ (at out : ℕ) (ready : Ready places image at (loop_ops n body at out)) where
+      abbrev front : List Op
+      front = code Assembly.t0 (left_in n)
+
+      abbrev rest_of_it : List Op
+      rest_of_it = test_to out ++ (code_of body ++ (code_of (down n) ++ [ jump at ]))
+
+      abbrev from_body : List Op
+      from_body = code_of body ++ (code_of (down n) ++ [ jump at ])
+
+      abbrev from_count : List Op
+      from_count = code_of (down n) ++ [ jump at ]
+
+      -- The run that ends the loop: the count is nothing, so the test jumps out and memory is as it
+      -- was left by the last round.
+      pub exits : (x : Here) (f : ℕ → ℕ)
+          → Good f
+          → read_number f (base + spare_at n) 4 ≡ 0
+          → x.pc.val ≡ at
+          → x.general.g11.val ≡ base
+          → Leads i places x (with_bytes w f) out (with_bytes w f) λ y. upper y ≡ upper x
+      exits x f good counts there is =
+          onward {image = image} front rest_of_it x
+            (λ y. Computed x y Assembly.t0 (value base f (left_in n)))
+            (subst (λ (m : ℕ). Ready places image m (loop_ops n body at out)) (sym there) ready)
+            (λ ready_front.
+              evaluates sites (with_bytes w f) (it.loaded f good) base (left_in n) Assembly.t0 x
+                omega ready_front (readable f) is)
+            λ y made ready_rest.
+              holding (λ _ then. then ∙ made.above)
+                (as_leads (
+                  tests sites false out y (with_bytes w f) (it.loaded f good)
+                    (ready_apart places image y.pc.val (test_to out) from_body ready_rest).0
+                    (made.is ∙ at_zero f counts)))
+
+      -- One round: the test falls through, the body runs, the count goes down by one, and the jump
+      -- is back to the top.
+      pub one_round : (k : ℕ) (x : Here) (f : ℕ → ℕ)
+          → Good f
+          → read_number f (base + spare_at n) 4 ≡ suc k
+          → x.pc.val ≡ at
+          → x.general.g11.val ≡ base
+          → Leads i places x (with_bytes w f) at (with_bytes w (after base (round n body) f))
+              λ y. upper y ≡ upper x
+      one_round k x f good counts there is =
+          onward {image = image} front rest_of_it x
+            (λ y. Computed x y Assembly.t0 (value base f (left_in n)))
+            (subst (λ (m : ℕ). Ready places image m (loop_ops n body at out)) (sym there) ready)
+            (λ ready_front.
+              evaluates sites (with_bytes w f) (it.loaded f good) base (left_in n) Assembly.t0 x
+                omega ready_front (readable f) is)
+            λ y made ready_rest.
+              onward {image = image} (test_to out) from_body y (λ z. upper z ≡ upper y) ready_rest
+                (λ ready_test.
+                  arriving omega
+                    (as_leads (
+                      tests sites true out y (with_bytes w f) (it.loaded f good) ready_test
+                        (made.is ∙ more_left f k counts))))
+                λ z above_y ready_from_body.
+                  onward {image = image} (code_of body) from_count z (λ q. upper q ≡ upper z)
+                    ready_from_body
+                    (λ ready_it.
+                      runs sites base body z (with_bytes w f) it.roomy (it.loaded f good) ready_it
+                        (it.can f good)
+                        (ap (λ u. u.g11.val) above_y ∙ ap (λ u. u.g11.val) made.above ∙ is))
+                    λ q above_z ready_from_count.
+                      onward {image = image} (code_of (down n)) [ jump at ] q
+                        (λ r. upper r ≡ upper q) ready_from_count
+                        (λ ready_down.
+                          runs sites base (down n) q (with_bytes w (after base body f)) roomy_down
+                            (after_loaded sites base body (with_bytes w f) (it.loaded f good)
+                              (it.can f good))
+                            ready_down (can_down (after base body f))
+                            (ap (λ u. u.g11.val) above_z
+                              ∙ ap (λ u. u.g11.val) above_y
+                              ∙ ap (λ u. u.g11.val) made.above
+                              ∙ is))
+                        λ r above_q ready_jump.
+                          holding (λ _ then. then ∙ above_q ∙ above_z ∙ above_y ∙ made.above)
+                            (as_leads (
+                              jumps sites at r (with_bytes w (after base (round n body) f))
+                                (after_loaded sites base (down n)
+                                  (with_bytes w (after base body f))
+                                  (after_loaded sites base body (with_bytes w f)
+                                    (it.loaded f good) (it.can f good))
+                                  (can_down (after base body f)))
+                                ready_jump))
+
+      -- And so the whole loop, by how many rounds are left to run.
+      pub turning : (k : ℕ) (x : Here) (f : ℕ → ℕ)
+          → Good f
+          → read_number f (base + spare_at n) 4 ≡ k
+          → x.pc.val ≡ at
+          → x.general.g11.val ≡ base
+          → Leads i places x (with_bytes w f) out (with_bytes w (rounds base n body k f))
+              λ y. upper y ≡ upper x
+      turning zero x f good counts there is = exits x f good counts there is
+      turning (suc k) x f good counts there is =
+          first_then (one_round k x f good counts there is) λ y back above.
+            holding (λ _ then. then ∙ above)
+              (turning k y (after base (round n body) f) (it.again f good)
+                (counted (after base body f) k
+                  (after_loaded sites base body (with_bytes w f) (it.loaded f good)
+                    (it.can f good)).small
+                  (it.keeps f good ∙ counts))
+                back (ap (λ u. u.g11.val) above ∙ is))

@@ -26,6 +26,7 @@ It takes Rattle's MIR straight to Thumb, for targets with 32- or 64-bit pointers
 | `Reading`, `Putting`, `Addressing`, `Straight`, `Filling`, `Transfers` | Operands, places, assignments, loads and stores | proved |
 | `Devices`, `Touching` | Calls of [`platform`](../platform) that read or write a device register, as one load or store each | proved |
 | `Branching` | Jumps, tests, and runs that are known only for so many steps | proved |
+| `Rounds` | A loop that runs a command a number of times the code does not know, counting in a word of the frame | proved; nothing compiles to one yet |
 | `Switching` | Whether a number is one of a switch arm's keys, as a term | proved |
 | `Frames`, `Threads` | The code that enters and leaves a frame, and runs of a whole MIR program through its calls | proved |
 | `Instances`, `Passing` | Each copy of a generic function with its homes, and arguments written for a function that is called | proved |

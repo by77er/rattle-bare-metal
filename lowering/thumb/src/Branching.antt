@@ -15,7 +15,7 @@ from ThumbLowering.Ops use Loaded, Op, byte, does, jump, skip
 from ThumbLowering.Registers use upper
 from ThumbLowering.Steps use past
 from ThumbLowering.Walking use
-    Goes, Ready, goes_both, goes_grow, goes_past, one_step, stays, steps_on
+    Goes, Leads, Ready, goes_both, goes_grow, goes_past, one_step, stays, steps_on
 from ThumbLowering.World use Goes_on, Places, World, goes_nowhere, on_and_on
 from native.Bool use eqb, eqb-eq-false_iff, eqb-eq-true_iff
 from std.Bool use Bool, cond, false, not, true
@@ -70,6 +70,19 @@ pub record Jumped (i : Implementation) (places : Places) (x : Here) (w : World) 
   pub goes : Goes i places (suc steps) x w y w
   pub there : y.pc.val ≡ to
   pub above : upper y ≡ upper x
+
+mod _ {i : Implementation} {places : Places} where
+  -- A jump is a run that ends where it went, leaving memory and the upper registers as they were.
+  pub as_leads : {x : Here} {w : World} {to : ℕ}
+      → Jumped i places x w to
+      → Leads i places x w to w λ y. upper y ≡ upper x
+  as_leads it = record {
+    steps = suc it.steps;
+    y = it.y;
+    goes = it.goes;
+    there = it.there;
+    holds = it.above;
+  }
 
 -- With 0 or 1 in R0: on for 1, and to `other` for 0.
 abbrev pub test_to : ℕ → List Op

@@ -184,6 +184,18 @@ mod _ {i : Implementation} {places : Places} where
         arriving (ap (λ n. n + all_bytes c) at ∙ omega (bytes_joined a c))
           (second y holds (subst (λ n. Ready places image n c) (sym at) ready_c))
 
+  -- The same, where the second piece may end anywhere, a jump of its own included.
+  pub onward : {image : ℕ → ℕ} {w v u : World} {to : ℕ} {Q : Here → Type 0} (a c : List Op)
+      (x : Here) (P : Here → Type 0)
+      → Ready places image x.pc.val (a ++ c)
+      → (Ready places image x.pc.val a → Leads i places x w (x.pc.val + all_bytes a) v P)
+      → ((y : Here) → P y → Ready places image y.pc.val c → Leads i places y v to u Q)
+      → Leads i places x w to u Q
+  onward {image} a c x P ready first second =
+      let (ready_a, ready_c) = ready_apart places image x.pc.val a c ready in
+      first_then (first ready_a) λ y at holds.
+        second y holds (subst (λ n. Ready places image n c) (sym at) ready_c)
+
 only_more : (op : Op) (x : Here) (w : World) → Goes_on w (effect op x w).1
 only_more (device true size t n) x w = record { more = [ _ ]; is = refl; answers_are = refl }
 only_more (device false size t n) x w = record { more = [ _ ]; is = refl; answers_are = refl }
