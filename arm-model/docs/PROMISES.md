@@ -29,20 +29,47 @@ nothing in the design stops the next one from doing so.
 
 ## What closing it would take
 
-One mechanism is known to work, and it is not the one this repository's own notes guessed at. Running a
-processor ahead of an unanswered load is impossible as long as `Prog`'s `ask q k` hands the
-continuation an `Answer q` it does not have. The way round that is to **guess**:
+**Corrected on 1 January 2027, after the decision to do it and before any of it was built.** The
+mechanism below is not the one the first draft of this document described, and the difference matters
+enough to record both. The first draft said: guess the value a read returns, record the guess as a
+promise, and count a run only if a later write justified the guess. That works, but it is the harder
+of the two ways and it changes how every read behaves. What follows is simpler and touches reads not
+at all.
 
-1. At an `ask` whose request is a read, answer it from a guessed value rather than from memory -- luck
-   can supply the guess, so `Prog` itself does not change.
-2. Record the guess in `WeakBoard.Machine` as an outstanding promise: address, value, who, when.
-3. A later write discharges a promise if it justifies the value that was guessed.
+Running a processor ahead of an unanswered load is impossible either way, as long as `Prog`'s
+`ask q k` hands the continuation an `Answer q` it does not have. But the reordering LB needs can be
+had from the *other* side. A processor does not need to read late; it needs its **write to land
+early**.
+
+1. A processor may promise a write: the write goes into memory now, stamped at the present moment, as
+   though it had already been performed, and the obligation is recorded in `WeakBoard.Machine`.
+2. Other processors read it like any other write. Nothing about reading changes.
+3. The obligation is discharged when that processor actually performs that store, in its own program
+   order, where it was always going to.
 4. A run counts only if every promise it made was discharged.
 
-Step 4 is the cost, and it is permanent rather than one-off. The model stops being *every run is a run
-of the machine* and becomes *a run is a run of the machine if its promises came good*. **Every
-run-level theorem gains that as a hypothesis**, for good, in the same way that `Addressed` and `Below`
-are carried through the memory laws now.
+LB follows directly. Each processor promises its store, the other reads it, and each then performs the
+store it promised. `Prog` does not change, reads do not change, and no value is ever guessed.
+
+### The part the first draft missed: out of thin air
+
+Fulfilment alone is not enough, and this is the real cost rather than step 4. Consider: one processor
+promises `x = 1`; the other reads `x`, sees 1 and writes `y = 1`; the first reads `y`, sees 1, and
+writes `x = 1`, discharging its promise. Every promise was kept, and the value 1 was invented. Arm
+forbids that, so a model admitting it would permit an outcome the hardware does not have -- by the rule
+stated under *What it buys*, the unsound direction, however permissive it looks.
+
+Excluding it needs **certification**: a processor may promise a write only if, from the state it is in
+when it promises, it could reach that store on its own -- no other processor moving, no further
+promises. Here that is expressible, because a run is a list of choices: certification is that some list
+of `Choice.run p` moves, from the machine with the promise taken back out, has `p` perform that store.
+It is an existential over lists, so it is a proof obligation rather than anything computed.
+
+So a run-level theorem carries **two** clauses rather than one: every promise fulfilled, and every
+promise certified when it was made. That is more than the decision was taken on and is written here
+plainly for that reason. It is not more *machinery* -- the promise list is the same list -- but it is a
+second hypothesis on every theorem about runs, and certification is the harder of the two to discharge
+in any particular proof.
 
 ### How much code
 
@@ -91,6 +118,28 @@ about what is built next.
   show what goes wrong without one.
 - It is the difference between "as weak as Arm allows" being a claim and being a slogan. `SCOPE.md`
   now has to qualify it, and that qualification is permanent without this.
+
+### The rule that decides which way a gap may err
+
+**Permissive is only safe when the permitted outcome is one the hardware actually has.**
+
+Most of this model's gaps are deliberately permissive: a memory that allows more than the chip does
+costs proving power and keeps every proof true of the chip. That makes "let it vary" look like the
+safe answer to any gap, and for the sub-word writes and the missing address dependencies it is. It is
+not a general rule, and reading it as one is how a gap comes to err the wrong way.
+
+A reply of *any value* asserts that the machine has an outcome for every value. Where the hardware
+answers deterministically -- or faults -- that is a claim about outcomes the part does not have, and a
+proof may then rest on one of them. The test to apply is not "does this permit more?" but "is each
+thing it now permits something the chip can do?".
+
+Coprocessor 5 is the worked example. A Non-secure access to it stops the model, and answering *any
+value* looks like the faithful, permissive repair; the hardware takes a No-coprocessor UsageFault every
+time, so `varies` would let someone prove such an access returns something. The mirror case is CPPWR,
+where the cheap repair errs the other way: accepting the write and keeping the coprocessor's state
+asserts the machine never loses it, when the architecture says it may. Two gaps, two cheap repairs,
+unsound in opposite directions. The out-of-thin-air problem above is the same rule again, in the
+largest instance: a promise mechanism without certification permits runs the hardware has not got.
 - **The class of result it unlocks is the one a verification project wants.** While the model may be
   stricter than the architecture, no theorem of the form *the machine cannot do X* can be trusted of
   real hardware. Only *permits* results are safe, and those are the weaker half. This is the strongest
@@ -100,6 +149,13 @@ Against that: it buys nothing for items 1, 3, 4 or 5 of `HANDOFF.md`, and the pr
 sufficient for everything proved so far.
 
 ## The decision
+
+**Taken on 1 January 2027: option 1, do it**, before the device views and the stepping, paying the
+hypothesis on every run-level theorem from here on. What follows is the trade as it was put, kept
+because the reasoning still applies and because two things have changed since: the mechanism is the
+write-promising one above rather than the read-guessing one first written here, and certification
+turned out to be a second hypothesis that the decision was not taken on. Both were found before any of
+it was built, and both are recorded above rather than discovered later.
 
 1. **Do it**, before the device views and the stepping, and pay the hypothesis on every run-level
    theorem from here on.
