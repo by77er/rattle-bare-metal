@@ -451,12 +451,24 @@ store_buffering m other p q x y value_x value_y hx hy elsewhere above here =
     all_later : Above zero both.writes
     all_later = later (omega here) (later here above)
 
--- LB has no companion here, and the reason is worth keeping. SB's relaxed outcome needs only that each
--- processor's read looks *early* -- at a moment before the other's store -- and how early a read may
--- look is a fact about views, which is what this memory is. LB's relaxed outcome needs the opposite:
--- each read must return the other processor's store, so both stores must already be in memory when
--- either read is served, while each program has its read first. That is a claim about the order the
--- accesses are served in rather than about what a view permits, and this memory has no notion of
--- program order at all -- it answers whatever the driver asks, in the order the driver asks it. LB
--- therefore belongs to `ArmM.World.WeakBoard`'s moves, over a run that interleaves the two processors,
--- and not here. Arm permits it (DDI 0553, B7.2); nothing below should be read as saying otherwise.
+-- LB has no companion here, and the reason is not the one first written down. SB's relaxed outcome
+-- needs only that each processor's read looks *early* -- at a moment before the other's store -- and
+-- how early a read may look is a fact about views, which is what this memory is. LB's needs the
+-- opposite: each read must return the other processor's store, so both stores must be in memory
+-- before either read is satisfied, while each program has its read first.
+--
+-- **This memory cannot do that, and Arm can.** Two things make it impossible together, and neither is
+-- an oversight that a lemma would fix. `from_moment` bounds a read by `m.now`: the modulus is
+-- `suc (m.now - from)`, so however lucky a read is it looks at some moment between its position and
+-- the present, never later. And `ArmM.World.WeakBoard.go_on` serves a program's accesses strictly in
+-- the order the program asks them, since `ask q k` serves `q` before it continues with `k a`. So in
+-- any run, a load is served at some moment and can only see stores stamped at or before it, while the
+-- store LB needs it to see is stamped later. The outcome is unreachable.
+--
+-- Arm permits it: without a barrier or a dependency nothing orders a store before a load of another
+-- address (DDI 0553, B7.2), and multi-copy atomicity does not forbid LB -- it forbids the IRIW-shaped
+-- outcomes, which is a different cycle. So on this litmus test the model is **stricter than the
+-- architecture**, which is the unsound direction, the same class of fault as a first write stamped
+-- zero. `SCOPE.md` under *Memory order* records what it costs to close and what it does not spoil:
+-- no theorem here is wrong, because none of them claims the machine forbids anything, but the
+-- module's claim to be as weak as Arm allows now has a known exception and should be read with it.
