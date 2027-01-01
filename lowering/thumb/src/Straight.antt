@@ -38,13 +38,14 @@ from ThumbLowering.Operators use Delivers
 from ThumbLowering.Putting use Elsewhere, PutsValue, put, put_right, put_wide
 from ThumbLowering.Reaches use Reaches, ends, faulted, faults, faults-bind, returned
 from ThumbLowering.Reading use
-    Shows, is_read, operand_number, operand_right, scalar_found, scalar_of, typed_found
+    Shows, constant_wide, is_read, operand_number, operand_right, scalar_found, scalar_of,
+    typed_found
 from ThumbLowering.Wides use Wide, fetch, number_at, put_number
-from native.Bool use eqb-eq-true_iff
+from native.Bool use eqb-eq-true_iff, ltb
 from native.List use get_elem?
 from native.Nat use mod-eq_of_lt, suc_inj
 from std.Bool use Bool, cond, false, false≢true, not, true, true≢false
-from std.List use List, ◌∷◌
+from std.List use List, [], ◌∷◌
 from std.Logic use inl, inr, ◌⊎◌
 from std.Option use Option, none, some, some-injective
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
@@ -143,6 +144,18 @@ mod _ (context : Context) (homes : List Home) where
                         λ row. fields_code context homes home target fields row sources
               | some _ ↦ none
             ]
+  -- A value with no tag has only the variant that the shape names, so its number is known already.
+  compute home target (Rvalue.variant_of o) =
+      bind (source_home homes o) λ source.
+        bind (shape_of context.declarations source.type) λ shape.
+          elim shape.tags [
+            | [] ↦
+                bind shape.untagged λ chosen.
+                  bind (only_if (ltb chosen (2 ^ 32)) tt) λ _.
+                    bind (numeric context.declarations.target home.type)
+                      λ span. some (put_number span (at_home home) (constant_wide chosen))
+            | _ ↦ none
+          ]
   compute home target _ = none
 
   -- There is none for control flow, and for what isn't compiled yet.

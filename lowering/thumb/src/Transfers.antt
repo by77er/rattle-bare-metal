@@ -7,11 +7,13 @@ from RattleDenotation.Denotation use
 from RattleDenotation.Expressions use
     Locals, evaluate, needed_align, read, store_action, with_place
 from RattleDenotation.Operations use Call, Op, on_memory
+from RattleIntegers.Integer use pos
 from RattleLanguage.Bytes use Bytes
 from RattleLanguage.Layout use layout_of, shape_of
 from RattleLanguage.Layout.Scalars use Layout, is_byte
 from RattleLanguage.Layout.Shapes use
-    Field, Shape, encode_fields, encode_variant, is_number, tag_of_variant, with_tag
+    Field, Shape, aggregate_layout, encode_fields, encode_variant, is_number, tag_of_variant,
+    with_tag
 use RattleLanguage.MemoryOp
 from RattleLanguage.Options use bind, only_if, traverse
 from RattleLanguage.Proofs.Bytes use same_type_iff
@@ -19,7 +21,7 @@ from RattleLanguage.Proofs.Copying use copies_lose, ignores_nans
 from RattleLanguage.Proofs.Information use ByteBelow
 from RattleLanguage.Proofs.Options use bind_found, only_if_found
 use RattleLanguage.Syntax
-from RattleLanguage.Syntax use Local, Operand, Place, Rvalue, Statement, Ty
+from RattleLanguage.Syntax use Local, Operand, Place, Rvalue, Statement, Ty, u32
 from RattleLanguage.Target use Target, little_endian
 from RattleLanguage.Types use Concrete, same_type, variants_of
 from RattleLanguage.Value use
@@ -42,23 +44,30 @@ from ThumbLowering.Filling use Filled, all_laid, fills
 from ThumbLowering.Layouts use
     aggregate_is, aggregate_size, extracted, field_held, field_laid, good_shape
 from ThumbLowering.Numbers use Span, length_of, number_of, numeric
-from ThumbLowering.Putting use PutsValue, away, numeric_size, put, put_right
+from ThumbLowering.Putting use PutsValue, away, numeric_size, put, put_right, put_wide
 from ThumbLowering.Reaches use
     Reaches, chooses, ends, faulted, faults, faults-bind, misuses, reaches-bind, remembers, returned
-from ThumbLowering.Reading use is_read
+from ThumbLowering.Reading use constant_wide, is_read
 from ThumbLowering.Straight use
     Agrees, assigns_binary, assigns_cast, assigns_operand, assigns_unary, compute, fields_code,
     finishes, shows_all, straight
 from ThumbLowering.Terms use Term
 from ThumbLowering.Wides use fetch, fetches, put_number, puts
-from native.Bool use eqb, eqb-eq-true_iff
+from native.Bool use eqb, eqb-eq-true_iff, ltb
 from native.List use get_elem?
 from native.Nat use mod-eq_of_lt, suc_inj
 from std.Bool use Bool, cond, false, false≢true, not, true
-from std.List use List
+from std.List use List, [], ◌∷◌
 from std.Logic use inl, inr, ◌⊎◌
 from std.Option use Option, none, none-ne-some, some, some-injective
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- What MIR makes of the value it reads for a `variant_of`: the variant's number, or a fault.
+abbrev which_variant : Value → Option Action
+which_variant = elim [
+  | aggregate _ variant _ ↦ gives (Value.int u32 (pos variant))
+  | _ ↦ none
+]
 
 -- Two numbers that are the same have the same bytes.
 same_bytes : (f g : ℕ → ℕ) (a b n : ℕ)
@@ -761,6 +770,186 @@ mod _ (s : Setting) (little : s.context.declarations.target.endianness ≡ littl
             type_is shape_is no_tag fields_is types_is row_is command refl
       by_tag own shape (some n) own_is type_is shape_is has_tag code = absurd (none-ne-some c code)
 
+  -- ## Which variant a value holds
+
+  assigns_variant_of :
+      {bytes : ℕ → ℕ} {locals : Locals} {blocks : Memory} (x : Local) (home : Home) (o : Operand)
+      (c : Command)
+      → IsHome s (suc x) home
+      → compute s.context s.homes home x (Rvalue.variant_of o) ≡ some c
+      → Matches s bytes locals blocks
+      → Agrees s little
+          (run_statement s.context s.types (Statement.assign x (Rvalue.variant_of o)) locals)
+          c bytes blocks
+  assigns_variant_of {bytes} {locals} {blocks} x home (Operand.constant _ _) c home_is never
+        matches =
+      absurd (none-ne-some c never)
+  assigns_variant_of {bytes} {locals} {blocks} x home (Operand.copy y) c home_is compiled matches =
+      let (source, source_is, after_source) = bind_found (get_elem? s.homes (suc y)) _ compiled in
+      let (shape, shape_is, after_shape) =
+        bind_found (shape_of s.context.declarations source.type) _ after_source in
+      by_tags source shape shape.tags source_is shape_is refl after_shape
+    where
+      -- MIR is at fault, whatever the code does.
+      faulting : evaluate s.context locals (Rvalue.variant_of (Operand.copy y)) ≡ none
+          → Agrees s little
+              (run_statement s.context s.types
+                (Statement.assign x (Rvalue.variant_of (Operand.copy y))) locals)
+              c bytes blocks
+      faulting is = inl (blocks,
+          faults-bind (finish_with s.context s.types locals x)
+            (faults (ap (λ (a : Option Action). root (run_action a)) is ∙ root-node fault)))
+
+      -- MIR hands the variant's number to the assignment, and the code has put it in the home.
+      giving : (v : Value)
+          → evaluate s.context locals (Rvalue.variant_of (Operand.copy y)) ≡ gives v
+          → PutsValue s little (s.base + home.offset) home.layout v bytes c
+          → Agrees s little
+              (run_statement s.context s.types
+                (Statement.assign x (Rvalue.variant_of (Operand.copy y))) locals)
+              c bytes blocks
+      giving v is puts =
+          subst (λ (t : Tree (Op ⊕ Call) Flow). Agrees s little t c bytes blocks)
+            (sym
+              (ap (λ (a : Option Action). run_action a >>= finish_with s.context s.types locals x) is
+                ∙ pure-bind v _))
+            (finishes s little {bytes = bytes} {locals = locals} {blocks = blocks} x home v c home_is
+              matches puts)
+
+      -- With no tags, the only variant a value can hold is the untagged one.
+      variant_chosen : (source : Home) (shape : Shape) (chosen : ℕ) (own : Concrete) (held : ℕ)
+          (vals : Values) (nans : ℕ) (encoded : Bytes) (b : Bool)
+          → shape.tags ≡ []
+          → shape.untagged ≡ some chosen
+          → same_type own source.type ≡ b
+          → (aggregate_layout s.context.declarations.target source.type shape).encode nans
+              (aggregate own held vals)
+            ≡ some encoded
+          → held ≡ chosen
+      variant_chosen source shape chosen own held vals nans encoded false no_tags untagged other
+            encodes =
+          absurd (none-ne-some encoded
+            (sym
+              (ap
+                (λ (t : Bool).
+                  cond t
+                    (encode_variant s.context.declarations.target source.type shape nans held vals)
+                    none)
+                other)
+            ∙ encodes))
+      variant_chosen source shape chosen own held vals nans encoded true no_tags untagged alike
+            encodes =
+          let variant_is :
+              encode_variant s.context.declarations.target source.type shape nans held vals
+              ≡ some encoded =
+            sym
+              (ap
+                (λ (t : Bool).
+                  cond t
+                    (encode_variant s.context.declarations.target source.type shape nans held vals)
+                    none)
+                alike)
+            ∙ encodes in
+          let (fs, fs_is, more) = bind_found (get_elem? shape.variants held) _ variant_is in
+          let (plain, plain_is, tagged) = bind_found (encode_fields nans fs vals) _ more in
+          sym
+            ((eqb-eq-true_iff chosen held).0
+              (sym (ap (is_number held) untagged)
+                ∙ (only_if_found (is_number held shape.untagged) plain
+                    (sym
+                      (ap
+                        (λ (t : Option ℕ).
+                          with_tag s.context.declarations.target source.type shape held plain t)
+                        (ap (λ (l : List (Option ℕ)). bind (get_elem? l held) λ (t : Option ℕ). t)
+                          no_tags))
+                    ∙ tagged)).0))
+
+      -- Whether the source holds an aggregate at all.
+      by_value : (source : Home) (shape : Shape) (chosen : ℕ) (span : Span) (found : Option Value)
+          → IsHome s (suc y) source
+          → shape_of s.context.declarations source.type ≡ some shape
+          → shape.tags ≡ []
+          → shape.untagged ≡ some chosen
+          → ltb chosen (2 ^ 32) ≡ true
+          → numeric s.context.declarations.target home.type ≡ some span
+          → put_number span (at_home home) (constant_wide chosen) ≡ c
+          → locals y ≡ found
+          → Agrees s little
+              (run_statement s.context s.types
+                (Statement.assign x (Rvalue.variant_of (Operand.copy y))) locals)
+              c bytes blocks
+      by_value source shape chosen span none source_is shape_is no_tags untagged small_enough
+            span_is command given =
+          faulting (ap (λ (u : Option Value). bind u which_variant) given)
+      by_value source shape chosen span (some (aggregate own held vals)) source_is shape_is no_tags
+            untagged small_enough span_is command given =
+          let has = matches.shown y source (aggregate own held vals) source_is given in
+          let (_, encodes) =
+            aggregate_is s.context.declarations source.type source.layout shape has.nans own held
+              vals has.encoded ((plan s).each (suc y) source source_is).laid shape_is has.is in
+          let same : held ≡ chosen =
+            variant_chosen source shape chosen own held vals has.nans has.encoded
+              (same_type own source.type) no_tags untagged refl encodes in
+          let few_chosen : chosen < 2 ^ 32 = grind_qf only small_enough in
+          giving (Value.int u32 (pos held))
+            (ap (λ (u : Option Value). bind u which_variant) given)
+            (subst
+              (λ (k : ℕ).
+                PutsValue s little (s.base + home.offset) home.layout (Value.int u32 (pos k)) bytes
+                  c)
+              (sym same)
+              (subst
+                (PutsValue s little (s.base + home.offset) home.layout (Value.int u32 (pos chosen))
+                  bytes)
+                command
+                (put_wide s little {bytes = bytes} home.type home.layout span (at_home home)
+                  (s.base + home.offset) (constant_wide chosen) (Value.int u32 (pos chosen)) span_is
+                  ((plan s).each (suc x) home home_is).laid matches.small
+                  (record {
+                    low_reads = tt;
+                    high_reads = tt;
+                    low_few = omega;
+                    high_few = omega;
+                    low_depth = omega;
+                    high_depth = omega;
+                  })
+                  (λ sized few.
+                    ap (λ (n : ℕ). n % 256 ^ length_of span) (omega only few_chosen))
+                  (home_steady s (suc x) home (s.base + home.offset) home.layout.size bytes
+                    home_is))))
+      by_value source shape chosen span (some _) source_is shape_is no_tags untagged small_enough
+            span_is command given =
+          faulting (ap (λ (u : Option Value). bind u which_variant) given)
+
+      -- Whether the shape has any tag to read.
+      by_tags : (source : Home) (shape : Shape) (tags : List (Option ℕ))
+          → IsHome s (suc y) source
+          → shape_of s.context.declarations source.type ≡ some shape
+          → shape.tags ≡ tags
+          → elim tags [
+              | [] ↦
+                  bind shape.untagged λ chosen.
+                    bind (only_if (ltb chosen (2 ^ 32)) tt) λ _.
+                      bind (numeric s.context.declarations.target home.type)
+                        λ span. some (put_number span (at_home home) (constant_wide chosen))
+              | _ ↦ none
+            ] ≡ some c
+          → Agrees s little
+              (run_statement s.context s.types
+                (Statement.assign x (Rvalue.variant_of (Operand.copy y))) locals)
+              c bytes blocks
+      by_tags source shape [] source_is shape_is no_tags code =
+          let (chosen, untagged, after_chosen) = bind_found shape.untagged _ code in
+          let (_, guard, after_guard) =
+            bind_found (only_if (ltb chosen (2 ^ 32)) tt) _ after_chosen in
+          let (span, span_is, command) =
+            bind_found (numeric s.context.declarations.target home.type) _ after_guard in
+          by_value source shape chosen span (locals y) source_is shape_is no_tags untagged
+            (only_if_found (ltb chosen (2 ^ 32)) tt guard).0 span_is (some-injective _ _ command)
+            refl
+      by_tags source shape (first ∷ rest) source_is shape_is no_tags code =
+          absurd (none-ne-some c code)
+
   -- ## Stores
 
   -- MIR chooses the bits of a value's NaNs, if it has any. They can be those that the chip has.
@@ -1080,6 +1269,9 @@ mod _ (s : Setting) (little : s.context.declarations.target.endianness ≡ littl
             to o c home_is computing matches
       by_rvalue home home_is (Rvalue.load place) computing =
           assigns_load {bytes = bytes} {locals = locals} {blocks = blocks} x home place c home_is
+            computing matches
+      by_rvalue home home_is (Rvalue.variant_of o) computing =
+          assigns_variant_of {bytes = bytes} {locals = locals} {blocks = blocks} x home o c home_is
             computing matches
       by_rvalue home home_is (Rvalue.construct ty variant sources) computing =
           assigns_construct {bytes = bytes} {locals = locals} {blocks = blocks} x home ty variant
