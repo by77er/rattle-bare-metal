@@ -136,6 +136,12 @@ antt fmt src/Further.antt
 ../tools/unused.py                                   # removes imports that nothing uses
 ```
 
+Run `unused.py` **in the library's folder**, never in `lowering`: it looks at `src/*.antt` relative to
+where it is run, and from `lowering` that matches nothing. It used to print nothing and exit 0 there,
+which reads exactly like a clean run; it now stops with a message instead. Don't run `antt fmt` over a
+file you have not changed — the sources here are not in its layout, and it rewrites about half the
+lines of a large one.
+
 ## Pitfalls
 
 - **Recheck `rp2350` after every pull.** Other work adds devices to the chip's model, and `Happenings`, `Board` and `Preparing` speak of all of them. Don't write a list of cases over `Resets.Name`, since it grows.

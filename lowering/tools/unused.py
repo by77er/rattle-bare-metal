@@ -1,9 +1,13 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
 """Remove the names that AnTT says a file imports and never uses. Run it in a library's folder, such as
-thumb, with `antt` on the PATH. It changes src/*.antt and prints how many lines still have a warning."""
-import re,subprocess,glob,collections
-for f in sorted(glob.glob('src/*.antt')):
+thumb, with `antt` on the PATH. It changes src/*.antt and prints how many lines still have a warning.
+It stops if there is no src to look at, so that the wrong folder cannot look like a clean run."""
+import re,subprocess,glob,collections,sys
+files=sorted(glob.glob('src/*.antt'))
+if not files:
+    sys.exit('unused.py: no src/*.antt here. Run it in a library folder, such as lowering/thumb.')
+for f in files:
     for _ in range(3):
         o=subprocess.run(['antt','check',f],capture_output=True,text=True); o=o.stdout+o.stderr
         bad=collections.defaultdict(set)

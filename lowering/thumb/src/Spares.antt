@@ -17,8 +17,7 @@ from ThumbLowering.Bytes use
 from ThumbLowering.Commands use CanRun, Command, Roomy, after, store
 from ThumbLowering.Copies use Keeps
 from ThumbLowering.Homes use Home, has_still
-from ThumbLowering.Matching use
-    IsHome, Matches, Setting, Taken, homes_from, plan, returns_from, spares
+from ThumbLowering.Matching use IsHome, Matches, Setting, Taken, plan, returns_from, spares
 from ThumbLowering.Reaching use covered, covering
 from ThumbLowering.World use covers
 use ThumbLowering.Terms

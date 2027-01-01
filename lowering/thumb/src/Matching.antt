@@ -11,7 +11,7 @@ from ThumbLowering.Blocks use Holds, untouched
 from ThumbLowering.Bytes use compare
 from ThumbLowering.Copies use Keeps, Steady
 from ThumbLowering.Homes use
-    HasValue, Home, Planned, at_home, end_of_home, has_still, lay_out, placed, rounded
+    HasValue, Home, Planned, at_home, end_of_home, has_still, lay_out, placed
 from ThumbLowering.Reaching use covered, covering
 from ThumbLowering.World use Area, Places, covers
 from native.Bool use eqb, eqb-eq-false_iff, eqb-eq-true_iff

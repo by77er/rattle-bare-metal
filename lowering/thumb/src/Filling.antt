@@ -2,19 +2,19 @@
 -- Writing the fields of a struct, an array or an enum's untagged variant into a local's home, one
 -- field after another. Each field is a number, so each can be put under the `nans` that the whole
 -- value chooses for it; a field that had to be copied could only be shown under its source's own.
-from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
 from RattleDenotation.Expressions use Locals, read
 from RattleLanguage.Bytes use Bytes, in_range, overwrite
 from RattleLanguage.Layout use layout_of
 from RattleLanguage.Layout.Shapes use Field, encode_fields, field_range
-from RattleLanguage.Options use bind, only_if, traverse
+from RattleLanguage.Options use only_if, traverse
 from RattleLanguage.Proofs.Bytes use overwrite_inside, overwrite_outside
 from RattleLanguage.Proofs.Layout use Covered
 from RattleLanguage.Proofs.Options use bind_found, only_if_found
 from RattleLanguage.Syntax use Local, Operand
 from RattleLanguage.Target use Target, little_endian
 from RattleLanguage.Types use Concrete
-from RattleLanguage.Value use Provenance, Value, byte, no_values, to_values, uninit
+from RattleLanguage.Value use Provenance, Value, byte, no_values, to_values
 from ThumbLowering.Blocks use Shown, never_byte
 from ThumbLowering.Bytes use compare
 from ThumbLowering.Commands use CanRun, Command, Roomy, after, nothing, ◌⨾◌
@@ -23,7 +23,7 @@ from ThumbLowering.Homes use HasValue, Home, at_home, has_still
 from ThumbLowering.Layouts use covers
 from ThumbLowering.Matching use IsHome, Setting, field_steady, home_apart
 from ThumbLowering.Numbers use numeric
-from ThumbLowering.Putting use WritesBytes, put, writes_right
+from ThumbLowering.Putting use put, writes_right
 from ThumbLowering.Reading use Shows, is_read
 from ThumbLowering.Straight use fields_code
 from native.List use get_elem?
