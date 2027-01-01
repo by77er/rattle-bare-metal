@@ -1,0 +1,174 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- The registers of the PWM (12.5.3).
+use Peripherals.Words
+from Peripherals.Words use bit, field, flag
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌^◌
+from RP2350.Registers use Way
+use RP2350Devices.Block
+from RP2350Devices.Block use Gate
+from RP2350Devices.Face use Face
+use RP2350Devices.Machines.Pwm.Block as Pwms
+from RP2350Devices.Machines.Pwm.Block use Input, Pwm, What
+from RP2350Devices.Machines.Pwm.Slice use Counts, Order, Settings, Slice
+from native.Bool use eqb, ltb
+from std.Bool use cond, not, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+
+-- ## Words
+
+abbrev counts_field : Counts → ℕ
+counts_field c = elim c [
+  | Counts.cycles ↦ 0
+  | Counts.while_high ↦ 1
+  | Counts.rises ↦ 2
+  | Counts.falls ↦ 3
+]
+
+abbrev counts_of : ℕ → Counts
+counts_of n =
+    cond (eqb n 0) Counts.cycles
+      (cond (eqb n 1) Counts.while_high (cond (eqb n 2) Counts.rises Counts.falls))
+
+-- CSR, where a shift shows until it is done.
+abbrev control : Slice → ℕ
+control s =
+    flag s.settings.enabled 1
+    + flag s.settings.both_ways 2
+    + flag s.settings.inverts_a 4
+    + flag s.settings.inverts_b 8
+    + counts_field s.settings.counts * 16
+    + flag s.retards 64
+    + flag s.advances 128
+
+abbrev settings_of : ℕ → Settings
+settings_of w = record {
+  enabled = bit w 0;
+  both_ways = bit w 1;
+  inverts_a = bit w 2;
+  inverts_b = bit w 3;
+  counts = counts_of (field w 4 2);
+}
+
+-- DIV, in which 0 stands for 256.
+abbrev division : Slice → ℕ
+division s = s.divider.whole % 256 * 16 + s.divider.fraction / 16
+
+-- The switches of all slices, as a mask.
+unfoldable pub switches : List Slice → ℕ
+switches [] = 0
+switches (s ∷ rest) = flag s.settings.enabled 1 + 2 * switches rest
+
+-- ## The two interrupts
+
+pub record Gates : Type 0 where
+  pub first : Gate
+  pub second : Gate
+
+abbrev pub shut : Gates
+shut = record { first = Block.shut; second = Block.shut }
+
+abbrev pub lines : Gates → Pwm → ℕ
+lines g p =
+    flag (not (eqb (Block.passed g.first p.raised) 0)) 1
+    + flag (not (eqb (Block.passed g.second p.raised) 0)) 2
+
+-- ## Reading
+
+unfoldable pub read : (offset : ℕ) → Gates → Pwm → Option ℕ
+unfolding switches
+read o g p =
+    cond (ltb o 0xf0)
+      (let s : Slice = Pwms.slice p (o / 0x14) in
+        Block.at (o % 0x14) [
+          (0x00, some (control s)),
+          (0x04, some (division s)),
+          (0x08, some s.counter),
+          (0x0c, some (s.written.b * 2 ^ 16 + s.written.a)),
+          (0x10, some s.written.top),
+        ])
+      (Block.at o [
+        (0xf0, some (switches p.slices)),
+        (0xf4, some p.raised),
+        (0xf8, some g.first.enabled),
+        (0xfc, some g.first.forced),
+        (0x100, some (Block.passed g.first p.raised)),
+        (0x104, some g.second.enabled),
+        (0x108, some g.second.forced),
+        (0x10c, some (Block.passed g.second p.raised)),
+      ])
+
+-- ## Writing
+
+-- A 1 in the two highest bits of CSR asks for a shift. What it does in a write that clears or flips
+-- bits isn't said.
+abbrev asks : Way → (value : ℕ) → Option (List Order)
+asks w v = cond (eqb (field v 6 2) 0) (some []) (elim w [
+  | Way.put ↦ some [ Order.shift (bit v 7) (bit v 6) ]
+  | Way.raise ↦ some [ Order.shift (bit v 7) (bit v 6) ]
+  | _ ↦ none
+])
+
+-- A divider of 256 has no room for a fraction.
+unfoldable pub write_slice : Way → (offset value : ℕ) → Slice → Option (List Order)
+write_slice w o v s = Block.at o [
+  (0x00,
+      elim (asks w v) [
+        | none ↦ none
+        | some l ↦ some (Order.configure (settings_of (Block.stored w 0x3f (control s) v)) ∷ l)
+      ]),
+  (0x04,
+      let new : ℕ = Block.stored w 0xfff (division s) v in
+        Words.only_if (not (eqb (new / 16) 0) || eqb new 0)
+          (one (Order.divide (cond (eqb new 0) 256 (new / 16)) (new % 16 * 16)))),
+  (0x08, one (Order.set_counter (Block.stored w 0xffff s.counter v))),
+  (0x0c,
+      let new : ℕ = Block.stored w 0xffffffff (s.written.b * 2 ^ 16 + s.written.a) v in
+        one (Order.compare (new % 2 ^ 16) (new / 2 ^ 16))),
+  (0x10, one (Order.limit (Block.stored w 0xffff s.written.top v))),
+]
+  where
+    one : Order → Option (List Order)
+    one o = some [ o ]
+
+unfoldable pub write : Way → (offset value : ℕ) → Gates → Pwm → Option (Gates × List What)
+unfolding switches write_slice
+write w o v g p =
+    cond (ltb o 0xf0)
+      (elim (write_slice w (o % 0x14) v (Pwms.slice p (o / 0x14))) [
+        | none ↦ none
+        | some l ↦ some (g, all l)
+      ])
+      (Block.at o [
+        (0xf0, some (g, [ What.enable (Block.stored w 0xfff (switches p.slices) v) ])),
+        (0xf4, Block.plainly w (some (g, [ What.forget v ]))),
+        (0xf8, first (record g.first { enabled = Block.stored w 0xfff g.first.enabled v })),
+        (0xfc, first (record g.first { forced = Block.stored w 0xfff g.first.forced v })),
+        (0x100, some (g, [])),
+        (0x104, second (record g.second { enabled = Block.stored w 0xfff g.second.enabled v })),
+        (0x108, second (record g.second { forced = Block.stored w 0xfff g.second.forced v })),
+        (0x10c, some (g, [])),
+      ])
+  where
+    all : List Order → List What
+    all [] = []
+    all (x ∷ rest) = What.order (o / 0x14) x ∷ all rest
+
+    first : Gate → Option (Gates × List What)
+    first new = some (record g { first = new }, [])
+
+    second : Gate → Option (Gates × List What)
+    second new = some (record g { second = new }, [])
+
+module _ (noise : ℕ) where
+  unfoldable inputs : List What → List Input
+  inputs [] = []
+  inputs (w ∷ rest) = record { noise = noise; what = w } ∷ inputs rest
+
+  pub face : Face Pwms.machine Gates
+  unfolding read write
+  face = record {
+    before = [];
+    read = λ o g p. elim (read o g p) [ none ↦ none | some v ↦ some (v, []) ];
+    write = λ w o v g p. elim (write w o v g p) [ none ↦ none | some r ↦ some (r.0, inputs r.1) ];
+  }

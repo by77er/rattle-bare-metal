@@ -2,3 +2,4 @@
 -- The registers of devices, as what they make of the state machines in `Machines`.
 pub mod Pio
 pub mod Dma
+pub mod Pwm

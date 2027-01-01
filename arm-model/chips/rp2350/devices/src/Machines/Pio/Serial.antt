@@ -11,8 +11,8 @@ use Peripherals.Words
 from Prim.Native.Nat use bit_and, bit_or, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌
 use RP2350Devices.Machines.Pio.Blocks
 from RP2350Devices.Machines.Pio.Blocks use Pios
-use RP2350Devices.Machines.Pio.Divider
-from RP2350Devices.Machines.Pio.Divider use Divider
+use RP2350Devices.Machines.Divider
+from RP2350Devices.Machines.Divider use Divider
 from RP2350Devices.Machines.Pio.Instruction use decode
 use RP2350Devices.Machines.Pio.Parts
 from RP2350Devices.Machines.Pio.Parts use none_is, some_is

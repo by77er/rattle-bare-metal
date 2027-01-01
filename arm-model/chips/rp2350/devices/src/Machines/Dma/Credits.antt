@@ -445,10 +445,11 @@ pub data Move : Type 0 where
   other : Controller.Input → Move  -- anything else that the controller may do, or be told
 
 module _ (k number capacity : ℕ) where
-  -- Nobody else gives this channel credits, or turns it to another device. That is all that is asked of
-  -- the rest of the chip.
+  -- The device asks by its level and not by pulses, and nobody else gives this channel credits, or
+  -- turns it to another device. That is all that is asked of the rest of the chip.
   unfoldable pub is_modest : Controller.Input → Bool
   is_modest i = elim i.what [
+    | Controller.What.cycle p ↦ not (List.has p.devices number)
     | Controller.What.offers j _ _ ↦ not (eqb j k)
     | Controller.What.order o ↦ elim o [
       | Controller.Order.to j e ↦ not (eqb j k) || elim e [
@@ -497,11 +498,14 @@ module _ (k number capacity : ℕ) where
   abbrev room : Pair → ℕ
   room p = capacity - p.used
 
-  unpaid : (ts : List Controller.Timer) (l : ℕ) (s : Settings)
+  unpaid : (q : Controller.Pulses) (ts : List Controller.Timer) (l : ℕ) (s : Settings)
+      → not (List.has q.devices number) ≡ true
       → s.pace ≡ Pace.device number
-      → Controller.is_paid ts l s ≡ true
+      → Controller.is_paid q ts l s ≡ true
       → ⊥
-  unpaid ts l s p h = cc only (rw p at h)
+  unpaid q ts l s silent p h =
+      let (asked, _) = parts {a = List.has q.devices number} (rw p at h) in
+      cc only (rw asked at silent)
 
   turned : (p : Pace) → Channel.same_pace p (Pace.device number) ≡ true → p ≡ Pace.device number
   turned Pace.always h = absurd (cc only h)
@@ -514,8 +518,8 @@ module _ (k number capacity : ℕ) where
       → Parts.Brings k i d e
       → Allowed number m e
   unfolding is_modest Parts.Brings Allowed
-  allowed (record { noise = n; what = Controller.What.cycle }) d e m h p (_, paid) =
-      absurd (unpaid d.timers (List.nth d.levels k 3) (Controller.channel d k).settings p paid)
+  allowed (record { noise = n; what = Controller.What.cycle q }) d e m h p (_, paid) =
+      absurd (unpaid q d.timers (List.nth d.levels k 3) (Controller.channel d k).settings h p paid)
   allowed (record { noise = n; what = Controller.What.issues j }) d e m h p (s, is) = rw is tt
   allowed (record { noise = n; what = Controller.What.offers j _ _ }) d e m h p (s, is) =
       absurd (cc only (rw ((eqb-eq-true_iff j k).1 s) at h))
@@ -675,7 +679,7 @@ module _ (k number capacity : ℕ) where
       go true false e w = none_filled (rw (e, w) refl)
       go false y e w = none_filled (rw e refl)
   filling (record { noise = n; what = Controller.What.was_written j false }) d = none_filled refl
-  filling (record { noise = n; what = Controller.What.cycle }) d = none_filled refl
+  filling (record { noise = n; what = Controller.What.cycle _ }) d = none_filled refl
   filling (record { noise = n; what = Controller.What.issues _ }) d = none_filled refl
   filling (record { noise = n; what = Controller.What.offers _ _ _ }) d = none_filled refl
   filling (record { noise = n; what = Controller.What.ends _ }) d = none_filled refl

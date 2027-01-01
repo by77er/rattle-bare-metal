@@ -1,0 +1,46 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Entry points for running the PWM alone, through its registers.
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌
+use RP2350.Registers as Chip
+use RP2350Devices.Face
+use RP2350Devices.Machines.Pwm.Block
+from RP2350Devices.Machines.Pwm.Block use Pwm
+use RP2350Devices.Machines.Pwm.Slice
+use RP2350Devices.Registers.Pwm as Registers
+from RP2350Devices.Registers.Pwm use Gates
+from std.Bool use cond
+from std.Option use none, some
+
+pub record State : Type 0 where
+  pub pwm : Pwm
+  pub gates : Gates
+
+-- 2 ^ 32 stands for a stop.
+pub record Entry : Type 0 where
+  pub initial : State
+  pub cycle : (noise high : ℕ) → State → State
+  pub read : (noise offset : ℕ) → State → ℕ × State
+  pub write : (noise address value : ℕ) → State → ℕ × State
+  pub lines : State → ℕ
+  pub wraps : State → ℕ
+  pub output : (slice : ℕ) → State → ℕ  -- A is 1, B 2, and B as an input 4
+
+pub entry : Entry
+entry = record {
+  initial = record { pwm = Block.initial; gates = Registers.shut };
+  cycle = λ noise high s. record s { pwm = Block.tick noise high s.pwm };
+  read = λ noise o s. elim (Face.reads (Registers.face noise) o (s.gates, s.pwm)) [
+    | none ↦ (0x100000000, s)
+    | some r ↦ (r.0, record { gates = r.1.0; pwm = r.1.1 })
+  ];
+  write = λ noise a v s.
+      elim (Face.writes (Registers.face noise) (Chip.way_of a) (a % 0x1000) v (s.gates, s.pwm)) [
+        | none ↦ (0x100000000, s)
+        | some r ↦ (0, record { gates = r.0; pwm = r.1 })
+      ];
+  lines = λ s. Registers.lines s.gates s.pwm;
+  wraps = λ s. Block.wraps s.pwm.slices;
+  output = λ k s.
+      let o : Slice.Output = Slice.output (Block.slice s.pwm k) in
+      cond o.a 1 0 + elim o.b [ none ↦ 4 | some b ↦ cond b 2 0 ];
+}

@@ -1,8 +1,8 @@
 # Devices of the RP2350
 
-What a program needs to start the chip, tell the time, switch pins and talk over a wire: clocks, resets, GPIO, timers, UARTs, the PIO and the DMA, as models that the chip in [`..`](..) can run with. Each device is a module of its own, and the chip's model is left as it is.
+What a program needs to start the chip, tell the time, switch pins and talk over a wire: clocks, resets, GPIO, timers, UARTs, the PIO, the DMA and PWM, as models that the chip in [`..`](..) can run with. Each device is a module of its own, and the chip's model is left as it is.
 
-With them come proofs: about a small program in machine code that boots, prints a line and blinks an LED, about a program of the PIO that sends over a serial line, and about copies and paced transfers by the DMA.
+With them come proofs: about a small program in machine code that boots, prints a line and blinks an LED, about a program of the PIO that sends over a serial line, about copies and paced transfers by the DMA, and about the waveforms of PWM.
 
 | Folder | Library | Holds |
 |---|---|---|
@@ -32,7 +32,7 @@ So whatever a program does to such a device is a run of its machine, and a theor
 
 **Proved:**
 
-- [`Divider.exact`](src/Machines/Pio/Divider.antt): after any number of cycles, a divider has given its state machine exactly the cycles that its setting promises, to the 256th. Its fractions never add up to an error.
+- [`Divider.exact`](src/Machines/Divider.antt): after any number of cycles, a divider has given its state machine exactly the cycles that its setting promises, to the 256th. Its fractions never add up to an error.
 - [`Serial.on_time`](src/Machines/Pio/Serial.antt): a PIO program of one instruction sends words over pin 0 as a UART would. The pin shows what it should in every single cycle, whatever the divider, whatever is on the other pins, and whenever words arrive. By `one_word` and `then_the_next`, each bit lasts for exactly 8 cycles of the state machine, and the next word follows without a gap if it is there in time.
 - [`Serial.beside_others`](src/Machines/Pio/Serial.antt): the same holds on block 0 among the three, whatever the other two do, for as long as none of them does something undefined.
 
@@ -55,6 +55,18 @@ The time in all of these is counted in cycles of the PIO. That a processor sets 
 The two theorems are about the controller beside a memory or a device that stands for any. That a processor's program sets a channel up is not part of them.
 
 **Tested:** [`tests/dma.js`](tests/dma.js) runs 17 cases through the registers, each in many random orders, with known values for the checksums. In [`dma.s`](examples/dma.s) a channel carries a line of text from the flash to the PIO, which prints it, in five random orders.
+
+## PWM, and what is proved of it
+
+[`Machines/Pwm`](src/Machines/Pwm) has the 12 slices, each a machine of its own: counting up or both ways, two outputs or an input that opens the divider, levels that wait for the next wrap, and shifts of the phase. A wrap can interrupt and ask the DMA for a transfer.
+
+**Proved** of a slice that counts cycles, in [`Wave`](src/Machines/Pwm/Wave.antt), for both ways to count, every divider and every number of cycles:
+
+- `shows`: output A is high exactly while the counter's place in its period is below the level. The period is TOP + 1 counts, or twice as many both ways, and how many counts a number of cycles gives is known to the 256th (`Divider.exact`).
+- `never` and `always`: a level of 0 gives no pulse, and one above TOP no gap.
+- `waits`: nothing that is written to a slice that is on changes the levels in use. Only a wrap does, and then the limit and both levels change at once.
+
+**Tested:** [`tests/pwm.js`](tests/pwm.js) runs 14 cases through the registers, cycle by cycle, each in many random orders. In [`pwm.s`](examples/pwm.s) a DMA channel fades the LED by writing a level at each wrap, and the pin stayed high for exactly the cycles asked for, in three random orders.
 
 ## The first program, and what is proved of it
 
@@ -90,12 +102,14 @@ ANTT_HOME=/path/to/rattle/antt ./build.sh check --no-cache
 node tests/run.js out/hello.bin 1 15 4 0x118=50    # image, seed, characters, changes, a changed word
 node tests/pio.js
 node tests/dma.js 30                               # how many orders of each
+node tests/pwm.js 20
 BY_CYCLE=1 node tests/run.js out/pio.bin 1 12 0    # after examples/build.sh
 DMA=1 BY_CYCLE=1 node tests/run.js out/dma.bin 1 12 0
+MOVES=60000 DMA=1 BY_CYCLE=1 node tests/run.js out/pwm.bin 1 1 99
 ```
 
 `examples/build.sh` assembles the programs again, with LLVM, and writes the words of the first into its proof.
 
 ## Version
 
-0.2.0, for this folder as a whole, by [the rules of this repository](../../../../README.md#versioning). It needs `arm-model` 0.2 and `arm-model/peripherals` 0.1. The DMA came after it and has no version yet, as it stands beside changes of `arm-model` that have none either. Licence: Apache-2.0. Nothing of the datasheet is copied.
+0.2.0, for this folder as a whole, by [the rules of this repository](../../../../README.md#versioning). It needs `arm-model` 0.2 and `arm-model/peripherals` 0.1. The DMA and PWM came after it and have no version yet, as they stand beside changes of `arm-model` that have none either. Licence: Apache-2.0. Nothing of the datasheet is copied.

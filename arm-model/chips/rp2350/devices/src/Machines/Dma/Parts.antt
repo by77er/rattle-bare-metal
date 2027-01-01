@@ -9,7 +9,7 @@ use Prim.Native.Nat.compare
 use RP2350Devices.Machines.Dma.Channel
 from RP2350Devices.Machines.Dma.Channel use After, Channel, Event, Flight
 use RP2350Devices.Machines.Dma.Controller
-from RP2350Devices.Machines.Dma.Controller use Dma, Order, Timer, What
+from RP2350Devices.Machines.Dma.Controller use Dma, Order, Pulses, Timer, What
 use RP2350Devices.Machines.Dma.Sniffer
 from native.Bool use eqb, eqb-eq-false_iff, eqb-eq-true_iff, leb
 from native.Nat use add-zero
@@ -251,35 +251,36 @@ module _ (k noise j : ℕ) (e : Event) (d d' : Dma) where
 
 -- What channel `k` gets in a cycle, where the list begins with channel `from`.
 unfoldable pub wages :
-    (k noise from : ℕ) → List Timer → (levels : List ℕ) → List Channel → List Channel.Input
-wages k noise from ts ls [] = []
-wages zero noise from ts ls (c ∷ rest) =
-    cond (Controller.is_paid ts (List.nth ls from 3) c.settings)
+    (k noise from : ℕ) → Pulses → List Timer → (levels : List ℕ) → List Channel → List Channel.Input
+wages k noise from p ts ls [] = []
+wages zero noise from p ts ls (c ∷ rest) =
+    cond (Controller.is_paid p ts (List.nth ls from 3) c.settings)
       [ input (noise / 2 ^ from) Event.paid ] []
-wages (suc k) noise from ts ls (c ∷ rest) = wages k noise (suc from) ts ls rest
+wages (suc k) noise from p ts ls (c ∷ rest) = wages k noise (suc from) p ts ls rest
 
-paid_one : (k noise from : ℕ) (ts : List Timer) (ls : List ℕ) (l : List Channel)
-    → run (wages k noise from ts ls l) (List.nth l k Channel.initial)
-      ≡ some (List.nth (Controller.paid noise from ts ls l) k Channel.initial)
+paid_one : (k noise from : ℕ) (p : Pulses) (ts : List Timer) (ls : List ℕ) (l : List Channel)
+    → run (wages k noise from p ts ls l) (List.nth l k Channel.initial)
+      ≡ some (List.nth (Controller.paid noise from p ts ls l) k Channel.initial)
 unfolding wages List.nth Controller.paid Machine.run Channel.step Channel.act
-paid_one k noise from ts ls [] = refl
-paid_one zero noise from ts ls (c ∷ rest) =
-    go (Controller.is_paid ts (List.nth ls from 3) c.settings)
+paid_one k noise from p ts ls [] = refl
+paid_one zero noise from p ts ls (c ∷ rest) =
+    go (Controller.is_paid p ts (List.nth ls from 3) c.settings)
   where
     go : (b : Bool)
         → run (cond b [ input (noise / 2 ^ from) Event.paid ] []) c
           ≡ some (cond b (Channel.pay (noise / 2 ^ from) c) c)
     go true = refl
     go false = refl
-paid_one (suc k) noise from ts ls (c ∷ rest) = paid_one k noise (suc from) ts ls rest
+paid_one (suc k) noise from p ts ls (c ∷ rest) = paid_one k noise (suc from) p ts ls rest
 
 -- What an input of the controller is for channel `k`.
 unfoldable pub means : (k : ℕ) → Controller.Input → Dma → List Channel.Input
 means k i d =
     let n : ℕ = i.noise in
     elim i.what [
-      | What.cycle ↦
-          cond (Controller.are_idle d.timers) [] (wages k n 0 d.timers d.levels d.channels)
+      | What.cycle p ↦
+          cond (eqb p.devices 0 && Controller.are_idle d.timers) []
+            (wages k n 0 p d.timers d.levels d.channels)
       | What.issues j ↦ events k n j Event.issues d
       | What.offers j m reads ↦ events k n j (Event.offers m reads) d
       | What.ends j ↦ events k n j (Event.ends (Controller.wrote_last d j)) d
@@ -389,20 +390,20 @@ follow : (k : ℕ) (i : Controller.Input) (d d' : Dma)
     → Controller.step i d ≡ some d'
     → run (means k i d) (Controller.channel d k) ≡ some (Controller.channel d' k)
 unfolding Controller.step means Machine.run Controller.obey Controller.tick
-follow k (record { noise = n; what = What.cycle }) d d' h =
-    rw (← some_is h) (go (Controller.are_idle d.timers))
+follow k (record { noise = n; what = What.cycle p }) d d' h =
+    rw (← some_is h) (go (eqb p.devices 0 && Controller.are_idle d.timers))
   where
     go : (b : Bool)
-        → run (cond b [] (wages k n 0 d.timers d.levels d.channels)) (Controller.channel d k)
+        → run (cond b [] (wages k n 0 p d.timers d.levels d.channels)) (Controller.channel d k)
           ≡ some (
               Controller.channel
                 (cond b d (record d {
                   timers = Controller.all_ticked d.timers;
-                  channels = Controller.paid n 0 d.timers d.levels d.channels;
+                  channels = Controller.paid n 0 p d.timers d.levels d.channels;
                 }))
                 k)
     go true = refl
-    go false = paid_one k n 0 d.timers d.levels d.channels
+    go false = paid_one k n 0 p d.timers d.levels d.channels
 follow k (record { noise = n; what = What.issues j }) d d' h = at_one k n j _ d d' h
 follow k (record { noise = n; what = What.offers j m r }) d d' h = at_one k n j _ d d' h
 follow k (record { noise = n; what = What.ends j }) d d' h = at_one k n j _ d d' h
@@ -427,9 +428,9 @@ part k = record { follows = follow k }
 -- The events that an input may bring to channel `k`, beside a trigger.
 unfoldable pub Brings : (k : ℕ) → Controller.Input → Dma → Event → Type 0
 Brings k i d e = elim i.what [
-  | What.cycle ↦
+  | What.cycle p ↦
       (e ≡ Event.paid)
-      × (Controller.is_paid d.timers (List.nth d.levels k 3) (Controller.channel d k).settings
+      × (Controller.is_paid p d.timers (List.nth d.levels k 3) (Controller.channel d k).settings
           ≡ true)
   | What.issues j ↦ (j ≡ k) × (e ≡ Event.issues)
   | What.offers j m reads ↦ (j ≡ k) × (e ≡ Event.offers m reads)
@@ -510,26 +511,27 @@ module _ (k : ℕ) (P : Channel → Type 0) where
       go none h = nothing h
       go (some a) h = pick (eqb j k) _ _ a.channel.settings.chain refl h
 
-  wage_keeps : (at k noise from : ℕ) (ts : List Timer) (ls : List ℕ) (l : List Channel)
+  wage_keeps : (at k noise from : ℕ) (p : Pulses) (ts : List Timer) (ls : List ℕ) (l : List Channel)
       → at ≡ from + k
       → P (List.nth l k Channel.initial)
       → ((n : ℕ)
-          → Controller.is_paid ts (List.nth ls at 3) (List.nth l k Channel.initial).settings ≡ true
+          → Controller.is_paid p ts (List.nth ls at 3) (List.nth l k Channel.initial).settings
+            ≡ true
           → P (Channel.pay n (List.nth l k Channel.initial)))
-      → P (List.nth (Controller.paid noise from ts ls l) k Channel.initial)
+      → P (List.nth (Controller.paid noise from p ts ls l) k Channel.initial)
   unfolding List.nth Controller.paid
-  wage_keeps at k noise from ts ls [] e s f = s
-  wage_keeps at zero noise from ts ls (c ∷ rest) e s f =
-      go (Controller.is_paid ts (List.nth ls from 3) c.settings)
-        λ n p. f n (rw (e, add-zero from) p)
+  wage_keeps at k noise from p ts ls [] e s f = s
+  wage_keeps at zero noise from p ts ls (c ∷ rest) e s f =
+      go (Controller.is_paid p ts (List.nth ls from 3) c.settings)
+        λ n h. f n (rw (e, add-zero from) h)
     where
       go : (b : Bool)
           → ((n : ℕ) → b ≡ true → P (Channel.pay n c))
           → P (cond b (Channel.pay (noise / 2 ^ from) c) c)
       go true f = f _ refl
       go false f = s
-  wage_keeps at (suc k) noise from ts ls (c ∷ rest) e s f =
-      wage_keeps at k noise (suc from) ts ls rest omega s f
+  wage_keeps at (suc k) noise from p ts ls (c ∷ rest) e s f =
+      wage_keeps at k noise (suc from) p ts ls rest omega s f
 
   -- One step keeps what is true of a channel if each event that it may bring does.
   pub keeps : (i : Controller.Input) (d d' : Dma)
@@ -566,18 +568,18 @@ module _ (k : ℕ) (P : Channel → Type 0) where
           → (a : After) → Channel.act n e (Controller.channel d k) ≡ some a
           → P a.channel
 
-      cycle : (n : ℕ) (b : Bool)
-          → Gives (record { noise = n; what = What.cycle })
+      cycle : (n : ℕ) (p : Pulses) (b : Bool)
+          → Gives (record { noise = n; what = What.cycle p })
           → P (
               Controller.channel
                 (cond b d (record d {
                   timers = Controller.all_ticked d.timers;
-                  channels = Controller.paid n 0 d.timers d.levels d.channels;
+                  channels = Controller.paid n 0 p d.timers d.levels d.channels;
                 }))
                 k)
-      cycle n true f = stays
-      cycle n false f =
-          wage_keeps k k n 0 d.timers d.levels d.channels omega stays
+      cycle n p true f = stays
+      cycle n p false f =
+          wage_keeps k k n 0 p d.timers d.levels d.channels omega stays
             λ n paid. f n Event.paid (refl, paid) _ refl
 
       guard : (b : Bool) (n j : ℕ) (e : Event)
@@ -622,8 +624,8 @@ module _ (k : ℕ) (P : Channel → Type 0) where
           → Gives i
           → Controller.step i d ≡ some d'
           → P (Controller.channel d' k)
-      go (record { noise = n; what = What.cycle }) f h =
-          rw (← some_is h) (cycle n (Controller.are_idle d.timers) f)
+      go (record { noise = n; what = What.cycle p }) f h =
+          rw (← some_is h) (cycle n p (eqb p.devices 0 && Controller.are_idle d.timers) f)
       go (record { noise = n; what = What.issues j }) f h =
           at d refl n j Event.issues (λ s. f n Event.issues (s, refl)) h
       go (record { noise = n; what = What.offers j m r }) f h =

@@ -13,9 +13,11 @@ use RP2350Devices.Clocks
 from RP2350Devices.Devices use Devices
 use RP2350Devices.Machines.Dma.Controller
 use RP2350Devices.Machines.Pio.Blocks
+use RP2350Devices.Machines.Pwm.Block as Pwms
 use RP2350Devices.Pll
 use RP2350Devices.Registers.Dma as DmaRegisters
 use RP2350Devices.Registers.Pio as PioRegisters
+use RP2350Devices.Registers.Pwm as PwmRegisters
 use RP2350Devices.Ticks
 use RP2350Devices.Timer
 use RP2350Devices.Uart
@@ -170,5 +172,7 @@ build m s d = record {
     pio_gates = record { g0 = PioRegisters.shut; g1 = PioRegisters.shut; g2 = PioRegisters.shut };
     dma = some Controller.initial;
     dma_beside = DmaRegisters.initial;
+    pwm = Pwms.initial;
+    pwm_gates = PwmRegisters.shut;
   };
 }

@@ -55,8 +55,7 @@ checks f s = [ imp f.stable s.on, eqb s.system 0 || eqb s.system 1,
       (all [ eqb s.first 2, eqb s.first_pad 0x56, eqb s.format 0x70, eqb s.control 0x101,
         leb 64 s.divisor, s.feeds, List.has f.ready 26 ])
       (eqb s.first_pad 0x116),
-    eqb s.reference 0 || eqb s.reference 2,
-    Facts.are_held Facts.spares s.held ]
+    eqb s.reference 0 || eqb s.reference 2, Facts.are_held Facts.spares s.held ]
 
 use_imp : (a b : Bool) → imp a b ≡ true → a ≡ true → b ≡ true
 unfolding imp

@@ -112,32 +112,42 @@ unfoldable pub all_ticked : List Timer → List Timer
 all_ticked [] = []
 all_ticked (t ∷ rest) = ticked t ∷ all_ticked rest
 
--- Whether the timer that a channel listens to, if it may, gives a credit now.
-abbrev pub is_paid : List Timer → ℕ → Settings → Bool
-is_paid ts l s = elim s.pace [
+-- Devices that ask for one transfer each in this cycle, as a mask, and the level a channel needs to
+-- hear them.
+pub record Pulses : Type 0 where
+  pub devices : ℕ
+  pub level : ℕ
+
+abbrev pub silent : Pulses
+silent = record { devices = 0; level = 0 }
+
+-- Whether a channel gets a credit now, from a timer or a device that it may hear.
+abbrev pub is_paid : Pulses → List Timer → ℕ → Settings → Bool
+is_paid p ts l s = elim s.pace [
   | Pace.timer i ↦
       let t : Timer = List.nth ts i (record { x = 0; y = 0; sum = 0; level = 0 }) in
       fires t && leb t.level l
-  | _ ↦ false
+  | Pace.device i ↦ List.has p.devices i && leb p.level l
+  | Pace.always ↦ false
 ]
 
 unfoldable pub paid :
-    (noise number : ℕ) → List Timer → (levels : List ℕ) → List Channel → List Channel
+    (noise number : ℕ) → Pulses → List Timer → (levels : List ℕ) → List Channel → List Channel
 unfolding Channel.pay
-paid noise k ts ls [] = []
-paid noise k ts ls (c ∷ rest) =
-    cond (is_paid ts (List.nth ls k 3) c.settings) (Channel.pay (noise / 2 ^ k) c) c
-    ∷ paid noise (suc k) ts ls rest
+paid noise k p ts ls [] = []
+paid noise k p ts ls (c ∷ rest) =
+    cond (is_paid p ts (List.nth ls k 3) c.settings) (Channel.pay (noise / 2 ^ k) c) c
+    ∷ paid noise (suc k) p ts ls rest
 
 unfoldable pub are_idle : List Timer → Bool
 are_idle [] = true
 are_idle (t ∷ rest) = eqb t.x 0 && are_idle rest
 
-unfoldable pub tick : (noise : ℕ) → Dma → Dma
+unfoldable pub tick : (noise : ℕ) → Pulses → Dma → Dma
 unfolding all_ticked paid are_idle
-tick noise d = cond (are_idle d.timers) d (record d {
+tick noise p d = cond (eqb p.devices 0 && are_idle d.timers) d (record d {
   timers = all_ticked d.timers;
-  channels = paid noise 0 d.timers d.levels d.channels;
+  channels = paid noise 0 p d.timers d.levels d.channels;
 })
 
 -- ## Orders
@@ -184,7 +194,7 @@ obey noise o d = elim o [
 -- ## The machine
 
 pub data What : Type 0 where
-  cycle : What
+  cycle : Pulses → What
   issues : (channel : ℕ) → What
   -- The device that a channel listens to has `offered` words for it, or so much room.
   offers : (channel offered : ℕ) (reads : Bool) → What
@@ -237,7 +247,7 @@ wrote_last d k = elim d.last_writer [ none ↦ false | some j ↦ eqb j k ]
 unfoldable pub step : Input → Dma → Option Dma
 unfolding at tick obey heard
 step i d = elim i.what [
-  | What.cycle ↦ some (tick i.noise d)
+  | What.cycle p ↦ some (tick i.noise p d)
   | What.issues k ↦ at i.noise k Event.issues d
   | What.offers k n reads ↦ at i.noise k (Event.offers n reads) d
   | What.ends k ↦ at i.noise k (Event.ends (wrote_last d k)) d

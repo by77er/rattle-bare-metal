@@ -34,7 +34,7 @@ wanted f address = elim f [
 ]
 
 what : (kind channel value : ℕ) → What
-what n k v = cond (eqb n 0) What.cycle (
+what n k v = cond (eqb n 0) (What.cycle (record { devices = v; level = k })) (
     cond (eqb n 1) (What.issues k) (
       cond (eqb n 2) (What.offers k v false) (
         cond (eqb n 3) (What.offers k v true) (

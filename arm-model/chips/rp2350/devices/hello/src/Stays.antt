@@ -605,14 +605,15 @@ module _ (m : Memory) (text : List ℕ) (f : Seen) (s : Settings) (sane : Sane f
       split (λ w. w) false false (not (Clocks.system_runs hertz clocks)) _ _ (λ _. kept)
         λ _.
           rw (and-false (List.has d.ready 23), and-false (List.has d.ready 24), off.0, off.1.0,
-              off.1.1.0, off.1.1.1.0)
+              off.1.1.0, off.1.1.1.0, off.1.1.1.1.0)
             (plain false _ (record d { stage = _; seen = _; edges = _; inputs = _ }) refl k.base
               timed k.line)
     where
       off : Spare d
       off = spared {s = s} {d = d} sane.spare k.base.down
 
-  controller : (n : ℕ) → Next false false (Devices.happens hertz (Happening.controller n) (build m s d))
+  controller :
+      (n : ℕ) → Next false false (Devices.happens hertz (Happening.controller n) (build m s d))
   unfolding Model Off
   controller n =
       rw ((spared {s = s} {d = d} sane.spare k.base.down).0)

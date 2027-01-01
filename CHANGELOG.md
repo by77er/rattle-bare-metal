@@ -8,7 +8,7 @@ Not released yet. The double-precision coprocessor, the rest of the single-cycle
 
 ## rp2350-devices, since 0.2.0
 
-Not released yet. The DMA with all 16 channels, and proofs [that its copies are right and that it overruns no device](arm-model/chips/rp2350/devices/README.md#the-dma-and-what-is-proved-of-it). Breaking: `Devices` also has its state, and `read_place` and `write_place` take the level of security of an access.
+Not released yet. The DMA with all 16 channels, and proofs [that its copies are right and that it overruns no device](arm-model/chips/rp2350/devices/README.md#the-dma-and-what-is-proved-of-it). PWM with all 12 slices, and proofs [about its waveforms](arm-model/chips/rp2350/devices/README.md#pwm-and-what-is-proved-of-it). Breaking: `Devices` also has their state, `read_place` and `write_place` take the level of security of an access, and `Machines.Pio.Divider` is now `Machines.Divider`, as PWM has the same one.
 
 ## rp2350-devices 0.2.0
 

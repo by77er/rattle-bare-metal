@@ -8,8 +8,8 @@ use ArmM.Base.List
 use Peripherals.Words
 from Peripherals.Words use field
 from Prim.Native.Nat use bit_xor, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
-use RP2350Devices.Machines.Pio.Divider
-from RP2350Devices.Machines.Pio.Divider use Divider
+use RP2350Devices.Machines.Divider
+from RP2350Devices.Machines.Divider use Divider
 from RP2350Devices.Machines.Pio.Instruction use
     Change, Condition, Event, Flag, Instruction, Source, Target, Whose, decode
 from native.Bool use eqb, leb, ltb

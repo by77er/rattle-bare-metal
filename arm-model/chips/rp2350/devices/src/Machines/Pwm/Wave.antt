@@ -1,0 +1,534 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- What a slice puts on its pins, cycle by cycle: where its counter stands follows from how many cycles
+-- its divider has given, to the last one, and an output is high exactly while the counter is below its
+-- level. What is written meanwhile waits for the end of the period.
+use ArmM.Base.List
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+use RP2350Devices.Machines.Divider
+use RP2350Devices.Machines.Pwm.Slice
+from RP2350Devices.Machines.Pwm.Slice use Counts, Order, Slice, What
+from native.Bool use eqb, eqb-eq-false_iff, eqb-eq-true_iff, ltb, ltb-eq-false_iff, ltb-eq-true_iff
+from native.Nat use add-zero, mod-add-mod, mod-eq_of_lt, mod_self
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use none, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+some_is : {A : Type 0} {x y : A} → some x ≡ some y → x ≡ y
+some_is e = cc only e
+
+-- ## A slice that runs by itself
+
+-- It is on, counts every cycle, has nothing new to use and no change of its phase to make.
+pub record Runs (both_ways : Bool) (s : Slice) : Type 0 where
+  pub on : s.settings.enabled ≡ true
+  pub way : s.settings.both_ways ≡ both_ways
+  pub free : s.settings.counts ≡ Counts.cycles
+  pub kept : s.written ≡ s.used
+  pub no_advance : s.advances ≡ false
+  pub no_retard : s.retards ≡ false
+
+-- Cycles, each with its noise and whatever its input pin shows.
+unfoldable pub after : List (ℕ × Bool) → Slice → Slice
+after [] s = s
+after ((noise, high) ∷ rest) s = after rest (Slice.tick noise high s)
+
+-- Where the counter stands at each point of a period of `top` + 1 counts, or of twice as many.
+abbrev pub stands : (both_ways : Bool) (top at : ℕ) → ℕ
+stands both top at = cond both (cond (ltb top at) (2 * top + 1 - at) at) at
+
+abbrev pub long : (both_ways : Bool) (top : ℕ) → ℕ
+long both top = cond both (2 * (top + 1)) (top + 1)
+
+-- It is at point `at` of its period.
+pub record At (both_ways : Bool) (at : ℕ) (s : Slice) : Type 0 where
+  pub within : at < long both_ways s.used.top
+  pub counter : s.counter ≡ stands both_ways s.used.top at
+  pub down : s.down ≡ (both_ways && ltb s.used.top at)
+
+abbrev turned : (at long : ℕ) → ℕ
+turned at long = cond (eqb (at + 1) long) 0 (at + 1)
+
+-- One cycle.
+pub record Ticked (both_ways : Bool) (at : ℕ) (due : Bool) (s t : Slice) : Type 0 where
+  pub runs : Runs both_ways t
+  pub settings : t.settings ≡ s.settings
+  pub same : t.used ≡ s.used
+  pub divided : t.divider ≡ Divider.next s.divider
+  pub stands_at : At both_ways (cond due (turned at (long both_ways s.used.top)) at) t
+
+abbrev moved : Bool → Slice → Slice
+moved high s = record s {
+  divider = Divider.next s.divider;
+  advances = false;
+  retards = false;
+  was_high = high;
+  wrapped = false;
+}
+
+itself : (b : Bool) → cond b true false ≡ b
+itself true = refl
+itself false = refl
+
+tick_is : (both : Bool) (noise : ℕ) (high : Bool) (s : Slice)
+    → Runs both s
+    → Slice.tick noise high s
+      ≡ cond (Divider.is_due s.divider) (Slice.count (noise / 2) (moved high s)) (moved high s)
+unfolding Slice.tick
+tick_is both noise high s r =
+    rw (r.on, r.free, r.no_advance, r.no_retard, itself (Divider.is_due s.divider)) refl
+
+-- One count.
+pub record Counted (both_ways : Bool) (at : ℕ) (s t : Slice) : Type 0 where
+  pub settings : t.settings ≡ s.settings
+  pub same : t.used ≡ s.used
+  pub kept : t.written ≡ s.written
+  pub divider : t.divider ≡ s.divider
+  pub advances : t.advances ≡ s.advances
+  pub retards : t.retards ≡ s.retards
+  pub stands_at : At both_ways (turned at (long both_ways s.used.top)) t
+
+low : {both : Bool} {at : ℕ} {s : Slice}
+    → at ≤ s.used.top
+    → s.counter ≡ at
+    → s.down ≡ false
+    → At both at s
+low {both} {at} {s} h c d = record {
+  within = longer both;
+  counter = rw is (c ∙ sym (same both));
+  down = rw is (d ∙ sym (none_of both));
+}
+  where
+    is : ltb s.used.top at ≡ false
+    is = (ltb-eq-false_iff s.used.top at).1 (omega h)
+
+    longer : (b : Bool) → at < long b s.used.top
+    longer true = omega h
+    longer false = omega h
+
+    same : (b : Bool) → cond b (cond false (2 * s.used.top + 1 - at) at) at ≡ at
+    same true = refl
+    same false = refl
+
+    none_of : (b : Bool) → (b && false) ≡ false
+    none_of true = refl
+    none_of false = refl
+
+high : {at : ℕ} {s : Slice}
+    → s.used.top < at
+    → at < 2 * (s.used.top + 1)
+    → s.counter ≡ 2 * s.used.top + 1 - at
+    → s.down ≡ true
+    → At true at s
+high {at} {s} h l c d = record { within = l; counter = rw is c; down = rw is d }
+  where
+    is : ltb s.used.top at ≡ true
+    is = (ltb-eq-true_iff s.used.top at).1 h
+
+goes_on : (at all : ℕ) → ¬ (at + 1 ≡ all) → turned at all ≡ at + 1
+goes_on at all h = rw ((eqb-eq-false_iff (at + 1) all).1 h) refl
+
+starts_over : (at all : ℕ) → at + 1 ≡ all → turned at all ≡ 0
+starts_over at all h = rw ((eqb-eq-true_iff (at + 1) all).1 h) refl
+
+module _ (at : ℕ) (s : Slice) where
+  abbrev ended : Slice
+  ended = record s { counter = 0; down = false; used = s.written; wrapped = true }
+
+  ends :
+      (both : Bool) → s.written ≡ s.used → at + 1 ≡ long both s.used.top → Counted both at s ended
+  ends both kept e = record {
+    settings = refl;
+    same = kept;
+    kept = refl;
+    divider = refl;
+    advances = refl;
+    retards = refl;
+    stands_at = rw (starts_over at (long both s.used.top) e) (low omega refl refl);
+  }
+
+  rises : (both : Bool)
+      → at < s.used.top
+      → s.counter ≡ at
+      → s.down ≡ false
+      → Counted both at s (record s { counter = s.counter + 1 })
+  rises both h c d = record {
+    settings = refl;
+    same = refl;
+    kept = refl;
+    divider = refl;
+    advances = refl;
+    retards = refl;
+    stands_at = rw (goes_on at (long both s.used.top) (no both)) (low (omega h) (rw c refl) d);
+  }
+    where
+      no : (b : Bool) → ¬ (at + 1 ≡ long b s.used.top)
+      no true e = omega (h, e)
+      no false e = omega (h, e)
+
+  turns : at ≡ s.used.top → s.counter ≡ at → Counted true at s (record s { down = true })
+  turns e c = record {
+    settings = refl;
+    same = refl;
+    kept = refl;
+    divider = refl;
+    advances = refl;
+    retards = refl;
+    stands_at =
+        rw (goes_on at (2 * (s.used.top + 1)) λ n. omega (n, e))
+          (high (omega e) (omega e) (omega (e, c)) refl);
+  }
+
+  falls :
+      s.used.top < at
+      → at + 1 < 2 * (s.used.top + 1)
+      → s.counter ≡ 2 * s.used.top + 1 - at
+      → s.down ≡ true
+      → Counted true at s (record s { counter = s.counter - 1 })
+  falls h l c d = record {
+    settings = refl;
+    same = refl;
+    kept = refl;
+    divider = refl;
+    advances = refl;
+    retards = refl;
+    stands_at =
+        rw (goes_on at (2 * (s.used.top + 1)) λ n. omega (n, l))
+          (high (omega h) l (omega (c, l)) d);
+  }
+
+  -- Below its limit or at it, the counter wraps only there.
+  at_top : (noise : ℕ) → s.counter ≤ s.used.top → Slice.is_at_top noise s ≡ eqb s.counter s.used.top
+  at_top noise h =
+      rw ((ltb-eq-false_iff s.used.top s.counter).1 (omega h)) (go (eqb s.counter s.used.top))
+    where
+      go : (b : Bool) → (b || false && (eqb (noise % 2) 1 || eqb s.counter 0xffff)) ≡ b
+      go true = refl
+      go false = refl
+
+  counted : (both : Bool) (noise : ℕ)
+      → s.settings.both_ways ≡ both
+      → s.written ≡ s.used
+      → At both at s
+      → Counted both at s (Slice.count noise s)
+  unfolding Slice.count
+  counted false noise way kept p = go s.settings.both_ways _ (Slice.is_at_top noise s) way refl
+    where
+      go : (w : Bool) (x : Slice) (t : Bool)
+          → w ≡ false
+          → Slice.is_at_top noise s ≡ t
+          → Counted false at s (cond w x (cond t ended (record s { counter = s.counter + 1 })))
+      go true x t e _ = absurd (cc only e)
+      go false x true _ t = ends false kept (
+          omega (p.counter,
+            (eqb-eq-true_iff s.counter s.used.top).0
+              (sym (at_top noise (omega (p.counter, p.within))) ∙ t)))
+      go false x false _ t =
+          let n : ¬ (s.counter ≡ s.used.top) =
+            (eqb-eq-false_iff s.counter s.used.top).0
+              (sym (at_top noise (omega (p.counter, p.within))) ∙ t) in
+          rises false (omega (p.counter, p.within, n)) p.counter p.down
+  counted true noise way kept p =
+      go s.settings.both_ways s.down (eqb s.counter 0) (Slice.is_at_top noise s) _
+        (ltb s.used.top at) way refl refl refl refl
+    where
+      go : (w d z t : Bool) (x : Slice) (h : Bool)
+          → w ≡ true
+          → s.down ≡ d
+          → eqb s.counter 0 ≡ z
+          → Slice.is_at_top noise s ≡ t
+          → ltb s.used.top at ≡ h
+          → Counted true at s (
+              cond w
+                (cond d
+                  (cond z ended (record s { counter = s.counter - 1 }))
+                  (cond t (record s { down = true }) (record s { counter = s.counter + 1 })))
+                x)
+      go false d z t x h e _ _ _ _ = absurd (cc only e)
+      go true true z t x false _ d _ _ h = absurd (cc only (sym d ∙ p.down ∙ h))
+      go true false z t x true _ d _ _ h = absurd (cc only (sym d ∙ p.down ∙ h))
+      go true true true t x true _ d z _ h =
+          let c = rw h at p.counter in
+          ends true kept (omega (c, (eqb-eq-true_iff s.counter 0).0 z, p.within))
+      go true true false t x true _ d z _ h =
+          let c = rw h at p.counter in
+          falls ((ltb-eq-true_iff s.used.top at).0 h)
+            (omega (c, (eqb-eq-false_iff s.counter 0).0 z, p.within)) c d
+      go true false z true x false _ d _ t h =
+          let c = rw h at p.counter in
+          let l = (ltb-eq-false_iff s.used.top at).0 h in
+          turns
+            (omega
+              (c, (eqb-eq-true_iff s.counter s.used.top).0 (sym (at_top noise (omega (c, l))) ∙ t)))
+            c
+      go true false z false x false _ d _ t h =
+          let c = rw h at p.counter in
+          let l = (ltb-eq-false_iff s.used.top at).0 h in
+          let n : ¬ (s.counter ≡ s.used.top) =
+            (eqb-eq-false_iff s.counter s.used.top).0 (sym (at_top noise (omega (c, l))) ∙ t) in
+          rises true (omega (c, l, n)) c d
+
+ticked : (both : Bool) (at noise : ℕ) (high : Bool) (s : Slice)
+    → Runs both s
+    → At both at s
+    → Ticked both at (Divider.is_due s.divider) s (Slice.tick noise high s)
+ticked both at noise high s r p = rw (tick_is both noise high s r) (go (Divider.is_due s.divider))
+  where
+    new : Slice
+    new = moved high s
+
+    at_it : At both at new
+    at_it = record { within = p.within; counter = p.counter; down = p.down }
+
+    go : (b : Bool) → Ticked both at b s (cond b (Slice.count (noise / 2) new) new)
+    go true =
+        let c = counted at new both (noise / 2) r.way r.kept at_it in
+        record {
+          runs = record {
+            on = ap (λ c. c.enabled) c.settings ∙ r.on;
+            way = ap (λ c. c.both_ways) c.settings ∙ r.way;
+            free = ap (λ c. c.counts) c.settings ∙ r.free;
+            kept = c.kept ∙ r.kept ∙ sym c.same;
+            no_advance = c.advances;
+            no_retard = c.retards;
+          };
+          settings = c.settings;
+          same = c.same;
+          divided = c.divider;
+          stands_at = c.stands_at;
+        }
+    go false = record {
+      runs = record {
+        on = r.on;
+        way = r.way;
+        free = r.free;
+        kept = r.kept;
+        no_advance = refl;
+        no_retard = refl;
+      };
+      settings = refl;
+      same = refl;
+      divided = refl;
+      stands_at = at_it;
+    }
+
+-- ## Any number of cycles
+
+pub record Wave (both_ways : Bool) (at n : ℕ) (s t : Slice) : Type 0 where
+  pub runs : Runs both_ways t
+  pub settings : t.settings ≡ s.settings
+  pub same : t.used ≡ s.used
+  pub divided : t.divider ≡ Divider.later n s.divider
+  pub stands_at : At both_ways ((at + Divider.got n s.divider) % long both_ways s.used.top) t
+
+next_at : (at all : ℕ) → at < all → turned at all ≡ (at + 1) % all
+next_at at all h = go (eqb (at + 1) all) refl
+  where
+    go : (b : Bool) → eqb (at + 1) all ≡ b → cond b 0 (at + 1) ≡ (at + 1) % all
+    go true e = rw ((eqb-eq-true_iff (at + 1) all).0 e) (sym (mod_self all))
+    go false e = sym (mod-eq_of_lt (omega (h, (eqb-eq-false_iff (at + 1) all).0 e)))
+
+at_same : {both : Bool} {a b : ℕ} {s : Slice} → a ≡ b → At both a s → At both b s
+at_same e p = rw (← e) p
+
+-- However often its clock has ticked, whatever the noise: the slice stands where the cycles that its
+-- divider has given put it, and `Divider.exact` says how many those are.
+pub wave : (l : List (ℕ × Bool)) (both : Bool) (at : ℕ) (s : Slice)
+    → Runs both s
+    → At both at s
+    → Wave both at (List.length l) s (after l s)
+unfolding after List.length Divider.later Divider.got
+wave [] both at s r p = record {
+  runs = r;
+  settings = refl;
+  same = refl;
+  divided = refl;
+  stands_at = rw (add-zero at, mod-eq_of_lt p.within) p;
+}
+wave ((noise, high) ∷ rest) both at s r p =
+    let t = ticked both at noise high s r p in
+    let w = wave rest both _ _ t.runs t.stands_at in
+    record {
+      runs = w.runs;
+      settings = w.settings ∙ t.settings;
+      same = w.same ∙ t.same;
+      divided = w.divided ∙ ap (Divider.later (List.length rest)) t.divided;
+      stands_at =
+          at_same
+            (there (Slice.tick noise high s).divider (Slice.tick noise high s).used.top t.divided
+                (ap (λ u. u.top) t.same)
+              ∙ go (Divider.is_due s.divider))
+            w.stands_at;
+    }
+  where
+    n : ℕ
+    n = Divider.got (List.length rest) (Divider.next s.divider)
+
+    all : ℕ
+    all = long both s.used.top
+
+    now : ℕ
+    now = cond (Divider.is_due s.divider) (turned at all) at
+
+    there : (d : Divider.Divider) (top : ℕ)
+        → d ≡ Divider.next s.divider
+        → top ≡ s.used.top
+        → (now + Divider.got (List.length rest) d) % long both top ≡ (now + n) % all
+    there d top e f = rw (e, f) refl
+
+    go : (b : Bool) → (cond b (turned at all) at + n) % all ≡ (at + (cond b 1 0 + n)) % all
+    go true =
+        let e : at + 1 + n ≡ at + (1 + n) = omega in
+        rw (next_at at all p.within) (mod-add-mod (at + 1) all n ∙ ap (λ x. x % all) e)
+    go false = let e : at + n ≡ at + (0 + n) = omega in ap (λ x. x % all) e
+
+-- ## The outputs
+
+shown : (b : Bool) → not (Slice.same b false) ≡ b
+shown true = refl
+shown false = refl
+
+a_is : (t : Slice) → t.settings.inverts_a ≡ false → (Slice.output t).a ≡ ltb t.counter t.used.a
+unfolding Slice.output
+a_is t e = rw e (shown (ltb t.counter t.used.a))
+
+-- So output A is high for the first `a` counts of each period, or for the `a` first and last ones if it
+-- counts both ways, and low for the others. The same holds of B with its own level.
+pub shows : (l : List (ℕ × Bool)) (both : Bool) (at : ℕ) (s : Slice)
+    → Runs both s
+    → At both at s
+    → s.settings.inverts_a ≡ false
+    → (Slice.output (after l s)).a
+      ≡ ltb
+          (stands both s.used.top
+            ((at + Divider.got (List.length l) s.divider) % long both s.used.top))
+          s.used.a
+shows l both at s r p plain =
+    let w = wave l both at s r p in
+    a_is (after l s) (ap (λ c. c.inverts_a) w.settings ∙ plain)
+    ∙ ap (λ c. ltb c (after l s).used.a) w.stands_at.counter
+    ∙ ap (λ u. ltb (stands both u.top place) u.a) w.same
+  where
+    place : ℕ
+    place = (at + Divider.got (List.length l) s.divider) % long both s.used.top
+
+below : (both : Bool) (top at : ℕ) → at < long both top → stands both top at ≤ top
+below false top at h = omega h
+below true top at h = go (ltb top at) refl
+  where
+    go : (b : Bool) → ltb top at ≡ b → cond b (2 * top + 1 - at) at ≤ top
+    go true e = omega ((ltb-eq-true_iff top at).0 e)
+    go false e = omega ((ltb-eq-false_iff top at).0 e)
+
+-- A level of 0 gives no pulse at all, and one above the limit no gap.
+pub never : (l : List (ℕ × Bool)) (both : Bool) (at : ℕ) (s : Slice)
+    → Runs both s
+    → At both at s
+    → s.settings.inverts_a ≡ false
+    → s.used.a ≡ 0
+    → (Slice.output (after l s)).a ≡ false
+never l both at s r p plain e = shows l both at s r p plain ∙ rw e ((ltb-eq-false_iff _ 0).1 omega)
+
+pub always : (l : List (ℕ × Bool)) (both : Bool) (at : ℕ) (s : Slice)
+    → Runs both s
+    → At both at s
+    → s.settings.inverts_a ≡ false
+    → s.used.top < s.used.a
+    → (Slice.output (after l s)).a ≡ true
+always l both at s r p plain h =
+    let w = wave l both at s r p in
+    let e = rw w.same at w.stands_at.within in
+    shows l both at s r p plain
+    ∙ (ltb-eq-true_iff _ s.used.a).1 (omega (h, below both s.used.top _ e))
+
+-- ## What is written waits
+
+-- Nothing that a program writes to a slice that is on changes the levels in use. Only a wrap does, when
+-- the counter starts from 0 again, and then all of them change at once.
+pub data Waits (s t : Slice) : Type 0 where
+  keeps : t.used ≡ s.used → Waits s t
+  renews : t.used ≡ s.written → t.counter ≡ 0 → t.wrapped ≡ true → Waits s t
+
+count_waits : (noise : ℕ) (s : Slice) → Waits s (Slice.count noise s)
+unfolding Slice.count
+count_waits noise s = go s.settings.both_ways s.down (eqb s.counter 0) (Slice.is_at_top noise s)
+  where
+    ended : Slice
+    ended = record s { counter = 0; down = false; used = s.written; wrapped = true }
+
+    go : (w d z t : Bool)
+        → Waits s (
+            cond w
+              (cond d
+                (cond z ended (record s { counter = s.counter - 1 }))
+                (cond t (record s { down = true }) (record s { counter = s.counter + 1 })))
+              (cond t ended (record s { counter = s.counter + 1 })))
+    go true true true _ = renews refl refl refl
+    go true true false _ = keeps refl
+    go true false _ true = keeps refl
+    go true false _ false = keeps refl
+    go false _ _ true = renews refl refl refl
+    go false _ _ false = keeps refl
+
+tick_waits : (noise : ℕ) (high : Bool) (s : Slice)
+    → s.settings.enabled ≡ true
+    → Waits s (Slice.tick noise high s)
+unfolding Slice.tick
+tick_waits noise high s on = off s.settings.enabled _ on
+  where
+    given : Bool
+    given = Slice.gets s.settings.counts high s.was_high
+
+    due : Bool
+    due = given && Divider.is_due s.divider
+
+    new : Slice
+    new = record s {
+      was_high = high;
+      wrapped = false;
+      divider = cond given (Divider.next s.divider) s.divider;
+      advances = s.advances && due;
+      retards = s.retards && not due;
+    }
+
+    counts : Waits new (Slice.count (noise / 2) new) → Waits s (Slice.count (noise / 2) new)
+    counts (keeps e) = keeps e
+    counts (renews e z w) = renews e z w
+
+    go : (b : Bool) → Waits s (cond b (Slice.count (noise / 2) new) new)
+    go true = counts (count_waits (noise / 2) new)
+    go false = keeps refl
+
+    off : (b : Bool) (x : Slice)
+        → b ≡ true
+        → Waits s (
+            cond
+              (not b)
+              x
+              (cond (cond due (not s.retards) s.advances) (Slice.count (noise / 2) new) new))
+    off true x e = go _
+    off false x e = absurd (cc only e)
+
+only_if_is : {A : Type 0} (b : Bool) (x y : A) → (cond b (some x) none) ≡ some y → x ≡ y
+only_if_is true x y h = some_is h
+only_if_is false x y h = absurd (cc only h)
+
+pub waits : (i : Slice.Input) (s t : Slice)
+    → s.settings.enabled ≡ true
+    → Slice.step i s ≡ some t
+    → Waits s t
+unfolding Slice.step Slice.obey
+waits (record { noise = n; what = What.cycle high }) s t on h =
+    rw (← some_is h) (tick_waits n high s on)
+waits (record { noise = n; what = What.order (Order.configure c) }) s t on h =
+    rw (← only_if_is _ _ _ h) (keeps refl)
+waits (record { noise = n; what = What.order (Order.divide _ _) }) s t on h =
+    rw (← only_if_is _ _ _ h) (keeps refl)
+waits (record { noise = n; what = What.order (Order.set_counter _) }) s t on h =
+    rw (← some_is h) (keeps refl)
+waits (record { noise = n; what = What.order (Order.limit _) }) s t on h =
+    rw (← some_is h) (keeps refl)
+waits (record { noise = n; what = What.order (Order.compare _ _) }) s t on h =
+    rw (← some_is h) (keeps refl)
+waits (record { noise = n; what = What.order (Order.shift _ _) }) s t on h =
+    rw (← only_if_is _ _ _ h) (keeps refl)

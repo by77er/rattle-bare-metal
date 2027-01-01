@@ -143,10 +143,10 @@ pub record Wired (f : Seen) (s : Settings) : Type 0 where
   pub feeds : s.feeds ≡ true
   pub ready : List.has f.ready 26 ≡ true
 
--- The numbers of the blocks that the program never uses, in the order of the reset controller: the DMA
--- and the PIO.
+-- The numbers of the blocks that the program never uses, in the order of the reset controller: the DMA,
+-- the PIO and the PWM.
 abbrev pub spares : List ℕ
-spares = [ 2, 11, 12, 13 ]
+spares = [ 2, 11, 12, 13, 16 ]
 
 unfoldable pub are_held : List ℕ → (held : ℕ) → Bool
 are_held [] h = true

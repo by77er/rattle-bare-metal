@@ -178,7 +178,7 @@ module _ (j : Job) (k : ℕ) where
         → Parts.Brings k i d e
         → Copying.Plain j start e
     unfolding is_aside Parts.Brings Copying.Plain
-    aside (record { noise = n; what = Controller.What.cycle }) d e h (is, _) = rw is tt
+    aside (record { noise = n; what = Controller.What.cycle _ }) d e h (is, _) = rw is tt
     aside (record { noise = n; what = Controller.What.issues c }) d e h (_, is) = rw is tt
     aside (record { noise = n; what = Controller.What.offers c _ _ }) d e h (_, is) = rw is tt
     aside (record { noise = n; what = Controller.What.ends c }) d e h (_, is) = rw is tt

@@ -1,0 +1,194 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- One slice of the PWM (12.5.2): a counter with two outputs, each high while the counter is below its
+-- level. Output B can be an input instead, which the slice measures.
+--
+-- `noise` picks what the datasheet leaves open.
+from Peripherals.Machine use Machine
+use Peripherals.Words
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌
+use RP2350Devices.Machines.Divider
+from RP2350Devices.Machines.Divider use Divider
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.Option use Option, none, some
+
+-- What the divider gets: every cycle, those while the input is high, or its edges.
+pub data Counts : Type 0 where
+  cycles while_high rises falls : Counts
+
+-- A limit for the counter and the level of each output.
+pub record Levels : Type 0 where
+  pub top : ℕ
+  pub a : ℕ
+  pub b : ℕ
+
+pub record Settings : Type 0 where
+  pub enabled : Bool
+  pub both_ways : Bool  -- up and down again, which is phase-correct
+  pub inverts_a : Bool
+  pub inverts_b : Bool
+  pub counts : Counts
+
+pub record Slice : Type 0 where
+  pub settings : Settings
+  pub divider : Divider  -- its fraction in 256ths, of which the slice has whole 16ths
+  pub counter : ℕ
+  pub down : Bool
+  pub written : Levels
+  pub used : Levels  -- what was written before the counter's last wrap
+  pub advances : Bool  -- one count more, and one less
+  pub retards : Bool
+  pub was_high : Bool  -- the input in the cycle before
+  pub wrapped : Bool  -- in the last cycle
+
+abbrev pub initial : Slice
+initial = record {
+  settings = record {
+    enabled = false;
+    both_ways = false;
+    inverts_a = false;
+    inverts_b = false;
+    counts = Counts.cycles;
+  };
+  divider = record { whole = 1; fraction = 0; countdown = 1; part = 0 };
+  counter = 0;
+  down = false;
+  written = record { top = 0xffff; a = 0; b = 0 };
+  used = record { top = 0xffff; a = 0; b = 0 };
+  advances = false;
+  retards = false;
+  was_high = false;
+  wrapped = false;
+}
+
+-- ## Counting
+
+abbrev wrap : Slice → Slice
+wrap s = record s { counter = 0; down = false; used = s.written; wrapped = true }
+
+-- A counter that stands above its limit isn't explained: it may wrap now, or go on to its last value.
+abbrev pub is_at_top : (noise : ℕ) → Slice → Bool
+is_at_top noise s =
+    eqb s.counter s.used.top
+    || ltb s.used.top s.counter && (eqb (noise % 2) 1 || eqb s.counter 0xffff)
+
+-- Both ways, it stays at either end for two counts.
+unfoldable pub count : (noise : ℕ) → Slice → Slice
+count noise s =
+    cond s.settings.both_ways
+      (cond s.down (cond (eqb s.counter 0) (wrap s) (record s { counter = s.counter - 1 })) (
+        cond (is_at_top noise s) (record s { down = true }) (record s { counter = s.counter + 1 })))
+      (cond (is_at_top noise s) (wrap s) (record s { counter = s.counter + 1 }))
+
+-- Whether the divider gets this cycle.
+abbrev pub gets : Counts → (high was : Bool) → Bool
+gets c high was = elim c [
+  | cycles ↦ true
+  | while_high ↦ high
+  | rises ↦ high && not was
+  | falls ↦ not high && was
+]
+
+-- `high`: the input. What is written to a slice that is off may be used at once or only after a wrap.
+unfoldable pub tick : (noise : ℕ) (high : Bool) → Slice → Slice
+unfolding count Divider.next
+tick noise high s =
+    let now : Slice = record s { was_high = high; wrapped = false } in
+    cond (not s.settings.enabled) (cond (eqb (noise % 2) 1) (record now { used = s.written }) now)
+      let given : Bool = gets s.settings.counts high s.was_high in
+        let due : Bool = given && Divider.is_due s.divider in
+        let after : Slice = record now {
+          divider = cond given (Divider.next s.divider) s.divider;
+          advances = s.advances && due;
+          retards = s.retards && not due;
+        } in
+        cond (cond due (not s.retards) s.advances) (count (noise / 2) after) after
+
+-- ## Orders
+
+pub data Order : Type 0 where
+  configure : Settings → Order
+  divide : (whole fraction : ℕ) → Order  -- in 256ths
+  set_counter : ℕ → Order
+  limit : (top : ℕ) → Order
+  compare : (a b : ℕ) → Order
+  shift : (advances retards : Bool) → Order
+
+abbrev pub same : Bool → Bool → Bool
+same a b = cond a b (not b)
+
+-- Which way the counter goes after it has been set, or has got its second way, isn't said. Neither is
+-- where the divider stands in its period when it begins, and what a change of the way does while the
+-- slice goes on counting.
+unfoldable pub obey : (noise : ℕ) → Order → Slice → Option Slice
+obey noise o s = elim o [
+  | Order.configure c ↦
+      let begins : Bool = c.enabled && not s.settings.enabled in
+      let turned : Bool = not (same c.both_ways s.settings.both_ways) in
+      Words.only_if (not (turned && s.settings.enabled && c.enabled)) (
+        some (record s {
+          settings = c;
+          down = cond turned (c.both_ways && eqb (noise % 2) 1) s.down;
+          divider = cond begins (anywhere (noise / 2) s.divider) s.divider;
+        }))
+  | Order.divide whole fraction ↦ Words.only_if (leb 1 whole) (
+      some (record s {
+        divider =
+            anywhere (noise / 2)
+              (record { whole = whole; fraction = fraction; countdown = 1; part = 0 });
+      }))
+  | Order.set_counter n ↦
+      some (record s { counter = n; down = s.settings.both_ways && eqb (noise % 2) 1 })
+  | Order.limit n ↦ some (record s { written = record s.written { top = n } })
+  | Order.compare a b ↦ some (record s { written = record s.written { a = a; b = b } })
+  -- The counter has to run, and for one more count below full speed.
+  | Order.shift a r ↦
+      Words.only_if
+        (s.settings.enabled && (not a || not (eqb s.divider.whole 1 && eqb s.divider.fraction 0)))
+        (some (record s { advances = s.advances || a; retards = s.retards || r }))
+]
+  where
+    anywhere : ℕ → Divider → Divider
+    anywhere noise d = record d { countdown = 1 + noise / 0x100 % d.whole; part = noise % 0x100 }
+
+-- ## The machine
+
+pub data What : Type 0 where
+  cycle : (high : Bool) → What
+  order : Order → What
+
+pub record Input : Type 0 where
+  pub noise : ℕ
+  pub what : What
+
+pub record Output : Type 0 where
+  pub a : Bool
+  pub b : Option Bool  -- none while it is an input
+  pub wraps : Bool
+
+unfoldable pub output : Slice → Output
+output s = record {
+  a = not (same (ltb s.counter s.used.a) s.settings.inverts_a);
+  b = elim s.settings.counts [
+    | cycles ↦ some (not (same (ltb s.counter s.used.b) s.settings.inverts_b))
+    | _ ↦ none
+  ];
+  wraps = s.wrapped;
+}
+
+unfoldable pub step : Input → Slice → Option Slice
+unfolding tick obey
+step i s = elim i.what [
+  | What.cycle high ↦ some (tick i.noise high s)
+  | What.order o ↦ obey i.noise o s
+]
+
+abbrev pub machine : Machine
+machine = record {
+  State = Slice;
+  Input = Input;
+  Output = Output;
+  initial = initial;
+  step = step;
+  output = output;
+}

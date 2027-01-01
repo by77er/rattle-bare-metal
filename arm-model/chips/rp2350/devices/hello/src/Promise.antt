@@ -169,13 +169,15 @@ module _ (m : Memory) (stored : Stored m.flash) where
       (s : Settings) (d : Moving) → Stays.Spare d → (p : ℕ) → chip.device.lines p (build m s d) ≡ 0
   unfolding Model Stays.Off
   quiet_at s d off zero = rw (off.0, off.1.0, off.1.1.0, off.1.1.1.0) refl
-  quiet_at s d off (suc p) = rw (off.0, off.1.0, off.1.1.0, off.1.1.1.0, (eqb-eq-false_iff (suc p) 0).1 omega) refl
+  quiet_at s d off (suc p) =
+      rw (off.0, off.1.0, off.1.1.0, off.1.1.1.0, (eqb-eq-false_iff (suc p) 0).1 omega) refl
 
   easy_at :
       (s : Settings) (d : Moving) → Stays.Spare d → (p : ℕ) → chip.urgent p (build m s d) ≡ false
   unfolding Model Stays.Off
   easy_at s d off zero = rw (off.0, off.1.0, off.1.1.0, off.1.1.1.0) refl
-  easy_at s d off (suc p) = rw (off.0, off.1.0, off.1.1.0, off.1.1.1.0, (eqb-eq-false_iff (suc p) 0).1 omega) refl
+  easy_at s d off (suc p) =
+      rw (off.0, off.1.0, off.1.1.0, off.1.1.1.0, (eqb-eq-false_iff (suc p) 0).1 omega) refl
 
   rests_at : (f : Seen) (s : Settings) (d : Moving) (o : Log)
       → Sane f s
@@ -205,10 +207,11 @@ module _ (m : Memory) (stored : Stored m.flash) where
   at_rest f s d o sane k (Choice.event _) _ = rests_at f s d o sane k
   at_rest f s d o sane k (Choice.lose _) _ = rests_at f s d o sane k
 
-  alone_at : (s : Settings) (d : Moving) → Stays.Spare d → (n : ℕ)
-      → chip.device.wants n (build m s d) ≡ none
+  alone_at : (s : Settings) (d : Moving)
+      → Stays.Spare d
+      → (n : ℕ) → chip.device.wants n (build m s d) ≡ none
   unfolding Model Stays.Off
-  alone_at s d off n = rw (off.0) (both_none _)
+  alone_at s d off n = rw off.0 (both_none _)
     where
       both_none : {A : Type 0} (b : Bool) → cond {A = Option A} b none none ≡ none
       both_none true = refl
@@ -235,8 +238,8 @@ module _ (m : Memory) (stored : Stored m.flash) where
         λ (d, e, k) p. rw e (quiet_at s d (Stays.spared {s = s} {d = d} sane.spare k.base.down) p);
     easy =
         λ (d, e, k) p. rw e (easy_at s d (Stays.spared {s = s} {d = d} sane.spare k.base.down) p);
-    alone = λ (d, e, k) n.
-        rw e (alone_at s d (Stays.spared {s = s} {d = d} sane.spare k.base.down) n);
+    alone =
+        λ (d, e, k) n. rw e (alone_at s d (Stays.spared {s = s} {d = d} sane.spare k.base.down) n);
     reads = λ (d, e, k) x v found. rw e (reads s d x v found);
     rests = λ (d, e, k) x own. rw e (at_rest f s d _ sane k x own);
     goes = λ (d, e, k) n fair. rw e (goes_at f s d _ sane k n fair);

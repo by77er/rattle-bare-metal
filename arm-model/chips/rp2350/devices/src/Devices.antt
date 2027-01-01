@@ -20,19 +20,23 @@ use RP2350Devices.Crystal
 use RP2350Devices.Face
 from RP2350Devices.Machines.Dma.Channel use Channel, Pace
 use RP2350Devices.Machines.Dma.Controller
-from RP2350Devices.Machines.Dma.Controller use Dma
+from RP2350Devices.Machines.Dma.Controller use Dma, Pulses
 use RP2350Devices.Machines.Pio.Blocks
 from RP2350Devices.Machines.Pio.Blocks use Pios, Scene, What
 use RP2350Devices.Machines.Pio.StateMachine
 from RP2350Devices.Machines.Pio.StateMachine use StateMachine
 use RP2350Devices.Machines.Pio.Unit
 from RP2350Devices.Machines.Pio.Unit use Pio
+use RP2350Devices.Machines.Pwm.Block as Pwms
+from RP2350Devices.Machines.Pwm.Block use Pwm
+use RP2350Devices.Machines.Pwm.Slice
 use RP2350Devices.Pins
 from RP2350Devices.Pins use Pins, Signal
 use RP2350Devices.Pll
 use RP2350Devices.Registers.Dma as DmaRegisters
 use RP2350Devices.Registers.Pio as PioRegisters
 from RP2350Devices.Registers.Pio use Gates
+use RP2350Devices.Registers.Pwm as PwmRegisters
 use RP2350Devices.Resets
 from RP2350Devices.Resets use Name, Resets
 use RP2350Devices.Ticks
@@ -64,6 +68,8 @@ pub record Devices : Type 0 where
   pub pio_gates : PioGates
   pub dma : Option Dma  -- the same, until its own reset
   pub dma_beside : DmaRegisters.Beside
+  pub pwm : Pwm
+  pub pwm_gates : PwmRegisters.Gates
 
 abbrev pub initial : Devices
 initial = record {
@@ -79,6 +85,8 @@ initial = record {
   pio_gates = record { g0 = PioRegisters.shut; g1 = PioRegisters.shut; g2 = PioRegisters.shut };
   dma = some Controller.initial;
   dma_beside = DmaRegisters.initial;
+  pwm = Pwms.initial;
+  pwm_gates = PwmRegisters.shut;
 }
 
 -- ## Resets
@@ -112,6 +120,8 @@ restart d = record d {
   };
   dma = held Name.dma d.dma (some Controller.initial);
   dma_beside = held Name.dma d.dma_beside DmaRegisters.initial;
+  pwm = held Name.pwm d.pwm Pwms.initial;
+  pwm_gates = held Name.pwm d.pwm_gates PwmRegisters.shut;
 }
   where
     held : {A : Type 0} → Name → (now fresh : A) → A
@@ -154,9 +164,19 @@ pio_signal ps u k = elim ps [
         (Signal.drives (List.has p.levels i) (List.has p.directions i))
 ]
 
+-- The slice of the PWM that a pin serves: output A of it if the pin's number is even, and B otherwise.
+abbrev pub slice_of : (pin : ℕ) → ℕ
+slice_of k = cond (ltb k 32) (k / 2 % 8) (8 + k / 2 % 4)
+
+unfoldable pub pwm_signal : Pwm → (pin : ℕ) → Signal
+pwm_signal p k =
+    let o : Slice.Output = Slice.output (Pwms.slice p (slice_of k)) in
+    cond (eqb (k % 2) 0) (Signal.drives o.a true)
+      (elim o.b [ none ↦ listens | some b ↦ Signal.drives b true ])
+
 -- What each device asks of a pin.
 unfoldable pub signals : Devices → Sio → (function pin : ℕ) → Signal
-unfolding pio_signal
+unfolding pio_signal pwm_signal
 signals d sio f k =
     cond (eqb f 5) (Signal.drives (List.has sio.outputs k) (List.has sio.enables k)) (
       cond (eqb f 31) listens (
@@ -165,7 +185,8 @@ signals d sio f k =
             cond (serves_uart u send f k) (Signal.drives (Uart.line (uart d u)) true) (
               cond (serves_uart u ask_to_send f k) (Signal.drives (Uart.rts (uart d u)) true)
                 (cond (eqb f 2 || eqb (k % 4) 3) listens Signal.unknown)))
-          (cond (leb 6 f && leb f 8) (pio_signal d.pios (f - 6) k) Signal.unknown)))
+          (cond (leb 6 f && leb f 8) (pio_signal d.pios (f - 6) k)
+            (cond (eqb f 4) (pwm_signal d.pwm k) Signal.unknown))))
 
 -- What a pin of the chip shows.
 unfoldable pub shows : World Devices → (pin : ℕ) → Pins.Level
@@ -181,6 +202,7 @@ pub data Place : Type 0 where
   uart0 uart1 : Place
   pio0 pio1 pio2 : Place
   dma : Place
+  pwm : Place
   missing : Place  -- not modelled
 
 unfoldable pub place : (address : ℕ) → Place
@@ -200,8 +222,9 @@ place a =
                           cond (eqb b 0x10042) Place.ticks (
                             cond (eqb b 0x14080) Place.pio0 (
                               cond (eqb b 0x140c0) Place.pio1 (
-                                cond (eqb b 0x14100) Place.pio2
-                                  (cond (eqb b 0x14000) Place.dma Place.missing)))))))))))))))
+                                cond (eqb b 0x14100) Place.pio2 (
+                                  cond (eqb b 0x14000) Place.dma
+                                    (cond (eqb b 0x1002a) Place.pwm Place.missing))))))))))))))))
 
 -- The reset that a place has to have left before it can be used.
 abbrev needs : Place → Option Name
@@ -218,6 +241,7 @@ needs = elim [
   | Place.pio1 ↦ some Name.pio1
   | Place.pio2 ↦ some Name.pio2
   | Place.dma ↦ some Name.dma
+  | Place.pwm ↦ some Name.pwm
   | _ ↦ none
 ]
 
@@ -288,6 +312,30 @@ with_pio d u (g, p) = record d {
         (cond (eqb u 1) (record d.pio_gates { g1 = g }) (record d.pio_gates { g2 = g }));
 }
 
+-- ## The PWM
+
+-- What is left open there, in bits of its own.
+abbrev pwm_noise : Devices → ℕ
+pwm_noise d = d.pins.noise / 2 ^ 1024 % 2 ^ 512
+
+-- Input B of each slice as a mask. It is high while one of the pins that serve it is, and may be
+-- anything while none does.
+unfoldable pub pwm_inputs : Devices → ℕ
+pwm_inputs d =
+    Block.mask_of 12 0 λ s. elim (served s) [ none ↦ List.has (pwm_noise d) (384 + s) | some b ↦ b ]
+  where
+    pin : (slice number : ℕ) → ℕ
+    pin s i = cond (ltb s 8) (2 * s + 1 + 16 * i) (2 * s + 17 + 8 * i)
+
+    served : ℕ → Option Bool
+    served s =
+        let on : ℕ → Bool = λ i. eqb (Pins.serves d.pins (pin s i)) 4 in
+        let high : ℕ → Bool = λ i. on i && List.has d.pins.seen (pin s i) in
+        cond (on 0 || on 1) (some (high 0 || high 1)) none
+
+abbrev pwm_cycle : Devices → Pwm
+pwm_cycle d = Pwms.tick (pwm_noise d) (pwm_inputs d) d.pwm
+
 -- ## The DMA
 
 -- What a channel has to do with the device that paces it: the level it needs to hear it, how much the
@@ -327,10 +375,14 @@ offer n d =
                   (cond reads (Uart.holds (uart d u)) (Uart.room (uart d u))) 0;
             reads = reads;
           })
-        (record { level = 0; amount = 64; reads = false }))
+        (record { level = 0; amount = cond (leb 32 n && ltb n 44) 0 64; reads = false }))
 
 abbrev dma_noise : Devices → ℕ
-dma_noise d = d.pins.noise / 2 ^ 448
+dma_noise d = d.pins.noise / 2 ^ 448 % 2 ^ 576
+
+-- Each wrap of a PWM slice asks for one transfer.
+abbrev pulses : Devices → Pulses
+pulses d = record { devices = Pwms.wraps d.pwm.slices * 2 ^ 32; level = 2 }
 
 abbrev pub dma_moves : Controller.What → Devices → Devices
 dma_moves w d = elim d.dma [
@@ -484,6 +536,9 @@ module _ (crystal_hertz : ℕ) where
           reading (λ r. record d { dma_beside = r.0; dma = some r.1 })
             (Face.reads (DmaRegisters.face (dma_noise d) level) o (d.dma_beside, x))
     ]
+    | Place.pwm ↦
+        reading (λ r. record d { pwm_gates = r.0; pwm = r.1 })
+          (Face.reads (PwmRegisters.face (pwm_noise d)) o (d.pwm_gates, d.pwm))
     | Place.missing ↦ none
   ]
     where
@@ -535,6 +590,9 @@ module _ (crystal_hertz : ℕ) where
           writing (λ r. record d { dma_beside = r.0; dma = some r.1 })
             (Face.writes (DmaRegisters.face (dma_noise d) level) w o v (d.dma_beside, x))
     ]
+    | Place.pwm ↦
+        writing (λ r. record d { pwm_gates = r.0; pwm = r.1 })
+          (Face.writes (PwmRegisters.face (pwm_noise d)) w o v (d.pwm_gates, d.pwm))
     | Place.missing ↦ none
   ]
     where
@@ -625,10 +683,13 @@ module _ (crystal_hertz : ℕ) where
           timer0 = tick_if (ready Name.timer0 d && d.timer0.counts_system) d.timer0;
           timer1 = tick_if (ready Name.timer1 d && d.timer1.counts_system) d.timer1;
           pios = pio_cycle s.sio d;
-          dma = cond (ready Name.dma d) (dma_moves Controller.What.cycle d).dma d.dma;
+          dma = cond (ready Name.dma d) (dma_moves (Controller.What.cycle (pulses d)) d).dma d.dma;
+          pwm = cond (ready Name.pwm d) (pwm_cycle d) d.pwm;
         };
         -- The pins of USB and of the flash, which come after these, may show anything.
-        sio = record (Sio.tick true s.sio) { inputs = pins.seen % 2 ^ 48 + d.pins.noise / 2 ^ 56 % 2 ^ 8 * 2 ^ 56 };
+        sio = record (Sio.tick true s.sio) {
+          inputs = pins.seen % 2 ^ 48 + d.pins.noise / 2 ^ 56 % 2 ^ 8 * 2 ^ 56;
+        };
       })
 
   unfoldable pub after_baud : (number : ℕ) (starts : Bool) → Sio → Devices → Devices
@@ -654,11 +715,11 @@ module _ (crystal_hertz : ℕ) where
         | crystal_cycle ↦ clocks (record d.clocks { crystal = Crystal.cycle d.clocks.crystal })
         -- The SIO has the timer that RISC-V specifies.
         | reference_cycle ↦ record s {
-            devices = after_reference d;
-            sio =
-                cond (Ticks.ticks_now d.ticks.risc_v && Clocks.reference_runs crystal_hertz d.clocks)
-                  (Sio.tick false s.sio) s.sio;
-          }
+          devices = after_reference d;
+          sio =
+              cond (Ticks.ticks_now d.ticks.risc_v && Clocks.reference_runs crystal_hertz d.clocks)
+                (Sio.tick false s.sio) s.sio;
+        }
         | system_cycle ↦ after_system s
         | baud u starts ↦ to (after_baud (u % 2) starts s.sio d)
         | released n ↦ cond (may_leave n d) (to (record d { resets = Resets.release n d.resets })) s
@@ -697,6 +758,7 @@ module _ (crystal_hertz : ℕ) where
       Sio.lines p s.sio
       + Timer.lines d.timer0
       + Timer.lines d.timer1 * 2 ^ 4
+      + PwmRegisters.lines d.pwm_gates d.pwm * 2 ^ 8
       + dma_lines d * 2 ^ 10
       + pio_lines s.sio d * 2 ^ 15
       + flag (Pins.asks (signals d s.sio) p d.pins) (2 ^ 21)

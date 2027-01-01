@@ -1,0 +1,92 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- The 12 slices, which share one switch and remember their wraps until told to forget them.
+use ArmM.Base.List
+from Peripherals.Machine use Machine
+use Peripherals.Words
+from Peripherals.Words use flag
+from Prim.Native.Nat use bit_or, suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌^◌
+use RP2350Devices.Machines.Pwm.Slice
+from RP2350Devices.Machines.Pwm.Slice use Order, Slice
+from native.Bool use eqb
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+
+pub record Pwm : Type 0 where
+  pub slices : List Slice
+  pub raised : ℕ  -- a mask of the slices that have wrapped
+
+abbrev pub initial : Pwm
+initial = record { slices = List.repeat 12 Slice.initial; raised = 0 }
+
+abbrev pub slice : Pwm → ℕ → Slice
+slice p k = List.nth p.slices k Slice.initial
+
+-- Each slice takes 32 bits of the noise.
+abbrev part_of : (noise number : ℕ) → ℕ
+part_of noise k = noise / 2 ^ (32 * k) % 2 ^ 32
+
+unfoldable pub all_tick : (noise high number : ℕ) → List Slice → List Slice
+unfolding Slice.tick
+all_tick noise high k [] = []
+all_tick noise high k (s ∷ rest) =
+    Slice.tick (part_of noise k) (List.has high k) s ∷ all_tick noise high (suc k) rest
+
+-- Those that have just wrapped, which also ask the DMA for one transfer each.
+unfoldable pub wraps : List Slice → ℕ
+wraps [] = 0
+wraps (s ∷ rest) = flag s.wrapped 1 + 2 * wraps rest
+
+-- All the switches at once.
+unfoldable pub switch : (noise mask number : ℕ) → List Slice → Option (List Slice)
+unfolding Slice.obey
+switch noise m k [] = some []
+switch noise m k (s ∷ rest) =
+    elim (Slice.obey (part_of noise k)
+      (Order.configure (record s.settings { enabled = eqb (m % 2) 1 })) s) [
+        | none ↦ none
+        | some s ↦ elim (switch noise (m / 2) (suc k) rest) [
+          | none ↦ none
+          | some rest ↦ some (s ∷ rest)
+        ]
+      ]
+
+unfoldable pub tick : (noise high : ℕ) → Pwm → Pwm
+unfolding all_tick wraps
+tick noise high p =
+    let after : List Slice = all_tick noise high 0 p.slices in
+    record { slices = after; raised = bit_or p.raised (wraps after) }
+
+pub data What : Type 0 where
+  cycle : (high : ℕ) → What  -- a mask of the inputs
+  order : (number : ℕ) → Order → What
+  enable : (mask : ℕ) → What
+  forget : (mask : ℕ) → What
+
+pub record Input : Type 0 where
+  pub noise : ℕ
+  pub what : What
+
+unfoldable pub step : Input → Pwm → Option Pwm
+unfolding tick switch Slice.obey
+step i p = elim i.what [
+  | What.cycle high ↦ some (tick i.noise high p)
+  | What.order k o ↦ elim (Slice.obey (part_of i.noise k) o (slice p k)) [
+    | none ↦ none
+    | some s ↦ some (record p { slices = List.replace p.slices k s })
+  ]
+  | What.enable m ↦ elim (switch i.noise m 0 p.slices) [
+    | none ↦ none
+    | some l ↦ some (record p { slices = l })
+  ]
+  | What.forget m ↦ some (record p { raised = Words.clear p.raised m })
+]
+
+abbrev pub machine : Machine
+machine = record {
+  State = Pwm;
+  Input = Input;
+  Output = Pwm;
+  initial = initial;
+  step = step;
+  output = λ p. p;
+}

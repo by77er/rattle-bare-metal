@@ -2,7 +2,8 @@
 // Runs an image from flash on processor 0 of the modelled chip, while its devices move in an order
 // that a seed picks, and listens to GPIO 0 and GPIO 25 from outside.
 //   node run.js IMAGE.bin SEED CHARACTERS SWITCHES [ADDRESS=VALUE]
-// With BY_CYCLE=1 each bit lasts for 16 cycles of clk_sys, in place of 16 steps of UART 0.
+// With BY_CYCLE=1 each bit lasts for 16 cycles of clk_sys, in place of 16 steps of UART 0, and the run
+// also tells for how many cycles GPIO 25 stayed at each level.
 "use strict";
 const m = require('../out/board.js'), F = m.F, fs = require('fs');
 const seen = new WeakSet();
@@ -43,10 +44,11 @@ const listen = v => {
   if (at % 16 === 0) bits.push(v); else if (bits[bits.length - 1] !== v) garbled = true;
   if (++at === 160) { at = -1; if (bits[0] !== 0 || bits[9] !== 1) garbled = true; heard += String.fromCharCode(bits.slice(1, 9).reduce((a, b, i) => a + b * 2 ** i, 0)); }
 };
+const lengths = [], stays = v => { if (v !== level) { lengths.push(0); level = v; } lengths[lengths.length - 1]++; }; let level = null;
 const by_cycle = process.env.BY_CYCLE === '1';
 // What the DMA does takes time to work out, so only those who use it ask for it with DMA=1.
 const with_dma = process.env.DMA === '1' ? 20 : 0;
-const weights = [[30, () => move(call(e._run, 0, random(65536)))], [20, () => move(event(0))], [20, () => move(event(1))], [by_cycle ? 40 : random(6), () => { move(event(2)); if (by_cycle) listen(shows(0)); }],
+const weights = [[30, () => move(call(e._run, 0, random(65536)))], [20, () => move(event(0))], [20, () => move(event(1))], [by_cycle ? 40 : random(6), () => { move(event(2)); if (by_cycle) { listen(shows(0)); stays(shows(25)); } }],
   [20, () => { const d = devices(), ready = F(F(F(d._uart0)._control)) % 2 === 1; move(event(3, 2 * random(2))); if (ready && !by_cycle) listen(shows(0)); }],
   [4, () => move(event(4, random(29)))], [1, () => move(event(5))], [1, () => move(event(6))], [1, () => move(event(7, random(4)))], [1, () => move(event(8, random(2)))],
   [1, () => move(event(9, random(8)))], [1, () => move(event(10, random(8) + 8 * random(600)))], [1, () => move(event(11, random(2)))], [1, () => move(event(12, random(1024)))], [1, () => move(event(13, random(2 ** 30)))],
@@ -66,4 +68,4 @@ if (process.env.SHOW) {
   const d = devices(); for (const k of Object.keys(d)) if (k !== '_pins') console.error(k, show(d[k], 4));
   console.error(show(list(F(s)._processors)[0], +process.env.SHOW));
 }
-console.log(JSON.stringify({ seed: +seed, moves, heard, garbled, times, led: lit, running: running() }));
+console.log(JSON.stringify({ seed: +seed, moves, heard, garbled, times, led: lit, ...(by_cycle && { lengths: lengths.slice(0, -1) }), running: running() }));

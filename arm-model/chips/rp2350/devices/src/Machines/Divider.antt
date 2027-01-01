@@ -1,6 +1,6 @@
 -- SPDX-License-Identifier: Apache-2.0
--- A divider, which gives a state machine one cycle in `whole` and `fraction` / 256 of the block's. The
--- fractions never get lost, so that the time of each cycle is exact, however long it runs.
+-- The divider of the PIO and the PWM, which gives one cycle in `whole` and `fraction` / 256 of those that
+-- it gets. The fractions never get lost, so that the time of each cycle is exact, however long it runs.
 from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
 from native.Bool use leb, leb-eq-false_iff, leb-eq-true_iff
 from native.Nat use add-mul

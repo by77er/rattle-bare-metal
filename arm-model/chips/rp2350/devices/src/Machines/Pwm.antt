@@ -1,0 +1,5 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- The PWM (12.5), without its registers: 12 slices, each a counter that two outputs compare with a level.
+pub mod Slice
+pub mod Block
+pub mod Wave
