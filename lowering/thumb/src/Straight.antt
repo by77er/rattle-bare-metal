@@ -41,7 +41,7 @@ from ThumbLowering.Reading use
     Shows, constant_wide, is_read, operand_number, operand_right, scalar_found, scalar_of,
     typed_found
 from ThumbLowering.Wides use Wide, fetch, number_at, put_number
-from native.Bool use eqb-eq-true_iff, ltb
+from native.Bool use eqb, eqb-eq-true_iff, ltb
 from native.List use get_elem?
 from native.Nat use mod-eq_of_lt, suc_inj
 from std.Bool use Bool, cond, false, false≢true, not, true, true≢false
@@ -156,6 +156,20 @@ mod _ (context : Context) (homes : List Home) where
                       λ span. some (put_number span (at_home home) (constant_wide chosen))
             | _ ↦ none
           ]
+  -- The tag of a value with no tag bytes says nothing, so again the variant is known already.
+  compute home target (Rvalue.variant_at place) =
+      bind (place_terms context homes place) λ (own, _).
+        bind (layout_of context.declarations own) λ _.
+          bind (shape_of context.declarations own) λ shape.
+            elim shape.tags [
+              | [] ↦
+                  bind (only_if (eqb shape.tag.size 0) tt) λ _.
+                    bind shape.untagged λ chosen.
+                      bind (only_if (ltb chosen (2 ^ 32)) tt) λ _.
+                        bind (numeric context.declarations.target home.type)
+                          λ span. some (put_number span (at_home home) (constant_wide chosen))
+              | _ ↦ none
+            ]
   compute home target _ = none
 
   -- There is none for control flow, and for what isn't compiled yet.

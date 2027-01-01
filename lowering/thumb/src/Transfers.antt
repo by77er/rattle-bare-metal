@@ -1,19 +1,19 @@
 -- SPDX-License-Identifier: Apache-2.0
 -- Loads and stores of MIR, as commands.
-from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Prim.Native.Nat use max, min, suc, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
 from RattleDenotation.Context use Action, concrete, gives, performs, with_layout
 from RattleDenotation.Denotation use
     Flow, choose_nans, finish_with, normally, or_fault, run_action, run_statement
 from RattleDenotation.Expressions use
-    Locals, evaluate, needed_align, read, store_action, with_place
+    Locals, evaluate, needed_align, offset_by, read, store_action, with_place
 from RattleDenotation.Operations use Call, Op, on_memory
 from RattleIntegers.Integer use pos
 from RattleLanguage.Bytes use Bytes
 from RattleLanguage.Layout use layout_of, shape_of
 from RattleLanguage.Layout.Scalars use Layout, is_byte
 from RattleLanguage.Layout.Shapes use
-    Field, Shape, aggregate_layout, encode_fields, encode_variant, is_number, tag_of_variant,
-    with_tag
+    Field, Shape, aggregate_layout, encode_fields, encode_variant, index_of_tag, is_number,
+    read_variant, tag_of_variant, variant_of_tag, with_tag
 use RattleLanguage.MemoryOp
 from RattleLanguage.Options use bind, only_if, traverse
 from RattleLanguage.Proofs.Bytes use same_type_iff
@@ -22,7 +22,7 @@ from RattleLanguage.Proofs.Information use ByteBelow
 from RattleLanguage.Proofs.Options use bind_found, only_if_found
 use RattleLanguage.Syntax
 from RattleLanguage.Syntax use Local, Operand, Place, Rvalue, Statement, Ty, u32
-from RattleLanguage.Target use Target, little_endian
+from RattleLanguage.Target use Target, int_align, little_endian
 from RattleLanguage.Types use Concrete, same_type, variants_of
 from RattleLanguage.Value use
     Byte, Pointer, Provenance, Value, Values, aggregate, byte, from_values, has_nan, to_values,
@@ -950,6 +950,248 @@ mod _ (s : Setting) (little : s.context.declarations.target.endianness ≡ littl
       by_tags source shape (first ∷ rest) source_is shape_is no_tags code =
           absurd (none-ne-some c code)
 
+  -- ## The variant that memory holds
+
+  -- A number that is known when the code is made, put into a local's home.
+  puts_constant :
+      {bytes : ℕ → ℕ} (x : Local) (home : Home) (chosen : ℕ) (span : Span)
+      → IsHome s (suc x) home
+      → ((k : ℕ) → bytes k < 256)
+      → ltb chosen (2 ^ 32) ≡ true
+      → numeric target home.type ≡ some span
+      → PutsValue s little (s.base + home.offset) home.layout (Value.int u32 (pos chosen)) bytes
+          (put_number span (at_home home) (constant_wide chosen))
+  puts_constant {bytes} x home chosen span home_is small small_enough span_is =
+      let few_chosen : chosen < 2 ^ 32 = grind_qf only small_enough in
+      put_wide s little {bytes = bytes} home.type home.layout span (at_home home)
+        (s.base + home.offset) (constant_wide chosen) (Value.int u32 (pos chosen)) span_is
+        ((plan s).each (suc x) home home_is).laid small
+        (record {
+          low_reads = tt;
+          high_reads = tt;
+          low_few = omega;
+          high_few = omega;
+          low_depth = omega;
+          high_depth = omega;
+        })
+        (λ sized few. ap (λ (n : ℕ). n % 256 ^ length_of span) (omega only few_chosen))
+        (home_steady s (suc x) home (s.base + home.offset) home.layout.size bytes home_is)
+
+  -- The alignment that MIR wants of a tag that it reads from memory.
+  abbrev tag_align : Place → Shape → ℕ
+  tag_align place shape =
+      needed_align place (max 1 (min (int_align target shape.tag.size) target.pointer_align))
+
+  -- What MIR makes of the tag's bytes: the number of the variant they stand for.
+  abbrev tag_value : Shape → Bytes → Option Value
+  tag_value shape bs = bind (read_variant shape target bs) λ variant. some (Value.int u32 (pos variant))
+
+  -- And what it does once a `variant_at` has its pointer.
+  abbrev tag_action : Place → Pointer → Concrete → Option Action
+  tag_action place pointer ty = with_layout s.context ty λ _.
+      bind (shape_of s.context.declarations ty) λ shape.
+        performs
+          (on_memory
+            (MemoryOp.load (offset_by pointer shape.tag.start) shape.tag.size
+              (tag_align place shape)))
+          (tag_value shape)
+
+  assigns_variant_at :
+      {bytes : ℕ → ℕ} {locals : Locals} {blocks : Memory} (x : Local) (home : Home) (place : Place)
+      (c : Command)
+      → IsHome s (suc x) home
+      → compute s.context s.homes home x (Rvalue.variant_at place) ≡ some c
+      → Matches s bytes locals blocks
+      → Agrees s little
+          (run_statement s.context s.types (Statement.assign x (Rvalue.variant_at place)) locals)
+          c bytes blocks
+  assigns_variant_at {bytes} {locals} {blocks} x home place c home_is compiled matches =
+      let ((own, terms), terms_is, after_terms) =
+        bind_found (place_terms s.context s.homes place) _ compiled in
+      let (whole, whole_is, after_whole) =
+        bind_found (layout_of s.context.declarations own) _ after_terms in
+      let (shape, shape_is, after_shape) =
+        bind_found (shape_of s.context.declarations own) _ after_whole in
+      by_tags own terms shape whole shape.tags whole_is shape_is refl after_shape
+        (place_right s little {bytes = bytes} {locals = locals} place own terms terms_is
+          (shows_all s little {blocks = blocks} (is_from place) matches))
+    where
+      finish : Value → Tree (Op ⊕ Call) Flow
+      finish = finish_with s.context s.types locals x
+
+      loaded : Pointer → Shape → Tree (Op ⊕ Call) Value
+      loaded p shape = node (
+          op
+            (inl
+              (on_memory
+                (MemoryOp.load (offset_by p shape.tag.start) shape.tag.size
+                  (tag_align place shape))))
+            λ found. or_fault (tag_value shape found))
+
+      -- Reading a tag of no size gives nothing away, so the untagged variant is the only one.
+      by_load : (own : Concrete) (shape : Shape) (chosen : ℕ) (span : Span) (p : Pointer)
+          → shape.tags ≡ []
+          → shape.tag.size ≡ 0
+          → shape.untagged ≡ some chosen
+          → ltb chosen (2 ^ 32) ≡ true
+          → numeric target home.type ≡ some span
+          → put_number span (at_home home) (constant_wide chosen) ≡ c
+          → (perform_memory target
+              (MemoryOp.load (offset_by p shape.tag.start) shape.tag.size (tag_align place shape))
+              tt blocks
+            ≡ undefined)
+            ⊎ Loads s.places.ram (Taken s) target {blocks = blocks} {bytes = bytes} matches.holds
+                (offset_by p shape.tag.start) shape.tag.size (tag_align place shape)
+          → Agrees s little (loaded p shape >>= finish) c bytes blocks
+      by_load own shape chosen span p no_tags no_size untagged small_enough span_is command
+            (inl wrong) =
+          inl (blocks, faults-bind finish (misuses (root-node _) wrong))
+      by_load own shape chosen span p no_tags no_size untagged small_enough span_is command
+            (inr it) =
+          elim rest [
+            | inl (m, wrong) ↦ inl (m, reaches-bind finish gets wrong)
+            | inr did ↦ inr (record {
+              locals = did.locals;
+              new_blocks = did.new_blocks;
+              reaches = reaches-bind finish gets did.reaches;
+              roomy = did.roomy;
+              can = did.can;
+              matches = did.matches;
+            })
+          ]
+        where
+          value_is : tag_value shape it.found ≡ some (Value.int u32 (pos chosen))
+          value_is =
+              ap (λ (u : Option ℕ). bind u λ (v : ℕ). some (Value.int u32 (pos v)))
+                (ap
+                  (λ (k : ℕ).
+                    bind (RattleLanguage.Bytes.read_number target.endianness k it.found)
+                      (variant_of_tag shape))
+                  no_size
+                ∙ ap (λ (l : List (Option ℕ)). index_of_tag 0 0 l shape.untagged) no_tags
+                ∙ untagged)
+
+          gets : Reaches target blocks (loaded p shape) blocks
+              (returned (Value.int u32 (pos chosen)))
+          gets =
+              remembers
+                {o =
+                  MemoryOp.load (offset_by p shape.tag.start) shape.tag.size
+                    (tag_align place shape)}
+                {choice = tt}
+                (root-node _) it.is
+                (ends
+                  (ap (λ (v : Option Value). root (or_fault v)) value_is
+                    ∙ root-node (ret (Value.int u32 (pos chosen)))))
+
+          rest : Agrees s little (finish (Value.int u32 (pos chosen))) c bytes blocks
+          rest =
+              finishes s little {bytes = bytes} {locals = locals} {blocks = blocks} x home
+                (Value.int u32 (pos chosen)) c home_is matches
+                (subst
+                  (PutsValue s little (s.base + home.offset) home.layout
+                    (Value.int u32 (pos chosen)) bytes)
+                  command
+                  (puts_constant {bytes = bytes} x home chosen span home_is matches.small
+                    small_enough span_is))
+
+      -- Whether MIR's place is one it may read.
+      by_place : (own : Concrete) (terms : ℕ → Term) (shape : Shape) (whole : Layout) (chosen : ℕ)
+          (span : Span)
+          → layout_of s.context.declarations own ≡ some whole
+          → shape_of s.context.declarations own ≡ some shape
+          → shape.tags ≡ []
+          → shape.tag.size ≡ 0
+          → shape.untagged ≡ some chosen
+          → ltb chosen (2 ^ 32) ≡ true
+          → numeric target home.type ≡ some span
+          → put_number span (at_home home) (constant_wide chosen) ≡ c
+          → ((next : Pointer → Concrete → Option Action)
+              → with_place s.context locals place next ≡ none)
+            ⊎ ((p : Pointer)
+                × ((next : Pointer → Concrete → Option Action)
+                    → with_place s.context locals place next ≡ next p own)
+                × Points s little (is_from place) terms p.address bytes locals)
+          → Agrees s little
+              (run_action (with_place s.context locals place (tag_action place)) >>= finish)
+              c bytes blocks
+      by_place own terms shape whole chosen span whole_is shape_is no_tags no_size untagged
+            small_enough span_is command (inl wrong) =
+          inl (blocks,
+            faults-bind finish
+              (faults
+                (ap (λ (a : Option Action). root (run_action a)) (wrong (tag_action place))
+                  ∙ root-node fault)))
+      by_place own terms shape whole chosen span whole_is shape_is no_tags no_size untagged
+            small_enough span_is command (inr (p, placed, points)) =
+          subst (λ (t : Tree (Op ⊕ Call) Value). Agrees s little (t >>= finish) c bytes blocks)
+            (sym
+              (ap run_action (placed (tag_action place))
+              ∙ ap
+                  (λ (o : Option Layout). run_action (elim o [
+                    | some layout ↦
+                        bind (shape_of s.context.declarations own) λ sh.
+                          performs
+                            (on_memory
+                              (MemoryOp.load (offset_by p sh.tag.start) sh.tag.size
+                                (tag_align place sh)))
+                            (tag_value sh)
+                    | none ↦
+                        performs
+                          (RattleDenotation.Operations.abort RattleLanguage.Syntax.type_overflow)
+                          absurd
+                  ]))
+                  whole_is
+              ∙ ap
+                  (λ (o : Option Shape). run_action (bind o λ sh.
+                    performs
+                      (on_memory
+                        (MemoryOp.load (offset_by p sh.tag.start) sh.tag.size
+                          (tag_align place sh)))
+                      (tag_value sh)))
+                  shape_is))
+            (by_load own shape chosen span p no_tags no_size untagged small_enough span_is command (
+              loads s.places.ram (Taken s) target {blocks = blocks} {bytes = bytes} matches.holds
+                (offset_by p shape.tag.start) shape.tag.size (tag_align place shape)))
+
+      -- Whether the shape has any tag at all.
+      by_tags : (own : Concrete) (terms : ℕ → Term) (shape : Shape) (whole : Layout)
+          (tags : List (Option ℕ))
+          → layout_of s.context.declarations own ≡ some whole
+          → shape_of s.context.declarations own ≡ some shape
+          → shape.tags ≡ tags
+          → elim tags [
+              | [] ↦
+                  bind (only_if (eqb shape.tag.size 0) tt) λ _.
+                    bind shape.untagged λ chosen.
+                      bind (only_if (ltb chosen (2 ^ 32)) tt) λ _.
+                        bind (numeric target home.type)
+                          λ span. some (put_number span (at_home home) (constant_wide chosen))
+              | _ ↦ none
+            ] ≡ some c
+          → ((next : Pointer → Concrete → Option Action)
+              → with_place s.context locals place next ≡ none)
+            ⊎ ((p : Pointer)
+                × ((next : Pointer → Concrete → Option Action)
+                    → with_place s.context locals place next ≡ next p own)
+                × Points s little (is_from place) terms p.address bytes locals)
+          → Agrees s little
+              (run_statement s.context s.types (Statement.assign x (Rvalue.variant_at place)) locals)
+              c bytes blocks
+      by_tags own terms shape whole [] whole_is shape_is no_tags code placed =
+          let (_, sized, after_size) = bind_found (only_if (eqb shape.tag.size 0) tt) _ code in
+          let (chosen, untagged, after_chosen) = bind_found shape.untagged _ after_size in
+          let (_, guard, after_guard) =
+            bind_found (only_if (ltb chosen (2 ^ 32)) tt) _ after_chosen in
+          let (span, span_is, command) = bind_found (numeric target home.type) _ after_guard in
+          by_place own terms shape whole chosen span whole_is shape_is no_tags
+            ((eqb-eq-true_iff shape.tag.size 0).0
+              (only_if_found (eqb shape.tag.size 0) tt sized).0)
+            untagged (only_if_found (ltb chosen (2 ^ 32)) tt guard).0 span_is
+            (some-injective _ _ command) placed
+      by_tags own terms shape whole (first ∷ rest) whole_is shape_is no_tags code placed =
+          absurd (none-ne-some c code)
+
   -- ## Stores
 
   -- MIR chooses the bits of a value's NaNs, if it has any. They can be those that the chip has.
@@ -1270,6 +1512,9 @@ mod _ (s : Setting) (little : s.context.declarations.target.endianness ≡ littl
       by_rvalue home home_is (Rvalue.load place) computing =
           assigns_load {bytes = bytes} {locals = locals} {blocks = blocks} x home place c home_is
             computing matches
+      by_rvalue home home_is (Rvalue.variant_at place) computing =
+          assigns_variant_at {bytes = bytes} {locals = locals} {blocks = blocks} x home place c
+            home_is computing matches
       by_rvalue home home_is (Rvalue.variant_of o) computing =
           assigns_variant_of {bytes = bytes} {locals = locals} {blocks = blocks} x home o c home_is
             computing matches

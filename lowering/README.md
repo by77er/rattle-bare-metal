@@ -62,10 +62,11 @@ So far the compiler takes:
 - reads and writes of device registers of 8, 16 and 32 bits, for a target whose system calls are `platform`'s;
 - a field of a struct, an enum or an array that a local holds, by `extract`;
 - making a struct, an array, a vector or an enum's untagged variant out of numbers, by `construct`;
-- which variant a value holds, by `variant_of`, where its type's shape has no tags;
+- which variant a value holds, by `variant_of`, where its type's shape has no tags, and by
+  `variant_at` where the shape has no tag bytes either;
 - conditions, switches on an integer, blocks, loops, returns and aborts.
 
-It gives no code for anything else, such as saturating arithmetic, rotations, counting bits, dividing 64-bit numbers, floats, making a tagged variant of an enum, reading a variant out of memory, and calls through pointers. Those come next.
+It gives no code for anything else, such as saturating arithmetic, rotations, counting bits, dividing 64-bit numbers, floats, making a tagged variant of an enum, reading a tag out of memory, and calls through pointers. Those come next.
 
 Proved means that AnTT checks it, with no axiom. It is about the Arm model, which was compared with simulators and not with a chip. What the theorems ask of the chip is a premise (`Running` in [`States`](thumb/src/States.antt), and `Host` in [`Aboard`](thumb/src/Aboard.antt)). [`rp2350`](rp2350) has its own part below.
 
