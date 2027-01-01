@@ -113,7 +113,7 @@ arm-model/chips/rp2350/devices/build.sh check --no-cache
 for c in m0 m3 m4 m7 m33; do CPU=$c python3 single.py 21 4000; done
 python3 agree.py 31
 python3 lockstep.py 41 30
-FLOATS=1 python3 lockstep.py 51 60
+python3 dcp.py 1 12000   # 1200 cases by default; 12000 is the figure DIFFERENCES.md records
 python3 dcp.py
 python3 sio.py
 python3 debug.py 11 4000

@@ -166,12 +166,21 @@ def arguments(rnd, name):
 
 
 def build(d):
-    """The ROM's image. The assembler doesn't know MRC2 to the flags, so one macro is spelled out."""
+    """The ROM's image. The assembler doesn't know MRC2 to the flags, so one macro is spelled out.
+
+    The SDK guards its DCP sources on HAS_DOUBLE_COPROCESSOR, which it defines in
+    rp2350/hardware_regs/include/hardware/platform_defs.h. These sources reach it through
+    pico/asm_helper.S alone, and this test stands in for the SDK's include tree with
+    programs/sdk rather than using it, so the define never arrives and the guard fires. It is
+    given here instead of in the shim because this is where the test's other build decisions
+    are, and saying the part has a DCP belongs at the point of use rather than hidden in a
+    file that is impersonating the SDK.
+    """
     out = pathlib.Path(d); macros = out / 'hardware'; macros.mkdir()
     for n in ('dcp_instr.inc.S', 'dcp_canned.inc.S'):
         t = (SDK / 'hardware_dcp/include/hardware' / n).read_text()
         (macros / n).write_text(t.replace(' mrc2 p4,#0,\\rt,c0,c0,#1\n', ' .ifc \\rt,apsr_nzcv\n .inst.w 0xfe10f430\n .else\n mrc2 p4,#0,\\rt,c0,c0,#1\n .endif\n'))
-    flags = ['arm-none-eabi-gcc', '-mcpu=cortex-m33+nofp', '-mfloat-abi=soft', '-nostdlib', '-I', HERE / 'programs/sdk', '-I', out]
+    flags = ['arm-none-eabi-gcc', '-mcpu=cortex-m33+nofp', '-mfloat-abi=soft', '-nostdlib', '-DHAS_DOUBLE_COPROCESSOR=1', '-I', HERE / 'programs/sdk', '-I', out]
     subprocess.run(flags + ['-T', HERE / 'programs/rom.ld', HERE / 'programs/dcp.S', SDK / 'pico_double/double_aeabi_dcp.S', SDK / 'pico_double/double_fma_dcp.S',
                             SDK / 'pico_float/float_aeabi_dcp.S', '-Wl,--allow-multiple-definition', '-o', out / 'dcp.elf'], check=True)
     subprocess.run(['arm-none-eabi-objcopy', '-O', 'binary', '-j', '.text', out / 'dcp.elf', out / 'dcp.bin'], check=True)
