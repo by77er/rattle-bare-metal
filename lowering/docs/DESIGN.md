@@ -27,6 +27,7 @@ For a MIR body, a processor of the Arm model at the start of its code, and memor
 - **The processor is the whole model,** `ArmM.Step.step`. It fetches halfwords from memory, decodes them and checks every access. The statement mentions no abstract assembly language.
 - **It never faults and never does what the architecture leaves open.** Both would end the model's run, and the theorem says that the run goes on.
 - **Endless programs are covered.** Most firmware never returns. Then the theorem holds for every `k`, so the processor goes on for ever without going wrong. Once device registers are in, what it has touched is at every point what MIR may have touched.
+- **Endings have to be MIR's in both ways,** and that part isn't proved yet. The statement above allows the processor to run for ever where MIR ends. The theorem has to say as well that it runs for ever only if MIR can, as Rattle's own compiler proves for x86-64.
 - **The direction is the right one.** What the processor does, MIR can do. So what was proved of the MIR holds of the chip, as far as the model is right.
 
 ## What can be observed

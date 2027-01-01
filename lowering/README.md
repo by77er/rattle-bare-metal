@@ -34,6 +34,8 @@ It takes Rattle's MIR straight to Thumb, for targets with 32- or 64-bit pointers
 - it gets to where the body ends, and MIR can end the same way: with the same result, or the same kind of abort;
 - MIR can be at fault, so the program was wrong already.
 
+**What that leaves open:** nothing yet says that the code ends when MIR does. Code that went round for ever would meet the statement, even for a body that returns. Rattle's own compiler proves that every endless run of its code is one of MIR's too, and so will this.
+
 So far the compiler takes:
 
 - numbers, booleans and pointers: copies, constants, adding, subtracting, multiplying, bitwise operators and comparing. Other types can be copied;
