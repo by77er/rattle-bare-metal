@@ -1,0 +1,36 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Entry points for the reset controller's registers alone. `armed` says that the watchdog could
+-- still fire: while it does, no block may be selected for it, since nothing in the model resets a
+-- block for a watchdog yet. A stop leaves the state as it was.
+from Prim.Native.Nat use ℕ, ◌%◌
+use RP2350.Registers as Chip
+use RP2350Devices.Resets
+from RP2350Devices.Resets use Resets
+from native.Bool use eqb
+from std.Option use none, some
+
+abbrev stop : ℕ
+stop = 0x100000000
+
+pub record Entry : Type 0 where
+  pub initial : Resets
+  pub read : (offset : ℕ) → Resets → ℕ × Resets
+  pub write : (armed address value : ℕ) → Resets → ℕ × Resets
+  pub release : (block : ℕ) → Resets → Resets
+  pub held : Resets → ℕ
+  pub watched : Resets → ℕ
+  pub ready : Resets → ℕ
+
+pub entry : Entry
+entry = record {
+  initial = Resets.initial;
+  read = λ o s. elim (Resets.read o s) [ none ↦ (stop, s) | some r ↦ (r.0, r.1) ];
+  write = λ a b v s. elim (Resets.write (eqb a 1) (Chip.way_of b) (b % 0x1000) v s) [
+    | none ↦ (stop, s)
+    | some y ↦ (0, y)
+  ];
+  release = Resets.release;
+  held = λ s. s.held;
+  watched = λ s. s.watched;
+  ready = λ s. s.ready;
+}

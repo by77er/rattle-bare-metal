@@ -27,3 +27,5 @@ antt print --standalone src/AlwaysOn.antt entry |
   python3 -I ../../../../tools/to_js.py ../out/alwayson.js DeviceTests.AlwaysOn.entry
 antt print --standalone src/Ticks.antt entry |
   python3 -I ../../../../tools/to_js.py ../out/ticks.js DeviceTests.Ticks.entry
+antt print --standalone src/Resets.antt entry |
+  python3 -I ../../../../tools/to_js.py ../out/resets.js DeviceTests.Resets.entry

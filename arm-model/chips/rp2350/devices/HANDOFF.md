@@ -16,7 +16,7 @@ Model **every device of the RP2350 except its RISC-V cores**, with nothing left 
 
 ## What is done
 
-All of it is on `main`, and everything passes: 1085 declarations in `src`, 461 in `hello`, 40 in `tests`, 330 in `peripherals`, and 325 in `lowering/rp2350`, which builds on this. What each theorem says is in [`README.md`](README.md).
+All of it is on `main`, and everything passes: 1086 declarations in `src`, 461 in `hello`, 43 in `tests`, 330 in `peripherals`, and 325 in `lowering/rp2350`, which builds on this. What each theorem says is in [`README.md`](README.md).
 
 | Device | State machine | Registers | Proved | Version |
 |---|---|---|---|---|
@@ -70,12 +70,62 @@ The core can reset a processor: `Device.holds p` says that processor `p` is held
 
 What is missing is above it, in the proofs. A watchdog that can fire breaks what `lowering/rp2350/src/Happenings.antt` says every move keeps (`Kept`: blocks stay out of their resets), and the same in `hello/src/Stays.antt`. Both then need to know that the watchdog is off. Until that is carried through, the model stays as it is now:
 
-- `Resets.write` takes no set of blocks for the watchdog to reset but the empty one (`RESETS.WDSEL`, offset 4). A check in `write_place` for the resets would disturb `hello` and `lowering/rp2350` instead, which is why it sits in `Resets.write`.
+- `Resets.write` takes a set of blocks for the watchdog to reset (`RESETS.WDSEL`, offset 4) only while the watchdog cannot fire, which it learns from the `armed` parameter that `write_place` fills. The check sits in `Resets.write` rather than in `write_place`, where it would disturb `hello` and `lowering/rp2350`.
 - `PSM.WDSEL` (0x40018008) and the power manager's `WDSEL` (offset 0x30) aren't modelled at all, so a program that touches them stops the model anyway.
-- `Registers.Watchdog.face` takes `selected`, which `Devices.watchdog_selects` reads off `RESETS.WDSEL`. A write that would leave a watchdog that resets something on, or fired, stops the model. With the above, `selected` is always false today; the check is there for the day it isn't.
+- `Registers.Watchdog.face` takes `selected`, which `Devices.watchdog_selects` reads off `RESETS.WDSEL`. A write that would leave a watchdog that resets something on, or fired, stops the model. Together with the above, no state the model reaches has a watchdog that could fire and a block to reset, which is what keeps `Kept` and `Stays` true as they stand.
 - A watchdog that has fired turns unknown (`Devices.watchdog : Option Watchdog`, through `Registers.Watchdog.settled`), because nobody says what one does that resets nothing.
 
-So the work is: let the three `WDSEL` registers take blocks, strengthen `Kept` and `Stays` with "the watchdog is off, or resets nothing", and then let a firing watchdog hold the processors and restart them.
+So the work is: let the three `WDSEL` registers take blocks, strengthen `Kept` and `Stays` with "the
+watchdog cannot reset anything", and then let a firing watchdog hold the processors and restart them.
+
+**What is done of it.** `RESETS.WDSEL` now takes blocks, as long as the watchdog cannot fire:
+`Resets.write` has an `armed` parameter that `Devices.write_place` fills from
+`Devices.watchdog_armed`, which is true for a watchdog that is on, has fired, or is unknown. So a
+program may select blocks the way a real one starts the chip, with the watchdog still off, and the
+two sides now hold each other off: selecting a block for a watchdog that could fire stops the model,
+and switching on or triggering one that has blocks selected already did (`Registers.Watchdog.write`,
+through `selected`). Taking a selection back is always allowed. `tests/resets.js` has 8 cases for
+it. The other two `WDSEL` registers are registers of blocks that are not modelled at all, and they
+come with those blocks: the power manager's, at offset 0x30, belongs to the always-on timer's own
+block (6.4), and `PSM.WDSEL` to the power-on state machine (7.4). Until then a program that touches
+either stops the model, which is what the "Stops at" column says.
+
+**What `Kept` needs to say**, for the session that owns `lowering/rp2350/src/Happenings.antt`. The
+premise belongs beside `Ready`, in that file, and `Devices.watchdog_armed` is public for it:
+
+    -- A watchdog that can reset nothing: no block is selected for it, or it cannot fire.
+    abbrev pub Harmless : Devices → Type 0
+    Harmless d = (d.resets.watched ≡ 0) ⊎ (Devices.watchdog_armed d ≡ false)
+
+Then today's record keeps every field and every proof of them, under another name, and `Kept`
+becomes the implication:
+
+    pub record Held (d e : Devices) : Type 0 where
+      ...  -- exactly the fields `Kept` has now
+
+    -- What the devices of a program need to stay as they are. A watchdog that resets a block takes
+    -- it out of `ready`, and with it everything else this record says, so all of it rests on the
+    -- watchdog's being unable to.
+    abbrev pub Kept (d e : Devices) : Type 0
+    Kept d e = Harmless d → Held d e
+
+The premise has to cover the whole record, not `ready` alone: `pll_sys`, `pll_usb`, `timer0` and
+`dma` are all blocks of the reset controller, so a reset that a watchdog makes can break `timed`,
+`idle`, `cycles`, `unlocked` and `no_copies` as well. A form that conditions `ready` only would be
+wrong the first day `timer0` is in a watchdog's set, and wrong where no proof would catch it.
+
+What it costs at each place in that file: `one_of` and `either` are unchanged, since they match on
+the Bool and `cond true e f` is `e`; `as_it_was` and `with_uart` each gain a `λ _.` in front of the
+record they build; `only_devices` and `Left_alone` are unchanged, and `Left_alone.kept` now holds the
+implication; every reader of a `Kept` gains the `Harmless` it applies it to.
+
+Where those readers should draw it from: `Harmless` joins whatever that proof carries as its state
+invariant, beside "the DMA is held" (`No_copies`). It is kept by every write the model takes today,
+because of the two refusals above — **that is not proved yet**, and proving it over `write_place` is
+the devices session's, not yours. `hello/src/Stays.antt` wants the same premise in the same shape,
+and that is the devices session's too; it is better done once `Held` and `Kept` are settled than
+guessed at beforehand, since the two have to name one predicate.
+
 
 ## The shape of a device
 
@@ -132,7 +182,7 @@ tools/check-all.sh
 tools/check-all.sh --no-cache     # the verdict that counts, because AnTT trusts its cache
 
 ./build.sh                        # check, then compile the chip and the tests to JavaScript in out/
-for t in pio pwm dma spi i2c adc watchdog alwayson ticks; do node tests/$t.js 5 & done; wait
+for t in pio pwm dma spi i2c adc watchdog alwayson ticks resets; do node tests/$t.js 5 & done; wait
 examples/build.sh                 # with clang, ld.lld and llvm-objcopy
 git checkout hello/src/Image.antt # which that writes, and another LLVM may write differently
 ```

@@ -118,9 +118,9 @@ Both I2C blocks are Synopsys' [DesignWare controller](../../../peripherals/src/D
 - `on_time`: it fires with the very tick that the load promised, neither sooner nor later.
 - `never`: a program that loads it again, each time before that tick, is never stopped by it, however many rounds it plays.
 
-Which blocks a watchdog that fires would reset is set outside it, in `RESETS.WDSEL` and in two registers of blocks that aren't modelled. Nothing in the model can reset a processor yet, so `Resets.write` takes no blocks there, and a watchdog that has fired turns unknown, which stops the model: nobody says what one does that resets nothing.
+Which blocks a watchdog that fires would reset is set outside it, in `RESETS.WDSEL` and in two registers of blocks that aren't modelled at all. Nothing in the model resets a block for a watchdog yet, so the two sides hold each other off: `RESETS.WDSEL` takes blocks only while the watchdog cannot fire, which is the order a program starts the chip in, and the watchdog's own registers refuse to switch on or trigger one that has blocks to reset. Either way round the model stops rather than let a reset go unmodelled. A watchdog that has fired turns unknown as well, since nobody says what one does that resets nothing. Lifting all of this is [what a firing watchdog still needs](HANDOFF.md#what-a-firing-watchdog-still-needs).
 
-**Tested:** [`tests/watchdog.js`](tests/watchdog.js) runs 13 cases through the registers, tick by tick.
+**Tested:** [`tests/watchdog.js`](tests/watchdog.js) runs 13 cases through the registers, tick by tick, and [`tests/resets.js`](tests/resets.js) 8 through the reset controller, whose `WDSEL` is the other side of that.
 
 ## The always-on timer, so far
 
@@ -178,6 +178,7 @@ node tests/adc.js 20
 node tests/watchdog.js 20
 node tests/alwayson.js 20
 node tests/ticks.js 20
+node tests/resets.js 20
 BY_CYCLE=1 node tests/run.js out/pio.bin 1 12 0    # after examples/build.sh
 DMA=1 BY_CYCLE=1 node tests/run.js out/dma.bin 1 12 0
 MOVES=60000 DMA=1 BY_CYCLE=1 node tests/run.js out/pwm.bin 1 1 99

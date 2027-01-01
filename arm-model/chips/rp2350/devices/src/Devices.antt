@@ -531,10 +531,19 @@ abbrev watchdog_noise : Devices → Bool
 watchdog_noise d = List.has d.pins.noise 2560
 
 -- Which blocks a watchdog that fires would reset: `RESETS.WDSEL`, and `PSM.WDSEL` and the power
--- manager's, which aren't modelled at all. Nothing in the model can reset a processor yet, so
--- `Resets.write` takes no mask but 0 and this is always false.
+-- manager's, which aren't modelled at all, so a program that touches those two stops the model.
 abbrev watchdog_selects : Devices → Bool
 watchdog_selects d = not (eqb d.resets.watched 0)
+
+-- Whether it could still fire, so that a reset it selects could follow. One that has fired is
+-- unknown, and so is counted in. `Resets.write` takes no new block for it while this holds, and the
+-- proofs of `hello` and `lowering/rp2350` will need it to say that a move of the chip keeps a block
+-- out of its reset, which is why it is public.
+abbrev pub watchdog_armed : Devices → Bool
+watchdog_armed d = elim d.watchdog [
+  | none ↦ true
+  | some s ↦ s.on || elim s.fired [ none ↦ false | some _ ↦ true ]
+]
 
 -- ## The DMA
 
@@ -834,8 +843,9 @@ module _ (crystal_hertz : ℕ) where
       (level : ℕ) → Place → Way → (offset value : ℕ) → Sio → Devices → Write Devices
   unfolding restart
   write_place level p w o v sio d = elim p [
-    | Place.resets ↦
-        steady (writing (λ x. restart (record d { resets = x })) (Resets.write w o v d.resets))
+    | Place.resets ↦ steady (
+        writing (λ x. restart (record d { resets = x }))
+          (Resets.write (watchdog_armed d) w o v d.resets))
     | Place.clocks ↦
         steady (writing (λ x. record d { clocks = x }) (Clocks.write crystal_hertz w o v d.clocks))
     | Place.ticks ↦ writing (λ x. record d { ticks = x }) (Ticks.write w o v d.ticks)

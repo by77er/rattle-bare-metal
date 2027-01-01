@@ -59,19 +59,23 @@ is_ready n s = List.has s.ready (number n)
 unfoldable pub read : (offset : ℕ) → Resets → Read Resets
 read o s = Block.at o [ (0, some (s.held, s)), (4, some (s.watched, s)), (8, some (s.ready, s)) ]
 
-unfoldable pub write : Way → (offset value : ℕ) → Resets → Write Resets
-write w o v s = Block.at o [
-  (0,
-      let held : ℕ = Block.stored w all s.held v in
-        some (record s { held = held; ready = Block.clear s.ready held })),
-  -- Nothing in the model can reset a processor yet, and a block whose reset the watchdog holds
-  -- would break what the proofs of `hello` and of `lowering/rp2350` say every move keeps. So only
-  -- an empty set of blocks is taken here.
-  (4,
-      let watched : ℕ = Block.stored w all s.watched v in
-        Block.only_if (eqb watched 0) (some (record s { watched = watched }))),
-  (8, some s),
-]
+-- `armed` says that the watchdog could still fire, so a reset it selects could follow. Nothing in
+-- the model resets a block for a watchdog yet, and one that did would break what the proofs of
+-- `hello` and of `lowering/rp2350` say every move keeps. So blocks may be selected here while it
+-- cannot fire, which is the order a program starts the chip in, and selecting one while it can stops
+-- the model. Turning such a watchdog on is stopped on its own side, in `Registers.Watchdog.write`.
+module _ (armed : Bool) where
+  unfoldable pub write : Way → (offset value : ℕ) → Resets → Write Resets
+  write w o v s = Block.at o [
+    (0,
+        let held : ℕ = Block.stored w all s.held v in
+          some (record s { held = held; ready = Block.clear s.ready held })),
+    (4,
+        let watched : ℕ = Block.stored w all s.watched v in
+          Block.only_if (not (armed && not (eqb watched 0)))
+            (some (record s { watched = watched }))),
+    (8, some s),
+  ]
 
 -- Block `n` has come out of its reset.
 unfoldable pub release : ℕ → Resets → Resets

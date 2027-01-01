@@ -8,4 +8,5 @@ pub mod I2c
 pub mod Adc
 pub mod Watchdog
 pub mod AlwaysOn
+pub mod Resets
 pub mod Ticks
