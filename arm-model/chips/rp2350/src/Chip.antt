@@ -60,9 +60,21 @@ module _ {P : Type 0} (devices : Device P) where
 
   on_sio : {A : Type 0} → (Sio.Sio → Reply A × Sio.Sio) → World P → Reply A × World P
   on_sio f s = let r = f s.sio in (r.0, record s { sio = r.1 })
-
-  -- Number 4 is the instance of the running code's state. Number 5 is the Non-secure one, and only for
-  -- Secure code: what others get from it isn't said.
+  -- Number 4 is the instance of the running code's state, number 5 the Non-secure one, and 5 only for
+  -- Secure code. Each core has two instances, one per security state, so that the coprocessor's context
+  -- need not be saved and restored across a transition, and Secure code reaching the Non-secure instance
+  -- is the only direction the part provides (datasheet 3.6.2). This predicate therefore matches the
+  -- hardware; an earlier comment here said the datasheet was silent about what other code gets, and that
+  -- was wrong. It is not silent, and the answer is that there is no such access.
+  --
+  -- The `Reply.unmodelled` below is not reached out of reset, because NSACR resets to zero and
+  -- `Exec.Coprocessor.check_access` already raises a No-coprocessor UsageFault for a Non-secure access
+  -- to a coprocessor NSACR does not list, which is what the architecture requires (datasheet 3.7.4.8).
+  -- It is reached only if Secure code first sets NSACR bit 5, which `Machine/Control.antt` allows
+  -- because it masks that register by `Implementation.coprocessors` and coprocessor 5 does exist. Whether
+  -- the part allows that bit to be set at all is not established; see `HANDOFF.md`, item 4. Do not make
+  -- this branch answer a value: the observable on the hardware is a fault, and a reply of
+  -- `Reply.varies` would let someone prove that such an access returns something.
   abbrev is_dcp : (secure : Bool) → ℕ → Bool
   is_dcp secure n = eqb n 4 || (eqb n 5 && secure)
 
