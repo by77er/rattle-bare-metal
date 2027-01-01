@@ -76,22 +76,23 @@ Either way an address that exists is below 2^32, because the blocks of MIR's mem
 
 ## Order of work
 
-1. **Bodies without calls:** integers, `bool`s and pointers, loads and stores, conditions, blocks, loops, `exit`, `return` and aborts.
-2. **Device registers,** one load or store each, and the list of them in the theorem.
-3. **Functions:** calls, arguments, results, frames and the check for room, and then generic functions by copies.
-4. **The rest of the values:** structs, enums and arrays, which are bytes too, the other operators, `switch`, storage on the stack, statics and tables.
-5. **Whole programs:** the claim of Rattle's verdict, `IsVerified`, carried to the chip.
-6. **The chip:** the same run on `ArmM.World.Board` with the RP2350's memory map, startup code, and a bootable image.
-7. Interrupts, and the second core.
+The aim is all of MIR that a bare chip can run, on both Arm cores. Each step comes with its proof.
 
-## What is left out
+1. **Bodies without calls:** integers, `bool`s and pointers, loads and stores, conditions, blocks, loops, `exit`, `return` and aborts. Done.
+2. **Device registers,** one load or store each, and the list of them in the theorem. Done.
+3. **Functions:** calls, arguments, results, frames and the check for room, and generic functions by copies.
+4. **The chip's premises:** that the RP2350 with its memory map and devices meets what the theorem asks of a processor (`Ground`) and of its devices (`Fitted`).
+5. **The rest of the values:** structs, enums and arrays, which are bytes too, the other operators, `switch`, storage on the stack, statics and tables, calls through pointers and `dyn`, and 128-bit integers and vectors as routines.
+6. **Whole programs:** the claim of Rattle's verdict, `IsVerified`, carried to the chip.
+7. **A bootable image:** startup code, and the block that the RP2350's boot ROM looks for.
+8. **Floats:** `f32` with the processor's own instructions. `f64` by routines, or by the RP2350's coprocessor once the Arm model has it.
+9. **Interrupts:** what a handler may touch, and that the code it interrupts can't tell.
+10. **Both cores:** atomics as loops of `LDREX` and `STREX` or with the chip's hardware locks, against the weaker memory order of two cores. Until then, an atomic operation on one core without interrupts is a load and a store.
+11. **Threads,** if a second core or an interrupt can be given the meaning of one.
+12. **Rattle's compiler:** a 32-bit Cortex-M target, as a patch in this repository.
+13. **Faster code:** locals in registers, and frames without copies. It doesn't change the theorem.
 
-| Topic | Here |
-|---|---|
-| **Atomic fetches** | With one core and no interrupts, a load and a store. Later a loop of `LDREX` and `STREX`, which retries when another core interferes. |
-| **Threads, mapping, Linux's system calls** | None. A target that lacks them makes the type checker refuse programs with them. |
-| **Floats** | Later. The RP2350's are 32-bit, so `f64` needs routines or its coprocessor. |
-| **Vectors, 128-bit integers** | Later, as routines. |
+Linux's own system calls and the RISC-V cores are not part of this.
 
 ## What it rests on
 

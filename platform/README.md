@@ -14,4 +14,4 @@ There are six calls: `read_register_8`, `_16` and `_32`, and the same for `write
 - One thread, with no other between its calls.
 - An access shows when its call returns, so nothing is said of the moment between.
 - No 64-bit registers.
-- Nothing compiles these calls yet. A compiler has to turn each into one load or store of that width, and `lowering` will have to prove it.
+- [`lowering`](../lowering) compiles each of these calls to one load or store of that width, with a proof. Rattle's own compiler doesn't know them.
