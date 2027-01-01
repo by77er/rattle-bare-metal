@@ -22,14 +22,13 @@ Three provenance caveats, all of which will otherwise be rediscovered the hard w
 
 1. **Both copies came from distributors' mirrors**, not from Infineon. Infineon's own product page
    returned nothing to automated fetches and Farnell timed out repeatedly.
-2. **Rev. \*D was obtained and is technically identical to Rev. \*B.** `cyw43439-datasheet-revD.pdf`
-   beside the other, 2,366,775 bytes, sha256
-   `8040ff339b0cea84d2aa19c0afec8295150be49947488416370514ad960356eb`, from media.amperka.com, text at
-   `dsD.txt` (4,312 lines). A full text diff with page furniture stripped differs only in the mirror's
-   cover page, extraction jitter, the copyright year, and the revision history, which records \*C as an
-   obsolete document under sunset review and \*D as reactivating it. **Not one technical word changed.**
-   So every contradiction and open question in [`docs/COVERAGE.md`](docs/COVERAGE.md) is live in the
-   current revision, and this question is closed for good -- do not spend time on it again.
+2. **Three copies now exist and they agree on every technical line**, including a Rev. \*D that turns
+   out to be a reactivation and nothing more. [`docs/COVERAGE.md`](docs/COVERAGE.md#provenance) has the
+   table, with bytes, hashes and mirrors. Two things not to repeat: `CYW43439_DataSheet_v03_00` is
+   Infineon's own filename but the file behind it is **Rev. \*B** with a Mouser banner page, so it is a
+   third distributor copy and not a cleaner source; and every contradiction recorded in the coverage
+   note is live in the current revision, so none of them is an artefact of an old copy. **Do not go
+   looking for \*D, or for a cleaner copy, again.**
 3. **Document 002-14943 is the CYW43340, not this part.** It was downloaded by mistake first, and its
    revision history says gSPI sections were removed throughout — which is why the first thing done
    with this copy was to confirm, by extracting its text, that it really is the CYW43439 and really is
@@ -71,11 +70,22 @@ Run the repository's root `./check.sh` once first: besides checking the shared l
 `.deps` symlinks that every project resolves its libraries through. This project mounts nothing but
 AnTT's own libraries, so that is all it needs.
 
+## What the driver cross-check changed
+
+**Two independent drivers have been compared, and it is worth knowing what that did and did not
+change.** [`docs/COVERAGE.md`](docs/COVERAGE.md#what-two-independent-implementations-show) records it
+all as `[driver]`, which still carries no theorem. The one that matters: the C driver sets the
+big-endian bit in its configuration write and Embassy deliberately does not, so two hosts of different
+lineage choose opposite byte orders and both work. That is not a gap in the datasheet -- it is a host's
+choice, so there was never anything for the datasheet to state, and the model's decision to give a frame
+no order of bytes is right for a better reason than when it was made. The same comparison also moved
+two of the recorded contradictions onto the datasheet's side (status bit 7, and 0x0003).
+
 ## Two things about this setup that cost time to find
 
 **Git Bash mangles `$HOME` and `$ANTT_HOME`** when they are passed through `wsl.exe ... bash -lc '...'`,
 and a quoted heredoc inside such a command does not protect them either. Put them in a file and source
-it.
+it. The same goes for any shell variable in a loop.
 
 **Pushing from inside a worktree does not work here.** This workstream has its own worktree, made with
 `git worktree add` from the main checkout, which is better than sharing another session's folder. But
@@ -122,7 +132,9 @@ closable at all; neither is worth more searching.
    that fixes such a word cannot have moved anything, so the documented check proves host and device
    agree about *every* word: `Host.determined`, `Host.then_every_word`,
    `Host.the_opening_settles_the_order`. The frame still carries no order of bytes, and nothing now
-   rests on that.
+   rests on that. The driver cross-check then showed there was never anything to close: two hosts choose
+   opposite arrangements on purpose and both work, so it is a host's choice and not a property of the
+   part. See "What the driver cross-check changed" above.
 2. **What 0x0000 bits 2 and 3 hold after a reset.** Table 6 lists no such bits; the driver calls them a
    clock phase and a clock polarity and changes the host's polarity right after the configuration
    write. So a host cannot know, from public documents, which edges the device is using before it has

@@ -17,7 +17,7 @@ in the model carries one of three marks, and each mark means something different
 | Mark | Means | What a proof may do with it |
 |---|---|---|
 | `[spec]` | the datasheet states it | rest on it, and say which section |
-| `[driver]` | only `cyw43-driver` shows it | nothing, without saying so: it is evidence of how the part is *driven*, not of what the part *is* |
+| `[driver]` | no document states it; an implementation shows it | nothing, without naming the implementation: it is evidence of how the part is *driven*, not of what the part *is* |
 | `[open]` | the datasheet allows more than one reading, or contradicts itself | the model allows every reading it permits, so a proof covers all of them |
 
 The rule for `[open]` is [the one the RP2350's devices
@@ -27,6 +27,12 @@ them all, and a stop is for where the outcome itself is nowhere described. What 
 is the idea that a stop and an open choice are the only two cases. This part needs the third,
 `[driver]`, which the RP2350 has no use for: Raspberry Pi's datasheet describes its own silicon, while
 `cyw43-driver` describes somebody else's and may simply be wrong about it.
+
+Two implementations of different lineage have since been compared, and the comparison is worth reading
+for what it does to this mark: where they **disagree** -- and on the byte order they do, deliberately --
+they prove that the thing is a host's choice rather than a property of the part, which is a stronger
+result than either one alone could give. See [What two independent implementations
+show](#what-two-independent-implementations-show). It is still `[driver]`, and still carries no theorem.
 
 Nothing in the repository is copied from either source. The datasheet is copyrighted and is cited by
 section number only. `cyw43-driver` carries a licence (`LICENSE.RP`) that permits use only in
@@ -144,14 +150,72 @@ The model lets any of them happen.
   One says the write is enough and the other says it is not. Neither can be modelled here, because the
   register 4.2.3 depends on is behind F1.
 - **Bit 7 of the status word**, as above: "Reserved" in table 5, a host command or data error in the
-  driver.
+  C driver. Embassy gives it no meaning at all, so the weight of the evidence is on the datasheet's
+  side -- see [What two independent implementations show](#what-two-independent-implementations-show).
 - **0x0003.** Table 6 says "Reserved". `cyw43-driver` calls it a backplane reset for core revisions
-  from 1 on. The model answers `unknown` there.
+  from 1 on; Embassy never writes it at all, and works. So it reads as optional and undocumented rather
+  than as an error in table 6. The model answers `unknown` there, which is right under either reading.
 - **Whether 0x0004 is one register or two.** Table 6 presents 0x0004 and 0x0005 as two registers, each
   with bit numbers from 0, and both named "Interrupt register". The enable register beside them settles
   it: it is one register of sixteen bits whose default, `16'hE0E7`, sets exactly the bits the pair
   documents, with 0x0005's numbered eight higher. The model holds one word of sixteen bits, which is
   the only reading that fits both entries.
+
+## What two independent implementations show
+
+All of this is `[driver]`, and **no theorem rests on any of it.** It is recorded because two
+implementations of different lineage are better evidence about the part than one is, and because where
+they disagree they say something the datasheet does not.
+
+The two are Raspberry Pi's `cyw43-driver` (C, the one the Pico SDK ships) and Embassy's `cyw43` (Rust).
+A Go implementation, `soypat/cyw43439`, carries the same constant names and values as the C driver and
+is the same lineage rather than a third witness. Nothing is copied from any of them; `cyw43-driver` is
+licensed for use with Raspberry Pi silicon only.
+
+Where a claim below was checked against `cyw43-driver` on disk it says so; the Embassy half of each was
+reported by a cross-check done elsewhere and is **not** first-hand here.
+
+- **They configure opposite endianness, and both work.** The C driver's one configuration write to
+  0x0000 sets the big-endian bit. Embassy's omits it deliberately: its comment says little endian is the
+  default, and a note beside it records that the C library sets the bit. So one implementation chose the
+  opposite of the other knowing it was doing so, and both drive real hardware. *(Checked here for the C
+  driver: `ENDIAN_BIG` is defined once, in `cyw43_spi.h`, and used once, in `cyw43_ll.c`. Embassy
+  reported.)*
+
+  This is the strongest thing anyone says about the byte order, and it confirms what the model already
+  does rather than changing it: a frame has a length and an order of sections and **no order of bytes**,
+  because the arrangement is a host's choice and not a rule the part imposes. Two hosts demonstrably
+  choose differently. That turns "the datasheet does not say" into "there is nothing for it to say."
+
+- **Both exchange the halfwords of a 32-bit word before the bus is configured.** The C driver has a
+  swapping pair of 32-bit register accessors and uses them on the test register and on 0x0000 itself.
+  Embassy has the same pair, applies the swap to the command word as well as to the value, and uses it
+  at the same stage. Two implementations, the same rearrangement, at the same point. *(The C driver's
+  pair checked here. Embassy reported.)*
+
+  So for the **pre-configuration path alone** -- while the device is still in the 16-bit mode it powers
+  up in -- there is agreement about what a 32-bit access looks like. It says nothing about the
+  arrangement afterwards, which stays the host's choice, and it is not enough to model from.
+
+- **The whole-word rule was met as a bug in the field.** An Embassy pull request (reported as #7268)
+  describes a gSPI read whose length is not a multiple of four writing up to three bytes past the end of
+  the receive buffer, and fixes it by rounding the length up to a word before choosing the buffer. A
+  second implementation reached the rounding `Gspi.Frame` assumes by being bitten for not having it,
+  which is better evidence than two implementations sharing a line of code. *(Reported, not read here.)*
+
+- **0x0003: Embassy never touches it.** The C driver defines a backplane-reset constant at that address,
+  guarded by a core revision. Embassy has nothing of the kind anywhere in its sources. The part
+  evidently works without that register ever being written, so the disagreement with table 6's
+  "Reserved" is better read as *optional and undocumented* than as *table 6 is wrong*. `Gspi.Bus`
+  answers `unknown` there, and that is right under either reading. *(Reported.)*
+
+- **Status bit 7: Embassy gives it no meaning at all,** which agrees with table 5's "Reserved". Only the
+  C lineage reads it as a host command or data error. So the weight of evidence is on the datasheet's
+  side here -- the opposite of what the one-driver reading suggested. *(Reported.)*
+
+- **Where they agree, they agree with the model.** A response delay of four bytes, the status word
+  enabled on interrupts, and the positions of the word-length, endianness, speed and wake-up bits at
+  0x0000 are the same in both and the same as table 6.
 
 ## Assumptions
 
@@ -175,10 +239,16 @@ the model takes, and each is marked `[driver]` or `[open]` where it is used.
 **The order of bytes within a word.** Table 6 gives a word length at 0x0000 bit 0 and an endianness at
 bit 1, and never says what arrangement either value produces. A 32-bit command in 16-bit word mode is
 two words whose order is nowhere stated. `cyw43-driver` has two code paths for a 32-bit register
-access, one used before the word length is set and one after, which is evidence that the arrangement
-differs between them — and evidence of a *host's* choice, not of a rule the part imposes. So a frame
-here has a length and an order of sections and no order of bytes. Modelling it would mean either
-guessing, or allowing every arrangement, which would make the handshake unprovable for no gain.
+access, one used before the word length is set and one after. So a frame here has a length and an
+order of sections and no order of bytes. Modelling it would mean either guessing, or allowing every
+arrangement, which would make the handshake unprovable for no gain.
+
+**Two independent drivers settle that this is the right decision.** The C driver sets the big-endian
+bit in its configuration write; Embassy omits it on purpose, noting that the C library sets it. Two
+hosts of different lineage choose opposite arrangements, knowingly, and both drive real hardware. The
+byte order is therefore a *host's* choice and not a rule the part imposes, so there is nothing here for
+the datasheet to have stated and nothing for the model to have left out. See [What two independent
+implementations show](#what-two-independent-implementations-show).
 
 This is the one piece of the bus's framing that the datasheet does not state, and **no document will
 close it**: Rev. *D says nothing more than Rev. *B, and there is no gSPI application note (see
@@ -201,19 +271,37 @@ add up to it, so no internal-consistency theorem can be read off them.
 
 Read this before relying on any section number above.
 
-- The copy read from is **Rev. \*B of 22 March 2021**, 1,391,542 bytes, sha256
-  `98bd69129fe8d1857a5fb0fc95258ecdf33d0229c6dc01dd93a6a80db07d63a9`. It came from a **distributor's
-  mirror (hestore.eu)**, not from Infineon: Infineon's own product page returned nothing to automated
-  fetches and Farnell timed out repeatedly.
-- **Rev. \*D of 17 April 2023 was since obtained and is technically identical.** 2,366,775 bytes, sha256
-  `8040ff339b0cea84d2aa19c0afec8295150be49947488416370514ad960356eb`, also from a distributor's mirror
-  (media.amperka.com). 87 page footers read "Document Number: 002-30348 Rev. *D" and "Revised April 17,
-  2023". A full text diff with page furniture stripped shows the only differences to be the mirror's
-  cover page, extraction layout jitter, the copyright year, and the revision history itself, which
-  records \*C as "Obsolete document. Completing sunset review." and \*D as "Reactivating the datasheet."
-  **Not one technical word changed, and the gSPI sections are byte-for-byte the same.** Every open
-  question and contradiction below and above survives into the current revision; none of them is an
-  artefact of reading an old copy.
+**Three copies have been obtained, from three distributors, and they agree on every technical line.**
+None came from Infineon directly: Infineon's own product page returns nothing to automated fetches and
+Farnell timed out repeatedly. Three mirrors agreeing is the substitute, and a better one than any single
+source would have been.
+
+| Copy | Revision | Bytes | sha256 | From |
+|---|---|---|---|---|
+| `cyw43439-datasheet.pdf` | \*B, 22 March 2021 | 1,391,542 | `98bd6912…d63a9` | hestore.eu |
+| `cyw43439-datasheet-revD.pdf` | \*D, 17 April 2023 | 2,366,775 | `8040ff33…56eb` | media.amperka.com |
+| `cyw43439-datasheet-v03.pdf` | \*B, 22 March 2021 | 1,265,555 | `c94e2118…1097` | Mouser, under Infineon's own filename `CYW43439_DataSheet_v03_00` |
+
+Each was checked by extracting its text and reading the footers rather than trusting the filename: 87
+footers in each give document 002-30348 and the revision above, and each mentions gSPI 39 times. The
+diffs, with page furniture and whitespace normalised, are 38 differing lines between \*B and \*D and 35
+between the two \*B copies; **every one of them is a banner page, a line break or a table cell split
+across lines**, except the two revision-history rows in \*D. `x0003` reads "Reserved" with no access and
+no default in all three.
+
+Notes on each:
+
+- The hestore copy carries that distributor's banner pages at the front. It was the first obtained and
+  is the one every section number above was read from.
+- **Rev. \*D is a reactivation and nothing else.** Its revision history is the only substantive thing
+  it adds: \*C of 28 November 2022 is recorded as an obsolete document completing sunset review, and
+  \*D of 17 April 2023 as reactivating the datasheet. **Not one technical word changed.** So every open
+  question and contradiction above is live in the current revision and none is an artefact of reading
+  an old copy -- and there is no point looking for \*D again.
+- **The third copy is not what its filename suggests.** `CYW43439_DataSheet_v03_00` is Infineon's own
+  naming, but the file is **Rev. \*B**, and its last page is a Mouser "Authorized Distributor" banner,
+  so it too passed through a distributor. It is not a cleaner provenance than the other two; its value
+  is that it is a third mirror agreeing with them.
 - **There is no public gSPI application note**, for this part or the family. Infineon's CYW43439 product
   page lists twelve documents — a Wi-Fi software user guide (AN232689), a module selection guide, a
   Linux technical brief, FMAC and Bluetooth release notes, an STM32 expansion-pack guide, the CLM
@@ -224,7 +312,7 @@ Read this before relying on any section number above.
   first download of document 002-14943 turned out to be the CYW43340** — a different chip, whose own
   revision history says gSPI sections were removed throughout. Check the part number on anything you
   rely on. The CYW43439's document does document gSPI.
-- The datasheet and the driver live outside the repository, under `~/rbm-docs/cyw43439/` and
+- The datasheets and the driver live outside the repository, under `~/rbm-docs/cyw43439/` and
   `~/rbm-tools/sources/cyw43/cyw43-driver` (pinned to `dd7568229f3bf7a37737b9e1ef250c26efe75b23`, the
   commit the Pico SDK's submodule names). Neither may be committed. The driver's `firmware/` directory
   holds binary blobs as C headers and is not to be opened at all.

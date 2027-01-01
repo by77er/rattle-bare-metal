@@ -79,7 +79,12 @@ else it admits it does not know. That is a statement about the documents, not a 
 Table 6 gives a word length at 0x0000 bit 0 and an endianness at bit 1, and nowhere says what
 arrangement either value produces. A 32-bit command word in 16-bit mode is two words whose order the
 datasheet never states. No amount of reading closes that, and no other public document covers it: there
-is no gSPI application note.
+is no gSPI application note. Nor should there be: the Pico SDK's C driver sets the big-endian bit in its
+configuration write and Embassy's Rust driver deliberately does not, so two hosts of different lineage
+choose opposite arrangements and both drive real hardware. The byte order is a *host's* choice, not a
+rule the part imposes — which is why a frame here has a length and an order of sections and no order of
+bytes. ([`docs/COVERAGE.md`](docs/COVERAGE.md#what-two-independent-implementations-show) records that as
+`[driver]` evidence; no theorem rests on it.)
 
 It does not need closing, because the datasheet hands the host a way to settle it at run time. 0x0014
 holds `0xFEEDBEAD`, and 4.2.3 has the host poll it until the right content comes back. The pattern's
@@ -99,8 +104,8 @@ outcome than waiting for one that does not exist.
 Every rule in the source carries `[spec]`, `[driver]` or `[open]`, and no theorem here rests on
 `[driver]`. [`docs/COVERAGE.md`](docs/COVERAGE.md#every-rule-carries-its-source) explains the marks,
 lists what the datasheet leaves open and where it contradicts itself, and records the
-[provenance](docs/COVERAGE.md#provenance) of the two copies it was read from: Rev. *B of 22 March 2021
-and Rev. *D of 17 April 2023, which differ in nothing technical at all.
+[provenance](docs/COVERAGE.md#provenance) of the three copies obtained — two of Rev. *B and one of
+Rev. *D — which agree on every technical line.
 
 ## Checking it
 
