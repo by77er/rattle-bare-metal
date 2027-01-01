@@ -14,7 +14,7 @@ from RattleLanguage.Target use Target, little_endian
 from RattleLanguage.Types use Concrete, same_type, scalar
 from RattleLanguage.Value use Value
 from ThumbLowering.Arithmetic use Light
-from ThumbLowering.Blocks use Reachable
+from ThumbLowering.Blocks use Reachable, Shown
 from ThumbLowering.Bytes use Apart, compare
 from ThumbLowering.Commands use CanRun, Command, Roomy, after, nothing
 from ThumbLowering.Copies use Keeps, Steady, copy, copying
@@ -81,7 +81,34 @@ mod _ (s : Setting) (little : s.context.declarations.target.endianness ≡ littl
     high_depth = omega it.high.deep;
   }
 
-  pub put_wide :
+  -- The same, but saying which bytes the command wrote, and not only that the value is there.
+  pub record WritesBytes (a : ℕ) (layout : Layout) (v : Value) (bytes : ℕ → ℕ) (c : Command)
+      : Type 0 where
+    pub roomy : Roomy c
+    pub can : CanRun s.base s.places c bytes
+    pub kept : Keeps s.base s.places a layout.size bytes (after s.base c bytes)
+    pub small : (k : ℕ) → after s.base c bytes k < 256
+    pub shown : (nans : ℕ) (encoded : Bytes)
+        → layout.encode nans v ≡ some encoded
+        → Shown (after s.base c bytes) a layout.size encoded
+
+  pub as_value : {bytes : ℕ → ℕ} (a : ℕ) (layout : Layout) (v : Value) (c : Command)
+      → WritesBytes a layout v bytes c
+      → PutsValue a layout v bytes c
+  as_value a layout v c it = record {
+    roomy = it.roomy;
+    can = it.can;
+    kept = it.kept;
+    small = it.small;
+    shows = λ nans encoded is. record {
+      nans = nans;
+      encoded = encoded;
+      is = is;
+      shown = it.shown nans encoded is;
+    };
+  }
+
+  pub writes_wide :
       {bytes : ℕ → ℕ} (c : Concrete) (layout : Layout) (span : Span) (to : ℕ → Term) (a : ℕ)
       (w : Wide) (v : Value)
       → numeric target c ≡ some span
@@ -93,8 +120,8 @@ mod _ (s : Setting) (little : s.context.declarations.target.endianness ≡ littl
           → number_at s.base s.places bytes w % 256 ^ length_of span
             ≡ value_number target v % 256 ^ length_of span)
       → Steady s.base s.places to a layout.size a layout.size bytes
-      → PutsValue a layout v bytes (put_number span to w)
-  put_wide {bytes} c layout span to a w v is laid small usable holds steady =
+      → WritesBytes a layout v bytes (put_number span to w)
+  writes_wide {bytes} c layout span to a w v is laid small usable holds steady =
       let (ty, c_is) = numeric_scalar c span is in
       let (size_is, encodes) =
         of_scalar target little ty layout span (ap (numeric target) (sym c_is) ∙ is)
@@ -109,19 +136,31 @@ mod _ (s : Setting) (little : s.context.declarations.target.endianness ≡ littl
             subst (λ n. Keeps s.base s.places a n bytes (after s.base (put_number span to w) bytes))
               (sym size_is) it.kept;
         small = it.small;
-        shows = λ nans encoded encodes_it.
+        shown = λ nans encoded encodes_it.
             let number = encodes nans v encoded encodes_it in
-            record {
-              nans = nans;
-              encoded = encoded;
-              is = encodes_it;
-              shown = λ i n p less same.
-                  shown_read (after s.base (put_number span to w) bytes) a (length_of span)
-                    (value_number target v) number.from it.small
-                    (it.is ∙ holds number.sized number.few) i n p (subst (λ k. i < k) size_is less)
-                    (ap (λ (f : Bytes). f i) (sym number.is) ∙ same);
-            };
+            λ i n p less same.
+              shown_read (after s.base (put_number span to w) bytes) a (length_of span)
+                (value_number target v) number.from it.small
+                (it.is ∙ holds number.sized number.few) i n p (subst (λ k. i < k) size_is less)
+                (ap (λ (f : Bytes). f i) (sym number.is) ∙ same);
       }
+
+  pub put_wide :
+      {bytes : ℕ → ℕ} (c : Concrete) (layout : Layout) (span : Span) (to : ℕ → Term) (a : ℕ)
+      (w : Wide) (v : Value)
+      → numeric target c ≡ some span
+      → layout_of s.context.declarations c ≡ some layout
+      → ((k : ℕ) → bytes k < 256)
+      → Usable s.base s.places bytes w
+      → (value_size target v ≡ length_of span
+          → value_number target v < 256 ^ length_of span
+          → number_at s.base s.places bytes w % 256 ^ length_of span
+            ≡ value_number target v % 256 ^ length_of span)
+      → Steady s.base s.places to a layout.size a layout.size bytes
+      → PutsValue a layout v bytes (put_number span to w)
+  put_wide {bytes} c layout span to a w v is laid small usable holds steady =
+      as_value {bytes = bytes} a layout v (put_number span to w)
+        (writes_wide {bytes = bytes} c layout span to a w v is laid small usable holds steady)
 
   -- Nothing that an access of MIR may touch is in a home.
   pub away : (x : ℕ) (home : Home) (n size : ℕ)
@@ -237,6 +276,37 @@ mod _ (s : Setting) (little : s.context.declarations.target.endianness ≡ littl
           shown = λ i n p less _. absurd (omega (none_left, less));
         };
       })
+
+  -- A number, written where it goes, with the bytes it wrote.
+  pub writes_right :
+      {bytes : ℕ → ℕ} {locals : Locals} (c : Concrete) (layout : Layout) (span : Span)
+      (to : ℕ → Term) (a : ℕ) (o : Operand) (command : Command) (v : Value)
+      → numeric target c ≡ some span
+      → layout_of s.context.declarations c ≡ some layout
+      → put s.context s.homes c layout.size to o ≡ some command
+      → Shows s little (is_read o) bytes locals
+      → read s.context locals o ≡ some v
+      → Steady s.base s.places to a layout.size a layout.size bytes
+      → WritesBytes a layout v bytes command
+  writes_right {bytes} {locals} c layout span to a o command v is laid compiled shows given steady =
+      let narrowed :
+          bind (operand_number s.context s.homes o) (λ (_, w). some (put_number span to w))
+            ≡ some command =
+        sym
+          (ap
+            (λ (kind : Option Span). elim kind [
+              | some it ↦
+                  bind (operand_number s.context s.homes o) λ (_, w). some (put_number it to w)
+              | none ↦ put_bytes s.context s.homes c layout.size to o
+            ])
+            is)
+        ∙ compiled in
+      let ((ty, w), number, command_is) =
+        bind_found (operand_number s.context s.homes o) _ narrowed in
+      let it = operand_right s little {bytes = bytes} {locals = locals} o ty w v shows number given in
+      subst (WritesBytes a layout v bytes) (some-injective _ _ command_is) (
+        writes_wide {bytes = bytes} c layout span to a w v is laid shows.small
+          (usable_light bytes w it.light) (λ _ _. ap (λ n. n % 256 ^ length_of span) it.is) steady)
 
   pub put_right :
       {bytes : ℕ → ℕ} {locals : Locals} (c : Concrete) (layout : Layout) (to : ℕ → Term) (a : ℕ)

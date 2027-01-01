@@ -419,6 +419,37 @@ mod _ (declarations : Declarations) where
             ∙ some-injective _ _ (sym has_own ∙ has)))
       ∙ some-injective _ _ same
 
+  -- A type with a shape is as big as the shape, whatever narrows its layout afterwards.
+  pub aggregate_size : (ty : Concrete) (layout : Layout) (shape : Shape)
+      → layout_of declarations ty ≡ some layout
+      → shape_of declarations ty ≡ some shape
+      → layout.size ≡ shape.size
+  aggregate_size (array_of element count) layout shape laid has =
+      ap (λ (l : Layout). l.size)
+        (sym (of_composite (array_of element count) layout shape laid has))
+  aggregate_size (simd_of lane count) layout shape laid has =
+      ap (λ (l : Layout). l.size) (sym (of_composite (simd_of lane count) layout shape laid has))
+  aggregate_size (instance_of id arguments) layout shape laid has =
+      let whole =
+        composite_layout declarations
+          (layout_within declarations declarations.limits.max_type_depth)
+          (instance_of id arguments) in
+      let (definition, declared, more) = bind_found (declarations.types id) _ laid in
+      let (narrowed, narrow_is, same) =
+        bind_found
+          (bind whole λ plain. some (restricted declarations.target definition.repr.valid plain)) _
+          more in
+      let (plain, plain_is, narrowed_same) = bind_found whole _ narrow_is in
+      ap (λ (l : Layout). l.size) (sym (some-injective _ _ same))
+      ∙ ap (λ (l : Layout). l.size) (sym (some-injective _ _ narrowed_same))
+      ∙ restricted_size definition.repr.valid plain
+      ∙ ap (λ (l : Layout). l.size)
+          (sym (of_composite (instance_of id arguments) plain shape plain_is has))
+  aggregate_size (scalar _) layout shape laid never = absurd (none-ne-some shape never)
+  aggregate_size (maybe_uninit_of _) layout shape laid never = absurd (none-ne-some shape never)
+  aggregate_size (a_const _) layout shape laid never = absurd (none-ne-some shape never)
+  aggregate_size (witness_of _ _) layout shape laid never = absurd (none-ne-some shape never)
+
   -- So it encodes an aggregate exactly as the shape says, whatever narrows it afterwards.
   pub aggregate_is : (ty : Concrete) (layout : Layout) (shape : Shape) (nans : ℕ) (own : Concrete)
       (variant : ℕ) (vs : Values) (encoded : Bytes)
@@ -431,11 +462,11 @@ mod _ (declarations : Declarations) where
           ≡ some encoded)
   aggregate_is (array_of element count) layout shape nans own variant vs encoded laid has is =
       let same = of_composite (array_of element count) layout shape laid has in
-      (ap (λ (l : Layout). l.size) (sym same),
+      (aggregate_size (array_of element count) layout shape laid has,
         ap (λ (l : Layout). l.encode nans (aggregate own variant vs)) same ∙ is)
   aggregate_is (simd_of lane count) layout shape nans own variant vs encoded laid has is =
       let same = of_composite (simd_of lane count) layout shape laid has in
-      (ap (λ (l : Layout). l.size) (sym same),
+      (aggregate_size (simd_of lane count) layout shape laid has,
         ap (λ (l : Layout). l.encode nans (aggregate own variant vs)) same ∙ is)
   aggregate_is (instance_of id arguments) layout shape nans own variant vs encoded laid has is =
       let whole =
@@ -450,10 +481,7 @@ mod _ (declarations : Declarations) where
       let shape_same = of_composite (instance_of id arguments) plain shape plain_is has in
       let layout_is = some-injective _ _ same in
       let narrowed_is = some-injective _ _ narrowed_same in
-      (ap (λ (l : Layout). l.size) (sym layout_is)
-        ∙ ap (λ (l : Layout). l.size) (sym narrowed_is)
-        ∙ restricted_size definition.repr.valid plain
-        ∙ ap (λ (l : Layout). l.size) (sym shape_same),
+      (aggregate_size (instance_of id arguments) layout shape laid has,
         ap (λ (l : Layout). l.encode nans (aggregate own variant vs)) shape_same
         ∙ restricted_encodes definition.repr.valid plain nans (aggregate own variant vs) encoded
             (ap (λ (l : Layout). l.encode nans (aggregate own variant vs)) narrowed_is
