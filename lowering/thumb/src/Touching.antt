@@ -1,0 +1,886 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- A call of the platform that uses a register of a device, from MIR to one load or store.
+from ArmM.Machine.Sem use Implementation
+from ArmM.State.Core use Core
+from ArmM.Syntax.Instr use Size
+use Bare.Registers
+from Bare.Registers use did_read, did_write
+use BarePlatform.Calls
+from BarePlatform.Calls use Chip, Kind, Width, at, kind_of, limit, reads, row_of, writes
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Prim.Native.String use String
+from RattleDenotation.Context use Context
+from RattleDenotation.Denotation use Flow, finish_with, normally, run_action, run_statement
+from RattleDenotation.Expressions use Locals, read
+from RattleDenotation.Intrinsics use intrinsic_action
+from RattleDenotation.Operations use Call, Op, system_call
+from RattleDenotation.Platform use Footprint
+from RattleIntegers.Integer use difference, negsuc, pos, positive_part, ℤ
+from RattleLanguage.Bytes use Bytes
+from RattleLanguage.Options use bind, only_if, traverse
+from RattleLanguage.Proofs.Bytes use same_type_iff
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
+from RattleLanguage.Proofs.Value use fits_iff
+from RattleLanguage.Syntax use IntTy, Intrinsic, Local, Operand, Rvalue, Statement, Ty, i32, i64
+from RattleLanguage.Target use
+    PointerSize, Target, bits32, bits64, is_report, little_endian, signed_word
+from RattleLanguage.Types use same_type, scalar
+from RattleLanguage.Value use Value, fits, from_bits, int, max_value, to_bits
+from RattleMemory.Memory use Memory
+from RattleTrees.Node use op, ◌⊕◌
+from RattleTrees.Proofs.Tree use pure-bind, root-node
+from RattleTrees.Tree use Tree, node, pure, ◌>>=◌
+from ThumbLowering.Arithmetic use Good, Light
+use ThumbLowering.Assembly
+from ThumbLowering.Bytes use compare, read_back, read_number, write_number
+from ThumbLowering.Commands use
+    CanRun, Command, Roomy, after, after_loaded, code_of, runs, still_loaded, with_bytes
+from ThumbLowering.Devices use
+    Fitted, extend, give_code, gives, keep_code, keeps, same_size, seen, sign_of, size_of,
+    some_bytes, take_code, takes
+from ThumbLowering.Effects use val
+from ThumbLowering.Ground use Ground, Here
+from ThumbLowering.Homes use Home, at_home
+from ThumbLowering.Known use both_true
+from ThumbLowering.Matching use IsHome, Matches, Setting, home_steady, plan, within
+from ThumbLowering.Numbers use
+    Span, eight, four, int_span, length_of, numeric, pointer_span, value_number
+use ThumbLowering.Ops
+from ThumbLowering.Ops use Loaded
+use ThumbLowering.Paths
+from ThumbLowering.Paths use
+    Gets, Passes, Stage, at_no_register, faults-bind, gets_at_once, passes_bind, reads_register,
+    stays, then_gets, touches_nothing, touching, writes_register
+from ThumbLowering.Putting use PutsValue, numeric_size, put_wide
+from ThumbLowering.Reaches use End, Reaches, faulted, returned
+from ThumbLowering.Reaching use covered, covering
+from ThumbLowering.Reading use constant_wide, is_read, operand_number, operand_right
+from ThumbLowering.Registers use upper
+from ThumbLowering.Straight use finishes, shows_all
+from ThumbLowering.Terms use value
+from ThumbLowering.Walking use Goes, Leads, Ready, all_bytes, holding, in_turn
+from ThumbLowering.Wides use Wide, number_at, put_number
+from ThumbLowering.World use Touch, World, covers, gave, took
+from native.Bool use leb, leb-eq-false_iff, ltb, ltb-eq-true_iff
+from native.List use get_elem?
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ (context : Context) (homes : List Home) where
+  abbrev int_number : Operand → Option Wide
+  int_number o =
+      bind (operand_number context homes o) λ (ty, w). elim ty [ Ty.int _ ↦ some w | _ ↦ none ]
+
+  abbrev access : Home → Span → Kind → List Operand → Option (List Ops.Op)
+  access home span (reads w) [ a ] =
+      bind (int_number a)
+        λ address. some (take_code w address.low ++ (keep_code home ++ code_of (extend span home)))
+  access home span (writes w) [ a, v ] = bind (int_number a) λ address. bind (int_number v) λ what.
+      some (
+        give_code w address.low what.low
+        ++ code_of (put_number span (at_home home) (constant_wide 0)))
+  access _ _ _ _ = none
+
+  -- There is none on a target without calls of a platform, and for any other call.
+  abbrev pub register_code : Local → String → List Operand → Option (List Ops.Op)
+  register_code x name operands =
+      let target : Target = context.declarations.target in
+      bind (only_if target.has_system_calls tt) λ _. bind (get_elem? homes (suc x)) λ home.
+        bind (only_if (same_type home.type (scalar (Ty.int (signed_word target)))) tt)
+          λ _. bind (kind_of name) λ kind. access home (pointer_span target) kind operands
+
+-- ## The result's number
+
+-- A word's sign, in the higher word.
+abbrev higher : ℕ → ℕ
+higher v = (2 ^ 32 - v / 2 ^ 31 % 2 ^ 32) % 2 ^ 32
+
+abbrev type_for : PointerSize → IntTy
+type_for = elim [ bits32 ↦ i32 | bits64 ↦ i64 ]
+
+abbrev span_for : PointerSize → Span
+span_for = elim [ bits32 ↦ four | bits64 ↦ eight ]
+
+abbrev number_for : PointerSize → ℕ → ℕ
+number_for size v = elim size [ bits32 ↦ v | bits64 ↦ v + 2 ^ 32 * higher v ]
+
+result_bits : (size : PointerSize) (v : ℕ)
+    → v < 2 ^ 32
+    → to_bits (type_for size) (from_bits i32 v) ≡ number_for size v
+result_bits size v small = by_sign size (compare v (2 ^ 31))
+  where
+    plain : v < 2 ^ 31 → from_bits i32 v ≡ pos v
+    plain low =
+        ap (λ b. cond b (pos v) (difference v (2 ^ 32))) {x = fits i32 (pos v)} {y = true}
+          (grind only low)
+
+    negative : 2 ^ 31 ≤ v → from_bits i32 v ≡ negsuc (2 ^ 32 - suc v)
+    negative high =
+        ap (λ b. cond b (pos v) (difference v (2 ^ 32))) {x = fits i32 (pos v)} {y = false}
+          (grind only high)
+        ∙ ap (λ b. cond b (pos (v - 2 ^ 32)) (negsuc (2 ^ 32 - suc v))) {x = leb (2 ^ 32) v}
+            {y = false} ((leb-eq-false_iff _ _).1 small)
+
+    by_sign : (size : PointerSize)
+        → (v < 2 ^ 31) ⊎ (2 ^ 31 ≤ v)
+        → to_bits (type_for size) (from_bits i32 v) ≡ number_for size v
+    by_sign bits32 (inl low) = ap (to_bits i32) (plain low) ∙ omega (small, low)
+    by_sign bits32 (inr high) = ap (to_bits i32) (negative high) ∙ omega (small, high)
+    by_sign bits64 (inl low) = ap (to_bits i64) (plain low) ∙ omega (small, low)
+    by_sign bits64 (inr high) = ap (to_bits i64) (negative high) ∙ omega (small, high)
+
+number_small : (size : PointerSize) (v : ℕ) → v < 2 ^ 32 → number_for size v < 2 ^ 64
+number_small bits32 v small = omega small
+number_small bits64 v small = omega small
+
+mod _ (s : Setting) (little : s.context.declarations.target.endianness ≡ little_endian) where
+  abbrev target : Target
+  target = s.context.declarations.target
+
+  abbrev word_type : IntTy
+  word_type = signed_word target
+
+  constant_at :
+      (bytes : ℕ → ℕ) (n : ℕ) → n < 2 ^ 64 → number_at s.base s.places bytes (constant_wide n) ≡ n
+  constant_at bytes n small = omega small
+
+  -- A number at the home of a local of the word's type.
+  puts_number : {bytes : ℕ → ℕ} (x : Local) (home : Home) (value : Value) (n : ℕ)
+      → IsHome s (suc x) home
+      → home.type ≡ scalar (Ty.int word_type)
+      → ((k : ℕ) → bytes k < 256)
+      → n < 2 ^ 64
+      → value_number target value ≡ n
+      → PutsValue s little
+          (s.base + home.offset)
+          home.layout value bytes
+          (put_number (pointer_span target) (at_home home) (constant_wide n))
+  puts_number {bytes} x home value n home_is type_is small few is =
+      put_wide s little {bytes = bytes} home.type home.layout (pointer_span target) (at_home home)
+        (s.base + home.offset) (constant_wide n) value
+        (ap (numeric target) type_is ∙ by_size target.pointer_size)
+        ((plan s).each (suc x) home home_is).laid small
+        (record {
+          low_reads = tt;
+          high_reads = tt;
+          low_few = omega;
+          high_few = omega;
+          low_depth = omega;
+          high_depth = omega;
+        })
+        (λ _ _.
+          ap (λ m. m % 256 ^ length_of (pointer_span target)) (constant_at bytes n few ∙ sym is))
+        (home_steady s (suc x) home (s.base + home.offset) home.layout.size bytes home_is)
+    where
+      by_size : (size : PointerSize) → int_span (type_for size) ≡ some (span_for size)
+      by_size bits32 = refl
+      by_size bits64 = refl
+
+  home_size : (x : Local) (home : Home)
+      → IsHome s (suc x) home
+      → home.type ≡ scalar (Ty.int word_type)
+      → home.layout.size ≡ length_of (pointer_span target)
+  home_size x home home_is type_is =
+      numeric_size s little home.type home.layout (pointer_span target)
+        (ap (numeric target) type_is ∙ by_size target.pointer_size)
+        ((plan s).each (suc x) home home_is).laid
+    where
+      by_size : (size : PointerSize) → int_span (type_for size) ≡ some (span_for size)
+      by_size bits32 = refl
+      by_size bits64 = refl
+
+  -- The sign's own code may run.
+  extends : (size : PointerSize) (home : Home) (bytes : ℕ → ℕ)
+      → s.places.ram.start ≤ s.base + home.offset
+      → s.base + home.offset + length_of (span_for size) ≤ s.places.ram.end
+      → Roomy (extend (span_for size) home)
+        × CanRun s.base s.places (extend (span_for size) home) bytes
+  extends bits32 home bytes low high = (tt, tt)
+  extends bits64 home bytes low high =
+      let here : (s.base + (home.offset + 0)) % 2 ^ 32 ≡ s.base + home.offset =
+        omega (high, s.low) in
+      let there : (s.base + (home.offset + 4)) % 2 ^ 32 ≡ s.base + home.offset + 4 =
+        omega (high, s.low) in
+      ((omega, omega), (tt, (tt,
+          ((tt, ap (λ n. covers s.places.ram n 4) here ∙ covering s.places.ram _ 4 low omega), tt)),
+        ap (λ n. covers s.places.ram n 4) there ∙ covering s.places.ram _ 4 omega omega))
+
+  -- Storing the word and then its sign comes to the same as storing the whole number.
+  as_one : (size : PointerSize) (home : Home) (bytes : ℕ → ℕ) (v : ℕ)
+      → v < 2 ^ 32
+      → s.base + home.offset + length_of (span_for size) ≤ 2 ^ 32
+      → after s.base (extend (span_for size) home) (write_number bytes (s.base + home.offset) 4 v)
+        ≡ after s.base
+            (put_number (span_for size) (at_home home) (constant_wide (number_for size v)))
+            bytes
+  as_one bits32 home bytes v small low = λ j. write_number bytes (here j) 4 (same j)
+    where
+      here : s.base + home.offset ≡ (s.base + (home.offset + 0)) % 2 ^ 32
+      here = omega low
+
+      same : v ≡ v % 2 ^ 32 % 2 ^ 32
+      same = omega small
+  as_one bits64 home bytes v small low =
+      λ j. write_number (write_number bytes (here j) 4 (lower j)) (there j) 4 (sign j)
+    where
+      a : ℕ
+      a = s.base + home.offset
+
+      first : ℕ → ℕ
+      first = write_number bytes a 4 v
+
+      here : a ≡ (s.base + (home.offset + 0)) % 2 ^ 32
+      here = omega low
+
+      there : (s.base + (home.offset + 4)) % 2 ^ 32 ≡ (s.base + (home.offset + 0)) % 2 ^ 32 + 4
+      there = omega low
+
+      lower : v ≡ (v + 2 ^ 32 * higher v) % 2 ^ 32 % 2 ^ 32
+      lower = omega small
+
+      again : read_number first ((s.base + (home.offset + 0)) % 2 ^ 32) 4 ≡ v
+      again = ap (λ m. read_number first m 4) (sym here) ∙ read_back bytes a v small
+
+      sign : value s.base first (sign_of home) ≡ (v + 2 ^ 32 * higher v) / 2 ^ 32 % 2 ^ 32
+      sign = ap (λ m. (0 + (2 ^ 32 - m / 2 ^ 31 % 2 ^ 32)) % 2 ^ 32) again ∙ omega small
+
+-- ## Operands
+
+number_of_pos : (ty : IntTy) (n : ℕ) → fits ty (pos n) ≡ true → to_bits ty (pos n) ≡ n
+number_of_pos ty n fit = by_type ty ((fits_iff ty (pos n)).0 fit).1
+  where
+    by_type : (ty : IntTy) → n ≤ positive_part (max_value ty) → to_bits ty (pos n) ≡ n
+    by_type = elim [
+      | RattleLanguage.Syntax.u8 ↦ λ low. omega low
+      | RattleLanguage.Syntax.i8 ↦ λ low. omega low
+      | RattleLanguage.Syntax.u16 ↦ λ low. omega low
+      | RattleLanguage.Syntax.i16 ↦ λ low. omega low
+      | RattleLanguage.Syntax.u32 ↦ λ low. omega low
+      | RattleLanguage.Syntax.i32 ↦ λ low. omega low
+      | RattleLanguage.Syntax.u64 ↦ λ low. omega low
+      | RattleLanguage.Syntax.i64 ↦ λ low. omega low
+      | RattleLanguage.Syntax.u128 ↦ λ low. omega low
+      | RattleLanguage.Syntax.i128 ↦ λ low. omega low
+    ]
+
+limit_low : (width : Width) (v : ℕ) → v < limit width → v < 2 ^ 32
+limit_low Calls.byte v low = omega low
+limit_low Calls.half v low = omega low
+limit_low Calls.word v low = omega low
+
+number_zero : (ty : IntTy) → to_bits ty (pos 0) ≡ 0
+number_zero ty = by_type ty
+  where
+    by_type : (ty : IntTy) → to_bits ty (pos 0) ≡ 0
+    by_type = elim [
+      | RattleLanguage.Syntax.u8 ↦ refl
+      | RattleLanguage.Syntax.i8 ↦ refl
+      | RattleLanguage.Syntax.u16 ↦ refl
+      | RattleLanguage.Syntax.i16 ↦ refl
+      | RattleLanguage.Syntax.u32 ↦ refl
+      | RattleLanguage.Syntax.i32 ↦ refl
+      | RattleLanguage.Syntax.u64 ↦ refl
+      | RattleLanguage.Syntax.i64 ↦ refl
+      | RattleLanguage.Syntax.u128 ↦ refl
+      | RattleLanguage.Syntax.i128 ↦ refl
+    ]
+
+at_least_four : (size : PointerSize) → 4 ≤ length_of (span_for size)
+at_least_four bits32 = omega
+at_least_four bits64 = omega
+
+mod _ (s : Setting) (little : s.context.declarations.target.endianness ≡ little_endian) where
+  pub record IntAtHand (bytes : ℕ → ℕ) (w : Wide) (v : Value) : Type 0 where
+    own : IntTy
+    number : ℤ
+    is : v ≡ int own number
+    fit : fits own number ≡ true
+    light : Light s.base s.places bytes w
+    low_is : (n : ℕ) → number ≡ pos n → n < 2 ^ 32 → value s.base bytes w.low ≡ n
+
+  int_right :
+      {bytes : ℕ → ℕ} {locals : Locals} {blocks : Memory} (o : Operand) (w : Wide) (v : Value)
+      → int_number s.context s.homes o ≡ some w
+      → Matches s bytes locals blocks
+      → read s.context locals o ≡ some v
+      → IntAtHand bytes w v
+  int_right {bytes} {locals} {blocks} o w v compiled matches given =
+      let ((ty, wide), o_is, more) = bind_found (operand_number s.context s.homes o) _ compiled in
+      by_type ty wide o_is more
+    where
+      by_type : (ty : Ty) (wide : Wide)
+          → operand_number s.context s.homes o ≡ some (ty, wide)
+          → elim ty [ Ty.int _ ↦ some wide | _ ↦ none ] ≡ some w
+          → IntAtHand bytes w v
+      by_type (Ty.int own) wide o_is same =
+          let it =
+            operand_right s little {bytes = bytes} {locals = locals} o (Ty.int own) wide v
+              (shows_all s little {blocks = blocks} (is_read o) matches) o_is given in
+          let (m, v_is, fit) = it.shape in
+          subst (λ w. IntAtHand bytes w v) (some-injective _ _ same)
+            (record {
+              own = own;
+              number = m;
+              is = v_is;
+              fit = fit;
+              light = it.light;
+              low_is = λ n m_is small.
+                  let whole : number_at s.base s.places bytes wide ≡ n =
+                    it.is
+                    ∙ ap (value_number (target s little)) v_is
+                    ∙ ap (to_bits own) m_is
+                    ∙ number_of_pos own n (ap (fits own) (sym m_is) ∙ fit) in
+                  omega (whole, small, it.light.low.few);
+            })
+      by_type _ wide o_is never = absurd (none-ne-some _ never)
+
+  mod _ {i : Implementation} {b : Core} {image : ℕ → ℕ} (ground : Ground i b.system b.regs s.places)
+      (chip : Chip) (answers : List Touch → (address size : ℕ) → ℕ)
+      (fitted : Fitted chip s.places answers) where
+    abbrev Flows : Type 0
+    Flows = Tree (Op ⊕ Call) Flow
+
+    -- The access is made, once, and MIR's run has it too.
+    pub record Made (tree : Flows) (m : Stage) (x : Here) (w : World) (ops : List Ops.Op)
+        : Type 0 where
+      pub steps : ℕ
+      pub y : Here
+      pub v : World
+      pub goes : Goes i s.places b steps x w y v
+      pub there : y.pc.val ≡ x.pc.val + all_bytes ops
+      pub upper_is : upper y ≡ upper x
+      pub locals : Locals
+      pub stage : Stage
+      pub gets : Gets (target s little) chip m tree stage (returned (normally locals))
+      pub loaded : Loaded s.places image v
+      pub matches : Matches s v.bytes locals stage.memory
+      pub seen_is : stage.touched ≡ seen v.touched
+      pub answers_are : v.answers ≡ answers
+
+    abbrev pub Touches : Flows → Stage → Here → World → List Ops.Op → Type 0
+    Touches tree m x w ops =
+        ((m' : Stage) × Gets (target s little) chip m tree m' faulted) ⊎ Made tree m x w ops
+
+    mod _ (x : Local) (home : Home) (home_is : IsHome s (suc x) home)
+        (type_is : home.type ≡ scalar (Ty.int (word_type s little))) (name : String)
+        {locals : Locals} {m : Stage} {here : Here} {w : World}
+        (seen_is : m.touched ≡ seen w.touched) (answers_are : w.answers ≡ answers)
+        (loaded : Loaded s.places image w) (framed : here.general.g11.val ≡ s.base)
+        (matches : Matches s w.bytes locals m.memory) where
+      abbrev finish : Value → Flows
+      finish = finish_with s.context s.types locals x
+
+      abbrev asks : List Value → Tree (Op ⊕ Call) Value
+      asks values =
+          node (op (inl (system_call name values)) λ result. pure (int (word_type s little) result))
+
+      no_meaning : (kind : Kind) (values : List Value)
+          → kind_of name ≡ some kind
+          → ((header list : Bytes) → (row_of chip kind).footprint header list values ≡ none)
+          → Gets (target s little) chip m (asks values >>= finish) m faulted
+      no_meaning kind values kind_is none_is = faults-bind finish (
+          gets_at_once (
+            at_no_register {row = row_of chip kind} (root-node _)
+              (ap (λ o. bind o λ kind. some (row_of chip kind)) kind_is) none_is))
+
+      -- Once the access is made, its result goes to the local.
+      finish_up :
+          (values : List Value) (result : ℤ) (touch : Registers.Touch) (c : Command)
+          (ops : List Ops.Op) (u : World)
+          → Passes
+              (target s little)
+              chip 1 m
+              (asks values)
+              (touching m touch)
+              (pure (int (word_type s little) result))
+          → PutsValue s little
+              (s.base + home.offset)
+              home.layout
+              (int (word_type s little) result)
+              w.bytes c
+          → Leads i s.places b here w (here.pc.val + all_bytes ops) u (λ y. upper y ≡ upper here)
+          → after s.base c w.bytes ≡ u.bytes
+          → Loaded s.places image u
+          → m.touched ++ [ touch ] ≡ seen u.touched
+          → u.answers ≡ answers
+          → Touches (asks values >>= finish) m here w ops
+      finish_up values result touch c ops u path puts led bytes_are loaded seen_is answers_are =
+          elim (finishes s little {bytes = w.bytes} {locals = locals} {blocks = m.memory} x home
+            (int (word_type s little) result) c home_is matches puts) [
+              | inl (memory, is) ↦
+                  inl (record { memory = memory; touched = m.touched ++ [ touch ] }, all is)
+              | inr did ↦ inr (record {
+                steps = led.steps;
+                y = led.y;
+                v = u;
+                goes = led.goes;
+                there = led.there;
+                upper_is = led.holds;
+                locals = did.locals;
+                stage = record { memory = did.new_blocks; touched = m.touched ++ [ touch ] };
+                gets = all did.reaches;
+                loaded = loaded;
+                matches =
+                    subst (λ bytes. Matches s bytes did.locals did.new_blocks) bytes_are
+                      did.matches;
+                seen_is = seen_is;
+                answers_are = answers_are;
+              })
+            ]
+        where
+          all : {memory : Memory} {end : End Flow}
+              → Reaches
+                  (target s little)
+                  m.memory
+                  (finish (int (word_type s little) result))
+                  memory end
+              → Gets
+                  (target s little)
+                  chip m
+                  (asks values >>= finish)
+                  (record { memory = memory; touched = m.touched ++ [ touch ] })
+                  end
+          all {memory} {end} is = then_gets (passes_bind finish path) (
+              subst
+                (λ t.
+                  Gets (target s little) chip (touching m touch) t
+                    (record { memory = memory; touched = m.touched ++ [ touch ] }) end)
+                (sym (pure-bind _ finish)) (touches_nothing (m.touched ++ [ touch ]) is))
+
+      abbrev span : Span
+      span = pointer_span (target s little)
+
+      same_loaded : (touched : List Touch) → Loaded s.places image (record w { touched = touched })
+      same_loaded touched = record { same = loaded.same; small = loaded.small }
+
+      -- A register's address fits one of the processor's.
+      below_all : (width : Width) (n : ℕ) → chip.has (at width n) ≡ true → n < 2 ^ 32
+      below_all width n has = omega ((covered s.places.devices n _ (fitted.there width n has).0).1,
+          fitted.low, some_bytes width)
+
+      room : s.base + home.offset + length_of span ≤ s.places.ram.end
+      room = omega ((covered s.places.ram _ _ (within s (suc x) home home_is)).1,
+          home_size s little x home home_is type_is)
+
+      read_made : (width : Width) (n : ℕ) (own : IntTy) (address : Wide)
+          → kind_of name ≡ some (reads width)
+          → chip.has (at width n) ≡ true
+          → value s.base w.bytes address.low ≡ n
+          → Good s.base s.places w.bytes 1 address.low
+          → Ready s.places image here.pc.val
+              (take_code width address.low ++ (keep_code home ++ code_of (extend span home)))
+          → Touches
+              (asks [ int own (pos n) ] >>= finish)
+              m here w
+              (take_code width address.low ++ (keep_code home ++ code_of (extend span home)))
+      read_made width n own address kind_is has n_is light ready =
+          finish_up [ int own (pos n) ] (from_bits i32 v) (did_read (at width n) v)
+            (put_number span (at_home home)
+              (constant_wide (number_for (target s little).pointer_size v)))
+            _ u (reads_register width n v kind_is (root-node _) has few fine stays)
+            (puts_number s little {bytes = w.bytes} x home
+              (int (word_type s little) (from_bits i32 v))
+              (number_for (target s little).pointer_size v) home_is type_is matches.small
+              (number_small (target s little).pointer_size v few')
+              (result_bits (target s little).pointer_size v few'))
+            led
+            (sym (
+              as_one s little (target s little).pointer_size home w.bytes v few'
+                (omega (room, s.low))))
+            loaded'' seen' answers_are
+        where
+          size : Size
+          size = size_of width
+
+          v : ℕ
+          v = w.answers w.touched n (Calls.bytes width)
+
+          allowed : (v < limit width) × (chip.answers (seen w.touched) (at width n) v ≡ true)
+          allowed =
+              subst
+                (λ (f : List Touch → (address size : ℕ) → ℕ).
+                  (f w.touched n (Calls.bytes width) < limit width)
+                  × (chip.answers (seen w.touched) (at width n) (f w.touched n (Calls.bytes width))
+                      ≡ true))
+                (sym answers_are) (fitted.answers_as width n w.touched has)
+
+          few : v < limit width
+          few = allowed.0
+
+          few' : v < 2 ^ 32
+          few' = limit_low width v few
+
+          fine : chip.answers m.touched (at width n) v ≡ true
+          fine = ap (λ l. chip.answers l (at width n) v) seen_is ∙ allowed.1
+
+          a : ℕ
+          a = s.base + home.offset
+
+          w' : World
+          w' = record w { touched = took n (Calls.bytes width) v ∷ w.touched }
+
+          bytes : ℕ → ℕ
+          bytes = write_number w.bytes a 4 v
+
+          low : (s.places.ram.start ≤ a) × (a + home.layout.size ≤ s.places.ram.end)
+          low = covered s.places.ram _ _ (within s (suc x) home home_is)
+
+          inside : covers s.places.ram a 4 ≡ true
+          inside =
+              covering s.places.ram a 4 low.0
+                (omega (room, at_least_four (target s little).pointer_size))
+
+          fits_in : Roomy (extend span home) × CanRun s.base s.places (extend span home) bytes
+          fits_in = extends s little (target s little).pointer_size home bytes low.0 room
+
+          u : World
+          u = with_bytes w' (after s.base (extend span home) bytes)
+
+          seen' : m.touched ++ [ did_read (at width n) v ] ≡ seen u.touched
+          seen' = ap (λ l. l ++ [ did_read (at width n) v ]) seen_is
+
+          loaded' : Loaded s.places image (with_bytes w' bytes)
+          loaded' =
+              still_loaded {b = b} ground {w = w'} a 4 v inside
+                (same_loaded (took n (Calls.bytes width) v ∷ w.touched))
+
+          loaded'' : Loaded s.places image u
+          loaded'' =
+              after_loaded {b = b} ground s.base (extend span home) (with_bytes w' bytes) loaded'
+                fits_in.1
+
+          taken :
+              Ready s.places image here.pc.val (take_code width address.low)
+              → Leads i s.places b here w
+                  (here.pc.val + all_bytes (take_code width address.low))
+                  w'
+                  λ y. (upper y ≡ upper here) × ((val y Assembly.t0).val ≡ v)
+          taken ready =
+              let (inside, even) = fitted.there width n has in
+              subst
+                (λ z.
+                  Leads i s.places b here w (here.pc.val + all_bytes (take_code width address.low))
+                    (record w { touched = took n z (w.answers w.touched n z) ∷ w.touched })
+                    λ y.
+                      (upper y ≡ upper here) × ((val y Assembly.t0).val ≡ w.answers w.touched n z))
+                (same_size width)
+                (takes {b = b} {image = image} ground s.base size address.low here w n
+                  (omega light.deep) loaded ready light.reads framed n_is
+                  (ap (λ z. covers s.places.devices n z) (same_size width) ∙ inside)
+                  (subst (λ z. n % z ≡ 0) (sym (same_size width)) even)
+                  (subst (λ z. w.answers w.touched n z < 256 ^ z) (sym (same_size width)) few))
+
+          led :
+              Leads i s.places b here w
+                (here.pc.val
+                  + all_bytes (
+                      take_code width address.low
+                      ++ (keep_code home ++ code_of (extend span home))))
+                u
+                λ y. upper y ≡ upper here
+          led =
+              in_turn {image = image} (take_code width address.low) _ here
+                (λ y. (upper y ≡ upper here) × ((val y Assembly.t0).val ≡ v)) _ ready taken
+                λ y (above, v_is) ready.
+                  in_turn {image = image} (keep_code home) (code_of (extend span home)) y
+                    (λ z. upper z ≡ upper y) _ ready
+                    (λ ready.
+                      keeps {b = b} {image = image} ground s.base home y w' a v
+                        (same_loaded (took n (Calls.bytes width) v ∷ w.touched)) ready
+                        (ap (λ u. u.g11.val) above ∙ framed) refl v_is inside)
+                    λ z above' ready.
+                      holding (λ _ same. same ∙ above' ∙ above)
+                        (runs {b = b} {image = image} ground s.base (extend span home) z
+                          (with_bytes w' bytes) fits_in.0 loaded' ready fits_in.1
+                          (ap (λ u. u.g11.val) (above' ∙ above) ∙ framed))
+
+      reads_right : (width : Width) (a : Value) (address : Wide)
+          → kind_of name ≡ some (reads width)
+          → IntAtHand w.bytes address a
+          → Ready s.places image here.pc.val
+              (take_code width address.low ++ (keep_code home ++ code_of (extend span home)))
+          → Touches
+              (asks [ a ] >>= finish)
+              m here w
+              (take_code width address.low ++ (keep_code home ++ code_of (extend span home)))
+      reads_right width a address kind_is at_hand ready = by_number at_hand.number at_hand.is refl
+        where
+          by_number : (n : ℤ)
+              → a ≡ int at_hand.own n
+              → at_hand.number ≡ n
+              → Touches
+                  (asks [ a ] >>= finish)
+                  m here w
+                  (take_code width address.low ++ (keep_code home ++ code_of (extend span home)))
+          by_number (negsuc n) is _ = inl (m,
+              no_meaning (reads width) [ a ] kind_is
+                λ header list. ap (λ a. (row_of chip (reads width)).footprint header list [ a ]) is)
+          by_number (pos n) is n_is = by_register (chip.has (at width n)) refl
+            where
+              by_register : (there : Bool)
+                  → chip.has (at width n) ≡ there
+                  → Touches (asks [ a ] >>= finish) m here w (
+                      take_code width address.low ++ (keep_code home ++ code_of (extend span home)))
+              by_register false absent = inl (m,
+                  no_meaning (reads width) [ a ] kind_is λ header list.
+                    ap (λ a. (row_of chip (reads width)).footprint header list [ a ]) is
+                    ∙ ap (λ b. only_if b (record { arguments = [ n ]; sent = []; filled = [] }))
+                        absent)
+              by_register true has =
+                  subst
+                    (λ a. Touches (asks [ a ] >>= finish) m here w (
+                      take_code width address.low
+                      ++ (keep_code home ++ code_of (extend span home))))
+                    (sym is)
+                    (read_made width n at_hand.own address kind_is has
+                      (at_hand.low_is n n_is (below_all width n has)) at_hand.light.low ready)
+
+      write_made : (width : Width) (n k : ℕ) (own other : IntTy) (address what : Wide)
+          → kind_of name ≡ some (writes width)
+          → chip.has (at width n) ≡ true
+          → k < limit width
+          → value s.base w.bytes address.low ≡ n
+          → value s.base w.bytes what.low ≡ k
+          → Good s.base s.places w.bytes 1 address.low
+          → Good s.base s.places w.bytes 1 what.low
+          → Ready s.places image here.pc.val (
+              give_code width address.low what.low
+              ++ code_of (put_number span (at_home home) (constant_wide 0)))
+          → Touches (asks [ int own (pos n), int other (pos k) ] >>= finish) m here w (
+              give_code width address.low what.low
+              ++ code_of (put_number span (at_home home) (constant_wide 0)))
+      write_made width n k own other address what kind_is has few n_is k_is light light' ready =
+          finish_up [ int own (pos n), int other (pos k) ] (pos 0) (did_write (at width n) k) c _ u
+            (writes_register width n k kind_is (root-node _) has few stays) puts led refl loaded''
+            seen' answers_are
+        where
+          size : Size
+          size = size_of width
+
+          c : Command
+          c = put_number span (at_home home) (constant_wide 0)
+
+          puts :
+              PutsValue s little
+                (s.base + home.offset)
+                home.layout
+                (int (word_type s little) (pos 0))
+                w.bytes c
+          puts =
+              puts_number s little {bytes = w.bytes} x home (int (word_type s little) (pos 0)) 0
+                home_is type_is matches.small omega (number_zero (word_type s little))
+
+          w' : World
+          w' = record w { touched = gave n (Calls.bytes width) k ∷ w.touched }
+
+          u : World
+          u = with_bytes w' (after s.base c w.bytes)
+
+          loaded' : Loaded s.places image w'
+          loaded' = same_loaded (gave n (Calls.bytes width) k ∷ w.touched)
+
+          loaded'' : Loaded s.places image u
+          loaded'' = after_loaded {b = b} ground s.base c w' loaded' puts.can
+
+          seen' : m.touched ++ [ did_write (at width n) k ] ≡ seen u.touched
+          seen' = ap (λ l. l ++ [ did_write (at width n) k ]) seen_is
+
+          given :
+              Ready s.places image here.pc.val (give_code width address.low what.low)
+              → Leads i s.places b here w
+                  (here.pc.val + all_bytes (give_code width address.low what.low))
+                  w'
+                  λ y. upper y ≡ upper here
+          given ready =
+              let (inside, even) = fitted.there width n has in
+              subst
+                (λ z.
+                  Leads i s.places b here w
+                    (here.pc.val + all_bytes (give_code width address.low what.low))
+                    (record w { touched = gave n z k ∷ w.touched }) λ y. upper y ≡ upper here)
+                (same_size width)
+                (gives {b = b} {image = image} ground s.base size address.low what.low here w n k
+                  (omega light.deep) (omega light'.deep) loaded ready light.reads light'.reads
+                  framed n_is k_is
+                  (ap (λ z. covers s.places.devices n z) (same_size width) ∙ inside)
+                  (subst (λ z. n % z ≡ 0) (sym (same_size width)) even)
+                  (subst (λ z. k < 256 ^ z) (sym (same_size width)) few))
+
+          led :
+              Leads i s.places b here w
+                (here.pc.val + all_bytes (give_code width address.low what.low ++ code_of c))
+                u
+                λ y. upper y ≡ upper here
+          led =
+              in_turn {image = image} (give_code width address.low what.low) (code_of c) here
+                (λ y. upper y ≡ upper here) _ ready given
+                λ y above ready.
+                  holding (λ _ same. same ∙ above)
+                    (runs {b = b} {image = image} ground s.base c y w' puts.roomy loaded' ready
+                      puts.can (ap (λ u. u.g11.val) above ∙ framed))
+
+      writes_right : (width : Width) (a v : Value) (address what : Wide)
+          → kind_of name ≡ some (writes width)
+          → IntAtHand w.bytes address a
+          → IntAtHand w.bytes what v
+          → Ready s.places image here.pc.val (
+              give_code width address.low what.low
+              ++ code_of (put_number span (at_home home) (constant_wide 0)))
+          → Touches (asks [ a, v ] >>= finish) m here w (
+              give_code width address.low what.low
+              ++ code_of (put_number span (at_home home) (constant_wide 0)))
+      writes_right width a v address what kind_is at_hand other ready =
+          by_numbers at_hand.number other.number at_hand.is other.is refl refl
+        where
+          ops : List Ops.Op
+          ops =
+              give_code width address.low what.low
+              ++ code_of (put_number span (at_home home) (constant_wide 0))
+
+          print : (a v : Value) (header list : Bytes) → Option Footprint
+          print a v header list = (row_of chip (writes width)).footprint header list [ a, v ]
+
+          by_numbers : (n k : ℤ)
+              → a ≡ int at_hand.own n
+              → v ≡ int other.own k
+              → at_hand.number ≡ n
+              → other.number ≡ k
+              → Touches (asks [ a, v ] >>= finish) m here w ops
+          by_numbers (negsuc n) k a_is v_is _ _ = inl (m,
+              no_meaning (writes width) [ a, v ] kind_is
+                λ header list j. print (a_is j) (v_is j) header list)
+          by_numbers (pos n) (negsuc k) a_is v_is _ _ = inl (m,
+              no_meaning (writes width) [ a, v ] kind_is
+                λ header list j. print (a_is j) (v_is j) header list)
+          by_numbers (pos n) (pos k) a_is v_is n_is k_is =
+              by_register (chip.has (at width n) && ltb k (limit width)) refl
+            where
+              by_register : (there : Bool)
+                  → (chip.has (at width n) && ltb k (limit width)) ≡ there
+                  → Touches (asks [ a, v ] >>= finish) m here w ops
+              by_register false absent = inl (m,
+                  no_meaning (writes width) [ a, v ] kind_is λ header list.
+                    (λ j. print (a_is j) (v_is j) header list)
+                    ∙ ap (λ b. only_if b (record { arguments = [ n, k ]; sent = []; filled = [] }))
+                        absent)
+              by_register true fine =
+                  let (has, few) = both_true (chip.has (at width n)) (ltb k (limit width)) fine in
+                  let small : k < limit width = (ltb-eq-true_iff _ _).0 few in
+                  subst (λ (p : Value × Value). Touches (asks [ p.0, p.1 ] >>= finish) m here w ops)
+                    (λ j. (sym a_is j, sym v_is j))
+                    (write_made width n k at_hand.own other.own address what kind_is has small
+                      (at_hand.low_is n n_is (below_all width n has))
+                      (other.low_is k k_is (limit_low width k small)) at_hand.light.low
+                      other.light.low ready)
+
+      -- What MIR does with its operands' values.
+      abbrev calling : Option (List Value) → Flows
+      calling found =
+          run_action (bind found (intrinsic_action s.context (Intrinsic.system_call name)))
+          >>= finish
+
+      at_fault : (ops : List Ops.Op) → Touches (calling none) m here w ops
+      at_fault ops = inl (m, faults-bind finish (gets_at_once (Paths.at_fault (root-node _))))
+
+      access_right : (kind : Kind) (operands : List Operand) (ops : List Ops.Op)
+          → kind_of name ≡ some kind
+          → access s.context s.homes home span kind operands ≡ some ops
+          → Ready s.places image here.pc.val ops
+          → Touches (calling (traverse (read s.context locals) operands)) m here w ops
+      access_right (reads width) [ a ] ops kind_is compiled ready =
+          let (address, a_is, same) = bind_found (int_number s.context s.homes a) _ compiled in
+          by_value address a_is (some-injective _ _ same) (read s.context locals a) refl
+        where
+          by_value : (address : Wide)
+              → int_number s.context s.homes a ≡ some address
+              → take_code width address.low ++ (keep_code home ++ code_of (extend span home)) ≡ ops
+              → (found : Option Value) → read s.context locals a ≡ found
+              → Touches (calling (traverse (read s.context locals) [ a ])) m here w ops
+          by_value address a_is same none given =
+              subst (λ (o : Option Value). Touches (calling (bind o λ v. some [ v ])) m here w ops)
+                (sym given) (at_fault ops)
+          by_value address a_is same (some v) given =
+              subst (λ (o : Option Value). Touches (calling (bind o λ v. some [ v ])) m here w ops)
+                (sym given)
+                (subst (Touches (calling (some [ v ])) m here w) same (
+                  reads_right width v address kind_is
+                    (int_right {bytes = w.bytes} {locals = locals} {blocks = m.memory} a address v
+                      a_is matches given)
+                    (subst (Ready s.places image here.pc.val) (sym same) ready)))
+      access_right (writes width) [ a, o ] ops kind_is compiled ready =
+          let (address, a_is, more) = bind_found (int_number s.context s.homes a) _ compiled in
+          let (what, o_is, same) = bind_found (int_number s.context s.homes o) _ more in
+          by_values address what a_is o_is (some-injective _ _ same) (read s.context locals a)
+            (read s.context locals o) refl refl
+        where
+          both : Option Value → Option Value → Flows
+          both p q = calling (bind p λ v. bind (bind q λ u. some [ u ]) λ rest. some (v ∷ rest))
+
+          by_values : (address what : Wide)
+              → int_number s.context s.homes a ≡ some address
+              → int_number s.context s.homes o ≡ some what
+              → give_code width address.low what.low
+                  ++ code_of (put_number span (at_home home) (constant_wide 0))
+                ≡ ops
+              → (p q : Option Value) → read s.context locals a ≡ p
+              → read s.context locals o ≡ q
+              → Touches (calling (traverse (read s.context locals) [ a, o ])) m here w ops
+          by_values address what a_is o_is same none q p_is q_is =
+              subst (λ (r : Option Value × Option Value). Touches (both r.0 r.1) m here w ops)
+                (λ j. (sym p_is j, sym q_is j)) (at_fault ops)
+          by_values address what a_is o_is same (some v) none p_is q_is =
+              subst (λ (r : Option Value × Option Value). Touches (both r.0 r.1) m here w ops)
+                (λ j. (sym p_is j, sym q_is j)) (at_fault ops)
+          by_values address what a_is o_is same (some v) (some u) p_is q_is =
+              subst (λ (r : Option Value × Option Value). Touches (both r.0 r.1) m here w ops)
+                (λ j. (sym p_is j, sym q_is j))
+                (subst (Touches (calling (some [ v, u ])) m here w) same (
+                  writes_right width v u address what kind_is
+                    (int_right {bytes = w.bytes} {locals = locals} {blocks = m.memory} a address v
+                      a_is matches p_is)
+                    (int_right {bytes = w.bytes} {locals = locals} {blocks = m.memory} o what u o_is
+                      matches q_is)
+                    (subst (Ready s.places image here.pc.val) (sym same) ready)))
+      access_right _ _ _ _ never _ = absurd (none-ne-some _ never)
+
+    pub touches_right :
+        (x : Local) (name : String) (operands : List Operand) (ops : List Ops.Op) {locals : Locals}
+        {m : Stage} {here : Here} {w : World}
+        → register_code s.context s.homes x name operands ≡ some ops
+        → m.touched ≡ seen w.touched
+        → w.answers ≡ answers
+        → Loaded s.places image w
+        → here.general.g11.val ≡ s.base
+        → Matches s w.bytes locals m.memory
+        → Ready s.places image here.pc.val ops
+        → Touches
+            (run_statement s.context s.types
+              (Statement.assign x (Rvalue.intrinsic (Intrinsic.system_call name) operands))
+              locals)
+            m here w ops
+    touches_right x name operands ops {locals} {m} {here} {w} compiled seen_is answers_are loaded
+          framed matches ready =
+        let (_, has, more) =
+          bind_found (only_if s.context.declarations.target.has_system_calls tt) _ compiled in
+        let (home, home_is, more) = bind_found (get_elem? s.homes (suc x)) _ more in
+        let (_, alike, more) =
+          bind_found (only_if (same_type home.type (scalar (Ty.int (word_type s little)))) tt) _
+            more in
+        let (kind, kind_is, accessing) = bind_found (kind_of name) _ more in
+        let type_is = (same_type_iff home.type _).0 (only_if_found _ tt alike).0 in
+        subst
+          (λ (b : Bool).
+            Touches
+              (run_action (
+                  cond (b || is_report name)
+                    (bind (traverse (read s.context locals) operands)
+                      (intrinsic_action s.context (Intrinsic.system_call name)))
+                    none)
+                >>= finish_with s.context s.types locals x)
+              m here w ops)
+          (sym (only_if_found s.context.declarations.target.has_system_calls tt has).0)
+          (access_right x home home_is type_is name {locals = locals} {m = m} {here = here} {w = w}
+            seen_is answers_are loaded framed matches kind operands ops kind_is accessing ready)

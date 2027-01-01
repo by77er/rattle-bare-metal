@@ -10,10 +10,10 @@ from ArmM.State.Core use Core
 from Prim.Native.Nat use ℕ, ◌+◌
 from ThumbLowering.Bytes use read_number, write_number
 from native.Bool use leb
-from std.Bool use Bool, cond, true, ◌&&◌
-from std.List use List, ◌∷◌
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
 from std.Option use Option, none, none-ne-some, some
-from std.Path use ap, refl, ◌∙◌, ◌≡◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
 -- From `start`, up to `end` but without it.
 pub record Area : Type 0 where
@@ -31,12 +31,12 @@ pub record Places : Type 0 where
   pub code : Area  -- only read
   pub ram : Area
   pub devices : Area
-  -- What a device register gives, by all that was touched before, the latest first.
-  pub answers : List Touch → (address size : ℕ) → ℕ
 
 pub record World : Type 0 where
   pub bytes : ℕ → ℕ
-  pub touched : List Touch
+  pub touched : List Touch  -- the latest first
+  -- What a device register gives, by all that was touched before. It never changes.
+  pub answers : List Touch → (address size : ℕ) → ℕ
 
 abbrev pub Ran : Type 0 → Type 0
 Ran A = Option (A × World)
@@ -63,6 +63,27 @@ through :
 through none each real is = absurd (real is)
 through (some (a, w)) each real is = each a w is
 
+-- ## What is never undone
+
+-- A device's list only gets longer, and what devices answer stays as it was.
+pub record Goes_on (w v : World) : Type 0 where
+  pub more : List Touch
+  pub is : v.touched ≡ more ++ w.touched
+  pub answers_are : v.answers ≡ w.answers
+
+pub goes_nowhere : (w : World) → Goes_on w w
+goes_nowhere w = record { more = []; is = refl; answers_are = refl }
+
+pub on_and_on : {w v u : World} → Goes_on w v → Goes_on v u → Goes_on w u
+on_and_on {w} first second = record {
+  more = second.more ++ first.more;
+  is =
+      second.is
+      ∙ ap (λ l. second.more ++ l) first.is
+      ∙ sym (append_assoc second.more first.more w.touched);
+  answers_are = second.answers_are ∙ first.answers_are;
+}
+
 module _ (places : Places) where
   abbrev pub read : Access → World → Ran (Option ℕ)
   read x w =
@@ -70,7 +91,7 @@ module _ (places : Places) where
       cond (covers places.code at x.size) (some (some (read_number w.bytes at x.size), w)) (
         cond (covers places.ram at x.size) (some (some (read_number w.bytes at x.size), w)) (
           cond (covers places.devices at x.size)
-            (let v : ℕ = places.answers w.touched at x.size in
+            (let v : ℕ = w.answers w.touched at x.size in
               some (some v, record w { touched = took at x.size v ∷ w.touched }))
             none))
 
@@ -130,3 +151,70 @@ module _ (places : Places) where
       → serve (Sem.attempt m i s) w ≡ some ((went a, record t { before = s.before }), v)
   unfolding Sem.attempt
   tries m i s {w} {v} {a} {t} first = tried i s (m i (record s { before = s.regs })) w a t v first
+
+  -- ## Devices again
+
+  abbrev Grown : {A : Type 0} → World → Ran A → Type 0
+  Grown w o = elim o [ some (_, v) ↦ Goes_on w v | none ↦ Unit ]
+
+  grown_from : {A : Type 0} {w v : World} (o : Ran A) → Goes_on w v → Grown v o → Grown w o
+  grown_from none _ _ = tt
+  grown_from (some _) first second = on_and_on first second
+
+  grown_then : {A B : Type 0} {w : World} (o : Ran A) (f : A → World → Ran B)
+      → Grown w o
+      → ((a : A) (v : World) → Grown v (f a v))
+      → Grown w (then o f)
+  grown_then none f _ _ = tt
+  grown_then (some (a, v)) f first each = grown_from (f a v) first (each a v)
+
+  one_more : (w : World) (touch : Touch) → Goes_on w (record w { touched = touch ∷ w.touched })
+  one_more w touch = record { more = [ touch ]; is = refl; answers_are = refl }
+
+  of_read : (x : Access) (w : World) → Grown w (read x w)
+  of_read x w =
+      by_place (covers places.code x.address.val x.size) (covers places.ram x.address.val x.size)
+        (covers places.devices x.address.val x.size)
+    where
+      by_place : (code ram device : Bool)
+          → Grown w (
+              cond code (some (some (read_number w.bytes x.address.val x.size), w)) (
+                cond ram (some (some (read_number w.bytes x.address.val x.size), w)) (
+                  cond device
+                    (let v : ℕ = w.answers w.touched x.address.val x.size in
+                      some (some v, record w { touched = took x.address.val x.size v ∷ w.touched }))
+                    none)))
+      by_place true _ _ = goes_nowhere w
+      by_place false true _ = goes_nowhere w
+      by_place false false true = one_more w _
+      by_place false false false = tt
+
+  of_write : (x : Access) (n : ℕ) (w : World) → Grown w (write x n w)
+  of_write x n w =
+      by_place (covers places.ram x.address.val x.size) (covers places.devices x.address.val x.size)
+    where
+      by_place : (ram device : Bool)
+          → Grown w (
+              cond ram
+                (some (true, record w { bytes = write_number w.bytes x.address.val x.size n }))
+                (cond device
+                  (some (true, record w { touched = gave x.address.val x.size n ∷ w.touched }))
+                  none))
+      by_place true _ = record { more = []; is = refl; answers_are = refl }
+      by_place false true = one_more w _
+      by_place false false = tt
+
+  grows : {A : Type 0} (p : Prog A) (w : World) → Grown w (serve p w)
+  unfolding serve
+  grows (done a) w = goes_nowhere w
+  grows (ends _) w = tt
+  grows (ask (Request.read x) k) w =
+      grown_then (read x w) (λ a. serve (k a)) (of_read x w) λ a v. grows (k a) v
+  grows (ask (Request.write x n) k) w =
+      grown_then (write x n w) (λ a. serve (k a)) (of_write x n w) λ a v. grows (k a) v
+  grows (ask _ _) w = tt
+
+  pub only_grows : {A : Type 0} (p : Prog A) (w : World) (a : A) (v : World)
+      → serve p w ≡ some (a, v)
+      → Goes_on w v
+  only_grows p w a v is = subst (Grown w) is (grows p w)

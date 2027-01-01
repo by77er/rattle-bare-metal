@@ -1,86 +1,236 @@
 -- SPDX-License-Identifier: Apache-2.0
--- Parts of runs of a MIR computation, and runs that never end.
+-- Runs of a MIR computation on a chip with registers of devices: parts of a run, a run to its end, and
+-- runs that never end.
 --
--- `Passes n` is a path through `n` nodes of a tree, from one point of a run to a later one. It takes
--- the choices and answers that `Reaches` does.
-from Prim.Native.Nat use suc, ℕ, ◌+◌
-from RattleDenotation.Operations use Call, Op, on_memory
+-- `Passes n` is a path through `n` nodes of a tree, from one point of a run to a later one. A call of
+-- the platform is one access to a register, as `BarePlatform.Calls` has it, and shows in the list of
+-- what was touched.
+from Bare.Registers use Touch, did_read, did_write
+from BarePlatform.Calls use Chip, Width, at, kind_of, limit, reads, register_calls, writes
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌<◌
+from Prim.Native.String use String
+from RattleDenotation.Operations use Call, Op, abort, on_memory, system_call
+from RattleDenotation.Platform use SystemCall
+from RattleIntegers.Integer use pos, ℤ
+from RattleLanguage.Bytes use Bytes
 from RattleLanguage.MemoryOp use MemoryAnswer, MemoryOp
+from RattleLanguage.Syntax use AbortKind, IntTy, i32
 from RattleLanguage.Target use Target
+from RattleLanguage.Value use Value, from_bits, int
 from RattleMemory.Memory use Memory, MemoryChoice, perform_memory
-from RattleMemory.Result use done
-from RattleTrees.Node use Arity, Choice, choose, op, ◌⊕◌
+from RattleMemory.Result use done, undefined
+from RattleTrees.Node use Arity, Choice, choose, fault, op, ret, ◌⊕◌
 from RattleTrees.Proofs.Tree use root_injective
 from RattleTrees.Tree use Tree, root, ◌>>=◌
-from ThumbLowering.Reaches use End, Reaches, begins, chooses, ends, remembers, returned
+from ThumbLowering.Reaches use
+    End, Reaches, aborted, aborts, begins, chooses, ends, faulted, faults, misuses, remembers,
+    returned
+from std.Bool use true
+from std.List use List, [], ◌++◌, ◌∷◌
 from std.Logic use inl
-from std.Path use subst, sym, ◌≡◌
+from std.Option use none, some
+from std.Path use subst, ◌≡◌
 
-pub data Passes (target : Target) {A : Type 0}
-    : ℕ → Memory → Tree (Op ⊕ Call) A → Memory → Tree (Op ⊕ Call) A → Type 0 where
-  stays : {m : Memory} {t : Tree (Op ⊕ Call) A} → Passes target 0 m t m t
-  chosen :
-      {n : ℕ} {m m' : Memory} {t u : Tree (Op ⊕ Call) A} {arity : Arity}
-      {next : Choice arity → Tree (Op ⊕ Call) A}
-      → root t ≡ choose arity next
-      → (choice : Choice arity) → Passes target n m (next choice) m' u
-      → Passes target (suc n) m t m' u
-  remembered :
-      {n : ℕ} {m middle m' : Memory} {t u : Tree (Op ⊕ Call) A} {o : MemoryOp}
-      {next : MemoryAnswer o → Tree (Op ⊕ Call) A} {choice : MemoryChoice o}
-      {answer : MemoryAnswer o}
-      → root t ≡ op (inl (on_memory o)) next
-      → perform_memory target o choice m ≡ done (answer, middle)
-      → Passes target n middle (next answer) m' u
-      → Passes target (suc n) m t m' u
+-- What a run has at one point.
+pub record Stage : Type 0 where
+  pub memory : Memory
+  pub touched : List Touch  -- the first first
 
-mod _ {target : Target} {A : Type 0} where
-  pub passes_both : {n k : ℕ} {m middle m' : Memory} {t u v : Tree (Op ⊕ Call) A}
-      → Passes target n m t middle u
-      → Passes target k middle u m' v
-      → Passes target (n + k) m t m' v
-  passes_both {k = k} {m} {m' = m'} {t} {v = v} stays rest =
-      subst (λ n. Passes target n m t m' v) {x = k} omega rest
-  passes_both {k = k} {m} {m' = m'} {t} {v = v} (chosen {n = n} is choice path) rest =
-      subst (λ n. Passes target n m t m' v) {x = suc (n + k)} omega
-        (chosen is choice (passes_both path rest))
-  passes_both {k = k} {m} {m' = m'} {t} {v = v}
-        (remembered {n = n} {o = o} {choice = choice} is does path) rest =
-      subst (λ n. Passes target n m t m' v) {x = suc (n + k)} omega
-        (remembered {o = o} {choice = choice} is does (passes_both path rest))
+abbrev pub with_memory : Stage → Memory → Stage
+with_memory m memory = record m { memory = memory }
 
-  -- A run to an end, after a part of a run.
-  pub then_reaches : {n : ℕ} {m middle m' : Memory} {t u : Tree (Op ⊕ Call) A} {end : End A}
-      → Passes target n m t middle u
-      → Reaches target middle u m' end
-      → Reaches target m t m' end
-  then_reaches stays rest = rest
-  then_reaches (chosen is choice path) rest = chooses is choice (then_reaches path rest)
-  then_reaches (remembered {o = o} {choice = choice} is does path) rest =
-      remembers {o = o} {choice = choice} is does (then_reaches path rest)
+abbrev pub touching : Stage → Touch → Stage
+touching m touch = record m { touched = m.touched ++ [ touch ] }
+
+mod _ (target : Target) (chip : Chip) where
+  pub data Passes {A : Type 0}
+      : ℕ → Stage → Tree (Op ⊕ Call) A → Stage → Tree (Op ⊕ Call) A → Type 0 where
+    stays : {m : Stage} {t : Tree (Op ⊕ Call) A} → Passes 0 m t m t
+    chosen :
+        {n : ℕ} {m m' : Stage} {t u : Tree (Op ⊕ Call) A} {arity : Arity}
+        {next : Choice arity → Tree (Op ⊕ Call) A}
+        → root t ≡ choose arity next
+        → (choice : Choice arity) → Passes n m (next choice) m' u
+        → Passes (suc n) m t m' u
+    remembered :
+        {n : ℕ} {m m' : Stage} {middle : Memory} {t u : Tree (Op ⊕ Call) A} {o : MemoryOp}
+        {next : MemoryAnswer o → Tree (Op ⊕ Call) A} {choice : MemoryChoice o}
+        {answer : MemoryAnswer o}
+        → root t ≡ op (inl (on_memory o)) next
+        → perform_memory target o choice m.memory ≡ done (answer, middle)
+        → Passes n (with_memory m middle) (next answer) m' u
+        → Passes (suc n) m t m' u
+    -- A device may give any answer that the chip says it may.
+    reads_register :
+        {n : ℕ} {m m' : Stage} {t u : Tree (Op ⊕ Call) A} {name : String} {ty : IntTy}
+        {next : ℤ → Tree (Op ⊕ Call) A} (w : Width) (address value : ℕ)
+        → kind_of name ≡ some (reads w)
+        → root t ≡ op (inl (system_call name [ int ty (pos address) ])) next
+        → chip.has (at w address) ≡ true
+        → value < limit w
+        → chip.answers m.touched (at w address) value ≡ true
+        → Passes n (touching m (did_read (at w address) value)) (next (from_bits i32 value)) m' u
+        → Passes (suc n) m t m' u
+    writes_register :
+        {n : ℕ} {m m' : Stage} {t u : Tree (Op ⊕ Call) A} {name : String} {ty own : IntTy}
+        {next : ℤ → Tree (Op ⊕ Call) A} (w : Width) (address value : ℕ)
+        → kind_of name ≡ some (writes w)
+        → root t ≡ op (inl (system_call name [ int ty (pos address), int own (pos value) ])) next
+        → chip.has (at w address) ≡ true
+        → value < limit w
+        → Passes n (touching m (did_write (at w address) value)) (next (pos 0)) m' u
+        → Passes (suc n) m t m' u
+
+  -- The node that a run ends at.
+  pub data Ends_as {A : Type 0} (m : Stage) (t : Tree (Op ⊕ Call) A) : End A → Type 0 where
+    at_result : {a : A} → root t ≡ ret a → Ends_as m t (returned a)
+    at_abort : {kind : AbortKind} {next : ⊥ → Tree (Op ⊕ Call) A}
+        → root t ≡ op (inl (abort kind)) next
+        → Ends_as m t (aborted kind)
+    at_fault : root t ≡ fault → Ends_as m t faulted
+    at_misuse :
+        {o : MemoryOp} {next : MemoryAnswer o → Tree (Op ⊕ Call) A} {choice : MemoryChoice o}
+        → root t ≡ op (inl (on_memory o)) next
+        → perform_memory target o choice m.memory ≡ undefined
+        → Ends_as m t faulted
+    -- What the platform has no meaning for, such as a register that the chip lacks.
+    at_no_register :
+        {name : String} {operands : List Value} {next : ℤ → Tree (Op ⊕ Call) A} {row : SystemCall}
+        → root t ≡ op (inl (system_call name operands)) next
+        → register_calls chip name ≡ some row
+        → ((header list : Bytes) → row.footprint header list operands ≡ none)
+        → Ends_as m t faulted
+
+  -- One finite run, to its end.
+  pub record Gets {A : Type 0} (m : Stage) (t : Tree (Op ⊕ Call) A) (m' : Stage) (end : End A)
+      : Type 0 where
+    pub nodes : ℕ
+    pub last : Tree (Op ⊕ Call) A
+    pub path : Passes nodes m t m' last
+    pub at_end : Ends_as m' last end
 
   -- A run that never ends: from each point it goes on to another by at least one node.
-  pub record Endless (m : Memory) (t : Tree (Op ⊕ Call) A) : Type 0 where
-    pub memory : ℕ → Memory
+  pub record Endless {A : Type 0} (m : Stage) (t : Tree (Op ⊕ Call) A) : Type 0 where
+    pub stage : ℕ → Stage
     pub rest : ℕ → Tree (Op ⊕ Call) A
     pub nodes : ℕ → ℕ
-    pub starts : (memory 0 ≡ m) × (rest 0 ≡ t)
-    pub goes_on :
-        (k : ℕ) → Passes target (suc (nodes k)) (memory k) (rest k) (memory (suc k)) (rest (suc k))
+    pub starts : (stage 0 ≡ m) × (rest 0 ≡ t)
+    pub goes_on : (k : ℕ) → Passes (suc (nodes k)) (stage k) (rest k) (stage (suc k)) (rest (suc k))
 
-mod _ {target : Target} {A B : Type 0} (f : A → Tree (Op ⊕ Call) B) where
+mod _ {target : Target} {chip : Chip} {A : Type 0} where
+  pub passes_both : {n k : ℕ} {m middle m' : Stage} {t u v : Tree (Op ⊕ Call) A}
+      → Passes target chip n m t middle u
+      → Passes target chip k middle u m' v
+      → Passes target chip (n + k) m t m' v
+  passes_both {n} {k} {m} {middle} {m'} {t} {u} {v} first rest = go first rest
+    where
+      as_one : {n : ℕ} {m : Stage} {t : Tree (Op ⊕ Call) A}
+          → Passes target chip (suc (n + k)) m t m' v
+          → Passes target chip (suc n + k) m t m' v
+      as_one {n} {m} {t} =
+          subst (λ j. Passes target chip j m t m' v) {x = suc (n + k)} {y = suc n + k} omega
+
+      go : {n : ℕ} {m : Stage} {t : Tree (Op ⊕ Call) A}
+          → Passes target chip n m t middle u
+          → Passes target chip k middle u m' v
+          → Passes target chip (n + k) m t m' v
+      go stays rest = subst (λ j. Passes target chip j middle u m' v) {x = k} omega rest
+      go (chosen is choice path) rest = as_one (chosen is choice (go path rest))
+      go (remembered {o = o} {choice = choice} is does path) rest =
+          as_one (remembered {o = o} {choice = choice} is does (go path rest))
+      go (reads_register w address value kind is has low fine path) rest =
+          as_one (reads_register w address value kind is has low fine (go path rest))
+      go (writes_register w address value kind is has low path) rest =
+          as_one (writes_register w address value kind is has low (go path rest))
+
+  -- A run to an end, after a part of a run.
+  pub then_gets : {n : ℕ} {m middle m' : Stage} {t u : Tree (Op ⊕ Call) A} {end : End A}
+      → Passes target chip n m t middle u
+      → Gets target chip middle u m' end
+      → Gets target chip m t m' end
+  then_gets path rest = record {
+    nodes = _;
+    last = rest.last;
+    path = passes_both path rest.path;
+    at_end = rest.at_end;
+  }
+
+  pub gets_at_once : {m : Stage} {t : Tree (Op ⊕ Call) A} {end : End A}
+      → Ends_as target chip m t end
+      → Gets target chip m t m end
+  gets_at_once at_end = record { nodes = 0; last = _; path = stays; at_end = at_end }
+
+  -- A run that touches no register.
+  pub touches_nothing :
+      {memory memory' : Memory} {t : Tree (Op ⊕ Call) A} {end : End A} (touched : List Touch)
+      → Reaches target memory t memory' end
+      → Gets target chip
+          (record { memory = memory; touched = touched })
+          t
+          (record { memory = memory'; touched = touched })
+          end
+  touches_nothing touched (ends is) = gets_at_once (at_result is)
+  touches_nothing touched (faults is) = gets_at_once (at_fault is)
+  touches_nothing touched (aborts is) = gets_at_once (at_abort is)
+  touches_nothing touched (chooses is choice rest) =
+      then_gets (chosen is choice stays) (touches_nothing touched rest)
+  touches_nothing touched (remembers {o = o} {choice = choice} is does rest) =
+      then_gets (remembered {o = o} {choice = choice} is does stays) (touches_nothing touched rest)
+  touches_nothing touched (misuses {o = o} {choice = choice} is does) =
+      gets_at_once (at_misuse {o = o} {choice = choice} is does)
+
+mod _ {target : Target} {chip : Chip} {A B : Type 0} (f : A → Tree (Op ⊕ Call) B) where
+  pub passes_bind : {n : ℕ} {m m' : Stage} {t u : Tree (Op ⊕ Call) A}
+      → Passes target chip n m t m' u
+      → Passes target chip n m (t >>= f) m' (u >>= f)
+  passes_bind stays = stays
+  passes_bind (chosen {next = after} is choice path) =
+      chosen {next = λ c. after c >>= f} (begins {target = target} f is) choice (passes_bind path)
+  passes_bind (remembered {o = o} {next = after} {choice = choice} is does path) =
+      remembered {o = o} {next = λ c. after c >>= f} {choice = choice}
+        (begins {target = target} f is) does (passes_bind path)
+  passes_bind (reads_register {next = after} w address value kind is has low fine path) =
+      reads_register {next = λ c. after c >>= f} w address value kind
+        (begins {target = target} f is) has low fine (passes_bind path)
+  passes_bind (writes_register {next = after} w address value kind is has low path) =
+      writes_register {next = λ c. after c >>= f} w address value kind
+        (begins {target = target} f is) has low (passes_bind path)
+
   -- What returns is followed by the rest.
-  pub passes_into : {m m' : Memory} {t : Tree (Op ⊕ Call) A} {a : A}
-      → Reaches target m t m' (returned a)
-      → (n : ℕ) × Passes target n m (t >>= f) m' (f a)
-  passes_into {m} {t} {a} (ends is) = (0,
-      subst (λ u. Passes target 0 m u m (f a))
-        (sym (root_injective (begins {target = target} f is))) stays)
-  passes_into (chooses {next = after} is choice rest) =
-      let (n, path) = passes_into rest in
-      (suc n, chosen {next = λ c. after c >>= f} (begins {target = target} f is) choice path)
-  passes_into (remembers {o = o} {next = after} {choice = choice} is does rest) =
-      let (n, path) = passes_into rest in
-      (suc n,
-        remembered {o = o} {next = λ c. after c >>= f} {choice = choice}
-          (begins {target = target} f is) does path)
+  pub passes_into : {m m' : Stage} {t : Tree (Op ⊕ Call) A} {a : A}
+      → Gets target chip m t m' (returned a)
+      → (n : ℕ) × Passes target chip n m (t >>= f) m' (f a)
+  passes_into {m} {m'} {t} {a} it = (it.nodes, by_end it.at_end)
+    where
+      by_end :
+          Ends_as target chip m' it.last (returned a)
+          → Passes target chip it.nodes m (t >>= f) m' (f a)
+      by_end (at_result is) =
+          subst (λ u. Passes target chip it.nodes m (t >>= f) m' u)
+            (root_injective (begins {target = target} f is)) (passes_bind it.path)
+
+  pub faults-bind : {m m' : Stage} {t : Tree (Op ⊕ Call) A}
+      → Gets target chip m t m' faulted
+      → Gets target chip m (t >>= f) m' faulted
+  faults-bind {m' = m'} it = then_gets (passes_bind it.path) (gets_at_once (by_end it.at_end))
+    where
+      by_end :
+          Ends_as target chip m' it.last faulted → Ends_as target chip m' (it.last >>= f) faulted
+      by_end (at_fault is) = at_fault (begins {target = target} f is)
+      by_end (at_misuse {o = o} {next = after} {choice = choice} is does) =
+          at_misuse {o = o} {next = λ c. after c >>= f} {choice = choice}
+            (begins {target = target} f is) does
+      by_end (at_no_register {next = after} is row none_is) =
+          at_no_register {next = λ c. after c >>= f} (begins {target = target} f is) row none_is
+
+  pub aborts-bind : {m m' : Stage} {t : Tree (Op ⊕ Call) A} {kind : AbortKind}
+      → Gets target chip m t m' (aborted kind)
+      → Gets target chip m (t >>= f) m' (aborted kind)
+  aborts-bind {m' = m'} {kind = kind} it =
+      then_gets (passes_bind it.path) (gets_at_once (by_end it.at_end))
+    where
+      by_end :
+          Ends_as target chip m' it.last (aborted kind)
+          → Ends_as target chip m' (it.last >>= f) (aborted kind)
+      by_end (at_abort {next = after} is) =
+          at_abort {next = λ c. after c >>= f} (begins {target = target} f is)

@@ -4,7 +4,7 @@
 from Prim.Native.Nat use suc, zero, ℕ, ◌+◌
 from RattleDenotation.Context use Context
 from RattleLanguage.Options use bind
-from RattleLanguage.Syntax use AbortKind, Body, Statement, Ty, seq
+from RattleLanguage.Syntax use AbortKind, Body, Intrinsic, Rvalue, Statement, Ty, seq
 use ThumbLowering.Assembly
 from ThumbLowering.Branching use test_to
 from ThumbLowering.Commands use code_of
@@ -14,6 +14,7 @@ from ThumbLowering.Ops use Op, jump
 from ThumbLowering.Putting use put
 from ThumbLowering.Reading use operand_number
 from ThumbLowering.Straight use straight
+from ThumbLowering.Touching use register_code
 from ThumbLowering.Walking use all_bytes, bytes_joined
 from native.List use get_elem?
 from std.List use List, [], ◌++◌, ◌∷◌
@@ -99,6 +100,8 @@ tested test on_true on_false =
 mod _ (context : Context) (homes : List Home) where
   abbrev mutual
     pub statement_code : Statement → Option Piece
+    statement_code (Statement.assign x (Rvalue.intrinsic (Intrinsic.system_call name) operands)) =
+        bind (register_code context homes x name operands) λ ops. some (fixed ops)
     statement_code (Statement.cond o on_true on_false) =
         bind (operand_number context homes o) λ (ty, w). bind (body_code on_true) λ one.
           bind (body_code on_false) λ other. elim ty [

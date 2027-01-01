@@ -3,7 +3,10 @@
 -- get to as well, and it runs for ever only if MIR can, unless MIR itself can be at fault.
 from ArmM.Machine.Sem use Implementation
 from ArmM.State.Core use Core
+use Bare.Registers
+from BarePlatform.Calls use Chip
 from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌^◌, ◌≤◌
+from Prim.Native.String use String
 from RattleDenotation.Context use Context, as_bool
 from RattleDenotation.Denotation use
     Flow, aborting, after_block, after_iteration, and_then, exiting, normally, or_fault, reserving,
@@ -14,22 +17,22 @@ from RattleDenotation.Tables use late_method
 from RattleLanguage.Bytes use Bytes
 from RattleLanguage.Options use bind, is_some
 from RattleLanguage.Proofs.Options use bind_found
-from RattleLanguage.Syntax use AbortKind, Body, Operand, Rvalue, Statement, Ty
+from RattleLanguage.Syntax use AbortKind, Body, Intrinsic, Local, Operand, Rvalue, Statement, Ty
 from RattleLanguage.Target use Target, little_endian
 from RattleLanguage.Value use Value, bool
-from RattleMemory.Memory use Memory
 from RattleTrees.Node use fault, ret, ◌⊕◌
 from RattleTrees.Proofs.Tree use again, bind-pure, bind_assoc, iterate_unfold, pure-bind, root-node
 from RattleTrees.Tree use Tree, iterate, pure, root, step, ◌>>=◌
 use ThumbLowering.Assembly
 from ThumbLowering.Blocks use Holds
-from ThumbLowering.Branching use Busy, Jumped, busy_after, jumps, none_left, test_to, tests
+from ThumbLowering.Branching use Jumped, jumps, steps_of, test_to, tests
 from ThumbLowering.Commands use Command, after, after_loaded, code_of, runs, with_bytes
 from ThumbLowering.Compile use
     Labels, Piece, blocked, body_code, both, fixed, going, inside, looped, nothing_at_all,
     statement_code, tested
+from ThumbLowering.Devices use Fitted, seen, seen_join
 from ThumbLowering.Evaluating use code, evaluates
-from ThumbLowering.Ground use Ground, Here
+from ThumbLowering.Ground use Ground, Here, core_of
 from ThumbLowering.Homes use HasValue, Home, at_home
 from ThumbLowering.Matching use
     IsHome, Matches, Setting, Taken, gave_result, home_apart, home_steady, plan
@@ -37,20 +40,23 @@ from ThumbLowering.Operands use AtHand
 use ThumbLowering.Ops
 from ThumbLowering.Ops use Loaded, jump
 use ThumbLowering.Paths
-from ThumbLowering.Paths use Endless, Passes, chosen, passes_both, passes_into, then_reaches
+from ThumbLowering.Paths use
+    Endless, Gets, Passes, Stage, aborts-bind, at_abort, at_fault, at_result, chosen, faults-bind,
+    gets_at_once, passes_both, passes_into, then_gets, touches_nothing, with_memory
 from ThumbLowering.Putting use Elsewhere, put, put_right
-from ThumbLowering.Reaches use
-    Reaches, aborted, aborts, aborts-bind, begins, ends, faulted, faults, faults-bind, returned
+from ThumbLowering.Reaches use aborted, begins, faulted, returned
 from ThumbLowering.Reading use is_read, operand_number, operand_right
 from ThumbLowering.Registers use Upper, upper
 from ThumbLowering.Straight use shows_all, straight
+from ThumbLowering.Touching use register_code, touches_right
 from ThumbLowering.Transfers use straight_right
-from ThumbLowering.Walking use Goes, Ready, all_bytes, bytes_joined, goes_both, ready_apart, stays
+from ThumbLowering.Walking use
+    Goes, Ready, all_bytes, bytes_joined, goes_both, ready_apart, stays, walk
 from ThumbLowering.Wides use Wide
-from ThumbLowering.World use World
+from ThumbLowering.World use Touch, World
 from native.List use get_elem?
 from std.Bool use Bool, cond, false, true
-from std.List use List, [], ◌++◌, ◌∷◌
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
 from std.Logic use inl, inr, ◌⊎◌
 from std.Option use Option, none, none-ne-some, some, some-injective
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
@@ -62,32 +68,37 @@ round context types body =
 
 mod _ (s : Setting) (little : s.context.declarations.target.endianness ≡ little_endian)
     (i : Implementation) (b : Core) (image : ℕ → ℕ) (ground : Ground i b.system b.regs s.places)
-    (above : Upper) (framed : above.g11.val ≡ s.base) where
+    (above : Upper) (framed : above.g11.val ≡ s.base) (chip : Chip)
+    (answers : List Touch → (address size : ℕ) → ℕ) (fitted : Fitted chip s.places answers) where
   abbrev target : Target
   target = s.context.declarations.target
 
   -- The chip has what MIR has.
-  pub record Same (locals : Locals) (blocks : Memory) (x : Here) (w : World) : Type 0 where
+  pub record Same (locals : Locals) (m : Stage) (x : Here) (w : World) : Type 0 where
     pub upper_is : upper x ≡ above
     pub loaded : Loaded s.places image w
-    pub matches : Matches s w.bytes locals blocks
+    pub matches : Matches s w.bytes locals m.memory
+    pub seen_is : m.touched ≡ seen w.touched  -- in the same order
+    pub answers_are : w.answers ≡ answers
 
   -- The result is in its home, if its type has bytes for it.
-  pub record Gave (value : Value) (blocks : Memory) (x : Here) (w : World) : Type 0 where
+  pub record Gave (value : Value) (m : Stage) (x : Here) (w : World) : Type 0 where
     pub upper_is : upper x ≡ above
     pub loaded : Loaded s.places image w
-    pub holds : Holds s.places.ram (Taken s) blocks w.bytes
+    pub holds : Holds s.places.ram (Taken s) m.memory w.bytes
+    pub seen_is : m.touched ≡ seen w.touched
+    pub answers_are : w.answers ≡ answers
     pub result : (home : Home) (nans : ℕ) (encoded : Bytes)
         → IsHome s 0 home
         → home.layout.encode nans value ≡ some encoded
         → HasValue w.bytes (s.base + home.offset) home.layout value
 
   -- Where control is, by how it leaves a piece of code that ends at `past`.
-  abbrev pub Arrived : Labels → (past : ℕ) → Flow → Memory → Here → World → Type 0
-  Arrived labels past flow blocks x w = elim flow [
-    | normally locals ↦ (x.pc.val ≡ past) × Same locals blocks x w
-    | exiting depth locals ↦ (x.pc.val ≡ labels.exits depth) × Same locals blocks x w
-    | returning value ↦ (x.pc.val ≡ labels.finish) × Gave value blocks x w
+  abbrev pub Arrived : Labels → (past : ℕ) → Flow → Stage → Here → World → Type 0
+  Arrived labels past flow m x w = elim flow [
+    | normally locals ↦ (x.pc.val ≡ past) × Same locals m x w
+    | exiting depth locals ↦ (x.pc.val ≡ labels.exits depth) × Same locals m x w
+    | returning value ↦ (x.pc.val ≡ labels.finish) × Gave value m x w
   ]
 
   abbrev Flows : Type 0
@@ -100,57 +111,58 @@ mod _ (s : Setting) (little : s.context.declarations.target.endianness ≡ littl
 
   mod _ (top : Labels) (over : ℕ) where
     -- The processor gets to where the body ends, and MIR ends so too.
-    pub record Left (t : Flows) (m : Memory) (x : Here) (w : World) : Type 0 where
+    pub record Left (t : Flows) (m : Stage) (x : Here) (w : World) : Type 0 where
       pub steps : ℕ
       pub y : Here
       pub v : World
       pub goes : Goes i s.places b steps x w y v
       pub flow : Flow
-      pub memory : Memory
-      pub reaches : Reaches target m t memory (returned flow)
-      pub arrived : Arrived top over flow memory y v
+      pub stage : Stage
+      pub reaches : Gets target chip m t stage (returned flow)
+      pub arrived : Arrived top over flow stage y v
 
-    pub record Stopped (t : Flows) (m : Memory) (x : Here) (w : World) : Type 0 where
+    pub record Stopped (t : Flows) (m : Stage) (x : Here) (w : World) : Type 0 where
       pub steps : ℕ
       pub y : Here
       pub v : World
       pub goes : Goes i s.places b steps x w y v
       pub kind : AbortKind
-      pub memory : Memory
-      pub reaches : Reaches target m t memory (aborted kind)
+      pub stage : Stage
+      pub reaches : Gets target chip m t stage (aborted kind)
       pub there : y.pc.val ≡ top.aborts kind
+      pub seen_is : stage.touched ≡ seen v.touched
 
-    pub data Ended (t : Flows) (m : Memory) (x : Here) (w : World) : Type 0 where
-      wrong : {m' : Memory} → Reaches target m t m' faulted → Ended t m x w
+    pub data Ended (t : Flows) (m : Stage) (x : Here) (w : World) : Type 0 where
+      wrong : {m' : Stage} → Gets target chip m t m' faulted → Ended t m x w
       left : Left t m x w → Ended t m x w
       stopped : Stopped t m x w → Ended t m x w
 
     mutual
       -- From here the run ends, or it gets to the start of a loop after `least` steps or more, while
       -- MIR goes through one node or more.
-      pub data Next : (least : ℕ) → Flows → Memory → Here → World → Type 0 where
-        ended : {least : ℕ} {t : Flows} {m : Memory} {x : Here} {w : World}
+      pub data Next : (least : ℕ) → Flows → Stage → Here → World → Type 0 where
+        ended : {least : ℕ} {t : Flows} {m : Stage} {x : Here} {w : World}
             → Ended t m x w
             → Next least t m x w
         further :
-            {least : ℕ} {t u : Flows} {m m' : Memory} {x y : Here} {w v : World} (steps nodes : ℕ)
+            {least : ℕ} {t u : Flows} {m m' : Stage} {x y : Here} {w v : World} (steps nodes : ℕ)
             → least ≤ steps
             → Goes i s.places b steps x w y v
-            → Passes target (suc nodes) m t m' u
+            → Passes target chip (suc nodes) m t m' u
             → At_loop u m' y v
             → Next least t m x w
 
       -- The processor is at the start of a loop with what MIR has there, and the code around the loop
       -- is right as well.
-      pub data At_loop : Flows → Memory → Here → World → Type 0 where
+      pub data At_loop : Flows → Stage → Here → World → Type 0 where
         at_loop :
-            {m : Memory} {y : Here} {v : World} (body : Body) (inner : Piece) (labels : Labels)
+            {m : Stage} {y : Here} {v : World} (body : Body) (inner : Piece) (labels : Labels)
             (k : Flow → Flows) (now : Locals)
             → body_code s.context s.homes body ≡ some inner
             → ((kind : AbortKind) → labels.aborts kind ≡ top.aborts kind)
             → Ready s.places image y.pc.val ((looped inner).ops y.pc.val labels)
             → Same now m y v
-            → ((flow : Flow) (m : Memory) (z : Here) (v : World)
+            → ((flow : Flow) (m : Stage) (z : Here) (v : World)
                 → Arrived labels (y.pc.val + (looped inner).size) flow m z v
                 → Next (due flow) (k flow) m z v)
             → At_loop (round s.context s.types body now >>= k) m y v
@@ -158,13 +170,13 @@ mod _ (s : Setting) (little : s.context.declarations.target.endianness ≡ littl
     -- What follows a piece of code, however control leaves it.
     abbrev Followed : Labels → (past : ℕ) (k : Flow → Flows) → Type 0
     Followed labels past k =
-        (flow : Flow) (m : Memory) (y : Here) (v : World)
+        (flow : Flow) (m : Stage) (y : Here) (v : World)
         → Arrived labels past flow m y v
         → Next (due flow) (k flow) m y v
 
     -- ## Steps in front
 
-    ended_later : {t : Flows} {m : Memory} {x y : Here} {w v : World} (steps : ℕ)
+    ended_later : {t : Flows} {m : Stage} {x y : Here} {w v : World} (steps : ℕ)
         → Goes i s.places b steps x w y v
         → Ended t m y v
         → Ended t m x w
@@ -175,7 +187,7 @@ mod _ (s : Setting) (little : s.context.declarations.target.endianness ≡ littl
       v = l.v;
       goes = goes_both i s.places b goes l.goes;
       flow = l.flow;
-      memory = l.memory;
+      stage = l.stage;
       reaches = l.reaches;
       arrived = l.arrived;
     })
@@ -185,12 +197,13 @@ mod _ (s : Setting) (little : s.context.declarations.target.endianness ≡ littl
       v = l.v;
       goes = goes_both i s.places b goes l.goes;
       kind = l.kind;
-      memory = l.memory;
+      stage = l.stage;
       reaches = l.reaches;
       there = l.there;
+      seen_is = l.seen_is;
     })
 
-    later : {least : ℕ} {t : Flows} {m : Memory} {x y : Here} {w v : World} (more steps : ℕ)
+    later : {least : ℕ} {t : Flows} {m : Stage} {x y : Here} {w v : World} (more steps : ℕ)
         → Goes i s.places b steps x w y v
         → more ≤ steps + least
         → Next least t m y v
@@ -202,19 +215,19 @@ mod _ (s : Setting) (little : s.context.declarations.target.endianness ≡ littl
 
     -- ## Nodes in front
 
-    ended_after : {n : ℕ} {t u : Flows} {m m' : Memory} {x : Here} {w : World}
-        → Passes target n m t m' u
+    ended_after : {n : ℕ} {t u : Flows} {m m' : Stage} {x : Here} {w : World}
+        → Passes target chip n m t m' u
         → Ended u m' x w
         → Ended t m x w
-    ended_after path (wrong is) = wrong (then_reaches path is)
+    ended_after path (wrong is) = wrong (then_gets path is)
     ended_after path (left l) = left (record {
       steps = l.steps;
       y = l.y;
       v = l.v;
       goes = l.goes;
       flow = l.flow;
-      memory = l.memory;
-      reaches = then_reaches path l.reaches;
+      stage = l.stage;
+      reaches = then_gets path l.reaches;
       arrived = l.arrived;
     })
     ended_after path (stopped l) = stopped (record {
@@ -223,28 +236,29 @@ mod _ (s : Setting) (little : s.context.declarations.target.endianness ≡ littl
       v = l.v;
       goes = l.goes;
       kind = l.kind;
-      memory = l.memory;
-      reaches = then_reaches path l.reaches;
+      stage = l.stage;
+      reaches = then_gets path l.reaches;
       there = l.there;
+      seen_is = l.seen_is;
     })
 
-    after_nodes : {least n : ℕ} {t u : Flows} {m m' : Memory} {x : Here} {w : World}
-        → Passes target n m t m' u
+    after_nodes : {least n : ℕ} {t u : Flows} {m m' : Stage} {x : Here} {w : World}
+        → Passes target chip n m t m' u
         → Next least u m' x w
         → Next least t m x w
     after_nodes path (ended e) = ended (ended_after path e)
     after_nodes {n = n} {t} {m = m} path
           (further {u = u'} {m' = m''} steps nodes enough goes more head) =
         further steps (n + nodes) enough goes
-          (subst (λ k. Passes target k m t m'' u') {x = n + suc nodes} omega
+          (subst (λ k. Passes target chip k m t m'' u') {x = n + suc nodes} omega
             (passes_both path more))
           head
 
     -- What MIR does before it returns `a`, and then the rest.
     before :
-        {A : Type 0} {least : ℕ} {t : Tree (Op ⊕ Call) A} {m m' : Memory} {a : A} {x : Here}
+        {A : Type 0} {least : ℕ} {t : Tree (Op ⊕ Call) A} {m m' : Stage} {a : A} {x : Here}
         {w : World} (k : A → Flows)
-        → Reaches target m t m' (returned a)
+        → Gets target chip m t m' (returned a)
         → Next least (k a) m' x w
         → Next least (t >>= k) m x w
     before k is next = let (_, path) = passes_into k is in after_nodes path next
@@ -252,7 +266,7 @@ mod _ (s : Setting) (little : s.context.declarations.target.endianness ≡ littl
     -- A piece of code is right if it does what MIR does, wherever it lies and whatever follows it.
     abbrev Right : Piece → (Locals → Flows) → Type 0
     Right piece tree =
-        (labels : Labels) (k : Flow → Flows) (locals : Locals) (m : Memory) (x : Here) (w : World)
+        (labels : Labels) (k : Flow → Flows) (locals : Locals) (m : Stage) (x : Here) (w : World)
         → ((kind : AbortKind) → labels.aborts kind ≡ top.aborts kind)
         → Ready s.places image x.pc.val (piece.ops x.pc.val labels)
         → Same locals m x w
@@ -261,7 +275,7 @@ mod _ (s : Setting) (little : s.context.declarations.target.endianness ≡ littl
 
     nothing_right : Right nothing_at_all λ locals. pure (normally locals)
     nothing_right labels k locals m x w _ ready same followed =
-        before k (ends (root-node (ret (normally locals))))
+        before k (gets_at_once (at_result (root-node (ret (normally locals)))))
           (followed (normally locals) m x w (omega, same))
 
     both_right : (one other : Piece) (first rest : Locals → Flows)
@@ -300,7 +314,7 @@ mod _ (s : Setting) (little : s.context.declarations.target.endianness ≡ littl
             subst (λ t. Next 0 t m y v) (sym (pure-bind _ k))
               (followed (returning value) m y v arrived)
 
-    sooner : {t : Flows} {m : Memory} {x : Here} {w : World} → Next 1 t m x w → Next 0 t m x w
+    sooner : {t : Flows} {m : Stage} {x : Here} {w : World} → Next 1 t m x w → Next 0 t m x w
     sooner = later 0 0 (stays i s.places b) omega
 
     block_right : (inner : Piece) (tree : Locals → Flows)
@@ -331,20 +345,22 @@ mod _ (s : Setting) (little : s.context.declarations.target.endianness ≡ littl
               (followed (returning value) m y v arrived)
 
     -- A jump changes nothing that MIR has.
-    after_jump : {locals : Locals} {m : Memory} {x : Here} {w : World} {to : ℕ}
+    after_jump : {locals : Locals} {m : Stage} {x : Here} {w : World} {to : ℕ}
         → Same locals m x w
         → (jumped : Jumped i s.places b x w to) → Same locals m jumped.y w
     after_jump same jumped = record {
       upper_is = jumped.above ∙ same.upper_is;
       loaded = same.loaded;
       matches = same.matches;
+      seen_is = same.seen_is;
+      answers_are = same.answers_are;
     }
 
     exit_right : (depth : ℕ)
         → Right (going λ labels. labels.exits depth) λ locals. pure (exiting depth locals)
     exit_right depth labels k locals m x w stopping ready same followed =
         let jumped = jumps {b = b} ground (labels.exits depth) x w same.loaded ready in
-        before k (ends (root-node (ret (exiting depth locals)))) (
+        before k (gets_at_once (at_result (root-node (ret (exiting depth locals))))) (
           later 1 (suc jumped.steps) jumped.goes omega
             (followed (exiting depth locals) m jumped.y w (jumped.there, after_jump same jumped)))
 
@@ -357,15 +373,16 @@ mod _ (s : Setting) (little : s.context.declarations.target.endianness ≡ littl
           v = w;
           goes = jumped.goes;
           kind = kind;
-          memory = m;
-          reaches = aborts-bind k (aborts (root-node _));
+          stage = m;
+          reaches = aborts-bind k (gets_at_once (at_abort (root-node _)));
           there = jumped.there ∙ aborts_are kind;
+          seen_is = same.seen_is;
         }))
 
     -- One round of a loop, from its start.
     goes_round :
         (body : Body) (inner : Piece) (labels : Labels) (k : Flow → Flows) (now : Locals)
-        (m : Memory) (y : Here) (v : World)
+        (m : Stage) (y : Here) (v : World)
         → body_code s.context s.homes body ≡ some inner
         → Right inner (run_body s.context s.types body)
         → ((kind : AbortKind) → labels.aborts kind ≡ top.aborts kind)
@@ -409,7 +426,7 @@ mod _ (s : Setting) (little : s.context.declarations.target.endianness ≡ littl
               (ready_apart s.places image at (inner.ops at (inside at labels)) [ jump at ] ready).1
 
         -- Back at the start, which MIR notes with a node of its own.
-        back : (next : Locals) (m : Memory) (z : Here) (v : World)
+        back : (next : Locals) (m : Stage) (z : Here) (v : World)
             → z.pc.val ≡ at
             → Same next m z v
             → Next 0 (step (iterate turn next) >>= k) m z v
@@ -442,22 +459,48 @@ mod _ (s : Setting) (little : s.context.declarations.target.endianness ≡ littl
         → straight s.context s.homes statement ≡ some c
         → Right (fixed (code_of c)) (run_statement s.context s.types statement)
     straight_piece statement c compiled labels k locals m x w stopping ready same followed =
-        elim (straight_right s little {bytes = w.bytes} {locals = locals} {blocks = m} statement c
-          compiled same.matches) [
-            | inl (_, is) ↦ ended (wrong (faults-bind k is))
+        elim (straight_right s little {bytes = w.bytes} {locals = locals} {blocks = m.memory}
+          statement c compiled same.matches) [
+            | inl (_, is) ↦ ended (wrong (faults-bind k (touches_nothing m.touched is)))
             | inr did ↦
                 let it =
                   runs {b = b} {image = image} ground s.base c x w did.roomy same.loaded ready
                     did.can (ap (λ u. u.g11.val) same.upper_is ∙ framed) in
-                before k did.reaches (
+                before k (touches_nothing m.touched did.reaches) (
                   later 1 it.steps it.goes omega (
-                    followed (normally did.locals) did.new_blocks it.y
+                    followed (normally did.locals) (with_memory m did.new_blocks) it.y
                       (with_bytes w (after s.base c w.bytes)) (it.there,
                         record {
                           upper_is = it.holds ∙ same.upper_is;
                           loaded = after_loaded {b = b} ground s.base c w same.loaded did.can;
                           matches = did.matches;
+                          seen_is = same.seen_is;
+                          answers_are = same.answers_are;
                         })))
+          ]
+
+    register_right : (x : Local) (name : String) (operands : List Operand) (ops : List Ops.Op)
+        → register_code s.context s.homes x name operands ≡ some ops
+        → Right (fixed ops) (
+            run_statement s.context s.types
+              (Statement.assign x (Rvalue.intrinsic (Intrinsic.system_call name) operands)))
+    register_right x name operands ops compiled labels k locals m x' w stopping ready same
+          followed =
+        elim (touches_right s little {b = b} {image = image} ground chip answers fitted x name
+          operands ops {locals = locals} {m = m} {here = x'} {w = w} compiled same.seen_is
+          same.answers_are same.loaded (ap (λ u. u.g11.val) same.upper_is ∙ framed) same.matches
+          ready) [
+            | inl (_, is) ↦ ended (wrong (faults-bind k is))
+            | inr made ↦ before k made.gets (
+                later 1 made.steps made.goes omega (
+                  followed (normally made.locals) made.stage made.y made.v (made.there,
+                    record {
+                      upper_is = made.upper_is ∙ same.upper_is;
+                      loaded = made.loaded;
+                      matches = made.matches;
+                      seen_is = made.seen_is;
+                      answers_are = made.answers_are;
+                    })))
           ]
 
     return_right : (o : Operand) (home : Home) (c : Command)
@@ -485,9 +528,9 @@ mod _ (s : Setting) (little : s.context.declarations.target.endianness ≡ littl
         by_value none given = ended (
             wrong {m' = m} (
               faults-bind k (
-                faults (
+                gets_at_once (at_fault (
                   ap (λ o. root (or_fault (bind o λ value. some (returning value)))) given
-                  ∙ root-node fault))))
+                  ∙ root-node fault)))))
         by_value (some value) given =
             let puts =
               put_right s little {bytes = w.bytes} {locals = locals} home.type home.layout
@@ -505,12 +548,12 @@ mod _ (s : Setting) (little : s.context.declarations.target.endianness ≡ littl
               subst (λ n. Ready s.places image n [ jump labels.finish ]) (sym it.there)
                 ready_jump) in
             let gave =
-              gave_result s {blocks = m} same.matches (after s.base c w.bytes) puts.small 0 home
-                home_is puts.kept refl in
+              gave_result s {blocks = m.memory} same.matches (after s.base c w.bytes) puts.small 0
+                home home_is puts.kept refl in
             before k
-              (ends (
-                ap (λ o. root (or_fault (bind o λ value. some (returning value)))) given
-                ∙ root-node (ret (returning value))))
+              (gets_at_once (at_result (
+                  ap (λ o. root (or_fault (bind o λ value. some (returning value)))) given
+                  ∙ root-node (ret (returning value)))))
               (later 1 (it.steps + suc jumped.steps) (goes_both i s.places b it.goes jumped.goes)
                 omega
                 (followed (returning value) m jumped.y v (jumped.there,
@@ -518,6 +561,8 @@ mod _ (s : Setting) (little : s.context.declarations.target.endianness ≡ littl
                     upper_is = jumped.above ∙ it.holds ∙ same.upper_is;
                     loaded = loaded;
                     holds = gave.holds;
+                    seen_is = same.seen_is;
+                    answers_are = same.answers_are;
                     result = λ other nans encoded other_is is.
                         subst
                           (λ (h : Home).
@@ -645,6 +690,8 @@ mod _ (s : Setting) (little : s.context.declarations.target.endianness ≡ littl
                 upper_is = jumped.above ∙ it.holds.above ∙ same.upper_is;
                 loaded = same.loaded;
                 matches = same.matches;
+                seen_is = same.seen_is;
+                answers_are = same.answers_are;
               }))
 
         by_value :
@@ -652,8 +699,9 @@ mod _ (s : Setting) (little : s.context.declarations.target.endianness ≡ littl
         by_value none given = ended (
             wrong {m' = m} (
               faults-bind k (
-                faults-bind picked
-                  (faults (ap (λ o. root (or_fault (bind o as_bool))) given ∙ root-node fault)))))
+                faults-bind picked (
+                  gets_at_once (at_fault
+                    (ap (λ o. root (or_fault (bind o as_bool))) given ∙ root-node fault))))))
         by_value (some v) given =
             let at_hand =
               operand_right s little {bytes = w.bytes} {locals = locals} o Ty.bool wide v
@@ -707,6 +755,16 @@ mod _ (s : Setting) (little : s.context.declarations.target.endianness ≡ littl
                 (test_right o wide one other (run_body s.context s.types on_true)
                   (run_body s.context s.types on_false) o_is one_right other_right)
           by_type _ _ _ _ _ _ _ never = absurd (none-ne-some _ never)
+      statement_right (Statement.assign x (Rvalue.intrinsic (Intrinsic.system_call name) operands))
+            piece compiled =
+          let (ops, ops_are, same) =
+            bind_found (register_code s.context s.homes x name operands) (λ ops. some (fixed ops))
+              compiled in
+          subst
+            (λ p. Right p (
+              run_statement s.context s.types
+                (Statement.assign x (Rvalue.intrinsic (Intrinsic.system_call name) operands))))
+            (some-injective _ _ same) (register_right x name operands ops ops_are)
       statement_right (Statement.block body) piece compiled =
           let (inner, inner_is, same) = bind_found (body_code s.context s.homes body) _ compiled in
           subst (λ p. Right p (run_statement s.context s.types (Statement.block body)))
@@ -734,7 +792,7 @@ mod _ (s : Setting) (little : s.context.declarations.target.endianness ≡ littl
             (some-injective _ _ compiled) (abort_right kind)
       statement_right Statement.unreachable piece compiled =
           λ labels k locals m x w stopping ready same followed.
-            ended (wrong {m' = m} (faults-bind k (faults (root-node fault))))
+            ended (wrong {m' = m} (faults-bind k (gets_at_once (at_fault (root-node fault)))))
       statement_right statement piece compiled =
           let (c, c_is, same) =
             bind_found (straight s.context s.homes statement) (λ c. some (fixed (code_of c)))
@@ -765,50 +823,100 @@ mod _ (s : Setting) (little : s.context.declarations.target.endianness ≡ littl
 
     -- ## The theorem
 
-    resumes : {t : Flows} {m : Memory} {y : Here} {v : World} → At_loop t m y v → Next 1 t m y v
+    resumes : {t : Flows} {m : Stage} {y : Here} {v : World} → At_loop t m y v → Next 1 t m y v
     resumes (at_loop body inner labels k now compiled stopping ready same followed) =
         goes_round body inner labels k now _ _ _ compiled (body_right body inner compiled) stopping
           ready same followed
 
-    -- So many steps without going wrong, or an end before that.
-    keeps_going : (fuel n : ℕ) {t : Flows} {m : Memory} {x : Here} {w : World}
+    seen_there : {t : Flows} {m : Stage} {y : Here} {v : World}
+        → At_loop t m y v
+        → m.touched ≡ seen v.touched
+    seen_there (at_loop _ _ _ _ _ _ _ _ same _) = same.seen_is
+
+    -- The processor has made `n` steps without going wrong, and what it has touched by then is the
+    -- start of what MIR may touch.
+    pub record Running (n : ℕ) (t : Flows) (m : Stage) (x : Here) (w : World) : Type 0 where
+      pub state : Core
+      pub world : World
+      pub goes : walk i s.places b n (core_of b x) w ≡ some (state, world)
+      pub nodes : ℕ
+      pub rest : Flows
+      pub stage : Stage
+      pub path : Passes target chip nodes m t stage rest
+      pub later : List Registers.Touch
+      pub seen_is : stage.touched ≡ seen world.touched ++ later
+
+    keeps_going : (fuel n : ℕ) {t : Flows} {m : Stage} {x : Here} {w : World}
         → n ≤ fuel
+        → m.touched ≡ seen w.touched
         → Next 1 t m x w
-        → Ended t m x w ⊎ Busy i s.places b n x w
-    keeps_going _ zero _ _ = inr (none_left {b = b})
-    keeps_going zero (suc _) never _ = absurd (omega never)
-    keeps_going (suc fuel) (suc n) less (ended e) = inl e
-    keeps_going (suc fuel) (suc n) less (further steps nodes enough goes path head) =
-        elim (keeps_going fuel (suc n - steps) (omega (less, enough)) (resumes head)) [
-          | inl e ↦ inl (ended_after path (ended_later steps goes e))
-          | inr busy ↦ inr (busy_after steps (suc n) goes busy)
-        ]
+        → Ended t m x w ⊎ Running n t m x w
+    unfolding walk
+    keeps_going _ zero {t} {m} {x} {w} _ seen_is _ = inr (record {
+      state = core_of b x;
+      world = w;
+      goes = refl;
+      nodes = 0;
+      rest = t;
+      stage = m;
+      path = Paths.stays;
+      later = [];
+      seen_is = seen_is ∙ sym (append-nil (seen w.touched));
+    })
+    keeps_going zero (suc _) never _ _ = absurd (omega never)
+    keeps_going (suc fuel) (suc n) less _ (ended e) = inl e
+    keeps_going (suc fuel) (suc n) {t} {m} {x} {w} less _
+          (further {u = u} {m' = m'} {y = y} {v = v} steps nodes enough goes path head) =
+        elim (keeps_going fuel (suc n - steps) (omega (less, enough)) (seen_there head)
+          (resumes head)) [
+            | inl e ↦ inl (ended_after path (ended_later steps goes e))
+            | inr running ↦ inr (still running)
+          ]
+      where
+        still : Running (suc n - steps) u m' y v → Running (suc n) t m x w
+        still running =
+            let part = steps_of steps (suc n) goes running.goes in
+            record {
+              state = part.state;
+              world = part.world;
+              goes = part.goes;
+              nodes = _;
+              rest = running.rest;
+              stage = running.stage;
+              path = passes_both path running.path;
+              later = seen part.later.more ++ running.later;
+              seen_is =
+                  running.seen_is
+                  ∙ ap (λ l. l ++ running.later)
+                      (ap seen part.later.is ∙ seen_join part.later.more part.world.touched)
+                  ∙ append_assoc (seen part.world.touched) (seen part.later.more) running.later;
+            }
 
     -- A point of a run that never ends.
     record Point : Type 0 where
       rest : Flows
-      memory : Memory
+      stage : Stage
       y : Here
       v : World
-      next : Next 1 rest memory y v
-      endless : ¬ (Ended rest memory y v)
+      next : Next 1 rest stage y v
+      endless : ¬ (Ended rest stage y v)
 
     record Onwards (p : Point) : Type 0 where
       to : Point
       nodes : ℕ
-      path : Passes target (suc nodes) p.memory p.rest to.memory to.rest
+      path : Passes target chip (suc nodes) p.stage p.rest to.stage to.rest
 
     onwards : (p : Point) → Onwards p
     onwards p = by_next p.next p.endless
       where
-        by_next : Next 1 p.rest p.memory p.y p.v → ¬ (Ended p.rest p.memory p.y p.v) → Onwards p
+        by_next : Next 1 p.rest p.stage p.y p.v → ¬ (Ended p.rest p.stage p.y p.v) → Onwards p
         by_next (ended e) endless = absurd (endless e)
         by_next (further {u = u} {m' = m'} {y = y} {v = v} steps nodes enough goes path head)
               endless =
             record {
               to = record {
                 rest = u;
-                memory = m';
+                stage = m';
                 y = y;
                 v = v;
                 next = resumes head;
@@ -822,10 +930,10 @@ mod _ (s : Setting) (little : s.context.declarations.target.endianness ≡ littl
     point p zero = p
     point p (suc n) = (onwards (point p n)).to
 
-    never_ends : (p : Point) → Endless {target = target} p.memory p.rest
+    never_ends : (p : Point) → Endless target chip p.stage p.rest
     unfolding point
     never_ends p = record {
-      memory = λ n. (point p n).memory;
+      stage = λ n. (point p n).stage;
       rest = λ n. (point p n).rest;
       nodes = λ n. (onwards (point p n)).nodes;
       starts = (refl, refl);
@@ -833,7 +941,7 @@ mod _ (s : Setting) (little : s.context.declarations.target.endianness ≡ littl
     }
 
     -- The code of a whole body, which lies in memory, and a processor at its start with what MIR has.
-    pub record Compiled (body : Body) (locals : Locals) (m : Memory) (x : Here) (w : World)
+    pub record Compiled (body : Body) (locals : Locals) (m : Stage) (x : Here) (w : World)
         : Type 0 where
       pub piece : Piece
       pub is : body_code s.context s.homes body ≡ some piece
@@ -841,7 +949,7 @@ mod _ (s : Setting) (little : s.context.declarations.target.endianness ≡ littl
       pub ready : Ready s.places image x.pc.val (piece.ops x.pc.val top)
       pub same : Same locals m x w
 
-    starts_right : (body : Body) (locals : Locals) (m : Memory) (x : Here) (w : World)
+    starts_right : (body : Body) (locals : Locals) (m : Stage) (x : Here) (w : World)
         → Compiled body locals m x w
         → Next 1 (run_body s.context s.types body locals) m x w
     starts_right body locals m x w it =
@@ -853,25 +961,28 @@ mod _ (s : Setting) (little : s.context.declarations.target.endianness ≡ littl
               v = v;
               goes = stays i s.places b;
               flow = flow;
-              memory = m;
-              reaches = ends (root-node (ret flow));
+              stage = m;
+              reaches = gets_at_once (at_result (root-node (ret flow)));
               arrived = subst (λ past. Arrived top past flow m y v) (sym it.over_is) arrived;
             })))
 
     -- The processor never goes wrong: for every `n` it makes that many steps, or gets to an end.
-    pub safe : (body : Body) (locals : Locals) (m : Memory) (x : Here) (w : World)
+    pub safe : (body : Body) (locals : Locals) (m : Stage) (x : Here) (w : World)
         → Compiled body locals m x w
-        → (n : ℕ) → Ended (run_body s.context s.types body locals) m x w ⊎ Busy i s.places b n x w
-    safe body locals m x w it n = keeps_going n n omega (starts_right body locals m x w it)
+        → (n : ℕ)
+        → Ended (run_body s.context s.types body locals) m x w
+          ⊎ Running n (run_body s.context s.types body locals) m x w
+    safe body locals m x w it n =
+        keeps_going n n omega it.same.seen_is (starts_right body locals m x w it)
 
     -- And it only goes on for ever if MIR can.
-    pub ends_with_it : (body : Body) (locals : Locals) (m : Memory) (x : Here) (w : World)
+    pub ends_with_it : (body : Body) (locals : Locals) (m : Stage) (x : Here) (w : World)
         → Compiled body locals m x w
         → ¬ (Ended (run_body s.context s.types body locals) m x w)
-        → Endless {target = target} m (run_body s.context s.types body locals)
+        → Endless target chip m (run_body s.context s.types body locals)
     ends_with_it body locals m x w it endless = never_ends (record {
       rest = run_body s.context s.types body locals;
-      memory = m;
+      stage = m;
       y = x;
       v = w;
       next = starts_right body locals m x w it;

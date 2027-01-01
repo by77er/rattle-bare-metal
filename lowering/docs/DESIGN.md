@@ -22,14 +22,14 @@ The split follows Rattle's own [bootstrap backend](https://github.com/anthropics
 
 For a MIR body, a processor of the Arm model at the start of its code, and memory that holds what MIR's memory and locals hold:
 
-> 1. **Safe.** For every number `n`, either the processor makes `n` steps without going wrong, or its run gets to an end that MIR can get to as well: past the code, at the target of an `exit`, returned with MIR's value, or at the place for MIR's kind of abort. Memory then holds what MIR's memory and locals hold.
+> 1. **Safe.** For every number `n`, either the processor makes `n` steps without going wrong, or its run gets to an end that MIR can get to as well: past the code, at the target of an `exit`, returned with MIR's value, or at the place for MIR's kind of abort. Memory then holds what MIR's memory and locals hold. At every step and at an end, the device accesses made so far are the first ones of a run that MIR has, in order.
 > 2. **Ends with MIR.** If the processor's run gets to no end, MIR has a run that never ends.
 >
 > Or else MIR itself can fault, which a verified program can't.
 
 - **The processor is the whole model,** `ArmM.Step.step`. It fetches halfwords from memory, decodes them and checks every access. The statement mentions no abstract assembly language.
 - **It never faults and never does what the architecture leaves open.** Both would end the model's run, and the theorem says that the run goes on.
-- **Endless programs are covered.** Most firmware never returns. Then the first part holds for every `n`, so the processor goes on for ever without going wrong. Once device registers are in, what it has touched is at every point what MIR may have touched.
+- **Endless programs are covered.** Most firmware never returns. Then the first part holds for every `n`, so the processor goes on for ever without going wrong, and what it has touched is at every point the start of what MIR may touch.
 - **Termination is kept.** The second part is what Rattle's own compiler proves for x86-64, for one thread: an endless run of the code is an endless run of the MIR. The proof goes from one start of a loop to the next. Between the two, the processor makes a step or more and MIR passes a node or more, so neither can go on for ever without the other.
 - **The direction is the right one.** What the processor does, MIR can do. So what was proved of the MIR holds of the chip, as far as the model is right.
 
@@ -40,7 +40,7 @@ A Linux process is observed by its system calls and its exit status. A bare chip
 1. the list of accesses to device registers, each with its address, width and value, in order;
 2. how the program ends, if it does: returned or aborted, and how.
 
-Registers, memory and time don't count. A device may answer a read with anything, and its answer may depend on all that was touched before. [`platform`](../../platform) gives Rattle the same accesses as calls of its platform, and here each becomes one load or store of that width.
+Registers, memory and time don't count. A device may answer a read with anything, and its answer may depend on all that was touched before. [`platform`](../../platform) gives Rattle the same accesses as calls of its platform, and here each becomes one load or store of that width. The target has to say that it has system calls (`has_system_calls`), because Rattle's type checker refuses such a call otherwise, and so does this compiler. Two premises tie the chip to the platform: a register that the platform has is a device's, aligned and apart from RAM, and an answer that the device gives is one that the platform allows.
 
 ## The width of a pointer
 

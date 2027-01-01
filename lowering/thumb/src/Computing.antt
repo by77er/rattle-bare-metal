@@ -45,7 +45,7 @@ operation op t =
     ]
 
 abbrev pub nowhere : World
-nowhere = record { bytes = λ _. 0; touched = [] }
+nowhere = record { bytes = λ _. 0; touched = []; answers = λ _ _ _. 0 }
 
 -- What an instruction that touches no memory does.
 abbrev pub turn : Op → Here → Here

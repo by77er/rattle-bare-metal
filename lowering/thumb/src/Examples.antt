@@ -10,12 +10,13 @@ from ThumbLowering.Compile use body_code
 from ThumbLowering.Homes use lay_out
 from ThumbLowering.Ops use Op, halves
 from ThumbLowering.Walking use bytes_in
-from std.Bool use false
+from std.Bool use false, true
 from std.List use List, [], ◌++◌, ◌∷◌
 from std.Option use Option, none, some
 from std.Path use refl, ◌≡◌
 
--- 32-bit pointers, no operating system, and atomics up to a word.
+-- 32-bit pointers, no operating system, and atomics up to a word. Its system calls are the accesses to
+-- registers that `BarePlatform` has.
 abbrev pub cortex_m : Target
 cortex_m = record {
   pointer_size = bits32;
@@ -26,7 +27,7 @@ cortex_m = record {
   max_atomic_size = 4;
   has_fetch = λ _ _. false;
   page_size = 4096;
-  has_system_calls = false;
+  has_system_calls = true;
   has_mapping = false;
   has_threads = false;
   has_thread_locals = false;

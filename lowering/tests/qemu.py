@@ -7,7 +7,8 @@ an interpreter of MIR that is written here on its own.
 
 ANTT_HOME is Rattle's `antt` folder, as for check.sh, which has to have run once. It needs `antt`,
 clang, lld and qemu-system-arm. What is compared: where the code ends, its result, every local and
-memory. Half the bodies are for 32-bit pointers, and half for 64-bit ones.
+memory. Half the bodies are for 32-bit pointers, and half for 64-bit ones. Calls of the platform use
+memory as if it were registers, since the code is the same for both.
 """
 import json, os, pathlib, random, re, subprocess, sys, tempfile
 
@@ -72,6 +73,13 @@ class Run:
         elif kind == 'op': self.locals[s[1]] = self.compute(*s[2:])
         elif kind == 'load': at = self.place(s[2]); self.locals[s[1]] = int.from_bytes(self.memory[at:at + size(s[2][2], self.word)], 'little')
         elif kind == 'store': at, n = self.place(s[1]), size(s[1][2], self.word); self.memory[at:at + n] = self.read(s[2]).to_bytes(n, 'little')
+        elif kind == 'peek':
+            at = self.read(s[3]) - BUFFER_AT; n = int.from_bytes(self.memory[at:at + s[2]], 'little')
+            self.locals[s[1]] = (n - (1 << 32) if n >> 31 else n) % (1 << 8 * self.word)  # as an `i32`
+        elif kind == 'poke':
+            at, n = self.read(s[3]) - BUFFER_AT, self.read(s[4])
+            if n >= 256 ** s[2] or signed(self.type_of(s[4]), n) < 0: raise Fault
+            self.memory[at:at + s[2]] = n.to_bytes(s[2], 'little'); self.locals[s[1]] = 0
         elif kind == 'if': self.body(s[2] if self.read(s[1]) else s[3])
         elif kind == 'block':
             try: self.body(s[1])
@@ -133,7 +141,15 @@ def make(word):
         if k < .67:
             p = place(); have = [x for x in own if types[x] == p[2]]
             return [('load', r.choice(have), p)] if have else []
-        if k < .74: p = place(); return [('store', p, operand(p[2]))]
+        if k < .70:
+            have = [x for x in own if types[x] == ('i32' if word == 4 else 'i64')]
+            if not have: return []
+            width = r.choice([1, 2, 4]); at = ('constant', r.choice(['u32', 'u64', 'i32']), BUFFER_AT + width * r.randrange(BUFFER // width))
+            if r.random() < .5: return [('peek', r.choice(have), width, at)]
+            small = [x for x in own if types[x] in ('u8', 'u16', 'u32') and size(types[x], word) <= width]
+            what = ('copy', r.choice(small)) if small and r.random() < .7 else ('constant', r.choice(['u32', 'u64']), r.getrandbits(8 * width))
+            return [('poke', r.choice(have), width, at, what)]
+        if k < .75: p = place(); return [('store', p, operand(p[2]))]
         if depth == 0: return []
         if k < .86:
             yes, no = some(depth - 1, around), some(depth - 1, around)
@@ -194,6 +210,9 @@ def statement(s):
         return f'assign {s[1]} (binary {op} {ty(t)} {operand(s[4])} {operand(s[5])})'
     if kind == 'load': return f'assign {s[1]} (load {place(s[2])})'
     if kind == 'store': return f'Statement.store {place(s[1])} {operand(s[2])}'
+    if kind in ('peek', 'poke'):
+        name = f'{"read" if kind == "peek" else "write"}_register_{8 * s[2]}'
+        return f'assign {s[1]} (Rvalue.intrinsic (RattleLanguage.Syntax.system_call "{name}") [ {", ".join(map(operand, s[3:]))} ])'
     if kind == 'if': return f'Statement.cond {operand(s[1])} {body(s[2])} {body(s[3])}'
     if kind in ('block', 'loop'): return f'Statement.{kind} {body(s[1])}'
     if kind == 'exit': return f'Statement.exit {s[1]}'

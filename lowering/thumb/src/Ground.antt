@@ -102,6 +102,11 @@ module _ (i : Implementation) (system : System) (regs : Regs) where
         → Memory.crosses at size ≡ false
     pub code_fits : places.code.end < 2 ^ 32
     pub ram_fits : places.ram.end ≤ 2 ^ 32
+    -- A register of a device is nothing else.
+    pub devices_apart : (at size : ℕ)
+        → 0 < size
+        → covers places.devices at size ≡ true
+        → (covers places.code at size ≡ false) × (covers places.ram at size ≡ false)
     -- Nothing is both code and memory for data.
     pub apart : (places.code.end ≤ places.ram.start) ⊎ (places.ram.end ≤ places.code.start)
 

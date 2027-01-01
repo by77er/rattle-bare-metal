@@ -9,14 +9,15 @@ from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌/◌, ◌<◌, ◌
 use ThumbLowering.Assembly
 from ThumbLowering.Ground use Ground, Here, core_of
 from ThumbLowering.Ops use
-    Coded, Fits, Loaded, Needs, Op, byte, does, effect, encoding, framed, halves, is_wide, jump,
-    near, op_steps, pair, product, shift, sized, skip, slot, sum
+    Coded, Fits, Loaded, Needs, Op, byte, device, does, effect, encoding, framed, halves, is_wide,
+    jump, near, op_steps, pair, product, shift, sized, skip, slot, sum
 from ThumbLowering.Reaching use covered
 from ThumbLowering.Steps use past
-from ThumbLowering.World use Places, Ran, World, serve, then
+from ThumbLowering.World use
+    Goes_on, Places, Ran, World, goes_nowhere, on_and_on, only_grows, serve, then
 from std.Bool use Bool, cond, false, true
 from std.List use List, [], ◌++◌, ◌∷◌
-from std.Option use none, none-ne-some, some
+from std.Option use none, none-ne-some, some, some-injective
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
 abbrev pub bytes_in : Op → ℕ
@@ -59,6 +60,8 @@ next_kept (slot true t k) x w _ = refl
 next_kept (slot false t k) x w _ = refl
 next_kept (near true size t n k) x w _ = refl
 next_kept (near false size t n k) x w _ = refl
+next_kept (device true size t n) x w _ = refl
+next_kept (device false size t n) x w _ = refl
 next_kept (framed d) x w _ = refl
 next_kept (sized d) x w _ = refl
 next_kept (product d) x w _ = refl
@@ -92,6 +95,23 @@ mod _ (i : Implementation) (places : Places) (b : Core) where
           → then o (λ after x. walk (m + n) after.1 x) ≡ r
       through none _ never = absurd (none-ne-some _ never)
       through (some ((_, u), x)) later is = later u x is
+
+  -- Devices are only touched again and again.
+  pub walk_grows : (n : ℕ) (s t : Core) (w v : World) → walk n s w ≡ some (t, v) → Goes_on w v
+  unfolding walk
+  walk_grows zero s t w v is =
+      subst (Goes_on w) (ap (λ (p : Core × World). p.1) (some-injective _ _ is)) (goes_nowhere w)
+  walk_grows (suc n) s t w v is =
+      through (serve places (Step.step i s) w) refl (λ u x. walk_grows n u t x v) is
+    where
+      through : (o : Ran (Unit × Core))
+          → serve places (Step.step i s) w ≡ o
+          → ((u : Core) (x : World) → walk n u x ≡ some (t, v) → Goes_on x v)
+          → then o (λ after x. walk n after.1 x) ≡ some (t, v)
+          → Goes_on w v
+      through none _ _ never = absurd (none-ne-some _ never)
+      through (some ((_, u), x)) here rest later =
+          on_and_on (only_grows places (Step.step i s) w (tt, u) x here) (rest u x later)
 
   pub goes_both : {m n : ℕ} {x y z : Here} {w v u : World}
       → Goes m x w y v

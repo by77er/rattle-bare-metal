@@ -105,7 +105,7 @@ mod _ {i : Implementation} {places : Places} {b : Core} {image : ℕ → ℕ}
       by_side at (inr high) code ram = inl omega
 
   -- One store at the address in a register, plus so many words or so.
-  stores : (size : Size) (t n : Low) (k : ℕ) (x : Here) (w : World) (a v : ℕ)
+  pub stores : (size : Size) (t n : Low) (k : ℕ) (x : Here) (w : World) (a v : ℕ)
       → Loaded places image w
       → Ready places image x.pc.val [ near false size t n k ]
       → (val x n).val + k * bytes_of size ≡ a

@@ -13,9 +13,10 @@ from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌
 from ThumbLowering.Bytes use read_number, write_number
 from ThumbLowering.Ground use Ground, Here, core_of
 from ThumbLowering.Known use both_true
-from ThumbLowering.World use Area, Places, World, covers, goes_on, serve
+from ThumbLowering.World use Area, Places, World, covers, gave, goes_on, serve, took
 from native.Bool use eqb, eqb-eq-true_iff, leb, leb-eq-true_iff
 from std.Bool use Bool, false, not, true, ◌&&◌
+from std.List use ◌∷◌
 from std.Logic use ◌⊎◌
 from std.Option use some
 from std.Path use ap, fun_ext, refl, ◌∙◌, ◌≡◌
@@ -27,6 +28,10 @@ origin r = record (Memory.usual r) { privileged = (Memory.usual r).privileged &&
 and_true : (b : Bool) → (b && true) ≡ b
 and_true true = refl
 and_true false = refl
+
+and_false : (b : Bool) → (b && false) ≡ false
+and_false true = refl
+and_false false = refl
 
 pub covered :
     (a : Area) (at size : ℕ) → covers a at size ≡ true → (a.start ≤ at) × (at + size ≤ a.end)
@@ -153,6 +158,63 @@ mod _ {i : Implementation} {b : Core} {places : Places} (ground : Ground i b.sys
       simp (and_true, ground.ram.plain at size inside)
         (rw (ground.ram.own at size inside, ground.ram.allowed true at size inside,
           ground.ram_normal true at size inside, unlike b.regs.secure, inside))
+
+  -- ## Registers of devices, which have to be aligned
+
+  one_device_read : (at : Word) (size : ℕ) (w : World)
+      → 0 < size
+      → covers places.devices at.val size ≡ true
+      → serve places (Memory.read_one true (origin (core_of b x).regs) at size i (core_of b x)) w
+        ≡ some ((w.answers w.touched at.val size % 256 ^ size, core_of b x),
+            record w { touched = took at.val size (w.answers w.touched at.val size) ∷ w.touched })
+  unfolding Memory.read_one Memory.check Memory.judge Memory.usual serve Prog.bind
+      Priority.wants_negative
+  one_device_read at size w some_size inside =
+      let (no_code, no_ram) = ground.devices_apart at.val size some_size inside in
+      simp (and_true, and_false, ground.devices.plain at size inside)
+        (rw (ground.devices.own at size inside, ground.devices.allowed false at size inside,
+            unlike b.regs.secure, no_code, no_ram, inside)
+          refl)
+
+  pub reads_device : (at : Word) (size : ℕ) (w : World)
+      → 0 < size
+      → covers places.devices at.val size ≡ true
+      → at.val % size ≡ 0
+      → serve places (Memory.read (origin (core_of b x).regs) at size i (core_of b x)) w
+        ≡ some ((w.answers w.touched at.val size % 256 ^ size, core_of b x),
+            record w { touched = took at.val size (w.answers w.touched at.val size) ∷ w.touched })
+  unfolding Memory.read serve Prog.bind
+  reads_device at size w some_size inside even =
+      let aligned : eqb (at.val % size) 0 ≡ true = (eqb-eq-true_iff _ _).1 even in
+      rw aligned (one_device_read at size w some_size inside)
+
+  one_device_write : (at : Word) (size v : ℕ) (w : World)
+      → 0 < size
+      → covers places.devices at.val size ≡ true
+      → serve places (Memory.write_one true (origin (core_of b x).regs) at size v i (core_of b x)) w
+        ≡ some ((tt, core_of b x), record w { touched = gave at.val size v ∷ w.touched })
+  unfolding Memory.write_one Memory.check Memory.judge Memory.usual serve Prog.bind
+      Priority.wants_negative
+  one_device_write at size v w some_size inside =
+      let (no_code, no_ram) = ground.devices_apart at.val size some_size inside in
+      simp (and_true, and_false, ground.devices.plain at size inside)
+        (rw (ground.devices.own at size inside, ground.devices.allowed true at size inside,
+            unlike b.regs.secure, no_ram, inside)
+          refl)
+
+  pub writes_device : (at : Word) (size v : ℕ) (w : World)
+      → 0 < size
+      → covers places.devices at.val size ≡ true
+      → at.val % size ≡ 0
+      → serve places (Memory.write (origin (core_of b x).regs) at size v i (core_of b x)) w
+        ≡ some ((tt, core_of b x),
+            record w { touched = gave at.val size (v % 256 ^ size) ∷ w.touched })
+  unfolding Memory.write serve Prog.bind
+  writes_device at size v w some_size inside even =
+      let aligned : eqb (at.val % size) 0 ≡ true = (eqb-eq-true_iff _ _).1 even in
+      rw aligned (one_device_write at size (v % 256 ^ size) w some_size inside)
+
+  -- ## Memory
 
   -- Inside what is covered, adding to an address never wraps round.
   moved : (at : Word) (size k : ℕ)

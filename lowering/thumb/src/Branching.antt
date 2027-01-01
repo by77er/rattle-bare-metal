@@ -16,8 +16,8 @@ from ThumbLowering.Ground use Ground, Here, core_of
 from ThumbLowering.Ops use Coded, Fits, Loaded, Op, byte, does, halves, jump, skip
 from ThumbLowering.Registers use upper
 from ThumbLowering.Steps use past
-from ThumbLowering.Walking use Goes, Ready, goes_both, goes_past, joined, one_step, walk
-from ThumbLowering.World use Places, Ran, World, serve, then
+from ThumbLowering.Walking use Goes, Ready, goes_both, goes_past, joined, one_step, walk, walk_grows
+from ThumbLowering.World use Goes_on, Places, Ran, World, serve, then
 from native.Bool use eqb, eqb-eq-false_iff, eqb-eq-true_iff
 from std.Bool use Bool, cond, false, not, true
 from std.List use List, [], ◌∷◌
@@ -26,20 +26,21 @@ from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
 -- ## Runs of a given length
 
--- The processor makes `n` steps without going wrong.
-pub Busy : (i : Implementation) (places : Places) (b : Core) → ℕ → Here → World → Type 0
-Busy i places b n x w = (s : Core) × (v : World) × (walk i places b n (core_of b x) w ≡ some (s, v))
+-- The first steps of a run, and what it touched later.
+pub record Part (i : Implementation) (places : Places) (b : Core) (n : ℕ) (x : Here) (w v : World)
+    : Type 0 where
+  pub state : Core
+  pub world : World
+  pub goes : walk i places b n (core_of b x) w ≡ some (state, world)
+  pub later : Goes_on world v
 
 mod _ {i : Implementation} {places : Places} {b : Core} where
-  pub none_left : {x : Here} {w : World} → Busy i places b 0 x w
-  unfolding Busy walk
-  none_left {x} {w} = (core_of b x, w, refl)
-
   first_part : (m k : ℕ) (s : Core) (w : World) (t : Core) (v : World)
       → walk i places b (m + k) s w ≡ some (t, v)
-      → (u : Core) × (z : World) × (walk i places b m s w ≡ some (u, z))
+      → (u : Core) × (z : World) × (walk i places b m s w ≡ some (u, z)) × Goes_on z v
   unfolding walk
-  first_part zero k s w t v is = (s, w, refl)
+  first_part zero k s w t v is = (s, w, refl,
+      walk_grows i places b k s t w v (ap (λ n. walk i places b n s w) {x = k} omega ∙ is))
   first_part (suc m) k s w t v is =
       through (serve places (Step.step i s) w) (λ u z. first_part m k u z t v)
         (ap (λ n. walk i places b n s w) {x = suc (m + k)} {y = suc m + k} omega ∙ is)
@@ -47,25 +48,28 @@ mod _ {i : Implementation} {places : Places} {b : Core} where
       through : (o : Ran (Unit × Core))
           → ((u : Core) (z : World)
               → walk i places b (m + k) u z ≡ some (t, v)
-              → (u' : Core) × (z' : World) × (walk i places b m u z ≡ some (u', z')))
+              → (u' : Core) × (z' : World) × (walk i places b m u z ≡ some (u', z')) × Goes_on z' v)
           → then o (λ after z. walk i places b (m + k) after.1 z) ≡ some (t, v)
           → (u : Core) × (z : World) × (then o (λ after z. walk i places b m after.1 z)
               ≡ some (u, z))
+            × Goes_on z v
       through none _ never = absurd (none-ne-some _ never)
       through (some ((_, u), z)) later is = later u z is
 
-  pub busy_after : {x y : Here} {w v : World} (m n : ℕ)
+  -- `n` steps of a run that first makes `m`, whichever is more.
+  pub steps_of : {x y : Here} {w v z : World} {s : Core} (m n : ℕ)
       → Goes i places b m x w y v
-      → Busy i places b (n - m) y v
-      → Busy i places b n x w
-  unfolding Busy Goes
-  busy_after {x} {y} {w} {v} m n goes (s, z, later) =
+      → walk i places b (n - m) (core_of b y) v ≡ some (s, z)
+      → Part i places b n x w z
+  unfolding Goes
+  steps_of {x} {y} {w} {v} {z} {s} m n goes later =
       let whole =
         joined i places b m (n - m) (core_of b x) (core_of b y) w v (some (s, z)) goes later in
-      first_part n (m + (n - m) - n) (core_of b x) w s z (
+      let (u, world, first, grows) = first_part n (m + (n - m) - n) (core_of b x) w s z (
         ap (λ k. walk i places b k (core_of b x) w) {x = n + (m + (n - m) - n)} {y = m + (n - m)}
           omega
-        ∙ whole)
+        ∙ whole) in
+      record { state = u; world = world; goes = first; later = grows }
 
 -- ## Jumps
 

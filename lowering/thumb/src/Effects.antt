@@ -23,9 +23,11 @@ from ThumbLowering.Assembly use
     product_instr, reg, shift_instr, sized_instr, sum_instr
 from ThumbLowering.Bytes use read_number, write_number
 from ThumbLowering.Ground use Ground, Here, core_of
-from ThumbLowering.Reaching use reads, reads_byte, reads_half, writes, writes_byte, writes_half
-from ThumbLowering.World use Places, World, covers, goes_on, serve
+from ThumbLowering.Reaching use
+    reads, reads_byte, reads_device, reads_half, writes, writes_byte, writes_device, writes_half
+from ThumbLowering.World use Places, World, covers, gave, goes_on, serve, took
 from std.Bool use Bool, cond, false, true
+from std.List use ◌∷◌
 from std.Option use some
 from std.Path use refl, ◌≡◌
 
@@ -269,6 +271,56 @@ mod _ {places : Places} {i : Implementation} {b : Core} (ground : Ground i b.sys
   write_effect Size.byte t n p k w is inside =
       rw (is, get_low b x t)
         (goes_on places (writes_byte {b = b} ground x (p ⊞ Bits.word k) (val x t).val w inside)
+          refl)
+
+  pub take_effect : (size : Size) (t : Low) (n : Reg) (p : Word) (k : ℕ) (w : World)
+      → Regs.get (core_of b x).regs n ≡ p
+      → covers places.devices (p ⊞ Bits.word k).val (bytes_of size) ≡ true
+      → (p ⊞ Bits.word k).val % bytes_of size ≡ 0
+      → let v : ℕ = w.answers w.touched (p ⊞ Bits.word k).val (bytes_of size) in
+        Effect places i b
+          (near_instr true size (reg t) n k)
+          x w
+          (put x t (Bits.word (v % 256 ^ bytes_of size)))
+          (record w { touched = took (p ⊞ Bits.word k).val (bytes_of size) v ∷ w.touched })
+  unfolding Run.run Transfer.load Transfer.locate serve Prog.bind
+  take_effect Size.word t n p k w is inside even =
+      rw (is, not_pc t)
+        (goes_on places (reads_device {b = b} ground x (p ⊞ Bits.word k) 4 w omega inside even)
+          (rw (set_low b x t)))
+  take_effect Size.half t n p k w is inside even =
+      rw (is, not_pc t)
+        (goes_on places (reads_device {b = b} ground x (p ⊞ Bits.word k) 2 w omega inside even)
+          (rw (set_low b x t)))
+  take_effect Size.byte t n p k w is inside even =
+      rw (is, not_pc t)
+        (goes_on places (reads_device {b = b} ground x (p ⊞ Bits.word k) 1 w omega inside even)
+          (rw (set_low b x t)))
+
+  pub give_effect : (size : Size) (t : Low) (n : Reg) (p : Word) (k : ℕ) (w : World)
+      → Regs.get (core_of b x).regs n ≡ p
+      → covers places.devices (p ⊞ Bits.word k).val (bytes_of size) ≡ true
+      → (p ⊞ Bits.word k).val % bytes_of size ≡ 0
+      → Effect places i b (near_instr false size (reg t) n k) x w x (record w {
+        touched =
+            gave (p ⊞ Bits.word k).val (bytes_of size) ((val x t).val % 256 ^ bytes_of size)
+            ∷ w.touched;
+      })
+  unfolding Run.run Transfer.store Transfer.locate serve Prog.bind
+  give_effect Size.word t n p k w is inside even =
+      rw (is, get_low b x t)
+        (goes_on places
+          (writes_device {b = b} ground x (p ⊞ Bits.word k) 4 (val x t).val w omega inside even)
+          refl)
+  give_effect Size.half t n p k w is inside even =
+      rw (is, get_low b x t)
+        (goes_on places
+          (writes_device {b = b} ground x (p ⊞ Bits.word k) 2 (val x t).val w omega inside even)
+          refl)
+  give_effect Size.byte t n p k w is inside even =
+      rw (is, get_low b x t)
+        (goes_on places
+          (writes_device {b = b} ground x (p ⊞ Bits.word k) 1 (val x t).val w omega inside even)
           refl)
 
 -- ## The rest

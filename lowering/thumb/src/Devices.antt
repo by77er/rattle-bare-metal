@@ -1,0 +1,276 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Registers of devices: one load or store each. MIR has them as calls of its platform.
+use ArmM.Base.Bits
+from ArmM.Base.Bits use Word, ◌⊞◌
+from ArmM.Machine.Sem use Implementation
+from ArmM.State.Core use Core
+use ArmM.Syntax.Instr
+from ArmM.Syntax.Instr use Size
+use Bare.Registers
+from Bare.Registers use did_read, did_write
+use BarePlatform.Calls
+from BarePlatform.Calls use Chip, Width, at, limit
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+use ThumbLowering.Assembly
+from ThumbLowering.Assembly use bytes_of
+from ThumbLowering.Bytes use write_number
+from ThumbLowering.Commands use Command, nothing, store, stores, with_bytes
+from ThumbLowering.Computing use Computed
+from ThumbLowering.Effects use val
+from ThumbLowering.Evaluating use code, evaluates
+from ThumbLowering.Ground use Ground, Here
+from ThumbLowering.Homes use Home, at_home
+from ThumbLowering.Numbers use Span, eight
+from ThumbLowering.Ops use Loaded, Op, device, does, near
+from ThumbLowering.Reaching use covered
+from ThumbLowering.Registers use put_same, put_upper, upper
+from ThumbLowering.Steps use past
+use ThumbLowering.Terms
+from ThumbLowering.Terms use Readable, Term, depth, value
+from ThumbLowering.Walking use Goes, Leads, Ready, all_bytes, goes_past, holding, in_turn, one_step
+from ThumbLowering.World use Places, Touch, World, covers, gave, took
+from native.Nat use mod-eq_of_lt
+from std.Bool use false, true
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## What was touched, for both
+
+-- The chip's list has the latest first, and MIR's the first.
+abbrev pub seen : List Touch → List Registers.Touch
+seen [] = []
+seen (took address size value ∷ before) =
+    seen before ++ [ did_read (record { address = address; width = size }) value ]
+seen (gave address size value ∷ before) =
+    seen before ++ [ did_write (record { address = address; width = size }) value ]
+
+pub seen_join : (later before : List Touch) → seen (later ++ before) ≡ seen before ++ seen later
+seen_join [] before = sym (append-nil (seen before))
+seen_join (took address size value ∷ later) before =
+    ap (λ l. l ++ [ did_read (record { address = address; width = size }) value ])
+      (seen_join later before)
+    ∙ append_assoc (seen before) (seen later) _
+seen_join (gave address size value ∷ later) before =
+    ap (λ l. l ++ [ did_write (record { address = address; width = size }) value ])
+      (seen_join later before)
+    ∙ append_assoc (seen before) (seen later) _
+
+-- The devices at their places are those that the program was written for.
+pub record Fitted (chip : Chip) (places : Places) (answers : List Touch → (address size : ℕ) → ℕ)
+    : Type 0 where
+  pub there : (w : Width) (address : ℕ)
+      → chip.has (at w address) ≡ true
+      → (covers places.devices address (Calls.bytes w) ≡ true) × (address % Calls.bytes w ≡ 0)
+  pub answers_as : (w : Width) (address : ℕ) (touched : List Touch)
+      → chip.has (at w address) ≡ true
+      → (answers touched address (Calls.bytes w) < limit w)
+        × (chip.answers (seen touched) (at w address) (answers touched address (Calls.bytes w))
+            ≡ true)
+  pub low : places.devices.end ≤ 2 ^ 32
+
+-- ## Its code
+
+abbrev pub size_of : Width → Size
+size_of = elim [ Calls.byte ↦ Instr.byte | Calls.half ↦ Instr.half | Calls.word ↦ Instr.word ]
+
+pub same_size : (w : Width) → bytes_of (size_of w) ≡ Calls.bytes w
+same_size = elim [ Calls.byte ↦ refl | Calls.half ↦ refl | Calls.word ↦ refl ]
+
+pub some_bytes : (w : Width) → 0 < Calls.bytes w
+some_bytes = elim [ Calls.byte ↦ omega | Calls.half ↦ omega | Calls.word ↦ omega ]
+
+abbrev pub take_code : Width → (address : Term) → List Op
+take_code w address =
+    code Assembly.t0 address ++ [ device true (size_of w) Assembly.t0 Assembly.t0 ]
+
+abbrev pub give_code : Width → (address what : Term) → List Op
+give_code w address what =
+    code Assembly.t0 address
+    ++ (code Assembly.t1 what ++ [ device false (size_of w) Assembly.t1 Assembly.t0 ])
+
+-- R0 to the start of a home.
+abbrev pub keep_code : Home → List Op
+keep_code home =
+    code Assembly.t1 (at_home home 0) ++ [ near false Instr.word Assembly.t0 Assembly.t1 0 ]
+
+-- The word's sign, for the higher word of a home that has one.
+abbrev pub sign_of : Home → Term
+sign_of home =
+    Terms.binary Terms.subtract (Terms.number 0)
+      (Terms.binary Terms.shift_right (Terms.load Instr.word (at_home home 0)) (Terms.number 31))
+
+abbrev pub extend : Span → Home → Command
+extend eight home = store Instr.word (at_home home 4) (sign_of home)
+extend _ home = nothing
+
+mod _ {i : Implementation} {places : Places} {b : Core} {image : ℕ → ℕ}
+    (ground : Ground i b.system b.regs places) (base : ℕ) where
+  zero_more : (v : Word) (size : Size) → (v ⊞ Bits.word (0 * bytes_of size)).val ≡ v.val
+  unfolding Bits.◌⊞◌ Bits.of
+  zero_more v size = omega (Bits.val-lt {n = 32} v)
+
+  word_small : (size : Size) (n : ℕ)
+      → n < 256 ^ bytes_of size
+      → (Bits.word (n % 256 ^ bytes_of size)).val ≡ n
+  unfolding Bits.of
+  word_small Instr.byte n small = omega small
+  word_small Instr.half n small = omega small
+  word_small Instr.word n small = omega small
+
+  pub takes : (size : Size) (address : Term) (x : Here) (w : World) (a : ℕ)
+      → depth address ≤ 8
+      → Loaded places image w
+      → Ready places image x.pc.val
+          (code Assembly.t0 address ++ [ device true size Assembly.t0 Assembly.t0 ])
+      → Readable base w.bytes places.ram address
+      → x.general.g11.val ≡ base
+      → value base w.bytes address ≡ a
+      → covers places.devices a (bytes_of size) ≡ true
+      → a % bytes_of size ≡ 0
+      → w.answers w.touched a (bytes_of size) < 256 ^ bytes_of size
+      → Leads i places b x w
+          (x.pc.val
+            + all_bytes (code Assembly.t0 address ++ [ device true size Assembly.t0 Assembly.t0 ]))
+          (record w {
+            touched = took a (bytes_of size) (w.answers w.touched a (bytes_of size)) ∷ w.touched;
+          })
+          λ y.
+            (upper y ≡ upper x) × ((val y Assembly.t0).val ≡ w.answers w.touched a (bytes_of size))
+  takes size address x w a few loaded ready reads is a_is inside even small =
+      in_turn {image = image} (code Assembly.t0 address) _ x
+        (λ y. Computed x y Assembly.t0 (value base w.bytes address)) _ ready
+        (λ ready.
+          evaluates {b = b} ground w loaded base address Assembly.t0 x (omega few) ready reads is)
+        λ y made ready. once y made ready
+    where
+      op : Op
+      op = device true size Assembly.t0 Assembly.t0
+
+      touch : ℕ → World
+      touch a = record w {
+        touched = took a (bytes_of size) (w.answers w.touched a (bytes_of size)) ∷ w.touched;
+      }
+
+      once : (y : Here)
+          → Computed x y Assembly.t0 (value base w.bytes address)
+          → Ready places image y.pc.val [ op ]
+          → Leads i places b y w (y.pc.val + all_bytes [ op ]) (touch a) λ z.
+            (upper z ≡ upper x) × ((val z Assembly.t0).val ≡ w.answers w.touched a (bytes_of size))
+      once y made (coded, fits, _) =
+          let here : (val y Assembly.t0 ⊞ Bits.word (0 * bytes_of size)).val ≡ a =
+            zero_more (val y Assembly.t0) size ∙ made.is ∙ a_is in
+          record {
+            steps = 1;
+            y = (does op y w).0;
+            goes = subst (Goes i places b 1 y w (does op y w).0) (ap touch here) (
+                one_step {b = b} ground op y w loaded coded fits
+                  (ap (λ n. covers places.devices n (bytes_of size)) here ∙ inside,
+                    ap (λ n. n % bytes_of size) here ∙ even));
+            there = goes_past {b = b} {image = image} ground op y w tt coded ∙ omega;
+            holds = (put_upper (past false y) Assembly.t0 _ ∙ made.above,
+                ap (λ (v : Word). v.val) (put_same (past false y) Assembly.t0 _)
+                  ∙ ap
+                      (λ n.
+                        (Bits.word
+                          (w.answers w.touched n (bytes_of size) % 256 ^ bytes_of size)).val)
+                      here
+                  ∙ word_small size (w.answers w.touched a (bytes_of size)) small);
+          }
+
+  pub gives : (size : Size) (address what : Term) (x : Here) (w : World) (a n : ℕ)
+      → depth address ≤ 8
+      → depth what ≤ 7
+      → Loaded places image w
+      → Ready places image x.pc.val (
+          code Assembly.t0 address
+          ++ (code Assembly.t1 what ++ [ device false size Assembly.t1 Assembly.t0 ]))
+      → Readable base w.bytes places.ram address
+      → Readable base w.bytes places.ram what
+      → x.general.g11.val ≡ base
+      → value base w.bytes address ≡ a
+      → value base w.bytes what ≡ n
+      → covers places.devices a (bytes_of size) ≡ true
+      → a % bytes_of size ≡ 0
+      → n < 256 ^ bytes_of size
+      → Leads i places b x w
+          (x.pc.val
+            + all_bytes (
+                code Assembly.t0 address
+                ++ (code Assembly.t1 what ++ [ device false size Assembly.t1 Assembly.t0 ])))
+          (record w { touched = gave a (bytes_of size) n ∷ w.touched })
+          λ y. upper y ≡ upper x
+  gives size address what x w a n few few' loaded ready reads reads' is a_is n_is inside even
+        small =
+      in_turn {image = image} (code Assembly.t0 address) _ x
+        (λ y. Computed x y Assembly.t0 (value base w.bytes address)) _ ready
+        (λ ready.
+          evaluates {b = b} ground w loaded base address Assembly.t0 x (omega few) ready reads is)
+        λ y made ready.
+          in_turn {image = image} (code Assembly.t1 what) [ op ] y
+            (λ z. Computed y z Assembly.t1 (value base w.bytes what)) _ ready
+            (λ ready.
+              evaluates {b = b} ground w loaded base what Assembly.t1 y (omega few') ready reads'
+                (ap (λ u. u.g11.val) made.above ∙ is))
+            λ z other ready.
+              once z (other.above ∙ made.above)
+                (ap (λ (v : Word). v.val) (other.below Assembly.t0 omega) ∙ made.is ∙ a_is)
+                (other.is ∙ n_is) ready
+    where
+      op : Op
+      op = device false size Assembly.t1 Assembly.t0
+
+      touch : (a n : ℕ) → World
+      touch a n = record w {
+        touched = gave a (bytes_of size) (n % 256 ^ bytes_of size) ∷ w.touched;
+      }
+
+      once : (z : Here)
+          → upper z ≡ upper x
+          → (val z Assembly.t0).val ≡ a
+          → (val z Assembly.t1).val ≡ n
+          → Ready places image z.pc.val [ op ]
+          → Leads i places b z w
+              (z.pc.val + all_bytes [ op ])
+              (record w { touched = gave a (bytes_of size) n ∷ w.touched })
+              λ y. upper y ≡ upper x
+      once z above at_a at_n (coded, fits, _) =
+          let here : (val z Assembly.t0 ⊞ Bits.word (0 * bytes_of size)).val ≡ a =
+            zero_more (val z Assembly.t0) size ∙ at_a in
+          record {
+            steps = 1;
+            y = (does op z w).0;
+            goes =
+                subst (Goes i places b 1 z w (does op z w).0)
+                  ((λ j. touch (here j) (at_n j))
+                    ∙ ap (λ m. record w { touched = gave a (bytes_of size) m ∷ w.touched })
+                        (mod-eq_of_lt small))
+                  (one_step {b = b} ground op z w loaded coded fits
+                    (ap (λ n. covers places.devices n (bytes_of size)) here ∙ inside,
+                      ap (λ n. n % bytes_of size) here ∙ even));
+            there = goes_past {b = b} {image = image} ground op z w tt coded ∙ omega;
+            holds = above;
+          }
+
+  -- R0 goes to the first word of a home.
+  pub keeps : (home : Home) (x : Here) (w : World) (a v : ℕ)
+      → Loaded places image w
+      → Ready places image x.pc.val (keep_code home)
+      → x.general.g11.val ≡ base
+      → base + home.offset ≡ a
+      → (val x Assembly.t0).val ≡ v
+      → covers places.ram a 4 ≡ true
+      → Leads i places b x w
+          (x.pc.val + all_bytes (keep_code home))
+          (with_bytes w (write_number w.bytes a 4 v))
+          λ y. upper y ≡ upper x
+  keeps home x w a v loaded ready is a_is v_is inside =
+      let small : a < 2 ^ 32 = omega ((covered places.ram a 4 inside).1, ground.ram_fits) in
+      in_turn {image = image} (code Assembly.t1 (at_home home 0)) _ x
+        (λ y. Computed x y Assembly.t1 (value base w.bytes (at_home home 0))) _ ready
+        (λ ready.
+          evaluates {b = b} ground w loaded base (at_home home 0) Assembly.t1 x omega ready tt is)
+        λ y made ready.
+          holding (λ z same. ap upper same ∙ made.above)
+            (stores {b = b} ground Instr.word Assembly.t0 Assembly.t1 0 y w a v loaded ready
+              (omega (made.is, a_is, small))
+              (ap (λ (v : Word). v.val) (made.below Assembly.t0 omega) ∙ v_is) inside)
