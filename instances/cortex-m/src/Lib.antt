@@ -1,6 +1,6 @@
--- The shared definitions for Cortex-M (Armv8-M Mainline). `Hardware` is assumed. The rest is proved.
+-- The shared definitions for Cortex-M (Armv8-M Mainline), proved against `arm-model`.
 
-pub mod Hardware
+pub mod Rules
 pub mod Vectors
 pub mod Protection
 pub mod Priorities

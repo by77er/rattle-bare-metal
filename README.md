@@ -4,16 +4,16 @@ Definitions and proofs for running [Rattle](https://github.com/anthropics/rattle
 
 This is a research project. It is unofficial, isn't affiliated with Anthropic, and isn't meant for production.
 
-**Status:** the shared definitions and their laws are proved. Interrupt tables, masking and memory protection are proved to fit x86-64 and Cortex-M, and device registers to fit the platform calls of Rattle's semantics. For Cortex-M, what the processor does is still assumed.
+**Status:** the shared definitions and their laws are proved. Interrupt tables, masking and memory protection are proved to fit x86-64 and Cortex-M, and device registers to fit the platform calls of Rattle's semantics. The proofs are about formal models: Rattle's own for x86, and [`arm-model`](arm-model) for Cortex-M, which no real chip has been compared with yet.
 
 | Folder | Holds | State |
 |---|---|---|
 | [`docs`](docs) | [The design](docs/DESIGN.md) of the shared definitions | being kept up to date |
 | [`shared`](shared) | Memory maps, tables in memory, handlers, device registers, startup and masking, for any processor | first version, proved |
 | [`instances/x86-64`](instances/x86-64) | The same for x86-64, proved against Rattle's own x86 model | interrupts and page tables |
-| [`instances/cortex-m`](instances/cortex-m) | The same for Cortex-M, to be proved against `arm-model` | vectors, MPU and masking, from assumed hardware rules |
+| [`instances/cortex-m`](instances/cortex-m) | The same for Cortex-M, proved against `arm-model` | vectors, reset, MPU and masking |
 | [`platform`](platform) | Device registers as calls of Rattle's platform | first version, proved against Rattle's own machine |
-| [`arm-model`](arm-model) | A formal model of Cortex-M processors and the RP2350 | being written |
+| [`arm-model`](arm-model) | A formal model of Cortex-M processors and the RP2350 | first version, tested against simulators |
 | [`lowering`](lowering) | Compiling Rattle to Thumb, with a proof | later |
 
 `shared` imports no processor, and `platform` only Rattle's semantics. An instance imports `shared` and one processor model. `lowering` will import all three.
@@ -43,8 +43,9 @@ Releases follow [semantic versioning](https://semver.org). AnTT's project files 
 | `shared` | 0.1.0 | `shared-v0.1.0` | |
 | `platform` | 0.1.0 | `platform-v0.1.0` | `shared` 0.1 |
 | `instances/x86-64` | 0.1.0 | `x86-64-v0.1.0` | `shared` 0.1 |
-| `instances/cortex-m` | none yet, while it rests on assumed hardware rules | | `shared` 0.1 |
-| `arm-model`, `lowering` | none yet | | |
+| `instances/cortex-m` | 0.1.0 | `cortex-m-v0.1.0` | `shared` 0.1, `arm-model` 0.1 |
+| `arm-model`, as a whole | 0.1.0 | `arm-model-v0.1.0` | |
+| `lowering` | none yet | | |
 
 While a version is 0.x, a minor release (0.1 → 0.2) may break what uses it, and a patch release (0.1.0 → 0.1.1) only fixes. The public API is a library's public definitions and the statements of its public theorems. These are breaking changes:
 

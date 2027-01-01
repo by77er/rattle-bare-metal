@@ -1,17 +1,134 @@
 -- The vector table: 4 bytes for each exception number. Entry 0 isn't a handler, but the first stack
--- pointer.
+-- pointer. The model's processor then starts the handler that the table gives.
 
+use ArmM.Base.Bits
+use ArmM.Base.List
+from ArmM.Config.Arch use Arch
+use ArmM.Exception.Entry
+from ArmM.Exception.Entry use Link
+use ArmM.Exception.Priority
+from ArmM.Exception.Priority use Exception
+use ArmM.Machine.Prog
+from ArmM.Machine.Prog use Prog, ask, done
+use ArmM.Machine.Protection
+from ArmM.Machine.Request use Answer, Request
+from ArmM.Machine.Sem use Implementation, change_regs
+use ArmM.Reset
+use ArmM.State.Banked
+from ArmM.State.Core use Activity, Core
+use ArmM.State.Regs
+from ArmM.State.Regs use General, Regs, Stacks
+from ArmM.State.System use System
 from Bare.Codec use Word, from_bytes, word_codec
 from Bare.Handlers use Dispatch, Installs
 from Bare.Table use HoldsTable, Memory, get_or-tabulate, length-tabulate, read, reads_word, tabulate
-from BareCortexM.Hardware use first_stack, table_address, thumb_target, vector
 from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
 from native.Bool use eqb
-from native.List use get_or, length
-from std.Bool use cond
+from native.List use get_or
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
 from std.List use List, ◌∷◌
-from std.Option use none, some
-from std.Path use ap, ◌∙◌, ◌≡◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+-- ## Runs of the model
+
+-- Whatever the answers are, as long as they are honest, the program doesn't end early, and what it
+-- comes to is good.
+pub data Leads {A : Type 0} (honest : (q : Request) → Answer q → Type 0) (good : A → Type 0)
+    : Prog A → Type 0 where
+  comes_to : {a : A} → good a → Leads honest good (done a)
+  asked : {q : Request} {k : Answer q → Prog A}
+      → ((a : Answer q) → honest q a → Leads honest good (k a))
+      → Leads honest good (ask q k)
+
+pub leads_on :
+    {A B : Type 0} {honest : (q : Request) → Answer q → Type 0} {good : A → Type 0}
+    {good' : B → Type 0} {p : Prog A} {f : A → Prog B}
+    → Leads honest good p
+    → ((a : A) → good a → Leads honest good' (f a))
+    → Leads honest good' (Prog.bind p f)
+unfolding Prog.bind
+leads_on (comes_to {a} h) k = k a h
+leads_on (asked h) k = asked λ a honest. leads_on (h a honest) k
+
+-- Reads get what memory holds. Nothing is asked of other answers.
+abbrev pub from_memory : Memory → (q : Request) → Answer q → Type 0
+from_memory m = elim [
+  | Request.read x ↦ λ a. a ≡ some (from_bytes (read m x.address.val x.size))
+  | _ ↦ λ _. Unit {0}
+]
+
+-- Hiding or blurring registers leaves the system registers alone.
+blurs : (m : Memory) (all : Bool) (i : Implementation) (c : Core)
+    → Leads (from_memory m) (λ r. r.1.system ≡ c.system) (Entry.blur_registers all i c)
+unfolding Entry.blur_registers Prog.bind
+blurs m true i c = asked λ _ _. asked λ _ _. asked λ _ _. asked λ _ _. asked λ _ _. asked λ _ _.
+    asked λ _ _. asked λ _ _.
+      asked λ _ _. asked λ _ _. asked λ _ _. asked λ _ _. asked λ _ _. asked λ _ _. comes_to refl
+blurs m false i c =
+    asked λ _ _. asked λ _ _. asked λ _ _. asked λ _ _. asked λ _ _. asked λ _ _. comes_to refl
+
+hides : (m : Memory) (b all : Bool) (f : Regs → Regs) (i : Implementation) (c : Core)
+    → Leads
+        (from_memory m)
+        (λ r. r.1.system ≡ c.system)
+        (cond b (change_regs f) (Entry.blur_registers all) i c)
+hides m true all f i c = comes_to refl
+hides m false all f i c = blurs m all i c
+
+both_at : {A : Type 0} (a : A) (secure : Bool) → Banked.at (Banked.both a) secure ≡ a
+both_at a true = refl
+both_at a false = refl
+
+-- In the state that a processor starts in, its table isn't out of its reach.
+own_side : (i : Implementation) (s : System) (at : Bits.Word)
+    → (not i.arch.security && (Protection.attribute i s false i.arch.security at).to_secure) ≡ false
+unfolding Protection.attribute
+own_side i s at = go i.arch.security refl
+  where
+    go : (security : Bool) {x y : Protection.Attribution}
+        → x.to_secure ≡ false
+        → (not security && (cond (not security) x y).to_secure) ≡ false
+    go true _ = refl
+    go false h = h
+
+-- What is written to a stack pointer is what it then holds, but for its two lowest bits.
+sets_stack : (r : Regs) (x : Bits.Word)
+    → Regs.sp_of (Regs.set_sp_of r r.secure x) r.secure ≡ Bits.word (x.val / 4 * 4)
+unfolding Regs.set_sp_of
+sets_stack r x = go r.stacks r.secure (Regs.uses_process r r.secure)
+  where
+    aligned : Bits.Word
+    aligned = Bits.word (x.val / 4 * 4)
+
+    go : (b : Banked.Banked Stacks) (secure uses : Bool)
+        → let s : Stacks = Banked.at b secure in
+          let t : Stacks =
+            Banked.at
+              (Banked.put b secure
+                (cond uses (record s { process = aligned }) (record s { main = aligned })))
+              secure in
+          cond uses t.process t.main ≡ aligned
+    go b true true = refl
+    go b true false = refl
+    go b false true = refl
+    go b false false = refl
+
+none_over : {A : Type 0} (width first : ℕ) (f : ℕ → A → A) (a : A) → List.over width first 0 f a ≡ a
+unfolding List.over
+none_over zero first f a = refl
+none_over (suc width) first f a = refl
+
+-- After a reset nothing is pending.
+quiet : (a : Arch) (at : Bits.Word) → Priority.due a (Reset.initial_system a at) ≡ none
+unfolding Priority.due Reset.initial_system List.over
+quiet a at =
+    ap
+      (λ (found : Option (Exception × ℕ)). elim found as (λ _. Option Exception) [
+        | none ↦ none
+        | some x ↦ some x.0
+      ])
+      (none_over a.interrupts 16 _ none)
 
 -- ## The table
 
@@ -25,10 +142,14 @@ pub record Vectors : Type 0 where
   pub is_even : (number : ℕ) → handler number % 2 ≡ 0
   pub is_address : (number : ℕ) → suc (handler number) < 2 ^ 32
 
-pub record Exception (last : ℕ) : Type 0 where
+pub record Listed (last : ℕ) : Type 0 where
   pub number : ℕ
   pub is_handled : 0 < number
   pub is_listed : number ≤ last
+
+-- Bit 0 of a vector says that the handler is Thumb code, and isn't part of its address.
+abbrev pub thumb_target : (vector : ℕ) → Option ℕ
+thumb_target vector = cond (eqb (vector % 2) 1) (some (vector - 1)) none
 
 mod _ (vectors : Vectors) where
   abbrev pub handler_word : (number : ℕ) → Word 4
@@ -42,7 +163,7 @@ mod _ (vectors : Vectors) where
       let odd : suc (vectors.handler n) % 2 ≡ 1 = omega (vectors.is_even n) in
       ap (λ x. cond (eqb x 1) (some (suc (vectors.handler n) - 1)) none) odd ∙ ap some omega
 
-  pub dispatch : Dispatch (Exception vectors.last) (Word 4)
+  pub dispatch : Dispatch (Listed vectors.last) (Word 4)
   dispatch = record {
     codec = word_codec 4 omega;
     entry_of = λ e. e.number;
@@ -50,7 +171,7 @@ mod _ (vectors : Vectors) where
   }
 
   entry_for :
-      (e : Exception vectors.last) → get_or entries e.number vectors.stack ≡ handler_word e.number
+      (e : Listed vectors.last) → get_or entries e.number vectors.stack ≡ handler_word e.number
   unfolding entries
   entry_for e = go e.number e.is_handled e.is_listed
     where
@@ -66,27 +187,145 @@ mod _ (vectors : Vectors) where
     leads_to = λ e. ap (λ (w : Word 4). thumb_target w.value) (entry_for e) ∙ marked e.number;
   }
 
-  -- ## What the processor does with it
+  -- ## What the model does with it
 
   mod _ (m : Memory) (base : ℕ) (holds : HoldsTable (word_codec 4 omega) m base entries)
-      (is_aligned : base % 128 ≡ 0) where
-    place : table_address base ≡ base
-    place = omega is_aligned
-
-    vector_is :
-        (n : ℕ) → n < length entries → vector m base n ≡ (get_or entries n vectors.stack).value
-    vector_is n less =
-        ap (λ a. from_bytes (read m (a + 4 * n) 4)) place
-        ∙ reads_word 4 omega m base entries holds n vectors.stack less
-
-    -- With the table's address in the register, each exception starts its handler.
-    pub enters_handler : (e : Exception vectors.last)
-        → thumb_target (vector m base e.number) ≡ some (vectors.handler e.number)
-    unfolding installs
-    enters_handler e =
-        ap thumb_target (vector_is e.number (installs.has_entry e)) ∙ installs.leads_to e
-
-    -- And a reset sets the stack pointer.
-    pub starts_on_stack : first_stack m base ≡ vectors.stack.value
+      (fits : base + 4 * suc vectors.last ≤ 2 ^ 32) where
+    word_at : (n : ℕ)
+        → n ≤ vectors.last
+        → from_bytes (read m (Bits.word (base + 4 * n)).val 4)
+          ≡ (get_or entries n vectors.stack).value
     unfolding entries
-    starts_on_stack = ap (λ x. x / 4 * 4) (vector_is 0 omega) ∙ omega vectors.stack_is_aligned
+    word_at n listed =
+        ap (λ a. from_bytes (read m a 4))
+          (Bits.val-of-small 32 (base + 4 * n) (omega (fits, listed)))
+        ∙ reads_word 4 omega m base entries holds n vectors.stack
+            (omega (listed, length-tabulate 1 vectors.last handler_word))
+
+    goes_to : (n : ℕ)
+        → (Bits.word ((Bits.word (suc (vectors.handler n))).val / 2 * 2)).val ≡ vectors.handler n
+    goes_to n =
+        let whole = Bits.val-of-small 32 (suc (vectors.handler n)) (vectors.is_address n) in
+        ap (λ x. (Bits.word (x / 2 * 2)).val) whole
+        ∙ ap (λ x. (Bits.word x).val)
+            (let even : suc (vectors.handler n) / 2 * 2 ≡ vectors.handler n =
+                omega (vectors.is_even n) in
+              even)
+        ∙ Bits.val-of-small 32 (vectors.handler n) (omega (vectors.is_address n))
+
+    is_thumb : (n : ℕ) → Bits.bit (Bits.word (suc (vectors.handler n))) 0 ≡ true
+    unfolding Bits.bit
+    is_thumb n =
+        ap (λ x. eqb (x / 2 ^ 0 % 2) 1)
+          (Bits.val-of-small 32 (suc (vectors.handler n)) (vectors.is_address n))
+        ∙ ap (λ x. eqb x 1)
+            let odd : suc (vectors.handler n) / 2 ^ 0 % 2 ≡ 1 = omega (vectors.is_even n) in odd
+
+    on_stack : (Bits.word ((Bits.word vectors.stack.value).val / 4 * 4)).val ≡ vectors.stack.value
+    on_stack =
+        ap (λ x. (Bits.word (x / 4 * 4)).val)
+          (Bits.val-of-small 32 vectors.stack.value vectors.stack.fits)
+        ∙ ap (λ x. (Bits.word x).val)
+            (let whole : vectors.stack.value / 4 * 4 ≡ vectors.stack.value =
+                omega vectors.stack_is_aligned in
+              whole)
+        ∙ Bits.val-of-small 32 vectors.stack.value vectors.stack.fits
+
+    -- The processor reads the word of an exception that the table lists.
+    reads_vector : (i : Implementation) (c : Core) (e : Exception)
+        → e.number ≤ vectors.last
+        → (Banked.at c.system.vectors e.secure).val ≡ base
+        → (not e.secure
+            && (Protection.attribute i c.system false e.secure
+                (Bits.word (base + 4 * e.number))).to_secure)
+          ≡ false
+        → Leads
+            (from_memory m)
+            (λ r.
+              (r.0 ≡ some (Bits.word (get_or entries e.number vectors.stack).value)) × (r.1 ≡ c))
+            (Entry.read_vector e i c)
+    unfolding Entry.read_vector Prog.bind
+    reads_vector i c e listed at reachable =
+        rw (at, reachable)
+          (asked λ a honest.
+            rw honest (comes_to (ap (λ v. some (Bits.word v)) (word_at e.number listed), refl)))
+
+    -- Going to the handler of the most urgent exception, after the frame is saved.
+    enters_handler :
+        (i : Implementation) (c : Core) (e : Exception) (attempts : ℕ) (tail : Bool) (l : Link)
+        → 0 < e.number
+        → e.number ≤ vectors.last
+        → (Banked.at c.system.vectors e.secure).val ≡ base
+        → (not e.secure
+            && (Protection.attribute i c.system false e.secure
+                (Bits.word (base + 4 * e.number))).to_secure)
+          ≡ false
+        → (i.arch.security && l.from_secure && not e.secure) ≡ false
+        → c.activity ≡ Activity.running
+        → Priority.due i.arch c.system ≡ some e
+        → Leads
+            (from_memory m)
+            (λ r.
+              (r.1.regs.pc.val ≡ vectors.handler e.number)
+              × (r.1.regs.thumb ≡ true)
+              × (r.1.regs.exception ≡ e.number)
+              × (r.1.regs.secure ≡ e.secure))
+            (Entry.take (suc attempts) tail l i c)
+    unfolding Entry.take Prog.bind
+    enters_handler i c e attempts tail l handled listed at reachable same_side running due =
+        rw (running, due, same_side)
+          (leads_on (hides m _ _ _ i _) λ r same.
+            leads_on
+              (reads_vector i r.1 e listed (ap (λ s. (Banked.at s.vectors e.secure).val) same ∙ at)
+                (ap
+                    (λ s.
+                      not e.secure
+                      && (Protection.attribute i s false e.secure
+                          (Bits.word (base + 4 * e.number))).to_secure)
+                    same
+                  ∙ reachable))
+              λ v found.
+                rw
+                  (found.0
+                    ∙ ap (λ (w : Word 4). some (Bits.word w.value))
+                        (entry_for
+                          (record { number = e.number; is_handled = handled; is_listed = listed })))
+                  (comes_to (goes_to e.number, is_thumb e.number, refl, refl)))
+
+    -- After a reset, the processor takes its stack pointer from entry 0 and starts at the handler
+    -- of exception 1.
+    starts : (i : Implementation) (at : Bits.Word) (general : General) (floats : List Bits.Word)
+        → 1 ≤ vectors.last
+        → at.val ≡ base
+        → Leads
+            (from_memory m)
+            (λ r.
+              ((Regs.sp_of r.1.regs r.1.regs.secure).val ≡ vectors.stack.value)
+              × (r.1.regs.pc.val ≡ vectors.handler 1)
+              × (r.1.regs.thumb ≡ true)
+              × (Priority.due i.arch r.1.system ≡ none))
+            (Reset.start i (Reset.initial i.arch at general floats))
+    unfolding Reset.start Reset.initial Prog.bind Reset.initial_system entries Regs.set_sp_of
+    starts i at general floats some_handler place =
+        let secure : Bool = i.arch.security in
+        let first : Exception = record { number = 0; secure = secure } in
+        let second : Exception = record { number = 1; secure = secure } in
+        let c : Core = Reset.initial i.arch at general floats in
+        let here : (Banked.at c.system.vectors secure).val ≡ base =
+          ap (λ (w : Bits.Word). w.val) (both_at at secure) ∙ place in
+        leads_on (reads_vector i c first omega here (own_side i c.system _)) λ sp found_sp.
+          leads_on
+            (reads_vector i sp.1 second some_handler
+              (ap (λ (d : Core). (Banked.at d.system.vectors secure).val) found_sp.1 ∙ here)
+              (own_side i sp.1.system _))
+            λ pc found_pc.
+              rw (found_sp.0,
+                  found_pc.0
+                    ∙ ap (λ (w : Word 4). some (Bits.word w.value))
+                        (entry_for
+                          (record { number = 1; is_handled = omega; is_listed = some_handler })),
+                  found_pc.1, found_sp.1)
+                (comes_to
+                  (ap (λ (w : Bits.Word). w.val) (sets_stack c.regs (Bits.word vectors.stack.value))
+                      ∙ on_stack,
+                    goes_to 1, is_thumb 1, quiet i.arch at))

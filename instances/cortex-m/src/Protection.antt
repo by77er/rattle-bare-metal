@@ -1,16 +1,35 @@
--- A memory map as MPU regions, and that the MPU then enforces it.
+-- A memory map as MPU regions, and that the model's MPU then enforces it.
 
+use ArmM.Base.Bits
+from ArmM.Config.Arch use Arch
+use ArmM.Exception.Priority
+use ArmM.Machine.Memory
+from ArmM.Machine.Memory use Origin
+from ArmM.Machine.Prog use Fault, SecurityFault
+use ArmM.Machine.Protection
+from ArmM.Machine.Protection use Wish, default_runs, within
+from ArmM.Machine.Request use MemoryType
+from ArmM.Machine.Sem use Implementation
+use ArmM.State.Banked
+from ArmM.State.Core use Core
+use ArmM.State.System
 from Bare.Map use Region, apart, apart_from_all, contains, disjoint, look_up
 from Bare.View use Access, Enforces, Kind, Rights, allows, executing, permits, reading, writing
-from BareCortexM.Hardware use
-    RegionRegisters, is_unchecked, matches, matching, protection, region_allows
-from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌
+from BareCortexM.Rules use
+    IsOn, RegionRegisters, decide, is_unchecked, matches, matching, model_checks, model_view,
+    numbers, protection, region_allows, wish
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
 from native.Bool use eqb, leb, ltb
 from native.List use replicate
 from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
-from std.List use List, [], ◌∷◌
-from std.Option use Option, none, some
+from std.List use List, [], map, ◌∷◌
+from std.Option use none, some
 from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- Code runs only from these two ranges, whatever the regions say: the model goes by the default map.
+pub data CanRun (region : Region Rights) : Type 0 where
+  in_low : region.start + region.size ≤ 0x40000000 → CanRun region
+  in_middle : 0x60000000 ≤ region.start → region.start + region.size ≤ 0xa0000000 → CanRun region
 
 -- What an MPU region can say: whole blocks of 32 bytes, at least one, that can be read. It has no
 -- way to forbid reads alone.
@@ -19,6 +38,8 @@ pub record IsRegion (region : Region Rights) : Type 0 where
   pub is_blocks : region.size % 32 ≡ 0
   pub is_some : 0 < region.size
   pub is_readable : region.what.reads ≡ true
+  pub fits : region.start + region.size ≤ 2 ^ 32
+  pub can_run : region.what.executes ≡ true → CanRun region
 
 abbrev pub AreRegions : List (Region Rights) → Type 0
 AreRegions [] = Unit {0}
@@ -102,18 +123,32 @@ matches_region k small r is a =
     ap
       (λ x.
         eqb x 1
-        && leb ((registers_for k r).rbar / 32 * 32) a
-        && leb a ((registers_for k r).rlar / 32 * 32 + 31))
+        && within ((registers_for k r).rbar / 32 * 32) ((registers_for k r).rlar / 32 * 32 + 31) a)
       high.0
     ∙ ap (λ x. leb x a && leb a ((registers_for k r).rlar / 32 * 32 + 31)) low.0
     ∙ ap (λ x. leb r.start a && leb a x) high.1
     ∙ ap (λ x. leb r.start a && x) (last_or_end a r.start r.size is.is_some)
 
+runs_there : (r : Region Rights)
+    → IsRegion r
+    → (a : ℕ) → contains r a ≡ true
+    → (r.what.executes && default_runs a) ≡ r.what.executes
+runs_there r is a here = go r.what.executes is.can_run
+  where
+    go : (runs : Bool) → (runs ≡ true → CanRun r) → (runs && default_runs a) ≡ runs
+    go false _ = refl
+    go true can = by (can refl)
+      where
+        by : CanRun r → default_runs a ≡ true
+        by (in_low low) = grind only (here, low)
+        by (in_middle low high) = grind only (here, low, high)
+
 allows_same : (k : ℕ) (r : Region Rights)
     → IsRegion r
-    → (access : Access) → region_allows (registers_for k r) access ≡ allows r.what access
+    → (a : ℕ) → contains r a ≡ true
+    → (access : Access) → region_allows (registers_for k r) access a ≡ allows r.what access
 unfolding registers_for
-allows_same k r is access =
+allows_same k r is a here access =
     let low =
       base_bits r.start (bit (not r.what.writes)) (bit r.what.is_shared) (bit (not r.what.executes))
         is.starts_a_block (bit-lt _) (bit-lt _) (bit-lt _) in
@@ -121,13 +156,15 @@ allows_same k r is access =
       ap (λ x. eqb x 1) low.2 ∙ is_set r.what.is_shared in
     let writes : eqb ((registers_for k r).rbar / 4 % 2) 0 ≡ r.what.writes =
       ap (λ x. eqb x 0) low.1 ∙ is_clear r.what.writes in
-    let runs : eqb ((registers_for k r).rbar % 2) 0 ≡ r.what.executes =
-      ap (λ x. eqb x 0) low.3 ∙ is_clear r.what.executes in
+    let runs : (eqb ((registers_for k r).rbar % 2) 0 && default_runs a) ≡ r.what.executes =
+      ap (λ x. eqb x 0 && default_runs a) low.3
+      ∙ ap (λ b. b && default_runs a) (is_clear r.what.executes)
+      ∙ runs_there r is a here in
     ap
       (λ x.
         (access.is_privileged || x)
         && allowed_kind access.kind true (eqb ((registers_for k r).rbar / 4 % 2) 0)
-            (eqb ((registers_for k r).rbar % 2) 0))
+            (eqb ((registers_for k r).rbar % 2) 0 && default_runs a))
       reaches
     ∙ λ i.
         (access.is_privileged || r.what.is_shared)
@@ -163,20 +200,12 @@ no_match attributes r (s ∷ regions) unused a small (is, are) far here =
       miss
     ∙ no_match attributes r regions unused a small are rest here
 
-abbrev decide : List RegionRegisters → Access → (address : ℕ) → Option ℕ
-decide found access a = elim found [
-  | [] ↦ none
-  | [ r ] ↦ cond (region_allows r access) (some a) none
-  | _ ∷ _ ∷ _ ↦ none
-]
-
 checks_map : (attributes : Rights → ℕ)
     → ((x : Rights) → attributes x < 8)
     → (regions : List (Region Rights)) (unused : ℕ) → disjoint regions ≡ true
     → AreRegions regions
     → (access : Access) (a : ℕ)
-    → decide (matching (settings attributes regions unused) a) access a
-      ≡ cond (permits regions access a) (some a) none
+    → decide (matching (settings attributes regions unused) a) access a ≡ permits regions access a
 unfolding settings
 checks_map attributes small [] unused _ _ access a = ap (λ l. decide l access a) (none_off unused a)
 checks_map attributes small (r ∷ regions) unused apart (is, are) access a =
@@ -192,12 +221,10 @@ checks_map attributes small (r ∷ regions) unused apart (is, are) access a =
     Goal : (matched inside : Bool) → Type 0
     Goal matched inside =
         decide (cond matched (registers_for k r ∷ matching rest a) (matching rest a)) access a
-        ≡ cond
-            (elim (cond inside (some r.what) (look_up regions a)) as (λ _. Bool) [
-              | none ↦ false
-              | some rights ↦ allows rights access
-            ])
-            (some a) none
+        ≡ elim (cond inside (some r.what) (look_up regions a)) as (λ _. Bool) [
+          | none ↦ false
+          | some rights ↦ allows rights access
+        ]
 
     same : matches (registers_for k r) a ≡ contains r a
     same = matches_region k (small r.what) r is a
@@ -209,19 +236,130 @@ checks_map attributes small (r ∷ regions) unused apart (is, are) access a =
     go _ true here =
         let alone : matching rest a ≡ [] =
           no_match attributes r regions unused a small are (grind_qf only apart) here in
-        rw (same ∙ here, here, alone)
-          (ap (λ (b : Bool). cond b (some a) none) (allows_same k r is access))
+        rw (same ∙ here, here, alone) (allows_same k r is a here access)
     go others false away = rw (same ∙ away, away) others
 
--- The MPU enforces the map, on all addresses that it checks. `unused` regions are off, so that a
--- setting left by earlier code can't add to the map.
-pub enforces_map : (attributes : Rights → ℕ)
+-- ## In the model
+
+abbrev pub as_region : RegionRegisters → System.Region
+as_region r = record { base = Bits.word r.rbar; limit = Bits.word r.rlar }
+
+-- The registers are words, so nothing is cut off.
+holds_registers : (k : ℕ)
+    → k < 8
+    → (r : Region Rights) → IsRegion r
+    → numbers (as_region (registers_for k r)) ≡ registers_for k r
+unfolding registers_for
+holds_registers k small r is =
+    let w = bit-lt (not r.what.writes) in
+    let u = bit-lt r.what.is_shared in
+    let x = bit-lt (not r.what.executes) in
+    λ i. record {
+      rbar =
+          Bits.val-of-small 32 (registers_for k r).rbar
+            (omega (w, u, x, is.fits, is.is_some, is.is_blocks, is.starts_a_block)) i;
+      rlar =
+          Bits.val-of-small 32 (registers_for k r).rlar
+            (omega (small, is.fits, is.is_some, is.is_blocks)) i;
+    }
+
+read_back : (attributes : Rights → ℕ)
     → ((x : Rights) → attributes x < 8)
+    → (regions : List (Region Rights)) (unused : ℕ) → AreRegions regions
+    → map numbers (map as_region (settings attributes regions unused))
+      ≡ settings attributes regions unused
+unfolding settings off replicate Bits.of
+read_back attributes small [] zero _ = refl
+read_back attributes small [] (suc n) _ = ap (λ l. off ∷ l) (read_back attributes small [] n tt)
+read_back attributes small (r ∷ regions) unused (is, are) =
+    ap (λ l. numbers (as_region (registers_for (attributes r.what) r)) ∷ l)
+      (read_back attributes small regions unused are)
+    ∙ ap (λ x. x ∷ settings attributes regions unused)
+        (holds_registers (attributes r.what) (small r.what) r is)
+
+-- With these registers, the model's MPU enforces the map, on all addresses that it checks. `unused`
+-- regions are off, so that a setting left by earlier code can't add to the map.
+pub enforces_map : (arch : Arch) (s : System.System) (negative from_secure : Bool)
+    → IsOn arch (Banked.at s.mpu from_secure) negative
+    → (attributes : Rights → ℕ) → ((x : Rights) → attributes x < 8)
     → (regions : List (Region Rights)) (unused : ℕ) → disjoint regions ≡ true
     → AreRegions regions
+    → (Banked.at s.mpu from_secure).regions ≡ map as_region (settings attributes regions unused)
     → Enforces
-        (λ a. is_unchecked a ≡ false)
-        (protection (settings attributes regions unused))
+        (λ a. (a < 2 ^ 32) × (is_unchecked a ≡ false))
+        (model_view arch s negative from_secure)
         regions
-enforces_map attributes small regions unused apart are access a _ =
-    checks_map attributes small regions unused apart are access a
+enforces_map arch s negative from_secure on attributes small regions unused apart are set access a
+      (low, checked) =
+    model_checks arch s negative from_secure on access a low checked
+    ∙ ap (λ l. protection l access a)
+        (ap (map numbers) set ∙ read_back attributes small regions unused are)
+    ∙ ap (λ b. cond b (some a) none) (checks_map attributes small regions unused apart are access a)
+
+-- ## Loads and stores
+
+-- Whether the access counts as one at a negative priority.
+abbrev pub acts_negative : Implementation → Core → Origin → Bool
+acts_negative i c o = elim o.negative [
+  | some b ↦ b
+  | none ↦ Priority.wants_negative i.arch c.system c.regs o.from_secure
+]
+
+-- The order in which `Memory.judge` counts faults, for an aligned access that the security units
+-- let through.
+verdict : (allowed is_device : Bool) (unaligned outside refused : Fault)
+    → cond
+        (allowed && is_device && false)
+        (some unaligned)
+        (cond false (some outside) (cond (not allowed) (some refused) none))
+      ≡ cond allowed none (some refused)
+verdict true true _ _ _ = refl
+verdict true false _ _ _ = refl
+verdict false _ _ _ _ = refl
+
+opened : {A : Type 0} (b c : Bool) (a x : A) → cond b (some a) none ≡ cond c (some a) none → b ≡ c
+opened true true a x e = refl
+opened true false a x e = absurd (cc only e)
+opened false true a x e = absurd (cc only e)
+opened false false a x e = refl
+
+-- So an aligned load or store that the security units let through is refused just if the map
+-- doesn't permit it, and then as a memory fault.
+pub loads_and_stores : (i : Implementation) (c : Core) (access : Access) (o : Origin) (a size : ℕ)
+    → (wish access).fetches ≡ false
+    → o.privileged ≡ access.is_privileged
+    → (not o.from_secure
+        && (Protection.attribute i c.system false o.from_secure (Bits.word a)).to_secure)
+      ≡ false
+    → (regions : List (Region Rights))
+    → Enforces
+        (λ a. (a < 2 ^ 32) × (is_unchecked a ≡ false))
+        (model_view i.arch c.system (acts_negative i c o) o.from_secure)
+        regions
+    → a < 2 ^ 32
+    → is_unchecked a ≡ false
+    → (Memory.judge i c (wish access).writes true o (Bits.word a) size).refusal
+      ≡ cond (permits regions access a) none (some (Fault.protection o.why (Bits.word a)))
+unfolding Memory.judge
+loads_and_stores i c access o a size loads privileged reachable regions enforces low checked =
+    let asked : Wish = record {
+      writes = (wish access).writes;
+      fetches = false;
+      privileged = o.privileged;
+    } in
+    let same : asked ≡ wish access = λ i. record {
+      writes = (wish access).writes;
+      fetches = sym loads i;
+      privileged = privileged i;
+    } in
+    let answer =
+      Protection.protect i.arch c.system (acts_negative i c o) o.from_secure false (wish access)
+        (Bits.word a) in
+    rw (same, reachable)
+      (verdict answer.allowed
+          (elim answer.kind [ MemoryType.device ↦ true | MemoryType.normal _ ↦ false ])
+          Fault.unaligned (Fault.security SecurityFault.bad_access (Bits.word a))
+          (Fault.protection o.why (Bits.word a))
+        ∙ ap (λ b. cond b none (some (Fault.protection o.why (Bits.word a))))
+            (opened answer.allowed (permits regions access a) a a
+              (enforces access a (low, checked))))

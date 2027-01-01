@@ -152,13 +152,13 @@ restore : Saved → State → State
 
 | | x86-64 | Cortex-M |
 |---|---|---|
-| Model | Rattle's `x86-model`, which exists | `arm-model`, which is being written |
-| Handlers | decoding our 16 bytes with the model's `Gate.ofEntry` gives our gate | our 4 bytes, read as the model reads a vector |
+| Model | Rattle's `x86-model`, which exists | [`arm-model`](../arm-model) |
+| Handlers | decoding our 16 bytes with the model's `Gate.ofEntry` gives our gate | the model's exception entry, with our table in memory, goes to our handler |
 | View | walking our page tables with the model's `Walk.next` enforces the map | the MPU's check with our regions enforces the map |
-| Device registers | ports only: **the model stops at device memory** | loads and stores to device memory, once the model has them |
-| Startup | from 64-bit mode on | from reset |
+| Device registers | ports only: **the model stops at device memory** | loads and stores to device memory, not tied in yet |
+| Startup | from 64-bit mode on | from the model's reset |
 
-Until `arm-model` has the parts that are needed, the Cortex-M instance states them itself, from Arm's manual in its own words, and marks them as assumed. They are replaced by imports later.
+Neither instance assumes anything of its own about the hardware. What the models say is as good as the models are, and each says how it was tested.
 
 ## Order of work
 

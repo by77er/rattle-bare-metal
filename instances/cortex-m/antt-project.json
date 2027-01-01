@@ -3,8 +3,11 @@
   "src": "src",
   "mounts": {
     "Bare": "../../shared",
+    "ArmM": "../../arm-model/core",
     "std": "../../.deps/antt-lib",
     "native": "../../.deps/antt-lib/native"
   },
-  "native-extensions": ["nat"]
+  "native-extensions": [
+    "nat"
+  ]
 }

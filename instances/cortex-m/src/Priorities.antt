@@ -1,30 +1,380 @@
--- The two ways to hold interrupts back.
+-- The two ways to hold interrupts back, in the model. An exception starts only if its priority is
+-- below the running code's, and PRIMASK and BASEPRI bring that down.
 
+from ArmM.Config.Arch use Arch, is_mainline
+use ArmM.Exception.Priority
+from ArmM.Exception.Priority use Exception
+use ArmM.Exec.Special
+use ArmM.Machine.Prog
+from ArmM.Machine.Prog use done
+from ArmM.Machine.Sem use Implementation
+use ArmM.State.Banked
+from ArmM.State.Banked use Banked
+from ArmM.State.Core use Core
+use ArmM.State.Regs
+from ArmM.State.Regs use Masks, Regs
+from ArmM.State.System use System
+from ArmM.Syntax.Reg use Reg
 from Bare.Masking use Masking
-from BareCortexM.Hardware use basepri_lets, basepri_max, primask_lets
-from Prim.Native.Nat use ℕ, ◌<◌
-from native.Bool use leb
-from std.Bool use Bool, true, ◌&&◌
+from Prim.Native.Nat use min, suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from native.Bits use two-pow-pos
+from native.Bool use eqb, leb, ltb
+from native.Nat use mod-add-div, mod-lt, mul-le-mul_left, mul-suc
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.Option use Option, none, some, some_inj
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
 
--- PRIMASK holds back all but reset, NMI and HardFault. A fault in the section becomes a HardFault.
-pub primask : Masking ℕ
-primask = record {
-  Mask = Bool;
-  lets = primask_lets;
-  maskable = λ number. leb 4 number;
-  raised = λ _. true;
-  holds_back = λ _ number can. grind only can;
-  never_opens = λ mask number closed. grind only closed;
-}
+mod _ (a : Arch) (s : System) where
+  -- Urgent enough to start is what the model asks of the most urgent exception that is due.
+  abbrev pub lets : Regs → Banked Masks → Exception → Bool
+  lets r masks e =
+      ltb (Priority.priority a s true e)
+        (Priority.execution_priority a s (record r { masks = masks }))
 
--- BASEPRI at `level` holds back the exceptions that are no more urgent than that. So handlers above
--- the level keep running, and must not touch what the section protects.
-pub basepri : (priority : ℕ → ℕ) (level : ℕ) → 0 < level → Masking ℕ
-basepri priority level positive = record {
-  Mask = ℕ;
-  lets = basepri_lets priority;
-  maskable = λ number. leb 4 number && leb level (priority number);
-  raised = λ mask. basepri_max mask level;
-  holds_back = λ mask number can. grind only (can, positive);
-  never_opens = λ mask number closed. grind only (closed, positive);
-}
+  pub starts_if : (r : Regs) (masks : Banked Masks) (e : Exception)
+      → Priority.preempts a s (Priority.execution_priority a s (record r { masks = masks }))
+        ≡ some e
+      → lets r masks e ≡ true
+  unfolding Priority.preempts
+  starts_if r masks e = go (Priority.due a s)
+    where
+      now : ℕ
+      now = Priority.execution_priority a s (record r { masks = masks })
+
+      by : (d : Exception) (b : Bool)
+          → ltb (Priority.priority a s true d) now ≡ b
+          → cond b (some d) none ≡ some e
+          → ltb (Priority.priority a s true e) now ≡ true
+      by d true low same =
+          ap (λ x. ltb (Priority.priority a s true x) now) (sym (some_inj.0 same)) ∙ low
+      by d false _ never = absurd (cc only never)
+
+      go : (due : Option Exception)
+          → elim due as (λ _. Option Exception) [
+            | none ↦ none
+            | some d ↦ cond (ltb (Priority.priority a s true d) now) (some d) none
+          ]
+            ≡ some e
+          → ltb (Priority.priority a s true e) now ≡ true
+      go none never = absurd (cc only never)
+      go (some d) same = by d _ refl same
+
+  -- All but reset, NMI and HardFault have a priority that software sets, and no less than 4 here.
+  configurable : (e : Exception) → leb 4 e.number ≡ true → 4 ≤ Priority.priority a s true e
+  unfolding Priority.priority
+  configurable e can =
+      let one : eqb e.number 1 ≡ false = grind only can in
+      let two : eqb e.number 2 ≡ false = grind only can in
+      let three : eqb e.number 3 ≡ false = grind only can in rw (one, two, three) omega
+
+  lowers : (r : Regs) (old new : Banked Masks)
+      → ((state : Bool)
+          → Priority.masked_priority a s new state ≤ Priority.masked_priority a s old state)
+      → Priority.execution_priority a s (record r { masks = new })
+        ≤ Priority.execution_priority a s (record r { masks = old })
+  unfolding Priority.execution_priority
+  lowers r old new less = go a.security
+    where
+      go : (b : Bool)
+          → min (Priority.active_priority a s) (
+              min
+                (Priority.masked_priority a s new false)
+                (cond b (Priority.masked_priority a s new true) 260))
+            ≤ min (Priority.active_priority a s) (
+                min
+                  (Priority.masked_priority a s old false)
+                  (cond b (Priority.masked_priority a s old true) 260))
+      go true = omega (less true, less false)
+      go false = omega (less false)
+
+  bounds : (r : Regs) (masks : Banked Masks) (secure : Bool)
+      → (a.security || not secure) ≡ true
+      → Priority.execution_priority a s (record r { masks = masks })
+        ≤ Priority.masked_priority a s masks secure
+  unfolding Priority.execution_priority
+  bounds r masks secure exists = go a.security secure exists
+    where
+      go : (b secure : Bool)
+          → (b || not secure) ≡ true
+          → min (Priority.active_priority a s) (
+              min
+                (Priority.masked_priority a s masks false)
+                (cond b (Priority.masked_priority a s masks true) 260))
+            ≤ Priority.masked_priority a s masks secure
+      go true true _ = omega
+      go true false _ = omega
+      go false false _ = omega
+      go false true never = absurd (cc only never)
+
+  -- What one state's masks bring the priority down to.
+  pub from_base : (state : Bool) → ℕ → ℕ
+  from_base state b =
+      cond (eqb b 0) 260 (4 + Priority.restricted a s state (Priority.grouped a s state b))
+
+  from_primask : (state : Bool) → Bool → ℕ
+  from_primask state p = cond p (4 + Priority.restricted a s state 0) 260
+
+  from_faultmask : (state : Bool) → Bool → ℕ
+  from_faultmask state f =
+      cond f
+        (cond state (cond s.faults_nonsecure 1 3)
+          (cond (s.faults_nonsecure || not a.security) 3 (4 + Priority.restricted a s false 0)))
+        260
+
+  by_parts : (masks : Banked Masks) (state : Bool)
+      → let m : Masks = Banked.at masks state in
+        Priority.masked_priority a s masks state
+        ≡ min
+            (from_base state m.basepri)
+            (min (from_primask state m.primask) (from_faultmask state m.faultmask))
+  unfolding Priority.masked_priority from_base from_primask from_faultmask
+  by_parts masks state = refl
+
+  -- A change to one state's masks that raises none of the parts.
+  changes : (masks : Banked Masks) (secure state : Bool) (new : Masks)
+      → from_base secure new.basepri ≤ from_base secure (Banked.at masks secure).basepri
+      → from_primask secure new.primask ≤ from_primask secure (Banked.at masks secure).primask
+      → new.faultmask ≡ (Banked.at masks secure).faultmask
+      → Priority.masked_priority a s (Banked.put masks secure new) state
+        ≤ Priority.masked_priority a s masks state
+  changes masks secure state new base prime fault =
+      rw (by_parts (Banked.put masks secure new) state, by_parts masks state)
+        (go secure state base prime fault)
+    where
+      parts : (state : Bool) → Masks → ℕ
+      parts state m =
+          min (from_base state m.basepri)
+            (min (from_primask state m.primask) (from_faultmask state m.faultmask))
+
+      go : (secure state : Bool)
+          → from_base secure new.basepri ≤ from_base secure (Banked.at masks secure).basepri
+          → from_primask secure new.primask ≤ from_primask secure (Banked.at masks secure).primask
+          → new.faultmask ≡ (Banked.at masks secure).faultmask
+          → parts state (Banked.at (Banked.put masks secure new) state)
+            ≤ parts state (Banked.at masks state)
+      go true true b p f = rw f (omega (b, p))
+      go true false _ _ _ = omega
+      go false true _ _ _ = omega
+      go false false b p f = rw f (omega (b, p))
+
+  -- The part of a priority that counts keeps the order.
+  group_keeps : (g p q : ℕ) → 0 < g → p ≤ q → p - p % g ≤ q - q % g
+  group_keeps g p q positive less =
+      let one = mod-add-div p g in
+      let two = mod-add-div q g in
+      let low = mod-lt q positive in go (leb (suc (q / g)) (p / g)) refl one two low
+    where
+      go : (b : Bool)
+          → leb (suc (q / g)) (p / g) ≡ b
+          → p % g + g * (p / g) ≡ p
+          → q % g + g * (q / g) ≡ q
+          → q % g < g
+          → p - p % g ≤ q - q % g
+      go true above one two low =
+          let more : suc (q / g) ≤ p / g = grind only above in
+          let far = mul-le-mul_left g more in
+          absurd (omega (far, mul-suc g (q / g), one, two, low, less))
+      go false not_above one two low =
+          let no_more : p / g ≤ q / g = grind only not_above in
+          omega (mul-le-mul_left g no_more, one, two)
+
+  base_keeps : (state : Bool) (p q : ℕ) → 0 < p → p ≤ q → from_base state p ≤ from_base state q
+  unfolding from_base
+  base_keeps state p q some_p less =
+      let p_on : eqb p 0 ≡ false = grind only some_p in
+      let q_on : eqb q 0 ≡ false = grind only (some_p, less) in
+      rw (p_on, q_on)
+        (go (not state && s.prioritize_secure) (
+          group_keeps (2 * 2 ^ Banked.at s.group state) p q
+            (omega (two-pow-pos (Banked.at s.group state))) less))
+    where
+      go : {x y : ℕ} (low : Bool)
+          → x ≤ y
+          → 4 + cond low (128 + x / 2) x ≤ 4 + cond low (128 + y / 2) y
+      go true h = omega h
+      go false h = omega h
+
+  base_small : (state : Bool) (p : ℕ) → p < 256 → from_base state p ≤ 260
+  unfolding from_base
+  base_small state p small = go (eqb p 0) (not state && s.prioritize_secure)
+    where
+      g : ℕ
+      g = 2 * 2 ^ Banked.at s.group state
+
+      go : (off low : Bool) → cond off 260 (4 + cond low (128 + (p - p % g) / 2) (p - p % g)) ≤ 260
+      go true low = omega
+      go false true = omega small
+      go false false = omega small
+
+  base_off : (state : Bool) (p : ℕ) → p < 256 → from_base state p ≤ from_base state 0
+  unfolding from_base
+  base_off state p small = base_small state p small
+
+-- ## PRIMASK
+
+-- `secure` is the state of the code that masks.
+mod _ (a : Arch) (s : System) (r : Regs) (secure : Bool) where
+  abbrev pub with_primask : Banked Masks → Banked Masks
+  with_primask masks = Banked.put masks secure (record (Banked.at masks secure) { primask = true })
+
+  primask_less : (masks : Banked Masks) (state : Bool)
+      → Priority.masked_priority a s (with_primask masks) state
+        ≤ Priority.masked_priority a s masks state
+  unfolding from_primask
+  primask_less masks state =
+      changes a s masks secure state (record (Banked.at masks secure) { primask = true }) omega
+        (go (Banked.at masks secure).primask (not secure && s.prioritize_secure)) refl
+    where
+      go : (p low : Bool) → 4 + cond low 128 0 ≤ cond p (4 + cond low 128 0) 260
+      go true low = omega
+      go false true = omega
+      go false false = omega
+
+  primask_four : (masks : Banked Masks)
+      → (not secure && s.prioritize_secure) ≡ false
+      → Priority.masked_priority a s (with_primask masks) secure ≤ 4
+  unfolding from_primask
+  primask_four masks first =
+      rw (by_parts a s (with_primask masks) secure,
+          Banked.at-put masks secure (record (Banked.at masks secure) { primask = true }))
+        (rw first omega)
+
+  -- PRIMASK holds back all but reset, NMI and HardFault. A fault in the section becomes a HardFault.
+  -- With PRIS set, Non-secure code can't hold back Secure exceptions, so that is ruled out.
+  pub primask :
+      (a.security || not secure) ≡ true
+      → (not secure && s.prioritize_secure) ≡ false
+      → Masking Exception
+  primask exists first = record {
+    Mask = Banked Masks;
+    lets = lets a s r;
+    maskable = λ e. leb 4 e.number;
+    raised = with_primask;
+    holds_back = λ masks e can.
+        let urgent = configurable a s e can in
+        let now = bounds a s r (with_primask masks) secure exists in
+        grind only (urgent, now, primask_four masks first);
+    never_opens = λ masks e closed.
+        let less = lowers a s r masks (with_primask masks) (primask_less masks) in
+        grind only (closed, less);
+  }
+
+-- ## BASEPRI
+
+mod _ (a : Arch) (s : System) (r : Regs) (secure : Bool) (level : ℕ) where
+  -- What writing `level` to BASEPRI_MAX does: it only ever holds more back.
+  abbrev pub with_basepri : Banked Masks → Banked Masks
+  with_basepri masks =
+      let m : Masks = Banked.at masks secure in
+      Banked.put masks secure (record m {
+        basepri =
+            cond (not (eqb level 0) && (eqb m.basepri 0 || ltb level m.basepri)) level m.basepri;
+      })
+
+  -- It holds back the exceptions that are no more urgent than `level`, by the part of a priority that
+  -- counts for that. So handlers above it keep running, and must not touch what the section protects.
+  abbrev pub is_below : Exception → Bool
+  is_below e = leb 4 e.number && leb (from_base a s secure level) (Priority.priority a s true e)
+
+  base_less :
+      0 < level
+      → level < 256
+      → (b : ℕ)
+      → let new : ℕ = cond (not (eqb level 0) && (eqb b 0 || ltb level b)) level b in
+        (from_base a s secure new ≤ from_base a s secure b)
+        × (from_base a s secure new ≤ from_base a s secure level)
+  base_less some_level small b =
+      let on : eqb level 0 ≡ false = grind only some_level in
+      rw on (go (eqb b 0) (ltb level b) refl refl)
+    where
+      go : (off above : Bool)
+          → eqb b 0 ≡ off
+          → ltb level b ≡ above
+          → (from_base a s secure (cond (off || above) level b) ≤ from_base a s secure b)
+            × (from_base a s secure (cond (off || above) level b) ≤ from_base a s secure level)
+      go true _ off _ =
+          let none : b ≡ 0 = grind only off in (rw none (base_off a s secure level small), omega)
+      go false true _ above =
+          (base_keeps a s secure level b some_level let le : level ≤ b = grind only above in le,
+            omega)
+      go false false on not_above = (omega,
+          base_keeps a s secure b level (let some_b : 0 < b = grind only on in some_b)
+            let le : b ≤ level = grind only not_above in le)
+
+  base_level : (masks : Banked Masks)
+      → let b : ℕ = (Banked.at masks secure).basepri in
+        let new : ℕ = cond (not (eqb level 0) && (eqb b 0 || ltb level b)) level b in
+        from_base a s secure new ≤ from_base a s secure level
+        → Priority.masked_priority a s (with_basepri masks) secure ≤ from_base a s secure level
+  base_level masks less =
+      let m : Masks = Banked.at masks secure in
+      let new : Masks = record m {
+        basepri =
+            cond (not (eqb level 0) && (eqb m.basepri 0 || ltb level m.basepri)) level m.basepri;
+      } in
+      rw (by_parts a s (with_basepri masks) secure, Banked.at-put masks secure new) (omega less)
+
+  pub basepri : (a.security || not secure) ≡ true → 0 < level → level < 256 → Masking Exception
+  basepri exists some_level small = record {
+    Mask = Banked Masks;
+    lets = lets a s r;
+    maskable = is_below;
+    raised = with_basepri;
+    holds_back = λ masks e can.
+        let now = bounds a s r (with_basepri masks) secure exists in
+        let enough =
+          base_level masks (base_less some_level small (Banked.at masks secure).basepri).1 in
+        grind only (can, now, enough);
+    never_opens = λ masks e closed.
+        let less = lowers a s r masks (with_basepri masks) λ state.
+          changes a s masks secure state _
+            (base_less some_level small (Banked.at masks secure).basepri).0 omega refl in
+        grind only (closed, less);
+  }
+
+-- ## The instructions that do it
+
+and_true : (b : Bool) → (b && true) ≡ b
+and_true true = refl
+and_true false = refl
+
+if_raised : (b : Bool) (m : Masks) (level : ℕ)
+    → cond b (record m { basepri = level }) m ≡ record m { basepri = cond b level m.basepri }
+if_raised true m level = refl
+if_raised false m level = refl
+
+-- `CPSID i` by privileged code begins a section with PRIMASK.
+pub cpsid : (i : Implementation) (c : Core)
+    → Regs.privileged c.regs ≡ true
+    → Special.change_masks true true false i c
+      ≡ done (tt,
+          record c {
+            regs = record c.regs {
+              masks = with_primask i.arch c.system c.regs c.regs.secure c.regs.masks;
+            };
+          })
+unfolding Special.change_masks Prog.bind
+cpsid i c privileged = rw privileged refl
+
+-- `MSR BASEPRI_MAX` by privileged code begins one with BASEPRI. The processor keeps only the bits of
+-- a priority that it has.
+pub msr_basepri_max : (i : Implementation) (c : Core) (mask : ℕ) (from : Reg)
+    → Regs.privileged c.regs ≡ true
+    → is_mainline i.arch ≡ true
+    → let x : ℕ = (Regs.get c.regs from).val in
+      let unit : ℕ = 2 ^ (8 - i.arch.priority_bits) in
+      let level : ℕ = x % 256 / unit * unit in
+      Special.write_special 18 mask from i c
+      ≡ done (tt,
+          record c {
+            regs = record c.regs {
+              masks = with_basepri i.arch c.system c.regs c.regs.secure level c.regs.masks;
+            };
+          })
+unfolding Special.write_special Special.exists_ Prog.bind
+msr_basepri_max i c mask from privileged mainline =
+    rw (mainline, privileged, and_true c.regs.secure)
+      (ap
+        (λ (m : Masks). done (tt,
+          record c { regs = record c.regs { masks = Banked.put c.regs.masks c.regs.secure m } }))
+        (if_raised _ (Banked.at c.regs.masks c.regs.secure) _))

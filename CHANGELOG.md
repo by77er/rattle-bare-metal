@@ -14,6 +14,10 @@ First release. Device registers of 8, 16 and 32 bits as calls of Rattle's platfo
 
 First release. Interrupt gates, the interrupt flag, and a memory map as page tables, proved against Rattle's x86 model.
 
-## Not released
+## cortex-m 0.1.0
 
-- **cortex-m:** the vector table, the MPU, `PRIMASK` and `BASEPRI`. It gets a version once `arm-model` replaces the hardware rules that it assumes.
+First release, proved against `arm-model` 0.1.0: the vector table, the state after a reset, the MPU, `PRIMASK` and `BASEPRI`. Before this, it assumed the hardware's rules. Against the model, a region that lets code run has to lie where the model's default map does, too.
+
+## arm-model 0.1.0
+
+First release. See [its own README](arm-model/README.md).
