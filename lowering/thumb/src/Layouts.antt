@@ -2,20 +2,32 @@
 -- A layout is the same one at any greater depth. This matters because `layout_of` looks one level
 -- deeper than the field layouts that `shape_of` gives, so a field's layout there has to be brought
 -- together with the layout of its own type.
-from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌
+from RattleLanguage.Bytes use Bytes, in_range, number_bytes, overwrite
 from RattleLanguage.Layout use
     composite_layout, if_small, is_vector, layout_of, layout_within, shape_by
 from RattleLanguage.Layout.Scalars use Layout, maybe_uninit_layout, no_niche, restricted
-from RattleLanguage.Layout.Shapes use Shape, aggregate_layout, array_shape
+from RattleLanguage.Layout.Shapes use
+    Field, Shape, aggregate_layout, array_shape, encode_fields, field_range, tag_of_variant,
+    with_tag
 from RattleLanguage.Options use bind, only_if, traverse
-from RattleLanguage.Proofs.Options use bind_found
+from RattleLanguage.Proofs.Bytes use overwrite_inside, overwrite_outside
+from RattleLanguage.Proofs.Layout use Apart, Covered, GoodShape, covered_outside
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
+from RattleLanguage.Proofs.Usable.Checks use is_recognized
+from RattleLanguage.Target use Target
 from RattleLanguage.Types use
-    Concrete, Declarations, a_const, array_of, instance_of, maybe_uninit_of, scalar, simd_of,
-    variants_of, witness_of
-from std.Bool use cond
+    Concrete, Declarations, a_const, array_of, instance_of, maybe_uninit_of, same_type, scalar,
+    simd_of, variants_of, witness_of
+from RattleLanguage.Value use
+    Value, Values, aggregate, from_values, next_value, no_provenance, no_values
+from ThumbLowering.Homes use HasValue
+from native.List use get_elem?
+from std.Bool use Bool, cond, false, true
 from std.List use List, [], ◌∷◌
-from std.Option use Option, none-ne-some, some
-from std.Path use ap, subst, sym, ◌∙◌, ◌≡◌
+from std.Logic use inl, inr
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
 mod _ (declarations : Declarations) where
   -- One way of laying a field out gives whatever another gives.
@@ -159,3 +171,132 @@ mod _ (declarations : Declarations) where
       → layout_within declarations declarations.limits.max_type_depth ty ≡ some layout
       → layout_of declarations ty ≡ some layout
   field_laid_out = deeper declarations.limits.max_type_depth
+
+-- ## A field's bytes within a value's
+
+mod _ (target : Target) where
+  -- A byte of a field is one of the bytes that the fields cover.
+  covers : (fields : List Field) (index : ℕ) (field : Field) (i : ℕ)
+      → get_elem? fields index ≡ some field
+      → i < field.layout.size
+      → Covered target fields (field.offset + i)
+  covers [] index field i never inside = absurd (none-ne-some _ never)
+  covers (first ∷ rest) zero field i found inside = inl (
+      ap (λ (f : Field). in_range (field_range f) (field.offset + i)) (some-injective _ _ found)
+      ∙ grind_qf only inside)
+  covers (first ∷ rest) (suc index) field i found inside =
+      inr (covers rest index field i found inside)
+
+  -- Where the fields are written apart, each one's own bytes are still its own.
+  pub field_bytes :
+      (nans : ℕ) (fields : List Field) (values : Values) (encoded : Bytes) (index : ℕ)
+      (field : Field) (v : Value)
+      → Apart target fields
+      → encode_fields nans fields values ≡ some encoded
+      → get_elem? fields index ≡ some field
+      → get_elem? (from_values values) index ≡ some v
+      → (own : Bytes) × (field.layout.encode (nans / 256 ^ field.offset) v ≡ some own)
+        × ((i : ℕ) → i < field.layout.size → encoded (field.offset + i) ≡ own i)
+  field_bytes nans [] _ encoded index field v apart encodes never given =
+      absurd (none-ne-some _ never)
+  field_bytes nans (first ∷ rest) no_values encoded index field v apart never found given =
+      absurd (none-ne-some _ never)
+  field_bytes nans (first ∷ rest) (next_value value values) encoded zero field v apart encodes found
+        given =
+      let here = field_range first in
+      let (own, own_encodes, more) =
+        bind_found (first.layout.encode (nans / 256 ^ first.offset) value) _ encodes in
+      let (others, _, combined) = bind_found (encode_fields nans rest values) _ more in
+      let same : overwrite here own others ≡ encoded = some-injective _ _ combined in
+      subst
+        (λ (f : Field).
+          (b : Bytes) × (f.layout.encode (nans / 256 ^ f.offset) v ≡ some b)
+          × ((i : ℕ) → i < f.layout.size → encoded (f.offset + i) ≡ b i))
+        (some-injective _ _ found)
+        (subst
+          (λ (u : Value).
+            (b : Bytes) × (first.layout.encode (nans / 256 ^ first.offset) u ≡ some b)
+            × ((i : ℕ) → i < first.layout.size → encoded (first.offset + i) ≡ b i))
+          (some-injective _ _ given) (own, own_encodes,
+            λ i inside.
+              (λ j. sym same j (first.offset + i)) ∙ overwrite_inside here own others i inside))
+  field_bytes nans (first ∷ rest) (next_value value values) encoded (suc index) field v apart
+        encodes found given =
+      let here = field_range first in
+      let (own, _, more) =
+        bind_found (first.layout.encode (nans / 256 ^ first.offset) value) _ encodes in
+      let (others, others_encode, combined) = bind_found (encode_fields nans rest values) _ more in
+      let same : overwrite here own others ≡ encoded = some-injective _ _ combined in
+      let (it, it_encodes, agrees) =
+        field_bytes nans rest values others index field v apart.1 others_encode found given in
+      (it, it_encodes,
+        λ i inside.
+          (λ j. sym same j (field.offset + i))
+          ∙ overwrite_outside here own others (field.offset + i)
+              (apart.0 (field.offset + i) (covers rest index field i found inside))
+          ∙ agrees i inside)
+
+  -- A field of a value that memory shows is shown itself, at its own offset.
+  pub field_value :
+      (bytes : ℕ → ℕ) (at : ℕ) (ty own : Concrete) (shape : Shape) (variant index : ℕ)
+      (values : Values) (fields : List Field) (field : Field) (v : Value)
+      → GoodShape target shape
+      → HasValue bytes at (aggregate_layout target ty shape) (aggregate own variant values)
+      → get_elem? shape.variants variant ≡ some fields
+      → get_elem? fields index ≡ some field
+      → get_elem? (from_values values) index ≡ some v
+      → HasValue bytes (at + field.offset) field.layout v
+  field_value bytes at ty own shape variant index values fields field v good has is_variant found
+        given =
+      by_type (same_type own ty) refl
+    where
+      whole : Option Bytes
+      whole = RattleLanguage.Layout.Shapes.encode_variant target ty shape has.nans variant values
+
+      this : RattleLanguage.Proofs.Layout.GoodVariant target shape variant fields
+      this = good.variant variant fields is_variant
+
+      -- The tag is written over the fields, but never over one of them.
+      by_tag : (tag : Option ℕ) (plain : Bytes)
+          → is_recognized shape variant fields tag ≡ true
+          → with_tag target ty shape variant plain tag ≡ some has.encoded
+          → (i : ℕ) → i < field.layout.size
+          → has.encoded (field.offset + i) ≡ plain (field.offset + i)
+      by_tag none plain recognized finished i small = λ j.
+          sym
+            (only_if_found (RattleLanguage.Layout.Shapes.is_number variant shape.untagged) plain
+              finished).1
+            j (field.offset + i)
+      by_tag (some n) plain recognized finished i small =
+          let number = number_bytes target.endianness shape.tag.size n no_provenance in
+          let same : overwrite shape.tag number plain ≡ has.encoded = some-injective _ _ finished in
+          (λ j. sym same j (field.offset + i))
+          ∙ overwrite_outside shape.tag number plain (field.offset + i) (
+              covered_outside target shape.tag fields (field.offset + i) (grind_qf only recognized)
+                (covers fields index field i found small))
+
+      by_type :
+          (t : Bool) → same_type own ty ≡ t → HasValue bytes (at + field.offset) field.layout v
+      by_type false other =
+          absurd (none-ne-some _ (sym (ap (λ b. cond b whole none) other) ∙ has.is))
+      by_type true same =
+          let encodes : whole ≡ some has.encoded =
+            sym (ap (λ b. cond b whole none) same) ∙ has.is in
+          let (fs, fs_is, more) = bind_found (get_elem? shape.variants variant) _ encodes in
+          let (plain, laid, tagged) = bind_found (encode_fields has.nans fs values) _ more in
+          let fs_same : fs ≡ fields = some-injective _ _ (sym fs_is ∙ is_variant) in
+          let (it, it_encodes, agrees) =
+            field_bytes has.nans fields values plain index field v this.apart
+              (subst (λ l. encode_fields has.nans l values ≡ some plain) fs_same laid) found
+              given in
+          let clear = by_tag (tag_of_variant shape variant) plain this.recognized tagged in
+          record {
+            nans = has.nans / 256 ^ field.offset;
+            encoded = it;
+            is = it_encodes;
+            shown = λ i n p small is_byte.
+                ap bytes {y = at + (field.offset + i)} omega
+                ∙ has.shown (field.offset + i) n p
+                    (this.inside (field.offset + i) (covers fields index field i found small))
+                    (clear i small ∙ agrees i small ∙ is_byte);
+          }
