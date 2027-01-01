@@ -1,0 +1,189 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Many steps of the processor, through code that lies where it should.
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌
+use ArmM.Base.Bits
+from ArmM.Base.Bits use Word
+from ArmM.Machine.Sem use Implementation
+from ArmM.State.Core use Core
+use ArmM.Step
+from ThumbLowering.Ground use Ground, Here, core_of
+use ThumbLowering.Assembly
+from ThumbLowering.Ops use
+    Coded, Fits, Loaded, Needs, Op, byte, does, effect, encoding, framed, halves, is_wide, jump, near, op_steps, pair, product,
+    shift, sized, skip, slot, sum
+from ThumbLowering.Steps use past
+from ThumbLowering.Reaching use covered
+from ThumbLowering.World use Places, Ran, World, serve, then
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use none, none-ne-some, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub bytes_in : Op → ℕ
+bytes_in op = cond (is_wide op) 4 2
+
+abbrev pub all_bytes : List Op → ℕ
+all_bytes [] = 0
+all_bytes (op ∷ rest) = bytes_in op + all_bytes rest
+
+mod _ (places : Places) (image : ℕ → ℕ) where
+  -- The instructions lie at `at`, and the numbers in them fit.
+  abbrev pub Ready : (at : ℕ) → List Op → Type 0
+  Ready at [] = Unit
+  Ready at (op ∷ rest) = Coded places image at (halves at op) × Fits at op × Ready (at + bytes_in op) rest
+
+  pub ready_apart : (at : ℕ) (a b : List Op)
+      → Ready at (a ++ b)
+      → Ready at a × Ready (at + all_bytes a) b
+  ready_apart at [] b all = (tt, subst (λ n. Ready n b) omega all)
+  ready_apart at (op ∷ a) b (coded, fits, rest) =
+      let (first, second) = ready_apart (at + bytes_in op) a b rest in
+      ((coded, fits, first), subst (λ n. Ready n b) omega second)
+
+pub bytes_joined : (a b : List Op) → all_bytes (a ++ b) ≡ all_bytes a + all_bytes b
+bytes_joined [] b = omega
+bytes_joined (op ∷ a) b = ap (λ n. bytes_in op + n) (bytes_joined a b) ∙ omega
+
+-- An instruction that goes on to the next.
+abbrev pub Plain : Op → Type 0
+Plain op = elim op [ skip _ ↦ ⊥ | jump _ ↦ ⊥ | _ ↦ Unit ]
+
+next_kept : (op : Op) (x : Here) (w : World) → Plain op → (effect op x w).0.next ≡ x.next
+next_kept (pair Assembly.and d m) x w _ = refl
+next_kept (pair _ d m) x w _ = refl
+next_kept (byte Assembly.move_byte d n) x w _ = refl
+next_kept (byte _ d n) x w _ = refl
+next_kept (sum s d n m) x w _ = refl
+next_kept (shift way d m k) x w _ = refl
+next_kept (slot true t k) x w _ = refl
+next_kept (slot false t k) x w _ = refl
+next_kept (near true size t n k) x w _ = refl
+next_kept (near false size t n k) x w _ = refl
+next_kept (framed d) x w _ = refl
+next_kept (sized d) x w _ = refl
+next_kept (product d) x w _ = refl
+next_kept (skip c) x w never = absurd never
+next_kept (jump to) x w never = absurd never
+
+mod _ (i : Implementation) (places : Places) (b : Core) where
+  unfoldable pub walk : (steps : ℕ) → Core → World → Ran Core
+  walk zero s w = some (s, w)
+  walk (suc n) s w = then (serve places (Step.step i s) w) λ after v. walk n after.1 v
+
+  pub Goes : ℕ → (x : Here) (w : World) (y : Here) (v : World) → Type 0
+  Goes n x w y v = walk n (core_of b x) w ≡ some (core_of b y, v)
+
+  joined : (m n : ℕ) (s t : Core) (w v : World) (r : Ran Core)
+      → walk m s w ≡ some (t, v)
+      → walk n t v ≡ r
+      → walk (m + n) s w ≡ r
+  unfolding walk
+  joined zero n s t w v r first second =
+      ap (λ k. walk k s w) omega
+      ∙ ap (λ o. elim o [ some (u, x) ↦ walk n u x | none ↦ none ]) first ∙ second
+  joined (suc m) n s t w v r first second =
+      ap (λ k. walk k s w) {y = suc (m + n)} omega
+      ∙ through (serve places (Step.step i s) w) (λ u x is. joined m n u t x v r is second) first
+    where
+      through : (o : Ran (Unit × Core))
+          → ((u : Core) (x : World) → walk m u x ≡ some (t, v) → walk (m + n) u x ≡ r)
+          → then o (λ after x. walk m after.1 x) ≡ some (t, v)
+          → then o (λ after x. walk (m + n) after.1 x) ≡ r
+      through none _ never = absurd (none-ne-some _ never)
+      through (some ((_, u), x)) later is = later u x is
+
+  pub goes_both : {m n : ℕ} {x y z : Here} {w v u : World}
+      → Goes m x w y v
+      → Goes n y v z u
+      → Goes (m + n) x w z u
+  unfolding Goes
+  goes_both {m} {n} {x} {y} {z} {w} {v} {u} first second =
+      joined m n (core_of b x) (core_of b y) w v (some (core_of b z, u)) first second
+
+  pub stays : {x : Here} {w : World} → Goes 0 x w x w
+  unfolding Goes walk
+  stays = refl
+
+-- Code run from `x` and `w`, until it gets to `to` with `v`. There `P` holds of the registers.
+pub record Leads (i : Implementation) (places : Places) (b : Core) (x : Here) (w : World) (to : ℕ) (v : World)
+    (P : Here → Type 0) : Type 0 where
+  pub steps : ℕ
+  pub y : Here
+  pub goes : Goes i places b steps x w y v
+  pub there : y.pc.val ≡ to
+  pub holds : P y
+
+-- The same, for code that leaves memory as it is.
+abbrev pub Comes : Implementation → Places → Core → Here → World → (to : ℕ) → (Here → Type 0) → Type 0
+Comes i places b x w to P = Leads i places b x w to w P
+
+mod _ {i : Implementation} {places : Places} {b : Core} where
+  pub first_then : {x : Here} {w v u : World} {middle to : ℕ} {P Q : Here → Type 0}
+      → Leads i places b x w middle v P
+      → ((y : Here) → y.pc.val ≡ middle → P y → Leads i places b y v to u Q)
+      → Leads i places b x w to u Q
+  first_then first next =
+      let second = next first.y first.there first.holds in
+      record {
+        steps = first.steps + second.steps;
+        y = second.y;
+        goes = goes_both i places b first.goes second.goes;
+        there = second.there;
+        holds = second.holds;
+      }
+
+  pub arriving : {x : Here} {w v : World} {to other : ℕ} {P : Here → Type 0}
+      → to ≡ other
+      → Leads i places b x w to v P
+      → Leads i places b x w other v P
+  arriving {x} {w} {v} {P = P} same = subst (λ n. Leads i places b x w n v P) same
+
+  pub holding : {x : Here} {w v : World} {to : ℕ} {P Q : Here → Type 0}
+      → ((y : Here) → P y → Q y)
+      → Leads i places b x w to v P
+      → Leads i places b x w to v Q
+  holding next it =
+      record { steps = it.steps; y = it.y; goes = it.goes; there = it.there; holds = next it.y it.holds }
+
+  -- One piece of code after another.
+  pub in_turn : {image : ℕ → ℕ} {w v u : World} (a c : List Op) (x : Here) (P Q : Here → Type 0)
+      → Ready places image x.pc.val (a ++ c)
+      → (Ready places image x.pc.val a → Leads i places b x w (x.pc.val + all_bytes a) v P)
+      → ((y : Here) → P y → Ready places image y.pc.val c → Leads i places b y v (y.pc.val + all_bytes c) u Q)
+      → Leads i places b x w (x.pc.val + all_bytes (a ++ c)) u Q
+  in_turn {image} a c x P Q ready first second =
+      let (ready_a, ready_c) = ready_apart places image x.pc.val a c ready in
+      first_then (first ready_a) λ y at holds.
+        arriving (ap (λ n. n + all_bytes c) at ∙ omega (bytes_joined a c))
+          (second y holds (subst (λ n. Ready places image n c) (sym at) ready_c))
+
+mod _ {i : Implementation} {places : Places} {b : Core} {image : ℕ → ℕ} (ground : Ground i b.system b.regs places) where
+  pub one_step : (op : Op) (x : Here) (w : World)
+      → Loaded places image w
+      → Coded places image x.pc.val (halves x.pc.val op)
+      → Fits x.pc.val op
+      → Needs places op x
+      → Goes i places b 1 x w (does op x w).0 (does op x w).1
+  unfolding Goes walk
+  one_step op x w loaded coded fits needs =
+      ap (λ o. then o λ after v. some (after.1, v)) (op_steps {b = b} ground op x w loaded coded fits needs)
+
+  -- Code ends below 2 ^ 32, so the next instruction's address never wraps round.
+  pub after_it : (op : Op) (at : ℕ)
+      → Coded places image at (halves at op)
+      → at + bytes_in op < 2 ^ 32
+  after_it op at = by_width (is_wide op) (encoding at op)
+    where
+      by_width : (wide : Bool) (e : ℕ)
+          → Coded places image at (cond wide [ e / 0x10000, e % 0x10000 ] [ e ])
+          → at + cond wide 4 2 < 2 ^ 32
+      by_width true e (_, _, (_, inside, _)) = omega (covered places.code (at + 2) 2 inside, ground.code_fits)
+      by_width false e (_, inside, _) = omega (covered places.code at 2 inside, ground.code_fits)
+
+  pub goes_past : (op : Op) (x : Here) (w : World)
+      → Plain op
+      → Coded places image x.pc.val (halves x.pc.val op)
+      → (does op x w).0.pc.val ≡ x.pc.val + bytes_in op
+  goes_past op x w plain coded =
+      ap (λ (n : Word). n.val) (next_kept op (past (is_wide op) x) w plain)
+      ∙ Bits.val-of-small 32 (x.pc.val + bytes_in op) (after_it op x.pc.val coded)

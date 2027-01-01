@@ -9,3 +9,9 @@ pub mod Assembly
 pub mod Reaching
 pub mod Effects
 pub mod Ops
+pub mod Walking
+pub mod Terms
+pub mod Registers
+pub mod Computing
+pub mod Evaluating
+pub mod Commands

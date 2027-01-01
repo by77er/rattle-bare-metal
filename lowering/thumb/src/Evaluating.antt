@@ -1,0 +1,273 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Code for terms. A term's number goes to one register, and the registers after it are free for it.
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+use ArmM.Arith
+use ArmM.Base.Bits
+from ArmM.Base.Bits use Word, ◌⊞◌
+from ArmM.Machine.Sem use Implementation
+from ArmM.State.Core use Core
+from ArmM.Syntax.Instr use Shift, Size
+use ArmM.Syntax.Instr as Instr
+from ThumbLowering.Assembly use Low, bytes_of, next, number
+use ThumbLowering.Assembly
+from ThumbLowering.Bytes use read_number, read_small
+from ThumbLowering.Computing use Computed, computes, operation, turn, turns, word_sum
+from ThumbLowering.Effects use val
+from ThumbLowering.Ground use Ground, Here
+from ThumbLowering.Ops use Loaded, Needs, Op, byte, does, framed, near, pair, product, shift, sum
+from ThumbLowering.Registers use next_number, put_other, put_same, put_upper
+from ThumbLowering.Steps use past
+use ThumbLowering.Terms
+from ThumbLowering.Terms use Binary, Readable, Term, apply, depth, value
+from ThumbLowering.Walking use
+    Comes, Goes, Plain, Ready, all_bytes, bytes_in, goes_both, goes_past, holding, in_turn, one_step, stays
+from ThumbLowering.World use Places, World, covers
+from native.Bool use ltb, ltb-eq-true_iff
+use native.Nat
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- From its highest byte down.
+abbrev pub constant : Low → ℕ → List Op
+constant t n = cond (ltb n 256) [ byte Assembly.move_byte t n ] [
+  byte Assembly.move_byte t (n / 2 ^ 24),
+  shift Assembly.left t t 7, byte Assembly.add_byte t (n / 2 ^ 16 % 256),
+  shift Assembly.left t t 7, byte Assembly.add_byte t (n / 2 ^ 8 % 256),
+  shift Assembly.left t t 7, byte Assembly.add_byte t (n % 256)
+]
+
+abbrev pub code : Low → Term → List Op
+code t (Terms.number n) = constant t (n % 2 ^ 32)
+code t (Terms.frame offset) = constant t (offset % 2 ^ 32) ++ [ framed t ]
+code t (Terms.load size address) = code t address ++ [ near true size t t 0 ]
+code t (Terms.binary op left right) = code t left ++ (code (next t) right ++ operation op t)
+
+-- ## Instructions that touch no memory
+
+pub record Quiet (op : Op) : Type 0 where
+  pub plain : Plain op
+  pub needs : (places : Places) (x : Here) → Needs places op x
+  pub same : (x : Here) (w : World) → does op x w ≡ (turn op x, w)
+
+abbrev pub AllQuiet : List Op → Type 0
+AllQuiet [] = Unit
+AllQuiet (op ∷ rest) = Quiet op × AllQuiet rest
+
+abbrev quiet_byte : (o : Assembly.Byte_op) (t : Low) (n : ℕ) → Quiet (byte o t n)
+quiet_byte o t n = record { plain = tt; needs = λ _ _. tt; same = λ _ _. refl }
+
+abbrev quiet_shift : (t : Low) → Quiet (shift Assembly.left t t 7)
+quiet_shift t = record { plain = tt; needs = λ _ _. tt; same = λ _ _. refl }
+
+quiet_constant : (t : Low) (n : ℕ) → AllQuiet (constant t n)
+quiet_constant t n = by_test (ltb n 256)
+  where
+    by_test : (b : Bool) → AllQuiet (cond b [ byte Assembly.move_byte t n ] [
+      byte Assembly.move_byte t (n / 2 ^ 24),
+      shift Assembly.left t t 7, byte Assembly.add_byte t (n / 2 ^ 16 % 256),
+      shift Assembly.left t t 7, byte Assembly.add_byte t (n / 2 ^ 8 % 256),
+      shift Assembly.left t t 7, byte Assembly.add_byte t (n % 256)
+    ])
+    by_test true = (quiet_byte _ t _, tt)
+    by_test false = (quiet_byte _ t _, (quiet_shift t, (quiet_byte _ t _, (quiet_shift t, (quiet_byte _ t _, (quiet_shift t, (quiet_byte _ t _, tt)))))))
+
+abbrev quiet_framed : (d : Low) → Quiet (framed d)
+quiet_framed d = record { plain = tt; needs = λ _ _. tt; same = λ _ _. refl }
+
+abbrev quiet_sum : (s : Bool) (d n m : Low) → Quiet (sum s d n m)
+quiet_sum s d n m = record { plain = tt; needs = λ _ _. tt; same = λ _ _. refl }
+
+abbrev quiet_pair : (p : Assembly.Pair) (d m : Low) → Quiet (pair p d m)
+quiet_pair p d m = record { plain = tt; needs = λ _ _. tt; same = λ _ _. refl }
+
+abbrev quiet_product : (d : Low) → Quiet (product d)
+quiet_product d = record { plain = tt; needs = λ _ _. tt; same = λ _ _. refl }
+
+quiet_operation : (op : Binary) (t : Low) → AllQuiet (operation op t)
+quiet_operation Terms.add t = (quiet_sum _ _ _ _, tt)
+quiet_operation Terms.subtract t = (quiet_sum _ _ _ _, tt)
+quiet_operation Terms.multiply t = (quiet_pair _ _ _, tt)
+quiet_operation Terms.high t = (quiet_product _, tt)
+quiet_operation Terms.and t = (quiet_pair _ _ _, tt)
+quiet_operation Terms.or t = (quiet_pair _ _ _, tt)
+quiet_operation Terms.xor t = (quiet_pair _ _ _, tt)
+quiet_operation Terms.shift_left t = (quiet_pair _ _ _, tt)
+quiet_operation Terms.shift_right t = (quiet_pair _ _ _, tt)
+quiet_operation Terms.is_equal t = (quiet_sum _ _ _ _, (quiet_pair _ _ _, (quiet_pair _ _ _, tt)))
+quiet_operation Terms.is_below t = (quiet_pair _ _ _, (quiet_pair _ _ _, (quiet_pair _ _ _, tt)))
+quiet_operation Terms.carries t = (quiet_sum _ _ _ _, (quiet_pair _ _ _, (quiet_byte _ _ _, tt)))
+
+pub after_another : {x y z : Here} {t : Low} {m n : ℕ} → Computed x y t m → Computed y z t n → Computed x z t n
+after_another first second = record {
+  is = second.is;
+  below = λ s less. second.below s less ∙ first.below s less;
+  above = second.above ∙ first.above;
+}
+
+mod _ {i : Implementation} {places : Places} {b : Core} where
+  -- What came before is only kept, when the same register is computed again.
+  pub then_also : {x y : Here} {w : World} {to m n : ℕ} {t : Low}
+      → Computed x y t m
+      → Comes i places b y w to (λ z. Computed y z t n)
+      → Comes i places b y w to (λ z. Computed x z t n)
+  then_also first = holding λ _. after_another first
+
+-- ## Constants
+
+-- One more byte at the low end.
+grows : (t : Low) (x : Here) (high low : ℕ)
+    → (val x t).val ≡ high
+    → high < 2 ^ 24
+    → low < 256
+    → Computed x (turns [ shift Assembly.left t t 7, byte Assembly.add_byte t low ] x) t (high * 256 + low)
+unfolding Arith.shift Bits.shl Bits.of
+grows t x high low is few_high few_low =
+    let y : Here = turn (shift Assembly.left t t 7) x in
+    let first : (val y t).val ≡ high * 256 =
+      ap (λ (v : Word). v.val) (put_same (past false x) t (Arith.shift Shift.lsl 8 (val x t) x.flags.c).result)
+      ∙ ap (λ n. n * 2 ^ 8 % 2 ^ 32) is ∙ omega in
+    record {
+      is = ap (λ (v : Word). v.val) (put_same (past false y) t (Arith.add_with_carry (val y t) (Bits.word low) false).result)
+        ∙ word_sum (val y t) (Bits.word low)
+        ∙ (λ i. (first i + Bits.val-of-small 32 low omega i) % 2 ^ 32)
+        ∙ omega;
+      below = λ s less.
+        put_other (past false y) t s (Arith.add_with_carry (val y t) (Bits.word low) false).result (λ same. omega (less, same))
+        ∙ put_other (past false x) t s (Arith.shift Shift.lsl 8 (val x t) x.flags.c).result (λ same. omega (less, same));
+      above =
+        put_upper (past false y) t (Arith.add_with_carry (val y t) (Bits.word low) false).result
+        ∙ put_upper (past false x) t (Arith.shift Shift.lsl 8 (val x t) x.flags.c).result;
+    }
+
+moves : (t : Low) (x : Here) (n : ℕ) → n < 256 → Computed x (turn (byte Assembly.move_byte t n) x) t n
+moves t x n small = record {
+  is = ap (λ (v : Word). v.val) (put_same (past false x) t (Bits.word n)) ∙ Bits.val-of-small 32 n omega;
+  below = λ s less. put_other (past false x) t s (Bits.word n) λ same. omega (less, same);
+  above = put_upper (past false x) t (Bits.word n);
+}
+
+makes_constant : (t : Low) (x : Here) (n : ℕ) → n < 2 ^ 32 → Computed x (turns (constant t n) x) t n
+makes_constant t x n small = by_test (ltb n 256) refl
+  where
+    by_test : (b : Bool) → ltb n 256 ≡ b → Computed x (turns (cond b [ byte Assembly.move_byte t n ] [
+      byte Assembly.move_byte t (n / 2 ^ 24),
+      shift Assembly.left t t 7, byte Assembly.add_byte t (n / 2 ^ 16 % 256),
+      shift Assembly.left t t 7, byte Assembly.add_byte t (n / 2 ^ 8 % 256),
+      shift Assembly.left t t 7, byte Assembly.add_byte t (n % 256)
+    ]) x) t n
+    by_test true e = moves t x n ((ltb-eq-true_iff _ _).0 e)
+    by_test false e =
+        let first = moves t x (n / 2 ^ 24) omega in
+        let second = grows t _ (n / 2 ^ 24) (n / 2 ^ 16 % 256) first.is omega omega in
+        let third = grows t _ _ (n / 2 ^ 8 % 256) second.is omega omega in
+        let fourth = grows t _ _ (n % 256) third.is omega omega in
+        subst (Computed x _ t) omega (after_another first (after_another second (after_another third fourth)))
+
+mod _ {i : Implementation} {places : Places} {b : Core} {image : ℕ → ℕ} (ground : Ground i b.system b.regs places)
+    (w : World) (loaded : Loaded places image w) where
+  quietly : (ops : List Op) (x : Here)
+      → AllQuiet ops
+      → Ready places image x.pc.val ops
+      → (n : ℕ) × Goes i places b n x w (turns ops x) w × ((turns ops x).pc.val ≡ x.pc.val + all_bytes ops)
+  quietly [] x _ _ = (0, stays i places b, omega)
+  quietly (op ∷ rest) x (quiet, others) (coded, fits, ready) =
+      let there : (does op x w).0.pc.val ≡ x.pc.val + bytes_in op = goes_past {b = b} ground op x w quiet.plain coded in
+      let goes : Goes i places b 1 x w (does op x w).0 (does op x w).1 =
+        one_step {b = b} ground op x w loaded coded fits (quiet.needs places x) in
+      let there : (turn op x).pc.val ≡ x.pc.val + bytes_in op = ap (λ (p : Here × World). p.0.pc.val) (sym (quiet.same x w)) ∙ there in
+      let goes : Goes i places b 1 x w (turn op x) w = subst (λ (p : Here × World). Goes i places b 1 x w p.0 p.1) (quiet.same x w) goes in
+      let (n, later, arrives) = quietly rest (turn op x) others (subst (λ at. Ready places image at rest) (sym there) ready) in
+      (1 + n, goes_both i places b goes later, arrives ∙ ap (λ m. m + all_bytes rest) there ∙ omega)
+
+  pub by_turns : (ops : List Op) (x : Here) (P : Here → Type 0)
+      → AllQuiet ops
+      → Ready places image x.pc.val ops
+      → P (turns ops x)
+      → Comes i places b x w (x.pc.val + all_bytes ops) P
+  by_turns ops x P quiet ready holds =
+      let (n, goes, there) = quietly ops x quiet ready in
+      record { steps = n; y = turns ops x; goes = goes; there = there; holds = holds }
+
+  -- ## Terms
+
+  size_few : (size : Size) → 256 ^ bytes_of size ≤ 2 ^ 32
+  size_few = elim [ Instr.byte ↦ omega | Instr.half ↦ omega | Instr.word ↦ omega ]
+
+  loads : (size : Size) (t : Low) (x : Here) (a : ℕ)
+      → Ready places image x.pc.val [ near true size t t 0 ]
+      → (val x t).val ≡ a
+      → covers places.ram a (bytes_of size) ≡ true
+      → Comes i places b x w (x.pc.val + all_bytes [ near true size t t 0 ])
+          λ y. Computed x y t (read_number w.bytes a (bytes_of size))
+  unfolding Bits.◌⊞◌
+  loads size t x a (coded, fits, _) is inside =
+      let same : (val x t ⊞ Bits.word (0 * bytes_of size)).val ≡ a =
+        (λ j. (Bits.word ((val x t).val + (Bits.word (native.Nat.zero-mul (bytes_of size) j)).val)).val)
+        ∙ ap (λ n. (Bits.word (n + (Bits.word 0).val)).val) is
+        ∙ ap (λ n. (Bits.word (a + n)).val) (Bits.val-of-small 32 0 omega)
+        ∙ ap (λ n. (Bits.word n).val) omega
+        ∙ Bits.val-of-small 32 a (subst (λ n. n < 2 ^ 32) is (Bits.val-lt {n = 32} (val x t))) in
+      let v : Word = Bits.word (read_number w.bytes (val x t ⊞ Bits.word (0 * bytes_of size)).val (bytes_of size)) in
+      record {
+        steps = 1;
+        y = (does (near true size t t 0) x w).0;
+        goes = one_step {b = b} ground (near true size t t 0) x w loaded coded fits
+          (ap (λ n. covers places.ram n (bytes_of size)) same ∙ inside);
+        there = goes_past {b = b} {image = image} ground (near true size t t 0) x w tt coded ∙ omega;
+        holds = record {
+          is = ap (λ (u : Word). u.val) (put_same (past false x) t v)
+            ∙ Bits.val-of-small 32 _ (omega (read_small w.bytes (val x t ⊞ Bits.word (0 * bytes_of size)).val (bytes_of size) loaded.small, size_few size))
+            ∙ ap (λ n. read_number w.bytes n (bytes_of size)) same;
+          below = λ s less. put_other (past false x) t s v λ same. omega (less, same);
+          above = put_upper (past false x) t v;
+        };
+      }
+
+  mod _ (base : ℕ) where
+    abbrev Evaluated : Low → Term → Here → Type 0
+    Evaluated t term x = Comes i places b x w (x.pc.val + all_bytes (code t term))
+        λ y. Computed x y t (value base w.bytes term)
+
+    pub evaluates : (term : Term) (t : Low) (x : Here)
+        → number t + depth term ≤ 8
+        → Ready places image x.pc.val (code t term)
+        → Readable base w.bytes places.ram term
+        → x.general.g11.val ≡ base
+        → Evaluated t term x
+    unfolding Arith.add_with_carry Bits.of
+    evaluates (Terms.number n) t x room ready reads is =
+        by_turns (constant t (n % 2 ^ 32)) x _ (quiet_constant t _) ready (makes_constant t x _ omega)
+    evaluates (Terms.frame offset) t x room ready reads is =
+        let ops : List Op = constant t (offset % 2 ^ 32) in
+        in_turn {image = image} ops [ framed t ] x (λ y. Computed x y t (offset % 2 ^ 32)) _ ready
+          (λ first. by_turns ops x _ (quiet_constant t _) first (makes_constant t x (offset % 2 ^ 32) omega))
+          λ y made second. by_turns [ framed t ] y _ (quiet_framed t, tt) second
+            (after_another made (record {
+              is = ap (λ (v : Word). v.val) (put_same (past false y) t _) ∙ word_sum (val y t) y.general.g11
+                ∙ (λ j. (made.is j + (made.above j).g11.val) % 2 ^ 32) ∙ ap (λ n. (offset % 2 ^ 32 + n) % 2 ^ 32) is ∙ omega;
+              below = λ s less. put_other (past false y) t s _ λ same. omega (less, same);
+              above = put_upper (past false y) t _;
+            }))
+    evaluates (Terms.load size address) t x room ready (reads, inside) is =
+        let a : ℕ = value base w.bytes address in
+        in_turn {image = image} (code t address) [ near true size t t 0 ] x (λ y. Computed x y t a) _ ready
+          (λ first. evaluates address t x room first reads is)
+          λ y made second. then_also made (loads size t y a second made.is inside)
+    evaluates (Terms.binary op left right) t x room ready (reads_left, reads_right) is =
+        let u : Low = next t in
+        let m : ℕ = value base w.bytes left in
+        let n : ℕ = value base w.bytes right in
+        let close : number t < 7 = omega room in
+        let after_t : number u ≡ suc (number t) = next_number t close in
+        in_turn {image = image} (code t left) (code u right ++ operation op t) x (λ y. Computed x y t m) _ ready
+          (λ first. evaluates left t x (omega room) first reads_left is)
+          λ y made others. then_also made
+            (in_turn {image = image} (code u right) (operation op t) y (λ z. Computed y z u n) _ others
+              (λ second. evaluates right u y (omega (room, after_t)) second reads_right (ap (λ u. u.g11.val) made.above ∙ is))
+              λ z right_made last. by_turns (operation op t) z _ (quiet_operation op t) last
+                (let done = computes t z close op in record {
+                  is = done.is ∙ (λ j. apply op (((ap (λ (v : Word). v.val) (right_made.below t (omega after_t))) ∙ made.is) j) (right_made.is j));
+                  below = λ s less. done.below s less ∙ right_made.below s (omega (less, after_t));
+                  above = done.above ∙ right_made.above;
+                }))

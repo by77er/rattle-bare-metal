@@ -281,7 +281,7 @@ near_top loads size = elim size [
   | Size.half ↦ cond loads 17 16
 ]
 
-abbrev bytes_of : Size → ℕ
+abbrev pub bytes_of : Size → ℕ
 bytes_of size = elim size [ Size.byte ↦ 1 | Size.half ↦ 2 | Size.word ↦ 4 ]
 
 abbrev pub near_code : (loads : Bool) → Size → (t n : Low) → ℕ → ℕ
@@ -378,29 +378,28 @@ slot_means false t k small =
       (decodes (top_bits 15 17 4174053376) _ _ open_ground w (picked 15 17 w ∙ omega (few t, small)) refl
       ∙ rw (at_12, at_16, at_0, not_13 t, not_15 t, named t) refl)
 
--- ## With the two registers that describe the program's memory: its base in R10, and its size in R9
+-- ## The frame's address, and the limit of the room for frames in R9
 
-abbrev pub base : Reg
-base = Reg.r10
+abbrev pub limit : Reg
+limit = Reg.r9
 
-abbrev pub size : Reg
-size = Reg.r9
-
-abbrev pub based_code : Low → ℕ
-based_code d = 0x4450 + number d
+abbrev pub framed_code : Low → ℕ
+framed_code d = 0x4458 + number d
 
 abbrev pub sized_code : Low → ℕ
 sized_code d = 0x4548 + number d
 
-abbrev pub based_instr : Reg → Instr
-based_instr d = Instr.alu Alu.add false d d (Operand.shifted base Shift.lsl 0)
+-- Adds the frame's address.
+abbrev pub framed_instr : Reg → Instr
+framed_instr d = Instr.alu Alu.add false d d (Operand.shifted frame Shift.lsl 0)
 
+-- Compares with the limit.
 abbrev pub sized_instr : Reg → Instr
-sized_instr d = Instr.test Test.cmp d (Operand.shifted size Shift.lsl 0)
+sized_instr d = Instr.test Test.cmp d (Operand.shifted limit Shift.lsl 0)
 
-pub based_means : (d : Low) → meaning false (based_code d) ≡ Decoded.instruction (based_instr (reg d))
+pub framed_means : (d : Low) → meaning false (framed_code d) ≡ Decoded.instruction (framed_instr (reg d))
 unfolding Narrow.decode Rows.first_of Rows.fits Reg.named
-based_means = elim [
+framed_means = elim [
   | t0 ↦ refl | t1 ↦ refl | t2 ↦ refl | t3 ↦ refl | t4 ↦ refl | t5 ↦ refl | t6 ↦ refl | t7 ↦ refl
 ]
 
@@ -410,14 +409,22 @@ sized_means = elim [
   | t0 ↦ refl | t1 ↦ refl | t2 ↦ refl | t3 ↦ refl | t4 ↦ refl | t5 ↦ refl | t6 ↦ refl | t7 ↦ refl
 ]
 
--- ## The product of R0 and R2, in R4 and R5
+-- ## The 64-bit product of two neighbours, whose low word goes to the second
 
-abbrev pub product_instr : Instr
-product_instr = Instr.multiply_long false false Reg.r4 Reg.r5 Reg.r0 Reg.r2
+abbrev pub next : Low → Low
+next = elim [ t0 ↦ t1 | t1 ↦ t2 | t2 ↦ t3 | t3 ↦ t4 | t4 ↦ t5 | t5 ↦ t6 | t6 ↦ t7 | t7 ↦ t0 ]
 
-pub product_means : meaning true 0xfba04502 ≡ Decoded.instruction product_instr
+abbrev pub product_code : Low → ℕ
+product_code d = 0xfba00000 + number d * 0x10100 + number (next d) * 0x1001
+
+abbrev pub product_instr : Low → Instr
+product_instr d = Instr.multiply_long false false (reg (next d)) (reg d) (reg d) (reg (next d))
+
+pub product_means : (d : Low) → meaning true (product_code d) ≡ Decoded.instruction (product_instr d)
 unfolding Wide.decode Rows.first_of Rows.fits Reg.named Rows.all_plain
-product_means = refl
+product_means = elim [
+  | t0 ↦ refl | t1 ↦ refl | t2 ↦ refl | t3 ↦ refl | t4 ↦ refl | t5 ↦ refl | t6 ↦ refl | t7 ↦ refl
+]
 
 -- ## Going past the next wide instruction on a condition
 

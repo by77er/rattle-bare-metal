@@ -15,13 +15,14 @@ use ArmM.State.Regs
 use ArmM.Step
 from ArmM.Syntax.Instr use Cond, Decoded, Instr, Size
 from ThumbLowering.Assembly use
-    Byte_op, Low, Pair, Real, Way, based_code, based_instr, byte_code, byte_instr, codes_few, conditions_few, few, jump_code,
-    near_code, near_instr, pair_code, pair_instr, product_instr, reg, shift_code, shift_instr, sized_code,
+    Byte_op, Low, Pair, Real, Way, byte_code, byte_instr, bytes_of, codes_few, conditions_few, few, framed_code, framed_instr, jump_code,
+   
+    near_code, near_instr, next, pair_code, pair_instr, product_code, product_instr, reg, shift_code, shift_instr, sized_code,
     sized_instr, skip_code, slot_code, slot_instr, sum_code, sum_instr
 use ThumbLowering.Assembly
 use ThumbLowering.Effects
 from ThumbLowering.Effects use
-    Effect, after_based, after_byte, after_pair, after_product, after_shift, after_sized, after_sum, get_low, put, val
+    Effect, after_framed, after_byte, after_pair, after_product, after_shift, after_sized, after_sum, get_low, put, val
 from ThumbLowering.Ground use Ground, Here, core_of, narrow_fetched, wide_fetched
 from ThumbLowering.Reaching use covered
 from ThumbLowering.Steps use meaning, past, steps, trying
@@ -39,15 +40,15 @@ pub data Op : Type 0 where
   sum : (subtracts : Bool) → (d n m : Low) → Op
   shift : Way → (d m : Low) → (less_one : ℕ) → Op  -- by one place more than `less_one`
   slot : (loads : Bool) → Low → (word : ℕ) → Op  -- of the frame
-  near : (loads : Bool) → (t n : Low) → (word : ℕ) → Op  -- at a register, plus words
-  based : Low → Op
+  near : (loads : Bool) → Size → (t n : Low) → (place : ℕ) → Op  -- at a register, plus so many of the size
+  framed : Low → Op
   sized : Low → Op
-  product : Op
+  product : Low → Op  -- of it and its neighbour
   skip : Cond → Op  -- past the next instruction, which is wide
   jump : (to : ℕ) → Op
 
 abbrev pub is_wide : Op → Bool
-is_wide = elim [ slot _ _ _ ↦ true | product ↦ true | jump _ ↦ true | _ ↦ false ]
+is_wide = elim [ slot _ _ _ ↦ true | product _ ↦ true | jump _ ↦ true | _ ↦ false ]
 
 -- From the instruction at `at`, modulo 2 ^ 25.
 abbrev pub distance : (at to : ℕ) → ℕ
@@ -60,10 +61,10 @@ encoding at = elim [
   | sum s d n m ↦ sum_code s d n m
   | shift way d m k ↦ shift_code way d m (suc k)
   | slot loads t k ↦ slot_code loads t k
-  | near loads t n k ↦ near_code loads Size.word t n k
-  | based d ↦ based_code d
+  | near loads size t n k ↦ near_code loads size t n k
+  | framed d ↦ framed_code d
   | sized d ↦ sized_code d
-  | product ↦ 0xfba04502
+  | product d ↦ product_code d
   | skip c ↦ skip_code c
   | jump to ↦ jump_code (distance at to)
 ]
@@ -75,10 +76,10 @@ instr at = elim [
   | sum s d n m ↦ sum_instr s (reg d) (reg n) (reg m)
   | shift way d m k ↦ shift_instr way (reg d) (reg m) (suc k)
   | slot loads t k ↦ slot_instr loads (reg t) k
-  | near loads t n k ↦ near_instr loads Size.word (reg t) (reg n) (k * 4)
-  | based d ↦ based_instr (reg d)
+  | near loads size t n k ↦ near_instr loads size (reg t) (reg n) (k * bytes_of size)
+  | framed d ↦ framed_instr (reg d)
   | sized d ↦ sized_instr (reg d)
-  | product ↦ product_instr
+  | product d ↦ product_instr d
   | skip c ↦ Instr.branch c (Rows.signed_offset 9 2)
   | jump to ↦ Instr.branch Cond.al (Rows.signed_offset 25 (distance at to))
 ]
@@ -89,7 +90,7 @@ Fits at = elim [
   | byte _ _ n ↦ n < 256
   | shift _ _ _ k ↦ k < 31
   | slot _ _ k ↦ k < 1024
-  | near _ _ _ k ↦ k < 32
+  | near _ _ _ _ k ↦ k < 32
   | skip c ↦ Real c × (at % 2 ≡ 0) × (at + 6 < 2 ^ 32)
   | jump to ↦ (at + 4 ≤ to + 2 ^ 24) × (to < at + 4 + 2 ^ 24) × (to % 2 ≡ 0) × (at % 2 ≡ 0) × (to < 2 ^ 32) × (at + 4 < 2 ^ 32)
   | _ ↦ Unit
@@ -105,10 +106,10 @@ means at (byte o d n) small = Assembly.byte_means o d n small
 means at (sum s d n m) _ = Assembly.sum_means s d n m
 means at (shift way d m k) small = Assembly.shift_means way d m k small
 means at (slot loads t k) small = Assembly.slot_means loads t k small
-means at (near loads t n k) small = Assembly.near_means loads Size.word t n k small
-means at (based d) _ = Assembly.based_means d
+means at (near loads size t n k) small = Assembly.near_means loads size t n k small
+means at (framed d) _ = Assembly.framed_means d
 means at (sized d) _ = Assembly.sized_means d
-means at product _ = Assembly.product_means
+means at (product d) _ = Assembly.product_means d
 means at (skip c) (real, _, _) = Assembly.skip_means c real
 means at (jump to) (_, _, even, even', _, small) =
     Assembly.jump_means (distance at to) omega (even_distance at to even' even small)
@@ -142,11 +143,15 @@ provided a at (sum s d n m) main = simp (or_true, main)
 provided a at (shift way d m k) main = simp (or_true, main)
 provided a at (slot true t k) main = simp (or_true, main)
 provided a at (slot false t k) main = simp (or_true, main)
-provided a at (near true t n k) main = simp (or_true, main)
-provided a at (near false t n k) main = simp (or_true, main)
-provided a at (based d) main = simp (or_true, main)
+provided a at (near true Size.word t n k) main = simp (or_true, main)
+provided a at (near true Size.half t n k) main = simp (or_true, main)
+provided a at (near true Size.byte t n k) main = simp (or_true, main)
+provided a at (near false Size.word t n k) main = simp (or_true, main)
+provided a at (near false Size.half t n k) main = simp (or_true, main)
+provided a at (near false Size.byte t n k) main = simp (or_true, main)
+provided a at (framed d) main = simp (or_true, main)
 provided a at (sized d) main = simp (or_true, main)
-provided a at product main = simp (or_true, main)
+provided a at (product d) main = simp (or_true, main)
 provided a at (skip c) main = simp (or_true, main)
 provided a at (jump to) main = simp (or_true, main)
 
@@ -156,14 +161,14 @@ provided a at (jump to) main = simp (or_true, main)
 abbrev pub slot_at : Here → ℕ → Word
 slot_at x k = x.general.g11 ⊞ Bits.word (k * 4)
 
-abbrev pub near_at : Here → Low → ℕ → Word
-near_at x n k = val x n ⊞ Bits.word (k * 4)
+abbrev pub near_at : Size → Here → Low → ℕ → Word
+near_at size x n k = val x n ⊞ Bits.word (k * bytes_of size)
 
-abbrev pub loaded : World → Word → Word
-loaded w at = Bits.word (read_number w.bytes at.val 4)
+abbrev pub loaded : Size → World → Word → Word
+loaded size w at = Bits.word (read_number w.bytes at.val (bytes_of size))
 
-abbrev pub stored : World → Word → Word → World
-stored w at v = record w { bytes = write_number w.bytes at.val 4 v.val }
+abbrev pub stored : Size → World → Word → Word → World
+stored size w at v = record w { bytes = write_number w.bytes at.val (bytes_of size) v.val }
 
 -- From just before an instruction, of which `next` is the address of the one after it.
 abbrev pub effect : Op → Here → World → Here × World
@@ -172,13 +177,13 @@ effect op x w = elim op [
   | byte o d n ↦ (after_byte x o d n, w)
   | sum s d n m ↦ (after_sum x s d n m, w)
   | shift way d m k ↦ (after_shift x way d m (suc k), w)
-  | slot true t k ↦ (put x t (loaded w (slot_at x k)), w)
-  | slot false t k ↦ (x, stored w (slot_at x k) (val x t))
-  | near true t n k ↦ (put x t (loaded w (near_at x n k)), w)
-  | near false t n k ↦ (x, stored w (near_at x n k) (val x t))
-  | based d ↦ (after_based x d, w)
+  | slot true t k ↦ (put x t (loaded Size.word w (slot_at x k)), w)
+  | slot false t k ↦ (x, stored Size.word w (slot_at x k) (val x t))
+  | near true size t n k ↦ (put x t (loaded size w (near_at size x n k)), w)
+  | near false size t n k ↦ (x, stored size w (near_at size x n k) (val x t))
+  | framed d ↦ (after_framed x d, w)
   | sized d ↦ (after_sized x d, w)
-  | product ↦ (after_product x, w)
+  | product d ↦ (after_product x d, w)
   | skip c ↦ (cond (Common.holds c x.flags) (record x { next = Bits.word (x.pc.val + 6) }) x, w)
   | jump to ↦ (record x { next = Bits.word to }, w)
 ]
@@ -190,7 +195,7 @@ does op x w = let (y, v) = effect op (past (is_wide op) x) w in (record y { pc =
 abbrev pub Needs : Places → Op → Here → Type 0
 Needs places op x = elim op [
   | slot _ _ k ↦ covers places.ram (slot_at x k).val 4 ≡ true
-  | near _ _ n k ↦ covers places.ram (near_at x n k).val 4 ≡ true
+  | near _ size _ n k ↦ covers places.ram (near_at size x n k).val (bytes_of size) ≡ true
   | _ ↦ Unit
 ]
 
@@ -240,11 +245,15 @@ kinds at (shift Assembly.right d m k) small = omega (few d, few m, small)
 kinds at (shift Assembly.right_signed d m k) small = omega (few d, few m, small)
 kinds at (slot true t k) small = omega (few t, small)
 kinds at (slot false t k) small = omega (few t, small)
-kinds at (near true t n k) small = omega (few t, few n, small)
-kinds at (near false t n k) small = omega (few t, few n, small)
-kinds at (based d) _ = omega (few d)
+kinds at (near true Size.word t n k) small = omega (few t, few n, small)
+kinds at (near true Size.half t n k) small = omega (few t, few n, small)
+kinds at (near true Size.byte t n k) small = omega (few t, few n, small)
+kinds at (near false Size.word t n k) small = omega (few t, few n, small)
+kinds at (near false Size.half t n k) small = omega (few t, few n, small)
+kinds at (near false Size.byte t n k) small = omega (few t, few n, small)
+kinds at (framed d) _ = omega (few d)
 kinds at (sized d) _ = omega (few d)
-kinds at product _ = omega
+kinds at (product d) _ = omega (few d, few (next d))
 kinds at (skip c) _ = omega (conditions_few c)
 kinds at (jump to) _ = let d : ℕ = distance at to in let small : d < 2 ^ 25 = omega in omega only (small)
 
@@ -275,16 +284,16 @@ mod _ {i : Implementation} {b : Core} {places : Places} (ground : Ground i b.sys
   runs (sum s d n m) x w small needs fits = Effects.sum_effect places i b w x s d n m
   runs (shift way d m k) x w small needs fits = Effects.shift_effect places i b w x way d m (suc k)
   runs (slot true t k) x w small needs fits =
-      Effects.word_read {b = b} ground x t Assembly.frame x.general.g11 (k * 4) w refl needs small
+      Effects.read_effect {b = b} ground x Size.word t Assembly.frame x.general.g11 (k * 4) w refl needs small
   runs (slot false t k) x w small needs fits =
-      Effects.word_written {b = b} ground x t Assembly.frame x.general.g11 (k * 4) w refl needs
-  runs (near true t n k) x w small needs fits =
-      Effects.word_read {b = b} ground x t (reg n) (val x n) (k * 4) w (get_low b x n) needs small
-  runs (near false t n k) x w small needs fits =
-      Effects.word_written {b = b} ground x t (reg n) (val x n) (k * 4) w (get_low b x n) needs
-  runs (based d) x w small needs fits = Effects.based_effect places i b w x d
+      Effects.write_effect {b = b} ground x Size.word t Assembly.frame x.general.g11 (k * 4) w refl needs
+  runs (near true size t n k) x w small needs fits =
+      Effects.read_effect {b = b} ground x size t (reg n) (val x n) (k * bytes_of size) w (get_low b x n) needs small
+  runs (near false size t n k) x w small needs fits =
+      Effects.write_effect {b = b} ground x size t (reg n) (val x n) (k * bytes_of size) w (get_low b x n) needs
+  runs (framed d) x w small needs fits = Effects.framed_effect places i b w x d
   runs (sized d) x w small needs fits = Effects.sized_effect places i b w x d
-  runs product x w small needs fits = Effects.product_effect places i b w x
+  runs (product d) x w small needs fits = Effects.product_effect places i b w x d
   runs (skip c) x w small needs fits =
       Effects.branch_effect places i b w x c (Rows.signed_offset 9 2)
       ∙ ap (λ n. some ((After.goes_on, core_of b (cond (Common.holds c x.flags) (record x { next = n }) x)), w)) (past_next x.pc fits.1 fits.2)

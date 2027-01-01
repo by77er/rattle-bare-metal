@@ -2,6 +2,7 @@
 -- Numbers in memory, and what a store leaves as it was. Memory gives each address a number below 256.
 from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
 from native.Bool use leb, leb-eq-false_iff, leb-eq-true_iff, ltb, ltb-eq-false_iff, ltb-eq-true_iff
+from native.Nat use pow-suc
 from std.Bool use Bool, cond, false, true, ◌&&◌
 from std.Logic use inl, inr, ◌⊎◌
 from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
@@ -88,3 +89,7 @@ shifted f g c o n v a is =
         after' c a = omega
     distance : c + a - (c + o) ≡ a - o
     distance = omega
+
+pub read_small : (f : ℕ → ℕ) (a n : ℕ) → ((k : ℕ) → f k < 256) → read_number f a n < 256 ^ n
+read_small f a zero small = omega
+read_small f a (suc n) small = omega (small a, read_small f (a + 1) n small, pow-suc 256 n)

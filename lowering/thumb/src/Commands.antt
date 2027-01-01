@@ -1,0 +1,204 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Commands change memory's bytes. This is their meaning, their code, and that the code does it.
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+use ArmM.Base.Bits
+from ArmM.Base.Bits use Word, ◌⊞◌
+from ArmM.Machine.Sem use Implementation
+from ArmM.State.Core use Core
+use ArmM.Syntax.Instr
+from ArmM.Syntax.Instr use Size
+use ThumbLowering.Assembly
+from ThumbLowering.Assembly use Low, bytes_of
+from ThumbLowering.Bytes use Apart, read_apart, stays_small, write_number
+from ThumbLowering.Computing use Computed
+from ThumbLowering.Effects use val
+from ThumbLowering.Evaluating use code, evaluates
+from ThumbLowering.Ground use Ground, Here
+from ThumbLowering.Ops use Loaded, Op, does, near
+from ThumbLowering.Reaching use covered, covering
+from ThumbLowering.Registers use upper
+from ThumbLowering.Terms use Readable, Term, depth, value
+from ThumbLowering.Walking use
+    Goes, Leads, Ready, all_bytes, goes_past, holding, in_turn, one_step, stays
+from ThumbLowering.World use Places, World, covers
+from std.Bool use false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, ◌∙◌, ◌≡◌
+
+infixr 20 ◌⨾◌
+pub data Command : Type 0 where
+  nothing : Command
+  ◌⨾◌ : Command → Command → Command
+  store : Size → (to what : Term) → Command
+  store_two : (to low high : Term) → Command  -- computes all three before it stores
+
+abbrev pub code_of : Command → List Op
+code_of nothing = []
+code_of (first ⨾ rest) = code_of first ++ code_of rest
+code_of (store size to what) =
+    code Assembly.t0 to ++ (code Assembly.t1 what ++ [ near false size Assembly.t1 Assembly.t0 0 ])
+code_of (store_two to low high) =
+    code Assembly.t0 to ++ (code Assembly.t1 low ++ (code Assembly.t2 high ++ [
+      near false Size.word Assembly.t1 Assembly.t0 0, near false Size.word Assembly.t2 Assembly.t0 1
+    ]))
+
+-- Whether each term has the registers that it needs.
+abbrev pub Roomy : Command → Type 0
+Roomy nothing = Unit
+Roomy (first ⨾ rest) = Roomy first × Roomy rest
+Roomy (store _ to what) = (depth to ≤ 8) × (depth what ≤ 7)
+Roomy (store_two to low high) = (depth to ≤ 8) × (depth low ≤ 7) × (depth high ≤ 6)
+
+mod _ (base : ℕ) where
+  abbrev pub after : Command → (ℕ → ℕ) → ℕ → ℕ
+  after nothing bytes = bytes
+  after (first ⨾ rest) bytes = after rest (after first bytes)
+  after (store size to what) bytes =
+      write_number bytes (value base bytes to) (bytes_of size) (value base bytes what)
+  after (store_two to low high) bytes =
+      write_number (write_number bytes (value base bytes to) 4 (value base bytes low))
+        (value base bytes to + 4) 4 (value base bytes high)
+
+  -- It reads and writes only memory for data.
+  abbrev pub CanRun : Places → Command → (ℕ → ℕ) → Type 0
+  CanRun places nothing bytes = Unit
+  CanRun places (first ⨾ rest) bytes = CanRun places first bytes × CanRun places rest (after first bytes)
+  CanRun places (store size to what) bytes =
+      Readable base bytes places.ram to × Readable base bytes places.ram what
+      × (covers places.ram (value base bytes to) (bytes_of size) ≡ true)
+  CanRun places (store_two to low high) bytes =
+      Readable base bytes places.ram to × Readable base bytes places.ram low × Readable base bytes places.ram high
+      × (covers places.ram (value base bytes to) 8 ≡ true)
+
+abbrev pub with_bytes : World → (ℕ → ℕ) → World
+with_bytes w bytes = record w { bytes = bytes }
+
+mod _ {i : Implementation} {places : Places} {b : Core} {image : ℕ → ℕ} (ground : Ground i b.system b.regs places) where
+  -- A store in memory for data leaves the code as it is.
+  pub still_loaded : {w : World} (n size v : ℕ)
+      → covers places.ram n size ≡ true
+      → Loaded places image w
+      → Loaded places image (with_bytes w (write_number w.bytes n size v))
+  still_loaded {w} n size v inside loaded = record {
+    same = λ at code.
+      ap (λ r. r % 0x10000)
+          (read_apart w.bytes n size v at 2
+            (by_side at ground.apart (covered places.code at 2 code) (covered places.ram n size inside)))
+      ∙ loaded.same at code;
+    small = stays_small w.bytes n size v loaded.small;
+  }
+    where
+      by_side : (at : ℕ) → (places.code.end ≤ places.ram.start) ⊎ (places.ram.end ≤ places.code.start)
+          → (places.code.start ≤ at) × (at + 2 ≤ places.code.end)
+          → (places.ram.start ≤ n) × (n + size ≤ places.ram.end)
+          → Apart n size at 2
+      by_side at (inl low) code ram = inr omega
+      by_side at (inr high) code ram = inl omega
+
+  -- One store at the address in a register, plus so many words or so.
+  stores : (size : Size) (t n : Low) (k : ℕ) (x : Here) (w : World) (a v : ℕ)
+      → Loaded places image w
+      → Ready places image x.pc.val [ near false size t n k ]
+      → (val x n).val + k * bytes_of size ≡ a
+      → (val x t).val ≡ v
+      → covers places.ram a (bytes_of size) ≡ true
+      → Leads i places b x w (x.pc.val + all_bytes [ near false size t n k ]) (with_bytes w (write_number w.bytes a (bytes_of size) v))
+          λ y. y ≡ (does (near false size t n k) x w).0
+  unfolding Bits.◌⊞◌
+  stores size t n k x w a v loaded (coded, fits, _) is_at is_what inside =
+      let high : a + bytes_of size ≤ places.ram.end = (covered places.ram a (bytes_of size) inside).1 in
+      let same : (val x n ⊞ Bits.word (k * bytes_of size)).val ≡ a =
+        sums (val x n).val (k * bytes_of size) a (Bits.word (k * bytes_of size)).val (Bits.val-of 32 _) is_at
+          (omega (high, ground.ram_fits, some_bytes size)) in
+      record {
+        steps = 1;
+        y = (does (near false size t n k) x w).0;
+        goes =
+          subst (Goes i places b 1 x w (does (near false size t n k) x w).0)
+            (λ j. with_bytes w (write_number w.bytes (same j) (bytes_of size) (is_what j)))
+            (one_step {b = b} ground (near false size t n k) x w loaded coded fits
+              (ap (λ m. covers places.ram m (bytes_of size)) same ∙ inside));
+        there = goes_past {b = b} {image = image} ground (near false size t n k) x w tt coded ∙ omega;
+        holds = refl;
+      }
+    where
+      some_bytes : (size : Size) → 0 < bytes_of size
+      some_bytes = elim [ Instr.byte ↦ omega | Instr.half ↦ omega | Instr.word ↦ omega ]
+      sums : (p q a r : ℕ) → r ≡ q % 2 ^ 32 → p + q ≡ a → a < 2 ^ 32 → (Bits.word (p + r)).val ≡ a
+      sums p q a r is sum small = Bits.val-of 32 (p + r) ∙ omega
+
+  both_halves : (a : ℕ) → covers places.ram a 8 ≡ true
+      → (covers places.ram a 4 ≡ true) × (covers places.ram (a + 4) 4 ≡ true)
+  both_halves a inside =
+      let (low, high) = covered places.ram a 8 inside in
+      (covering places.ram a 4 low (omega high), covering places.ram (a + 4) 4 (omega low) (omega high))
+
+  mod _ (base : ℕ) where
+    pub after_loaded : (c : Command) (w : World)
+        → Loaded places image w
+        → CanRun base places c w.bytes
+        → Loaded places image (with_bytes w (after base c w.bytes))
+    after_loaded nothing w loaded can = loaded
+    after_loaded (first ⨾ rest) w loaded (can, others) =
+        after_loaded rest (with_bytes w (after base first w.bytes)) (after_loaded first w loaded can) others
+    after_loaded (store size to what) w loaded (_, _, inside) = still_loaded (value base w.bytes to) (bytes_of size) _ inside loaded
+    after_loaded (store_two to low high) w loaded (_, _, _, inside) =
+        let (one, two) = both_halves (value base w.bytes to) inside in
+        still_loaded (value base w.bytes to + 4) 4 _ two (still_loaded (value base w.bytes to) 4 _ one loaded)
+
+    pub runs : (c : Command) (x : Here) (w : World)
+        → Roomy c
+        → Loaded places image w
+        → Ready places image x.pc.val (code_of c)
+        → CanRun base places c w.bytes
+        → x.general.g11.val ≡ base
+        → Leads i places b x w (x.pc.val + all_bytes (code_of c)) (with_bytes w (after base c w.bytes))
+            λ y. upper y ≡ upper x
+    runs nothing x w roomy loaded ready can is =
+        record { steps = 0; y = x; goes = stays i places b; there = omega; holds = refl }
+    runs (first ⨾ rest) x w (roomy, others) loaded ready (can, later) is =
+        in_turn {image = image} (code_of first) (code_of rest) x (λ y. upper y ≡ upper x) _ ready
+          (λ ready. runs first x w roomy loaded ready can is)
+          λ y above ready. holding (λ z same. same ∙ above)
+            (runs rest y (with_bytes w (after base first w.bytes)) others (after_loaded first w loaded can) ready later
+              (ap (λ u. u.g11.val) above ∙ is))
+    runs (store size to what) x w (roomy_to, roomy_what) loaded ready (reads_to, reads_what, inside) is =
+        let a : ℕ = value base w.bytes to in
+        let n : ℕ = value base w.bytes what in
+        in_turn {image = image} (code Assembly.t0 to) _ x (λ y. Computed x y Assembly.t0 a) _ ready
+          (λ ready. evaluates {b = b} ground w loaded base to Assembly.t0 x (omega roomy_to) ready reads_to is)
+          λ y to_made ready. in_turn {image = image} (code Assembly.t1 what) _ y (λ z. Computed y z Assembly.t1 n) _ ready
+            (λ ready. evaluates {b = b} ground w loaded base what Assembly.t1 y (omega roomy_what) ready reads_what
+              (ap (λ u. u.g11.val) to_made.above ∙ is))
+            λ z made ready. holding (λ _ same. ap upper same ∙ made.above ∙ to_made.above)
+              (stores size Assembly.t1 Assembly.t0 0 z w a n loaded ready
+                (omega (ap (λ (v : Word). v.val) (made.below Assembly.t0 omega) ∙ to_made.is)) made.is inside)
+    runs (store_two to low high) x w (roomy_to, roomy_low, roomy_high) loaded ready (reads_to, reads_low, reads_high, inside) is =
+        let a : ℕ = value base w.bytes to in
+        let m : ℕ = value base w.bytes low in
+        let n : ℕ = value base w.bytes high in
+        let (one, two) = both_halves a inside in
+        in_turn {image = image} (code Assembly.t0 to) _ x (λ y. Computed x y Assembly.t0 a) _ ready
+          (λ ready. evaluates {b = b} ground w loaded base to Assembly.t0 x (omega roomy_to) ready reads_to is)
+          λ y to_made ready. in_turn {image = image} (code Assembly.t1 low) _ y (λ z. Computed y z Assembly.t1 m) _ ready
+            (λ ready. evaluates {b = b} ground w loaded base low Assembly.t1 y (omega roomy_low) ready reads_low
+              (ap (λ u. u.g11.val) to_made.above ∙ is))
+            λ z low_made ready. in_turn {image = image} (code Assembly.t2 high) _ z (λ q. Computed z q Assembly.t2 n) _ ready
+              (λ ready. evaluates {b = b} ground w loaded base high Assembly.t2 z (omega roomy_high) ready reads_high
+                (ap (λ u. u.g11.val) low_made.above ∙ ap (λ u. u.g11.val) to_made.above ∙ is))
+              λ q made ready.
+                let first : Op = near false Size.word Assembly.t1 Assembly.t0 0 in
+                let second : Op = near false Size.word Assembly.t2 Assembly.t0 1 in
+                let at : (val q Assembly.t0).val ≡ a =
+                  ap (λ (v : Word). v.val) (made.below Assembly.t0 omega)
+                  ∙ ap (λ (v : Word). v.val) (low_made.below Assembly.t0 omega) ∙ to_made.is in
+                in_turn {image = image} [ first ] [ second ] q (λ r. r ≡ (does first q w).0) _ ready
+                  (λ ready. stores Size.word Assembly.t1 Assembly.t0 0 q w a m loaded ready (omega at)
+                    (ap (λ (v : Word). v.val) (made.below Assembly.t1 omega) ∙ low_made.is) one)
+                  λ r same ready. holding
+                    (λ _ then. ap upper then ∙ ap upper same ∙ made.above ∙ low_made.above ∙ to_made.above)
+                    (stores Size.word Assembly.t2 Assembly.t0 1 r (with_bytes w (write_number w.bytes a 4 m)) (a + 4) n
+                      (still_loaded a 4 m one loaded) ready
+                      (ap (λ r. (val r Assembly.t0).val + 4) same ∙ omega at)
+                      (ap (λ r. (val r Assembly.t2).val) same ∙ made.is) two)

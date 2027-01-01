@@ -1,0 +1,62 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- A small language of 32-bit words, as functions of memory's bytes. Everything that compiled code
+-- computes is written in it first.
+from Prim.Native.Nat use bit_and, bit_or, bit_xor, max, suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from ArmM.Syntax.Instr use Size
+from ThumbLowering.Assembly use bytes_of
+from ThumbLowering.Bytes use read_number
+from ThumbLowering.World use Area, covers
+from native.Bool use eqb, leb, ltb
+from std.Bool use cond, true
+from std.Path use ◌≡◌
+
+pub data Binary : Type 0 where
+  add subtract multiply : Binary
+  high : Binary  -- of the product
+  and or xor : Binary
+  shift_left shift_right : Binary  -- by the amount modulo 256
+  is_equal is_below carries : Binary  -- 1 or 0. The last says whether the sum needs another bit.
+
+pub data Term : Type 0 where
+  number : ℕ → Term
+  frame : (offset : ℕ) → Term  -- an address in the frame
+  load : Size → (address : Term) → Term
+  binary : Binary → (left right : Term) → Term
+
+abbrev pub apply : Binary → ℕ → ℕ → ℕ
+apply op a b = elim op [
+  | add ↦ (a + b) % 2 ^ 32
+  | subtract ↦ (a + (2 ^ 32 - b)) % 2 ^ 32
+  | multiply ↦ a * b % 2 ^ 32
+  | high ↦ a * b / 2 ^ 32 % 2 ^ 32
+  | and ↦ bit_and a b % 2 ^ 32
+  | or ↦ bit_or a b % 2 ^ 32
+  | xor ↦ bit_xor a b % 2 ^ 32
+  | shift_left ↦ a * 2 ^ (b % 256) % 2 ^ 32
+  | shift_right ↦ a / 2 ^ (b % 256) % 2 ^ 32
+  | is_equal ↦ cond (eqb a b) 1 0
+  | is_below ↦ cond (ltb a b) 1 0
+  | carries ↦ cond (leb (2 ^ 32) (a + b)) 1 0
+]
+
+mod _ (base : ℕ) (bytes : ℕ → ℕ) where
+  abbrev pub value : Term → ℕ
+  value (number n) = n % 2 ^ 32
+  value (frame offset) = (base + offset) % 2 ^ 32
+  value (load size address) = read_number bytes (value address) (bytes_of size)
+  value (binary op left right) = apply op (value left) (value right)
+
+  -- Every load is of memory for data.
+  abbrev pub Readable : Area → Term → Type 0
+  Readable ram (number _) = Unit
+  Readable ram (frame _) = Unit
+  Readable ram (load size address) =
+      Readable ram address × (covers ram (value address) (bytes_of size) ≡ true)
+  Readable ram (binary _ left right) = Readable ram left × Readable ram right
+
+-- How many registers it takes.
+abbrev pub depth : Term → ℕ
+depth (number _) = 1
+depth (frame _) = 1
+depth (load _ address) = depth address
+depth (binary _ left right) = max (max (depth left) (suc (depth right))) 2

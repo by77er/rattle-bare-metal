@@ -15,7 +15,7 @@ from ThumbLowering.Ground use Ground, Here, core_of
 from ThumbLowering.World use Area, Places, World, covers, goes_on, serve
 from ThumbLowering.Known use both_true
 from ThumbLowering.Bytes use read_number, write_number
-from native.Bool use leb, leb-eq-true_iff
+from native.Bool use eqb, eqb-eq-true_iff, leb, leb-eq-true_iff
 from std.Bool use Bool, false, true, not, ◌&&◌
 from std.Logic use ◌⊎◌
 from std.Option use some
@@ -69,6 +69,31 @@ byte_by_byte f a v = fun_ext λ o. by_place o (o - a) refl
     by_place o (suc (suc zero)) is = grind
     by_place o (suc (suc (suc zero))) is = grind
     by_place o (suc (suc (suc (suc d)))) is = grind
+
+one_byte : (f : ℕ → ℕ) (a v : ℕ) → write_number f a 1 (v % 256 ^ 1) ≡ write_number f a 1 v
+one_byte f a v = fun_ext λ o. by_place o (o - a) refl
+  where
+    by_place : (o d : ℕ) → o - a ≡ d → write_number f a 1 (v % 256 ^ 1) o ≡ write_number f a 1 v o
+    by_place o zero is = grind
+    by_place o (suc d) is = grind
+
+two_bytes : (f : ℕ → ℕ) (a v : ℕ) → write_number f a 2 (v % 256 ^ 2) ≡ write_number f a 2 v
+two_bytes f a v = fun_ext λ o. by_place o (o - a) refl
+  where
+    by_place : (o d : ℕ) → o - a ≡ d → write_number f a 2 (v % 256 ^ 2) o ≡ write_number f a 2 v o
+    by_place o zero is = grind
+    by_place o (suc zero) is = grind
+    by_place o (suc (suc d)) is = grind
+
+two_by_two : (f : ℕ → ℕ) (a v : ℕ)
+    → write_number (write_number f a 1 (v % 256)) (a + 1) 1 (v / 256 % 256) ≡ write_number f a 2 v
+two_by_two f a v = fun_ext λ o. by_place o (o - a) refl
+  where
+    by_place : (o d : ℕ) → o - a ≡ d
+        → write_number (write_number f a 1 (v % 256)) (a + 1) 1 (v / 256 % 256) o ≡ write_number f a 2 v o
+    by_place o zero is = grind
+    by_place o (suc zero) is = grind
+    by_place o (suc (suc d)) is = grind
 
 -- What is memory for data isn't code.
 pub not_code : {places : Places} (at size : ℕ)
@@ -182,5 +207,75 @@ mod _ {i : Implementation} {b : Core} {places : Places} (ground : Ground i b.sys
                 ≡ some ((tt, core_of b x), record w { bytes = write_number w.bytes n 1 byte })
           part k n less is byte w =
               let (same, in_it) = moved at 4 k inside less in
+              writes_one false (Memory.plus at k) 1 byte w in_it
+              ∙ ap (λ n. some ((tt, core_of b x), record w { bytes = write_number w.bytes n 1 byte })) (same ∙ is)
+
+  -- ## A byte or two
+
+  pub reads_byte : (at : Word) (w : World)
+      → covers places.ram at.val 1 ≡ true
+      → ((k : ℕ) → w.bytes k < 256)
+      → serve places (Memory.read (origin (core_of b x).regs) at 1 i (core_of b x)) w
+        ≡ some ((read_number w.bytes at.val 1, core_of b x), w)
+  unfolding Memory.read serve Prog.bind
+  reads_byte at w inside small =
+      let aligned : eqb (at.val % 1) 0 ≡ true = (eqb-eq-true_iff _ _).1 omega in
+      rw aligned (reads_one true at 1 w omega inside ∙ ap (λ n. some ((n, core_of b x), w)) (omega (small at.val)))
+
+  pub writes_byte : (at : Word) (v : ℕ) (w : World)
+      → covers places.ram at.val 1 ≡ true
+      → serve places (Memory.write (origin (core_of b x).regs) at 1 v i (core_of b x)) w
+        ≡ some ((tt, core_of b x), record w { bytes = write_number w.bytes at.val 1 v })
+  unfolding Memory.write serve Prog.bind
+  writes_byte at v w inside =
+      let aligned : eqb (at.val % 1) 0 ≡ true = (eqb-eq-true_iff _ _).1 omega in
+      rw aligned (writes_one true at 1 (v % 256 ^ 1) w inside
+        ∙ ap (λ f. some ((tt, core_of b x), record w { bytes = f })) (one_byte w.bytes at.val v))
+
+  pub reads_half : (at : Word) (w : World)
+      → covers places.ram at.val 2 ≡ true
+      → ((k : ℕ) → w.bytes k < 256)
+      → serve places (Memory.read (origin (core_of b x).regs) at 2 i (core_of b x)) w
+        ≡ some ((read_number w.bytes at.val 2, core_of b x), w)
+  unfolding Memory.read serve Prog.bind Memory.refuses_unaligned
+  reads_half at w inside small = by_aligned (Memory.is_aligned at 2) refl
+    where
+      by_aligned : (t : Bool) → Memory.is_aligned at 2 ≡ t
+          → serve places (Memory.read (origin (core_of b x).regs) at 2 i (core_of b x)) w
+            ≡ some ((read_number w.bytes at.val 2, core_of b x), w)
+      by_aligned true e = rw e (reads_one true at 2 w omega inside
+        ∙ ap (λ n. some ((n, core_of b x), w)) (omega (small at.val, small (at.val + 1))))
+      by_aligned false e = rw (e, ground.mainline, ground.unaligned) (
+          goes_on places (part 0 at.val omega omega) (
+            goes_on places (goes_on places (part 1 (at.val + 1) omega omega) refl) refl))
+        where
+          part : (k n : ℕ) → k < 2 → at.val + k ≡ n
+              → serve places (Memory.read_one false (origin (core_of b x).regs) (Memory.plus at k) 1 i (core_of b x)) w
+                ≡ some ((w.bytes n, core_of b x), w)
+          part k n less is = byte_read at 2 k n w inside small less is
+
+  pub writes_half : (at : Word) (v : ℕ) (w : World)
+      → covers places.ram at.val 2 ≡ true
+      → serve places (Memory.write (origin (core_of b x).regs) at 2 v i (core_of b x)) w
+        ≡ some ((tt, core_of b x), record w { bytes = write_number w.bytes at.val 2 v })
+  unfolding Memory.write serve Prog.bind Memory.refuses_unaligned
+  writes_half at v w inside = by_aligned (Memory.is_aligned at 2) refl
+    where
+      by_aligned : (t : Bool) → Memory.is_aligned at 2 ≡ t
+          → serve places (Memory.write (origin (core_of b x).regs) at 2 v i (core_of b x)) w
+            ≡ some ((tt, core_of b x), record w { bytes = write_number w.bytes at.val 2 v })
+      by_aligned true e = rw e (
+          writes_one true at 2 (v % 256 ^ 2) w inside
+          ∙ ap (λ f. some ((tt, core_of b x), record w { bytes = f })) (two_bytes w.bytes at.val v))
+      by_aligned false e = rw (e, ground.mainline, ground.unaligned) (
+          goes_on places (part 0 at.val omega omega (v % 256) w) (
+            goes_on places (part 1 (at.val + 1) omega omega (v / 256 % 256) _)
+              (ap (λ f. some ((tt, core_of b x), record w { bytes = f })) (two_by_two w.bytes at.val v))))
+        where
+          part : (k n : ℕ) → k < 2 → at.val + k ≡ n → (byte : ℕ) (w : World)
+              → serve places (Memory.write_one false (origin (core_of b x).regs) (Memory.plus at k) 1 byte i (core_of b x)) w
+                ≡ some ((tt, core_of b x), record w { bytes = write_number w.bytes n 1 byte })
+          part k n less is byte w =
+              let (same, in_it) = moved at 2 k inside less in
               writes_one false (Memory.plus at k) 1 byte w in_it
               ∙ ap (λ n. some ((tt, core_of b x), record w { bytes = write_number w.bytes n 1 byte })) (same ∙ is)
