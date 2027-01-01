@@ -70,10 +70,10 @@ mod _ (i : Implementation) (places : Places) (b : Core) where
   walk zero s w = some (s, w)
   walk (suc n) s w = then (serve places (Step.step i s) w) λ after v. walk n after.1 v
 
-  pub Goes : ℕ → (x : Here) (w : World) (y : Here) (v : World) → Type 0
+  unfoldable pub Goes : ℕ → (x : Here) (w : World) (y : Here) (v : World) → Type 0
   Goes n x w y v = walk n (core_of b x) w ≡ some (core_of b y, v)
 
-  joined : (m n : ℕ) (s t : Core) (w v : World) (r : Ran Core)
+  pub joined : (m n : ℕ) (s t : Core) (w v : World) (r : Ran Core)
       → walk m s w ≡ some (t, v)
       → walk n t v ≡ r
       → walk (m + n) s w ≡ r
