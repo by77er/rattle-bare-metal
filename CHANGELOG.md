@@ -2,6 +2,17 @@
 
 Each library has its own version. See [Versioning](README.md#versioning) for what counts as a breaking change. All were checked with AnTT from Rattle's commit `3237c1496`.
 
+## cortex-m 0.2.0
+
+Needs `arm-model` 0.2.0, and is proved against it. Breaking:
+
+- `region_allows` and `CanRun.in_low` follow the model's new rule for code: a region can let it run anywhere below 0xE0000000, not only where the default map does. Every map that could be made before still can.
+- `loads_and_stores` names a fault that also says which security state the access came from.
+
+## arm-model 0.2.0
+
+Read against Arm's manual and the RP2350 datasheet, and about 70 rules changed. [What was read](arm-model/docs/CHECKED.md), [what was wrong](arm-model/docs/DIFFERENCES.md#mistakes-found-so-far), and [what breaks](arm-model/README.md#version).
+
 ## shared 0.1.0
 
 First release. Bit fields, codecs and tables in memory, memory maps, views, handlers, the state at startup, masked sections and device registers, with their laws.

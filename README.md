@@ -13,7 +13,7 @@ This is a research project. It is unofficial, isn't affiliated with Anthropic, a
 | [`instances/x86-64`](instances/x86-64) | The same for x86-64, proved against Rattle's own x86 model | interrupts and page tables |
 | [`instances/cortex-m`](instances/cortex-m) | The same for Cortex-M, proved against `arm-model` | vectors, reset, MPU and masking |
 | [`platform`](platform) | Device registers as calls of Rattle's platform | first version, proved against Rattle's own machine |
-| [`arm-model`](arm-model) | A formal model of Cortex-M processors and the RP2350 | first version, tested against simulators |
+| [`arm-model`](arm-model) | A formal model of Cortex-M processors and the RP2350 | tested against simulators, and read against Arm's manual and the datasheet |
 | [`lowering`](lowering) | Compiling Rattle to Thumb, with a proof | later |
 
 `shared` imports no processor, and `platform` only Rattle's semantics. An instance imports `shared` and one processor model. `lowering` will import all three.
@@ -43,8 +43,8 @@ Releases follow [semantic versioning](https://semver.org). AnTT's project files 
 | `shared` | 0.1.0 | `shared-v0.1.0` | |
 | `platform` | 0.1.0 | `platform-v0.1.0` | `shared` 0.1 |
 | `instances/x86-64` | 0.1.0 | `x86-64-v0.1.0` | `shared` 0.1 |
-| `instances/cortex-m` | 0.1.0 | `cortex-m-v0.1.0` | `shared` 0.1, `arm-model` 0.1 |
-| `arm-model`, as a whole | 0.1.0 | `arm-model-v0.1.0` | |
+| `instances/cortex-m` | 0.2.0 | `cortex-m-v0.2.0` | `shared` 0.1, `arm-model` 0.2 |
+| `arm-model`, as a whole | 0.2.0 | `arm-model-v0.2.0` | |
 | `lowering` | none yet | | |
 
 While a version is 0.x, a minor release (0.1 → 0.2) may break what uses it, and a patch release (0.1.0 → 0.1.1) only fixes. The public API is a library's public definitions and the statements of its public theorems. These are breaking changes:
