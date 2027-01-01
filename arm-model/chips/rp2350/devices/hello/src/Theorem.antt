@@ -3,6 +3,8 @@
 use ArmM.Base.Bits
 use ArmM.Base.List
 from ArmM.State.Core use Core
+use ArmM.State.Debug
+from ArmM.State.Debug use Debug
 use ArmM.World.Board
 from ArmM.World.Board use Choice, Machine
 from ArmM.World.Store use Tree
@@ -23,7 +25,7 @@ from RP2350Hello.Watch use Log
 from std.Bool use Bool, false, true, ◌&&◌
 from std.List use List, [], ◌∷◌
 from std.Option use none, some
-from std.Path use refl, ◌≡◌
+from std.Path use refl, subst, sym, ◌≡◌
 
 -- The whole chip after a reset, where processor 0 starts with the program in flash. A reset leaves some
 -- registers as they were: `old` is what was there.
@@ -119,7 +121,8 @@ known = record {
   clean = refl;
 }
 
--- After any history:
+-- After any history, as long as no debugger has been at processor 0 since power-up (so that it has no
+-- breakpoints or watchpoints, and nothing halts it):
 --
 -- * processor 0 still runs the program, outside of any exception and without having stopped;
 -- * what a listener on GPIO 0 has heard is a beginning of the message, and nothing was garbled;
@@ -127,15 +130,24 @@ known = record {
 --   and once more.
 pub keeps : (rom flash sram : Tree)
     → Stored flash
-    → (old : Core) (history : List Choice) → leaves_pins history ≡ true
+    → (old : Core) → old.system.debug ≡ Debug.initial 8 4
+    → (history : List Choice) → leaves_pins history ≡ true
     → let (m, o) : Machine (World Devices) × Log =
         after history (board rom flash sram old, Watch.empty) in
       (Engine.fine (Board.processor m 0).running ≡ true) × Promise m.world o
 unfolding Model Program.Run Program.start first
-keeps rom flash sram stored old history fair =
-    ends_well history (board rom flash sram old, Watch.empty) fair
-      (Program.from_start memory stored old (List.length history) _ _ (first, refl, known) false 0
-        false)
+keeps rom flash sram stored old untouched history fair =
+    subst
+      (λ (d : Debug).
+        let (m, o) : Machine (World Devices) × Log =
+          after history
+            (board rom flash sram (record old { system = record old.system { debug = d } }),
+              Watch.empty) in
+        (Engine.fine (Board.processor m 0).running ≡ true) × Promise m.world o)
+      (sym untouched)
+      (ends_well history (board rom flash sram (Program.undebugged old), Watch.empty) fair
+        (Program.from_start memory stored old (List.length history) _ _ (first, refl, known) false 0
+          false))
   where
     memory : Memory
     memory = record { rom = rom; flash = flash; sram = sram }

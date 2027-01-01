@@ -5,6 +5,7 @@ from ArmM.World.Store use Tree
 from Prim.Native.Nat use ℕ
 from RP2350.Bus use World
 use RP2350.Dcp
+use RP2350.Ports
 use RP2350.Private
 use RP2350.Rcp
 use RP2350.Sio
@@ -178,4 +179,5 @@ build m s d = record {
     spi0 = SpiRegisters.fresh;
     spi1 = SpiRegisters.fresh;
   };
+  ports = Ports.all;
 }

@@ -24,6 +24,14 @@ pub data Fixed : Type 0 where
   secure : (callable : Bool) → Fixed  -- `callable`: holds gateways for Non-secure code
   nonsecure : Fixed
 
+-- A register of the processor that only says what it is, or that keeps what is written and shows nothing
+-- else of it.
+pub record Plain : Type 0 where
+  pub value : ℕ
+  pub writable : ℕ
+  pub loose : ℕ  -- bits that may read as anything
+  pub beyond : ℕ  -- bits that do what the model doesn't follow once they are set
+
 -- What an implementer decides.
 pub record Implementation : Type 0 where
   pub arch : Arch
@@ -31,10 +39,10 @@ pub record Implementation : Type 0 where
   pub fixed : (fetches : Bool) → Word → Fixed
   -- The number that the chip gives the region around an address, if any. Only TT shows it.
   pub region : Word → Option ℕ
-  -- Whether the chip lets a debugger into Secure state, which then takes breakpoints too.
-  pub secure_debug : Bool
   -- Which of the coprocessors 0 to 7 exist.
   pub coprocessors : ℕ → Bool
+  -- Such registers, by their offset from 0xe0000000.
+  pub plain : (offset : ℕ) → Option Plain
   -- Whether a value of ACTLR makes all exclusive accesses shared ones, whatever the memory is like.
   pub shares_exclusives : (auxiliary : ℕ) → Bool
 

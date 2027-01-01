@@ -5,6 +5,7 @@
 use ArmM.Base.Bits
 from ArmM.Base.Bits use Word
 use ArmM.Base.List
+use ArmM.Exception.Authority
 use ArmM.Exception.Faults
 use ArmM.Exception.Priority
 use ArmM.Machine.Memory
@@ -15,6 +16,7 @@ from ArmM.Machine.Sem use Fixed
 use ArmM.Outside
 use ArmM.Reset
 from ArmM.State.Core use Core
+use ArmM.State.Debug
 use ArmM.State.Regs
 from ArmM.State.Regs use Regs
 from ArmM.State.System use System
@@ -104,6 +106,7 @@ pub record Plain (s : System) (r : Regs) : Type 0 where
   pub no_interrupts : s.interrupts.enabled ≡ 0
   pub no_timers : (s.ticks.secure.enabled ≡ false) × (s.ticks.nonsecure.enabled ≡ false)
   pub no_faults : (s.faults.secure.pending ≡ 0) × (s.faults.nonsecure.pending ≡ 0)
+  pub undebugged : Debug.is_idle s.debug ≡ true
 
 either : (b : Bool) {x y : Attribution}
     → x.to_secure ≡ true
@@ -131,13 +134,21 @@ stands_aside true b = refl
 stands_aside false b = refl
 
 module _ (g : Layout) (s : System) (r : Regs) (plain : Plain s r) where
+  nothing_held : (b : Bool) → cond b (bit_and 0 0x3fff) 0 ≡ 0
+  nothing_held true = refl
+  nothing_held false = refl
+
   none_due : (now : ℕ) → Priority.preempts Chip.processor.arch s now ≡ none
-  unfolding Chip.processor Priority.preempts Priority.due List.over
+  unfolding Chip.processor Priority.preempts Priority.due List.over Authority.holds_back
+      Priority.priority Authority.monitor_secure List.has Authority.may_halt Authority.secure_halting
+      Priority.configured Authority.may_monitor_secure Authority.may_halt_secure
   none_due now =
       rw (plain.no_interrupts, plain.no_faults.0, plain.no_faults.1,
           bit_and-zero s.interrupts.pending,
           zero-bit_and (0xff0f + bit_and s.faults.nonsecure.enabled 0xf0),
           zero-bit_and (0xff0f + bit_and s.faults.secure.enabled 0xf0),
+          nothing_held (Authority.holds_back Chip.processor.arch s false),
+          nothing_held (Authority.holds_back Chip.processor.arch s true),
           zero-bit_and (cond (not s.faults_nonsecure) 0xfff7 0xffff))
         refl
 
@@ -205,6 +216,7 @@ module _ (g : Layout) (s : System) (r : Regs) (plain : Plain s r) where
   unfolding Protection.by_default Protection.default_kind Chip.processor
   ground = record {
     quiet = none_due _;
+    undebugged = plain.undebugged;
     code_own = λ at inside. owned true at (omega (g.in_flash, covered g.code at.val 2 inside));
     code_open = λ at inside.
         rw
@@ -263,9 +275,10 @@ module _ (g : Layout) (s : System) (r : Regs) (plain : Plain s r) where
 
 -- A reset leaves it so, whatever was there before.
 pub after_reset : (vectors : Word) (old : Core)
+    → Debug.is_idle (Reset.warm Chip.arch vectors old).system.debug ≡ true
     → let c = Reset.warm Chip.arch vectors old in Plain c.system c.regs
 unfolding Reset.warm Reset.initial Reset.initial_system List.has
-after_reset vectors old = record {
+after_reset vectors old undebugged = record {
   secure = refl;
   privileged = refl;
   no_protection = refl;
@@ -274,6 +287,7 @@ after_reset vectors old = record {
   no_interrupts = refl;
   no_timers = (refl, refl);
   no_faults = (refl, refl);
+  undebugged = undebugged;
 }
 
 -- Interrupts that are asked for leave it so, and so do events and the clock of the timers, which are off.
@@ -304,6 +318,7 @@ after_lines mask c plain =
       no_interrupts = plain.no_interrupts;
       no_timers = plain.no_timers;
       no_faults = plain.no_faults;
+      undebugged = plain.undebugged;
     }
 
 pub after_tick :

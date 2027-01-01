@@ -1,0 +1,77 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Who may debug what: whether a processor may be halted, take DebugMonitor or be watched, in each
+-- security state. The signals of the chip decide, and Secure code can overrule them in DAUTHCTRL.
+-- Armv8.1-M adds cases for unprivileged code, which aren't here.
+from Prim.Native.Nat use ℕ, ◌+◌
+from ArmM.Config.Arch use Arch, is_mainline
+use ArmM.State.Banked
+use ArmM.State.Debug
+from ArmM.State.Debug use Debug
+from ArmM.State.System use System
+from std.Bool use Bool, cond, not, ◌&&◌, ◌||◌
+
+abbrev pub debug_monitor : ℕ
+debug_monitor = 12
+
+module _ (a : Arch) (s : System) where
+  abbrev d : Debug
+  d = s.debug
+
+  abbrev signal : ℕ → Bool
+  signal = Debug.has d.signals
+
+  -- One of the chip's answers, unless bit `n` of DAUTHCTRL puts the next bit in its place.
+  abbrev overruled : (n : ℕ) → Bool → Bool
+  overruled n b = cond (Debug.has d.authority n) (Debug.has d.authority (n + 1)) b
+
+  -- ## Halting
+
+  unfoldable pub may_halt : Bool
+  may_halt = signal 0 || d.halted
+
+  unfoldable pub may_halt_secure : Bool
+  may_halt_secure = may_halt && overruled 0 (signal 0 && signal 1)
+
+  -- DHCSR.S_SDE, which stays as it was while the processor is halted
+  unfoldable pub secure_halting : Bool
+  secure_halting = a.security && cond d.halted d.secure_since may_halt_secure
+
+  -- Whether an event in code of the state `secure` halts the processor.
+  unfoldable pub can_halt : (secure : Bool) → Bool
+  can_halt secure = a.debug.halting && not d.halted && Debug.has d.halting 0
+      && cond secure secure_halting may_halt
+
+  -- Whether a debugger holds back PendSV, SysTick and interrupts of the state `secure`.
+  unfoldable pub holds_back : (secure : Bool) → Bool
+  holds_back secure = a.debug.halting && Debug.has d.halting 0 && Debug.has d.halting 3 && may_halt
+      && (not secure || secure_halting)
+
+  -- ## DebugMonitor
+
+  unfoldable pub may_monitor_secure : Bool
+  may_monitor_secure = overruled 0 (signal 1)
+
+  -- Whether DebugMonitor is pending or active.
+  abbrev in_use : Bool
+  in_use = let f = Banked.at s.faults a.security in Debug.has (f.pending) debug_monitor || Debug.has f.active debug_monitor
+
+  -- DEMCR.SDME: whether DebugMonitor is a Secure exception, and Secure code causes it. It can't change
+  -- while the exception is pending or active.
+  unfoldable pub monitor_secure : Bool
+  monitor_secure = a.security && cond in_use d.monitor_secure may_monitor_secure
+
+  -- Whether an event in code of the state `secure` may cause DebugMonitor, apart from its priority.
+  unfoldable pub can_monitor : (secure : Bool) → Bool
+  can_monitor secure = is_mainline a && not d.halted && not (can_halt secure) && Debug.has d.monitor 16
+      && (not secure || monitor_secure)
+
+  -- ## Watching, which leaves the code undisturbed
+
+  unfoldable pub may_watch : (secure : Bool) → Bool
+  may_watch secure =
+      let plain : Bool = signal 2 || may_halt in
+      cond secure (secure_halting || (plain && overruled 2 ((signal 2 || signal 0) && (signal 3 || signal 1)))) plain
+
+-- Before DebugMonitor becomes pending or active, keep which state it belongs to.
+unfoldable pub settle_monitor : Arch → System → System
+settle_monitor a s = record s { debug = record s.debug { monitor_secure = monitor_secure a s } }

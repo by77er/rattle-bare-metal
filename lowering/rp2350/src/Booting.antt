@@ -2,6 +2,7 @@
 -- A program on the whole chip, from its reset on.
 use ArmM.Base.Bits
 from ArmM.State.Core use Core
+use ArmM.State.Debug
 use ArmM.World.Board
 from ArmM.World.Board use Choice, Machine
 from ArmM.World.Store use Tree
@@ -146,7 +147,8 @@ abbrev pub calls_main : Compiled → Computation
 calls_main c = node (op (inr (call c.main [] c.result)) pure)
 
 module _ (crystal_hertz : ℕ) (c : Compiled) (it : Image c) (s : World Devices) (old : Core)
-    (flashed : Flashed c it s.flash s.sram) (fresh : Fresh s) where
+    (flashed : Flashed c it s.flash s.sram) (fresh : Fresh s)
+    (undebugged : Debug.is_idle (Waking.warm old).system.debug ≡ true) where
   abbrev pub bytes0 : ℕ → ℕ
   bytes0 = bytes_of s.flash s.sram
 
@@ -178,8 +180,8 @@ module _ (crystal_hertz : ℕ) (c : Compiled) (it : Image c) (s : World Devices)
 
   abbrev pub At_start : Machine (World Devices) → Type 0
   At_start =
-      At (Arrival.own_host crystal_hertz s old (plan_of c it) it.home flashed.front fresh)
-        (Arrival.over crystal_hertz s old (plan_of c it) it.home flashed.front fresh)
+      At (Arrival.own_host crystal_hertz s old (plan_of c it) it.home flashed.front fresh undebugged)
+        (Arrival.over crystal_hertz s old (plan_of c it) it.home flashed.front fresh undebugged)
         (first_here old) bytes0
 
   pub same_chip : (chip crystal_hertz).processor 0 ≡ Bare.processor
@@ -308,6 +310,7 @@ module _ (crystal_hertz : ℕ) (c : Compiled) (it : Image c) (s : World Devices)
               sram_is = at.shown.sram_is;
               trusted = at.shown.trusted;
               not_urgent = at.shown.not_urgent;
+              no_debugger = at.shown.no_debugger;
               as_expected = record {
                 ready = at.shown.as_expected.ready Name.timer0 out.2;
                 unlocked = at.shown.as_expected.unlocked;
@@ -325,7 +328,7 @@ module _ (crystal_hertz : ℕ) (c : Compiled) (it : Image c) (s : World Devices)
     some_core = awake (Bits.word (read_number bytes0 0x10000000 4)) old
 
     pub grounded : Ground g.i some_core.system some_core.regs g.places
-    grounded = ground its some_core.system some_core.regs (Waking.fit _ old)
+    grounded = ground its some_core.system some_core.regs (Waking.fit _ old undebugged)
 
     -- It can't go wrong in MIR. That is what verifying it shows.
     module _
@@ -370,7 +373,7 @@ module _ (crystal_hertz : ℕ) (c : Compiled) (it : Image c) (s : World Devices)
 
     pub whole_story : (history : List Choice) → Story history
     whole_story history =
-        elim (from_reset crystal_hertz s old (plan_of c it) it.home flashed.front fresh history) [
+        elim (from_reset crystal_hertz s old (plan_of c it) it.home flashed.front fresh undebugged history) [
           | Arrival.on_its_way now ↦ starting now
           | Arrival.arrives first rest is at y b runs fine left ↦ running first rest is y _ left (
               told y _ left sound rest _

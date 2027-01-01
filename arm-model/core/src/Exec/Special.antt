@@ -9,11 +9,12 @@ use ArmM.Exception.Priority
 from ArmM.Exec.Common use After, below_limit, finish
 from ArmM.Machine.Prog use Fault, Unknown
 use ArmM.Machine.Protection
+use ArmM.Machine.Watching
 from ArmM.Machine.Protection use Attribution, Permission
 from ArmM.Machine.Request use Request
 from ArmM.Machine.Sem use
     Implementation, Sem, call, change, change_regs, core, fail, get, implementation, pure, regs, set,
-    skip, stuck, when, ◌>>=◌, ◌>>◌
+    stuck, when, ◌>>=◌, ◌>>◌
 use ArmM.State.Banked
 from ArmM.State.Core use Core
 use ArmM.State.Regs
@@ -190,7 +191,8 @@ barrier which option = do
   when (is_v7 i.arch && not (eqb r.block 0) && elim which [ Barrier.isb ↦ true | _ ↦ false ])
     (stuck Unknown.unpredictable_instruction)
   call (Request.barrier which option)
-  skip
+  -- After DSB, all that watchpoints have found is there to see.
+  when (elim which [ Barrier.dsb ↦ true | _ ↦ false ]) Watching.deliver_now
 
 -- ## Security
 

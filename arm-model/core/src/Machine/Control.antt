@@ -7,6 +7,7 @@ from Prim.Native.Nat use suc, zero, ℕ, bit_and, bit_or, bit_xor, min, ◌%◌,
 use ArmM.Base.Bits
 use ArmM.Base.List
 from ArmM.Config.Arch use Arch, Protection, has_double, has_floats, has_floats_v5, is_m0plus, is_m7, is_mainline, is_v6, is_v7, is_v8
+use ArmM.Exception.Authority
 use ArmM.Exception.Priority
 from ArmM.Exception.Priority use Exception
 from ArmM.Machine.Sem use Implementation
@@ -134,9 +135,8 @@ module _ (i : Implementation) (core : Core) (secure : Bool) where
   may_interrupt n =
       ltb n a.interrupts && (secure || not a.security || has s.interrupts.nonsecure n)
 
-  -- DebugMonitor belongs to Secure state if a debugger may enter it there (DEMCR.SDME).
   monitors : Bool
-  monitors = secure || not a.security || not i.secure_debug
+  monitors = secure || not a.security || not (Authority.monitor_secure a s)
 
   -- Index into `Faults.priorities`, whose first is exception 4.
   may_system : ℕ → Bool
@@ -238,7 +238,7 @@ module _ (i : Implementation) (core : Core) (secure : Bool) where
   fpccr : ℕ
   fpccr = cond secure s.float_context.secure
       (bit_and s.float_context.secure
-          (cond a.security (0x50000000 + b2n (not i.secure_debug) 0x100 + b2n s.faults_nonsecure 0x50)
+          (cond a.security (0x50000000 + b2n (not (Authority.monitor_secure a s)) 0x100 + b2n s.faults_nonsecure 0x50)
             (cond (is_v8 a) 0x50000150 0x40000150))
         + bit_and s.float_context.nonsecure (cond (is_v8 a) 0x8000062b 0x8000002b))
 
@@ -444,7 +444,7 @@ module _ (i : Implementation) (core : Core) (secure : Bool) where
 
   -- `across`: Secure code writes to the Non-secure copy. That alone can end a HardFault or an NMI.
   write_shcsr : (across : Bool) → ℕ → Option Core
-  write_shcsr across x = cond (is_v7 a && raises) none (with_system (record s {
+  write_shcsr across x = cond (is_v7 a && raises) none (with_system (record (Authority.settle_monitor a s) {
     faults = record { secure = new true; nonsecure = new false };
     }))
     where
@@ -663,7 +663,7 @@ module _ (i : Implementation) (core : Core) (secure : Bool) where
                 secure = merge
                   (b2n (not (has s.float_context.secure 29)) 0x40000000
                     + b2n (not (has s.float_context.secure 27)) 0x10000000
-                    + b2n (not i.secure_debug) 0x100 + b2n s.faults_nonsecure 0x50)
+                    + b2n (not (Authority.monitor_secure a s)) 0x100 + b2n s.faults_nonsecure 0x50)
                   s.float_context.secure v;
                 nonsecure = bit_and v 0x8000062b;
               }))

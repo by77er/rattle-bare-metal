@@ -35,7 +35,7 @@ entry : Arch → (Bool → Word → Fixed) → (Word → Option ℕ) → (vector
 entry a fixed region vectors =
     let i : Implementation =
         record {
-          arch = a; fixed = fixed; region = region; secure_debug = false; coprocessors = λ _. false;
+          arch = a; fixed = fixed; region = region; plain = λ _. none; coprocessors = λ _. false;
           shares_exclusives = λ _. false;
         } in
     record {

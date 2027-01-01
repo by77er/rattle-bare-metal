@@ -1,7 +1,9 @@
 -- SPDX-License-Identifier: Apache-2.0
 -- Exceptions: priorities, faults, entry and return.
+pub mod Authority
 pub mod Priority
 pub mod Faults
+pub mod Catching
 pub mod Frames
 pub mod Entry
 pub mod Return

@@ -2,6 +2,7 @@
 -- From the chip's reset to the program's first function, whatever the devices do in between.
 use ArmM.Base.Bits
 from ArmM.State.Core use Core
+use ArmM.State.Debug
 use ArmM.World.Board
 from ArmM.World.Board use Choice, Machine
 from ArmM.World.Store use Tree
@@ -9,6 +10,7 @@ use BarePlatform.Calls
 from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
 from RP2350.Bus use World
 use RP2350.Chip as Bare
+use RP2350.Ports
 use RP2350Devices.Chip as Whole
 from RP2350Devices.Devices use Devices
 use ThumbLowering.Aboard
@@ -36,12 +38,14 @@ from native.Bool use eqb, eqb-eq-true_iff, leb, leb-eq-false_iff
 from std.Bool use Bool, and-false, false, true, true≢false
 from std.List use List, [], ◌++◌
 from std.Logic use inl, inr
+from std.Option use none
 from std.Path use refl, sym, ◌≡◌
 
 -- The chip just before. Its reset leaves the devices so.
 pub record Fresh (s : World Devices) : Type 0 where
   pub trusted : s.rcp.first.alarm ≡ false
   pub not_urgent : s.private.first.nmi ≡ 0
+  pub no_debugger : (n : ℕ) → Ports.inspects n s.ports ≡ none
   pub unlocked : Unlocked s.devices
   pub no_copies : No_copies s.devices
   pub timed : Timed s.devices.clocks
@@ -68,7 +72,8 @@ pub record Front (flash_has sram_has : Tree) (p : Plan) (end : ℕ) : Type 0 whe
   pub small : (p.entry < 2 ^ 32) × (p.limit < 2 ^ 32) × (p.home < 2 ^ 32)
 
 module _ (crystal_hertz : ℕ) (s : World Devices) (old : Core) (p : Plan) (end : ℕ)
-    (front : Front s.flash s.sram p end) (fresh : Fresh s) where
+    (front : Front s.flash s.sram p end) (fresh : Fresh s)
+    (undebugged : Debug.is_idle (Waking.warm old).system.debug ≡ true) where
   abbrev bytes0 : ℕ → ℕ
   bytes0 = bytes_of s.flash s.sram
 
@@ -127,7 +132,7 @@ module _ (crystal_hertz : ℕ) (s : World Devices) (old : Core) (p : Plan) (end 
   first_core = awake (Bits.word stack) old
 
   first_ground : Ground ((chip crystal_hertz).processor 0) first_core.system first_core.regs here
-  first_ground = own_host.ground {b = first_core} (Waking.fit (Bits.word stack) old)
+  first_ground = own_host.ground {b = first_core} (Waking.fit (Bits.word stack) old undebugged)
 
   well : Aboard.Goes_well own_host over (first_here old) bytes0
   well =
@@ -154,6 +159,7 @@ module _ (crystal_hertz : ℕ) (s : World Devices) (old : Core) (p : Plan) (end 
       sram_is = keeps_sram s.flash s.sram;
       trusted = fresh.trusted;
       not_urgent = fresh.not_urgent;
+      no_debugger = fresh.no_debugger;
       as_expected = record {
         unlocked = fresh.unlocked;
         no_copies = fresh.no_copies;
@@ -168,7 +174,7 @@ module _ (crystal_hertz : ℕ) (s : World Devices) (old : Core) (p : Plan) (end 
     possible = tt;
     place =
         Aboard.settled own_host over (first_here old) bytes0 (Waking.warm old) first_core 0 _ bytes0
-          [] (Waking.fit (Bits.word stack) old) tt
+          [] (Waking.fit (Bits.word stack) old undebugged) tt
           λ answers _ _. record {
             z = first_here old;
             u = record { bytes = bytes0; touched = []; answers = answers };
@@ -216,6 +222,7 @@ unfolding ArmM.Base.List.has
 fresh crystal_hertz rom flash_has sram_has = record {
   trusted = refl;
   not_urgent = refl;
+  no_debugger = Ports.unused;
   unlocked = refl;
   no_copies = (refl, refl);
   timed = record {

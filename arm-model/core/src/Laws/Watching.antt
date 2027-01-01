@@ -1,0 +1,72 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Watching an access asks the world for nothing but choices that the architecture leaves open.
+from Prim.Native.Nat use suc, zero, ℕ
+from ArmM.Base.Bits use Word
+from ArmM.Config.Arch use Arch
+use ArmM.Laws.Logic
+from ArmM.Laws.Logic use Safe
+use ArmM.Machine.Memory
+from ArmM.Machine.Memory use Origin
+from ArmM.Machine.Request use Request
+from ArmM.Machine.Sem use Implementation, Sem, call, pure, stuck, when, ◌>>=◌
+use ArmM.Machine.Prog
+from ArmM.Machine.Prog use Unknown
+use ArmM.Machine.Watching
+from ArmM.Machine.Watching use Event, Match
+from ArmM.State.Core use Core
+from ArmM.State.System use System
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, true, not
+from std.Option use Option
+
+module _ (Q : Request → Type 0) (open_ : (n : ℕ) → Q (Request.any n)) where
+  abbrev Quiet : {A : Type 0} → Sem A → Type 0
+  Quiet {A} m = (i : Implementation) (s : Core) → Safe Q (λ (x : A × Core). Unit {0}) (m i s)
+
+  maybe : (b : Bool) {m : Sem Unit} → Quiet m → Quiet (when b m)
+  maybe true q i s = q i s
+  maybe false q i s = Logic.Safe.result tt
+
+  stops : (b : Bool) (why : Unknown) → Quiet (when b (stuck why))
+  stops true why i s = Logic.Safe.ended
+  stops false why i s = Logic.Safe.result tt
+
+  settle : (m : Match) → Quiet (elim m as (λ _. Sem Bool) [
+    | Watching.no ↦ pure false
+    | Watching.yes ↦ pure true
+    | Watching.perhaps ↦ do luck ← call (Request.any 1); pure (eqb luck 1)
+  ])
+  unfolding Prog.bind
+  settle Watching.no i s = Logic.Safe.result tt
+  settle Watching.yes i s = Logic.Safe.result tt
+  settle Watching.perhaps i s = Logic.Safe.asked (open_ 1) λ _. Logic.Safe.result tt
+
+  gathers : (n : ℕ) (f : ℕ → Match) → Quiet (Watching.gather n f)
+  unfolding Watching.gather Prog.bind
+  gathers zero f i s = Logic.Safe.result tt
+  gathers (suc k) f i s = Logic.after Q (gathers k f i s) λ rest _.
+      Logic.after Q (settle (f k) i rest.1) λ hit _. Logic.Safe.result tt
+
+  chooses : (b : Bool) → Quiet (cond b (pure 1) (call (Request.any 1)))
+  chooses true i s = Logic.Safe.result tt
+  chooses false i s = Logic.Safe.asked (open_ 1) λ _. Logic.Safe.result tt
+
+  remembers : (secure is_lazy : Bool) (found : ℕ × Bool) → Quiet (Watching.remember secure is_lazy found)
+  unfolding Watching.remember Prog.bind
+  remembers secure is_lazy found i s = Logic.after Q
+      (chooses _ i s) λ _ _. Logic.Safe.result tt
+
+  pub considers : (secure is_lazy : Bool) (f : Arch → System → ℕ → Match) → Quiet (Watching.consider secure is_lazy f)
+  unfolding Watching.consider Prog.bind
+  considers secure is_lazy f i s = Logic.after Q (stops (Watching.any_odd i.arch s.system) Unknown.unpredictable_register i s) λ x _.
+      Logic.after Q (gathers i.arch.debug.watchpoints (f i.arch s.system) i x.1) λ found _.
+        maybe (not (eqb found.0.0 0)) (remembers secure is_lazy found.0) i found.1
+
+  pub accesses : (e : Event) → Quiet (Watching.access e)
+  unfolding Watching.access Prog.bind
+  accesses e i s = maybe _ (considers _ _ _) i s
+
+  pub watches : (o : Origin) (at : Word) (size : ℕ) (value : Option ℕ) (writes is_sure : Bool)
+      → Quiet (Memory.watched o at size value writes is_sure)
+  unfolding Memory.watched Prog.bind
+  watches o at size value writes is_sure i s = maybe _ (accesses _) i s

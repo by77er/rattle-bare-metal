@@ -123,6 +123,8 @@ function scenario(t) {
     const taken = t.states[i][16] % 512 - 16;
     if (!ok && taken >= 0 && !(F(c.core._system._interrupts._nonsecure) / 2 ** taken & 1) && t.states.slice(0, i).some(s => s.slice(0, 13).includes(0xe002ef00)))
       return { end: 'STIR reaches a Secure interrupt', i, events };
+    // QEMU has neither watchpoints nor breakpoints, whose registers read as zero there.
+    if (!ok && t.states[i - 1].slice(0, 13).some(x => x >= 0xe0000000 && x < 0xe0003000)) return { end: 'registers of debug units, which QEMU lacks', i, events };
     if (!ok && c.left) return { end: 'beyond the memory in this test', i, events };
     if (!ok) return { what: 'differ', i, before, got: trail, want: t.states[i], last: t.states[i - 1], events, c };
     past.push(got[15]);

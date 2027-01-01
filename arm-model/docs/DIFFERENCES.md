@@ -15,11 +15,14 @@ No real processor was at hand. Three tools stood in: LLVM 18 for encodings, Unic
 | `agree.py` | the compiled model, which the other tests run, with AnTT's own evaluation of single steps | 800 steps: all the same |
 | `dcp.py` | the SDK's 40 routines for the double-precision coprocessor, with exact arithmetic | 12,000 results, with 1,300 interrupts that use it meanwhile: all right |
 | `sio.py` | the SIO's interpolators, TMDS encoder and timer, with the values that the datasheet prints, and with a second description on random accesses | 4,700 values: all the same |
-| `board.py` | a C program for both processors of the RP2350, in random orders, with the results that it should have | 24 orders: all right |
+| `board.py` | two C programs for both processors of the RP2350, in random orders, with the results that they should have. In one of them processor 0 debugs processor 1 through its port. | 12 orders of each: all right |
+| `debug.py` | random watchpoints with a second description of what Arm's manual says they find, and breakpoints and stepping by DebugMonitor with known results | 24,000 watchpoints, and 30 runs of the rest: all right |
 
 A test leaves a case out where the model stops, and accepts the simulator's value where the architecture leaves one open.
 
 Those are the runs on version 0.2.0, or close to its end. Version 0.1.0 passed larger ones of `single.py`: over 220,000, and 50,000 of floats.
+
+No simulator at hand has breakpoints, watchpoints or DebugMonitor, so nothing but the manual stands behind that part. What only Non-secure code or a debugger without leave would see of it, and the debug units of Cortex-M3 and M4, were read but not run.
 
 None of the tests runs code from a region above 0x40000000, or checks the MPU of Armv6-M.
 
@@ -39,6 +42,7 @@ QEMU:
 - asks NSACR before a write to CONTROL_NS can change FPCA
 - lets unaligned accesses to device memory pass
 - keeps bit 1 of EXC_RETURN
+- has no debug units, whose registers read as zero there
 - makes SecureFault less urgent under PRIS, as if it were Non-secure
 - answers 0 to a read of a part of a system register that only takes words. The model stops, as this is UNPREDICTABLE.
 - loses the last value of a register if a trapped division should have overwritten it, unless it runs one instruction at a time
@@ -59,6 +63,8 @@ LLVM:
 - takes BXNS, BLXNS and TT for processors without the Security Extension
 
 ## Mistakes found so far
+
+**By `debug.py`, since 0.2.0.** When DebugMonitor stepped code, each step ended with the return from its handler, before any instruction had run.
 
 **By reading the older manuals, in 0.2.0.** About 70 points differed for Cortex-M0 to M7. The ones that matter most to a user: MPU_RBAR ignored its VALID bit and region number, which is the usual way to set regions up, its copies picked other regions, and some cached memory counted as device memory. New floats lost the flags of FPSCR, and the address of a fault could be read while it was invalid.
 

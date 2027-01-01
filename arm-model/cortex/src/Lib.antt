@@ -2,9 +2,17 @@
 -- Settings for the processors that the core model fits. Each takes the choices that the maker of a
 -- chip has, and comes with a proof that some usual choice is one the architecture allows.
 from Prim.Native.Nat use ℕ
-from ArmM.Config.Arch use Arch, Floats, Protection, Valid, Version
+from ArmM.Config.Arch use Arch, Floats, Protection, Units, Valid, Version
 from std.Bool use Bool, cond, false, true
 from std.Path use refl
+
+-- ## Debug units. A chip may have fewer than these.
+
+abbrev small_units : Units
+small_units = record { halting = true; breakpoints = 4; watchpoints = 2; tracing = false }
+
+abbrev full_units : (breakpoints : ℕ) → Units
+full_units n = record { halting = true; breakpoints = n; watchpoints = 4; tracing = true }
 
 -- ## Armv6-M
 
@@ -12,7 +20,7 @@ abbrev pub cortex_m0 : (interrupts : ℕ) (ticks : ℕ) → Arch
 cortex_m0 interrupts ticks = record {
   version = Version.v6; dsp = false; floats = Floats.no_floats; protection = Protection.unprotected;
   security = false; attribution = 0; unprivileged = false; movable_vectors = false;
-  priority_bits = 2; interrupts = interrupts; ticks = ticks; cpuid = 0x410cc200;
+  priority_bits = 2; interrupts = interrupts; ticks = ticks; cpuid = 0x410cc200; debug = small_units;
 }
 
 abbrev pub cortex_m0plus :
@@ -20,7 +28,7 @@ abbrev pub cortex_m0plus :
 cortex_m0plus interrupts ticks protection unprivileged movable_vectors = record {
   version = Version.v6; dsp = false; floats = Floats.no_floats; protection = protection;
   security = false; attribution = 0; unprivileged = unprivileged; movable_vectors = movable_vectors;
-  priority_bits = 2; interrupts = interrupts; ticks = ticks; cpuid = 0x410cc601;
+  priority_bits = 2; interrupts = interrupts; ticks = ticks; cpuid = 0x410cc601; debug = small_units;
 }
 
 -- ## Armv7-M
@@ -29,7 +37,7 @@ abbrev pub cortex_m3 : (interrupts priority_bits : ℕ) (protection : Protection
 cortex_m3 interrupts priority_bits protection = record {
   version = Version.v7; dsp = false; floats = Floats.no_floats; protection = protection;
   security = false; attribution = 0; unprivileged = true; movable_vectors = true;
-  priority_bits = priority_bits; interrupts = interrupts; ticks = 1; cpuid = 0x412fc231;
+  priority_bits = priority_bits; interrupts = interrupts; ticks = 1; cpuid = 0x412fc231; debug = full_units 6;
 }
 
 abbrev pub cortex_m4 : (interrupts priority_bits : ℕ) (protection : Protection) (floats : Bool) → Arch
@@ -37,14 +45,14 @@ cortex_m4 interrupts priority_bits protection floats = record {
   version = Version.v7; dsp = true;
   floats = cond floats (Floats.single false) Floats.no_floats; protection = protection;
   security = false; attribution = 0; unprivileged = true; movable_vectors = true;
-  priority_bits = priority_bits; interrupts = interrupts; ticks = 1; cpuid = 0x410fc241;
+  priority_bits = priority_bits; interrupts = interrupts; ticks = 1; cpuid = 0x410fc241; debug = full_units 6;
 }
 
 abbrev pub cortex_m7 : (interrupts priority_bits : ℕ) (protection : Protection) (floats : Floats) → Arch
 cortex_m7 interrupts priority_bits protection floats = record {
   version = Version.v7; dsp = true; floats = floats; protection = protection;
   security = false; attribution = 0; unprivileged = true; movable_vectors = true;
-  priority_bits = priority_bits; interrupts = interrupts; ticks = 1; cpuid = 0x411fc272;
+  priority_bits = priority_bits; interrupts = interrupts; ticks = 1; cpuid = 0x411fc272; debug = full_units 8;
 }
 
 -- ## Armv8-M
@@ -54,7 +62,7 @@ abbrev pub cortex_m23 :
 cortex_m23 interrupts protection security attribution = record {
   version = Version.v8_base; dsp = false; floats = Floats.no_floats; protection = protection;
   security = security; attribution = attribution; unprivileged = true; movable_vectors = true;
-  priority_bits = 2; interrupts = interrupts; ticks = cond security 2 1; cpuid = 0x411cd200;
+  priority_bits = 2; interrupts = interrupts; ticks = cond security 2 1; cpuid = 0x411cd200; debug = small_units;
 }
 
 abbrev pub cortex_m33 :
@@ -65,7 +73,7 @@ cortex_m33 interrupts priority_bits protection security attribution dsp floats =
   floats = cond floats (Floats.single true) Floats.no_floats; protection = protection;
   security = security; attribution = attribution; unprivileged = true; movable_vectors = true;
   priority_bits = priority_bits; interrupts = interrupts; ticks = cond security 2 1;
-  cpuid = 0x411fd210;
+  cpuid = 0x411fd210; debug = full_units 8;
 }
 
 -- ## Usual choices are allowed

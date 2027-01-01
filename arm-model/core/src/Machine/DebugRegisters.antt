@@ -1,0 +1,370 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- The registers for debugging and trace, by their offset from 0xe0000000: the instrumentation trace
+-- (ITM) from 0, the watchpoints and counters (DWT) from 0x1000, the breakpoints (FPB) from 0x2000, the
+-- debug control block, and what the chip lists in `Implementation.plain`.
+from Prim.Native.Nat use suc, zero, ℕ, bit_and, bit_or, bit_xor, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌
+use ArmM.Base.List
+from ArmM.Config.Arch use Arch, is_m7, is_mainline, is_v7, is_v8
+use ArmM.Exception.Authority
+use ArmM.Exception.Priority
+from ArmM.Machine.Sem use Implementation
+use ArmM.Machine.Watching
+use ArmM.State.Banked
+from ArmM.State.Core use Activity, Core
+use ArmM.State.Debug
+from ArmM.State.Debug use Comparator, Debug
+from ArmM.State.System use Faults, System
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, beq, cond, false, true, not, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+
+abbrev b2n : Bool → ℕ → ℕ
+b2n b w = cond b w 0
+
+abbrev within : (low high x : ℕ) → Bool
+within low high x = leb low x && leb x high
+
+abbrev clear : ℕ → ℕ → ℕ
+clear x mask = bit_xor x (bit_and x mask)
+
+-- Registers of the debug control block, which have no copy for each security state.
+abbrev pub is_control : (offset : ℕ) → Bool
+is_control o = within 0xed30 0xed33 o || within 0xedf0 0xedff o || within 0xee04 0xee0b o || within 0xefb0 0xefbb o
+
+-- Everything that this file holds.
+abbrev pub is_here : (offset : ℕ) → Bool
+is_here o = ltb o 0xe000 || is_control o || within 0xe01c 0xe01f o || within 0xed3c 0xed87 o
+    || within 0xefbc 0xefff o || leb 0x40000 o
+
+-- Who reads or writes. For a debugger, `secure` picks the copy of a banked register.
+pub record Visitor : Type 0 where
+  pub is_debugger : Bool
+  pub secure : Bool
+  pub privileged : Bool
+
+-- What a read finds. A number up to `bound` settles what the architecture leaves open, and `value` and
+-- `after` are what comes back and what is left.
+pub record Found : Type 0 where
+  pub bound : ℕ
+  pub value : ℕ → ℕ
+  pub after : ℕ → Core
+
+module _ (i : Implementation) (core : Core) (who : Visitor) where
+  abbrev a : Arch
+  a = i.arch
+  abbrev s : System
+  s = core.system
+  abbrev d : Debug
+  d = s.debug
+
+  abbrev with_debug : Debug → Core
+  with_debug e = record core { system = record s { debug = e } }
+
+  abbrev shows : ℕ → Option Found
+  shows x = some (record { bound = 0; value = λ _. x; after = λ _. core })
+
+  -- Bits of `loose` may be anything.
+  abbrev partly : (loose x : ℕ) → Option Found
+  partly loose x = some (record { bound = cond (eqb loose 0) 0 0xffffffff; value = λ luck. bit_xor x (bit_and luck loose);
+    after = λ _. core })
+
+  -- ## The debug control block
+
+  abbrev monitor_copy : Faults
+  monitor_copy = Banked.at s.faults a.security
+
+  -- Whether a debugger counts as turned on, so that DHCSR's control bits matter.
+  abbrev is_on : Bool
+  is_on = Debug.has d.halting 0 && Authority.may_halt a s
+
+  locked : Bool
+  locked = elim core.activity [ Activity.locked_up ↦ true | _ ↦ false ]
+
+  asleep : Bool
+  asleep = elim core.activity [ Activity.sleeping _ ↦ true | _ ↦ false ]
+
+  abbrev monitor : Priority.Exception
+  monitor = record { number = Authority.debug_monitor; secure = Authority.monitor_secure a s }
+
+  -- Whether code runs that DebugMonitor doesn't interrupt.
+  abbrev is_above : Bool
+  is_above = leb (Priority.execution_priority a s core.regs) (Priority.priority a s true monitor)
+
+  -- An instruction that is stepped may or may not see that it is.
+  status : Option Found
+  status =
+    let halts : Bool = is_on && Debug.has d.halting 2 in
+    let sees : ℕ = b2n ((halts || (Debug.has d.monitor 18 && not is_above)) && not d.halted) 1 in
+    some (record {
+    bound = cond (eqb (d.unsure + sees) 0) 0 63;
+    value = λ luck. bit_or (bit_or d.status (bit_and luck d.unsure)) (luck / 32 * sees);
+    after = λ luck. with_debug (record d { status = bit_or d.status (bit_and luck d.unsure); unsure = 0 });
+  })
+
+  halting : Option Found
+  halting =
+      let loose : ℕ = b2n (not d.halted) 0x10000
+          + b2n ((Debug.has d.sticky 4 || not (Debug.has d.halting 0)) && not (Debug.has d.sticky 0)) 0x1000000
+          + b2n (not (Debug.has d.halting 0) || Debug.has d.sticky 3) 0x4000000
+          + cond (Debug.has d.halting 0) (b2n (is_on && not d.halted && Debug.has d.halting 2) 2) 0xe in
+      some (record {
+        bound = cond (eqb loose 0) 0 0xffffffff;
+        value = λ luck. bit_xor (d.halting + b2n d.halted 0x30000 + b2n asleep 0x40000
+          + b2n (locked && who.is_debugger) 0x80000 + b2n (Authority.secure_halting a s) 0x100000
+          + d.sticky % 8 * 0x1000000) (bit_and luck loose);
+        after = λ _. with_debug (record d { sticky = 0 });
+      })
+
+  monitoring : ℕ
+  monitoring = d.monitor + b2n (Debug.has monitor_copy.pending 12) 0x20000
+      + b2n (Authority.monitor_secure a s) 0x100000
+
+  -- Whether Secure state keeps DEMCR.MON_EN for itself.
+  abbrev keeps_monitor : Bool
+  keeps_monitor = a.security && not who.secure && not who.is_debugger && Authority.monitor_secure a s
+
+  authentication : ℕ
+  authentication = cond (not (is_v8 a)) 0
+      (10 + b2n (Authority.may_halt a s) 1 + b2n (Authority.may_watch a s false) 4
+        + b2n a.security (160 + b2n (Authority.may_halt_secure a s) 16 + b2n (Authority.may_watch a s true) 64))
+
+  control : ℕ → Option Found
+  control o =
+      cond (eqb o 0xed30) status
+        (cond (eqb o 0xedf0) halting
+        -- DCRSR, and DSCSR for software
+        (cond (eqb o 0xedf4) (shows 0)
+        (cond (eqb o 0xedf8) (partly (b2n (not (is_mainline a || d.halted)) 0xffffffff) d.transfer)
+        (cond (eqb o 0xedfc) (shows (cond keeps_monitor (clear monitoring 0x10000) monitoring))
+        (cond (eqb o 0xee04) (shows (b2n (who.secure && not who.is_debugger) d.authority))
+        (cond (eqb o 0xee08) (shows (b2n (who.is_debugger && a.security)
+          (0x20000 + b2n core.regs.secure 0x10000 + cond (Authority.secure_halting a s) d.bank 1)))
+        (cond (eqb o 0xefb8) (shows authentication) (shows 0))))))))
+
+  -- ## The instrumentation trace. What it sends out isn't followed.
+
+  abbrev is_tracing : Bool
+  is_tracing = Debug.has d.tracing 0
+
+  trace : ℕ → Option Found
+  trace o =
+      cond (ltb o 0x80)
+        (partly (1 + b2n (not (Debug.is_watching d)) 2) (b2n (not (is_tracing && Debug.has d.stimulus (o / 4))) 2))
+        (cond (eqb o 0xe00) (shows d.stimulus)
+        (cond (eqb o 0xe40) (shows d.reserved)
+        (cond (eqb o 0xe80) (partly (b2n is_tracing 0x800000) d.tracing) (shows 0))))
+
+  -- ## Counters, and watchpoints
+
+  -- Counter 0 counts cycles, and the five others are for profiling.
+  abbrev counts_now : ℕ → Bool
+  counts_now k = Debug.is_watching d && Debug.has d.watch (cond (eqb k 0) 0 (16 + k))
+
+  -- The counters that may have moved on since they were last read.
+  abbrev all_counted : ℕ
+  all_counted = bit_or d.counted (b2n (counts_now 0) 1 + b2n (counts_now 1) 2 + b2n (counts_now 2) 4 + b2n (counts_now 3) 8
+      + b2n (counts_now 4) 16 + b2n (counts_now 5) 32)
+
+  counter : ℕ → Option Found
+  counter k =
+      let now : ℕ = cond (eqb k 0) d.cycles (List.nth d.counts (k - 1) 0) in
+      let bound : ℕ = cond (eqb k 0) 0xffffffff 255 in
+      let keep : ℕ → Debug = λ x. cond (eqb k 0) (record d { cycles = x }) (record d { counts = List.replace d.counts (k - 1) x }) in
+      cond (not (Debug.has all_counted k)) (shows now) (some (record {
+        bound = bound; value = λ luck. luck % suc bound;
+        after = λ luck. with_debug (record (keep (luck % suc bound)) { counted = List.without d.counted k });
+      }))
+
+  nothing : Comparator
+  nothing = record { value = 0; function = 0; matched = false }
+
+  abbrev comparator : ℕ → Comparator
+  comparator k = List.nth d.comparators k nothing
+
+  watches : ℕ → Option Found
+  watches o =
+      let k : ℕ = (o - 0x1020) / 16 in
+      let c : Comparator = comparator k in
+      let m : ℕ = c.function % 16 in
+      cond (eqb o 0x1000) (shows (d.watch + a.debug.watchpoints * 0x10000000 + b2n (not a.debug.tracing) 0xb000000))
+        (cond (eqb o 0x101c)
+          (cond (Debug.is_watching d && Authority.may_watch a s false)
+            (some (record {
+              bound = 0xffffffff; value = λ x. cond (eqb x 0xffffffff) x (x / 2 * 2); after = λ _. core;
+            }))
+            (shows 0xffffffff))
+        (cond (ltb o 0x1020) (cond a.debug.tracing (counter (o / 4 - 0x401)) (shows 0))
+        (cond (leb a.debug.watchpoints k) (shows 0)
+        (cond (eqb (o % 16) 0) (shows c.value)
+        (cond (not (eqb (o % 16) 8)) (shows 0) (some (record {
+          -- The end of a range says nothing about matches.
+          bound = b2n (eqb m 3 || eqb m 7) 1;
+          value = λ luck. Watching.abilities a s k * 0x8000000
+            + cond (eqb m 3 || eqb m 7) (luck % 2 * 0x1000000) (b2n c.matched 0x1000000) + c.function;
+          after = λ _. with_debug (record d {
+            comparators = List.replace d.comparators k (record c { matched = false });
+          });
+        })))))))
+
+  -- ## Breakpoints
+
+  breaks : ℕ → Option Found
+  breaks o =
+      let n : ℕ = a.debug.breakpoints in
+      cond (eqb o 0x2000) (shows (0x10000000 + n / 16 * 0x1000 + n % 16 * 16 + b2n d.breaks 1))
+        (cond (eqb o 0x2004) (shows 0) (shows (List.nth d.breakpoints ((o - 0x2008) / 4) 0)))
+
+  kept : List (ℕ × ℕ) → ℕ → ℕ → ℕ
+  kept [] o otherwise = otherwise
+  kept ((p, x) ∷ rest) o otherwise = cond (eqb p o) x (kept rest o otherwise)
+
+  -- Before Armv8-M, comparators and breakpoints work in another way, and with TRCENA clear nothing of the
+  -- trace units is promised.
+  is_followed : ℕ → Bool
+  is_followed o = is_v8 a || (is_v7 a && (leb 0xe000 o || (Debug.is_watching d && not (is_m7 a) && ltb o 0x1020)))
+
+  -- `none` where the model doesn't follow.
+  unfoldable pub read : (offset : ℕ) → Option Found
+  unfolding locked asleep status halting monitoring authentication control trace counter nothing watches breaks kept is_followed
+  read o = cond (not (is_followed o && (who.is_debugger || is_mainline a))) none
+      (elim (i.plain o) [
+        | some p ↦ partly p.loose (kept d.kept o p.value)
+        | none ↦ cond (is_control o) (control o)
+          (cond (eqb o 0xe01c || within 0xed3c 0xed3f o || leb 0x3000 o || leb 0xf00 (o % 0x1000)) none
+          (cond (ltb o 0x1000) (trace o) (cond (ltb o 0x2000) (watches o) (breaks o))))
+      ])
+
+  -- ## Writing
+
+  abbrev keeps : Debug → Option Core
+  keeps e = some (with_debug e)
+
+  write_halting : ℕ → Option Core
+  write_halting x =
+      let old : ℕ = d.halting in
+      let both : Bool = d.halted && Debug.has old 1 in
+      let changes : ℕ → Bool = λ n. not (beq (Debug.has old n) (Debug.has x n)) in
+      let new : ℕ = bit_and x 0xe + b2n (Debug.has (cond who.is_debugger x old) 0) 1 in
+      let starts : Bool = Debug.has new 0 && not (Debug.has old 0) in
+      let restarts : Bool = Debug.has old 1 && not (Debug.has new 1) in
+      cond (not (eqb (x / 0x10000) 0xa05f)) (some core)
+        (cond (Debug.has x 5
+          || (changes 3 && not ((both && Debug.has x 1) || (not is_on && not (Debug.has x 3))))
+          || (changes 2 && not (both || ((not is_on || not (Debug.has old 2)) && not (Debug.has x 2)))))
+          none
+          (keeps (record d {
+            halting = new; sticky = bit_or d.sticky (b2n restarts (cond d.halted 4 8) + b2n starts 16);
+            status = bit_or d.status (b2n (Debug.has new 0 && Debug.has new 1 && not (Debug.has old 1 && Debug.has old 0)) 1);
+          })))
+
+  write_monitoring : ℕ → Option Core
+  write_monitoring x =
+      let steps : Bool = Debug.has d.monitor 18 in
+      let mask : ℕ = 0x1000401 + b2n (is_mainline a) 0xd0bf0 + b2n a.security 0x800 in
+      let wanted : ℕ = cond keeps_monitor (clear x 0x10000 + bit_and d.monitor 0x10000) x in
+      let t : System = Authority.settle_monitor a s in
+      let f : Faults = monitor_copy in
+      cond (is_mainline a && (steps || Debug.has x 18) && not is_above) none
+        (some (record core { system = record t {
+          debug = record t.debug { monitor = bit_and wanted mask; counted = all_counted };
+          faults = Banked.put s.faults a.security
+            (record f { pending = List.put f.pending 12 (Debug.has x 17 && is_mainline a) });
+        } }))
+
+  write_bank : ℕ → Option Core
+  write_bank x =
+      let moves : Bool = d.halted && not (Debug.has x 17) in
+      cond (not (who.is_debugger && a.security && Authority.secure_halting a s)) (some core) (some (record core {
+        system = record s { debug = record d { bank = x % 4 } };
+        regs = cond moves (record core.regs { secure = Debug.has x 16 }) core.regs;
+      }))
+
+  write_control : ℕ → ℕ → Option Core
+  write_control o x =
+      cond (eqb o 0xed30) (keeps (record d { status = clear d.status x; unsure = clear d.unsure x }))
+        (cond (eqb o 0xedf0) (write_halting x)
+        (cond (eqb o 0xedf8) (keeps (record d { transfer = x }))
+        (cond (eqb o 0xedfc) (write_monitoring x)
+        (cond (eqb o 0xee04)
+          (cond (who.secure && not who.is_debugger && a.security) (keeps (record d { authority = x % 16 })) (some core))
+        (cond (eqb o 0xee08) (write_bank x) (some core))))))
+
+  -- Ports 8k to 8k + 7 belong to bit k of ITM_TPR.
+  write_trace : ℕ → ℕ → Option Core
+  write_trace o x =
+      let spread : ℕ = (d.reserved % 2 + d.reserved / 2 % 2 * 0x100 + d.reserved / 4 % 2 * 0x10000
+          + d.reserved / 8 % 2 * 0x1000000) * 255 in
+      let fixed : ℕ = cond who.privileged 0 spread in
+      cond (eqb o 0xe00) (keeps (record d { stimulus = clear x fixed + bit_and d.stimulus fixed }))
+        (cond (not who.privileged) (some core)
+        (cond (eqb o 0xe40) (keeps (record d { reserved = x % 16 }))
+        (cond (eqb o 0xe80) (keeps (record d { tracing = bit_and x 0x7f0f3f })) (some core))))
+
+  -- A comparator for cycles looks at each write to the counter, which the model doesn't follow.
+  awaits : ℕ → ℕ → Bool
+  awaits zero x = false
+  awaits (suc k) x = let c : Comparator = comparator k in (eqb (c.function % 16) 1 && eqb c.value x) || awaits k x
+
+  write_watches : ℕ → ℕ → Option Core
+  write_watches o x =
+      let k : ℕ = (o - 0x1020) / 16 in
+      let c : Comparator = comparator k in
+      let n : ℕ = o / 4 - 0x401 in
+      -- A counter for profiling starts from 0 when it is switched on.
+      let fresh : ℕ → ℕ → ℕ = λ j old. cond (Debug.has x (17 + j) && not (Debug.has d.watch (17 + j))) 0 old in
+      let counted : ℕ = clear all_counted
+          (b2n (Debug.has x 17 && not (Debug.has d.watch 17)) 2 + b2n (Debug.has x 18 && not (Debug.has d.watch 18)) 4
+            + b2n (Debug.has x 19 && not (Debug.has d.watch 19)) 8 + b2n (Debug.has x 20 && not (Debug.has d.watch 20)) 16
+            + b2n (Debug.has x 21 && not (Debug.has d.watch 21)) 32) in
+      cond (eqb o 0x1000)
+        (cond a.debug.tracing (keeps (record d {
+          -- The value that the counter for samples starts from can change only while that stands still.
+          watch = cond (eqb (bit_and d.watch 0x401000) 0) (bit_and x 0xff1fff)
+            (bit_and x 0xff1e1f + bit_and d.watch 0x1e0);
+          counted = counted;
+          counts = each fresh 0 d.counts;
+        })) (some core))
+        (cond (ltb o 0x101c)
+          (cond (not a.debug.tracing) (some core)
+          (cond (eqb n 0)
+            (cond (Debug.is_watching d && awaits a.debug.watchpoints x) none
+              (keeps (record d { cycles = x; counted = List.without all_counted 0 })))
+            (keeps (record d {
+              counts = List.replace d.counts (n - 1) (x % 256); counted = List.without all_counted n;
+            }))))
+        (cond (ltb o 0x1020 || leb a.debug.watchpoints k) (some core)
+        (cond (eqb (o % 16) 0) (keeps (record d { comparators = List.replace d.comparators k (record c { value = x }) }))
+        (cond (eqb (o % 16) 8)
+          (keeps (record d { comparators = List.replace d.comparators k (record c { function = bit_and x 0xc3f }) }))
+          (some core)))))
+    where
+      each : (ℕ → ℕ → ℕ) → ℕ → List ℕ → List ℕ
+      each f j [] = []
+      each f j (y ∷ rest) = f j y ∷ each f (suc j) rest
+
+  write_breaks : ℕ → ℕ → Option Core
+  write_breaks o x =
+      cond (eqb o 0x2000) (cond (Debug.has x 1) (keeps (record d { breaks = Debug.has x 0 })) (some core))
+        (cond (eqb o 0x2004) (some core)
+          (keeps (record d { breakpoints = List.replace d.breakpoints ((o - 0x2008) / 4) x })))
+
+  -- As `read`. `x` is a whole word, but for a port of the trace.
+  unfoldable pub write : (offset value : ℕ) → Option Core
+  unfolding write_halting write_monitoring write_bank write_control write_trace nothing awaits write_watches write_breaks
+      is_followed kept
+  write o x = cond (not (is_followed o && (who.is_debugger || is_mainline a))) none
+      (elim (i.plain o) [
+        | some p ↦ cond (not (eqb (bit_and x (bit_and p.writable p.beyond)) 0)) none
+          (cond (eqb p.writable 0 || not who.privileged) (some core)
+            (keeps (record d { kept = (o, clear p.value p.writable + bit_and x p.writable) ∷ drop o d.kept })))
+        | none ↦ cond (is_control o) (write_control o x)
+          -- Registers that can't be written, as those that say what the processor is.
+          (cond (leb 0xe000 o && ltb o 0xf000) (some core)
+          (cond (leb 0x3000 o) none
+          (cond (ltb o 0x1000) (write_trace o x) (cond (ltb o 0x2000) (write_watches o x) (write_breaks o x)))))
+      ])
+    where
+      drop : ℕ → List (ℕ × ℕ) → List (ℕ × ℕ)
+      drop o [] = []
+      drop o ((p, y) ∷ rest) = cond (eqb p o) (drop o rest) ((p, y) ∷ drop o rest)

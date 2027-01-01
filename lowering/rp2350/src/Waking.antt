@@ -8,6 +8,7 @@ use ArmM.Exception.Entry
 use ArmM.Machine.Prog
 use ArmM.Reset
 from ArmM.State.Core use Core
+use ArmM.State.Debug
 use ArmM.State.Regs
 from ArmM.World.Store use Tree
 from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
@@ -78,10 +79,12 @@ module _ (end : ℕ) (small : end ≤ 0x12000000) (some_code : 0x10000008 ≤ en
         refl
 
 -- It is fit to run code, whatever was in it before.
-pub fit : (stack : Word) (old : Core) → Fit (awake stack old)
+pub fit : (stack : Word) (old : Core)
+    → Debug.is_idle (warm old).system.debug ≡ true
+    → Fit (awake stack old)
 unfolding Regs.set_sp_of Reset.warm Reset.initial Reset.initial_system
-fit stack old =
-    let plain = after_reset (Bits.word 0x10000000) old in
+fit stack old undebugged =
+    let plain = after_reset (Bits.word 0x10000000) old undebugged in
     record {
       secure = plain.secure;
       privileged = plain.privileged;
@@ -91,6 +94,7 @@ fit stack old =
       no_interrupts = plain.no_interrupts;
       no_timers = plain.no_timers;
       no_faults = plain.no_faults;
+      undebugged = plain.undebugged;
     }
 
 -- Of the first bytes, each is where the chip's memories have it.

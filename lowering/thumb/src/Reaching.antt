@@ -153,14 +153,14 @@ mod _ {i : Implementation} {b : Core} {places : Places} (ground : Ground i b.sys
       → covers places.ram at.val size ≡ true
       → serve places (Memory.read_one aligned (part_of from (core_of b x).regs) at size i (core_of b x)) w
         ≡ some ((read_number w.bytes at.val size % 256 ^ size, core_of b x), w)
-  unfolding Memory.read_one Memory.check Memory.judge Memory.usual serve Prog.bind
+  unfolding Memory.read_one Memory.watched Memory.check Memory.judge Memory.usual serve Prog.bind
       Priority.wants_negative
   reads_part from aligned at size w some_size whole inside =
       simp (and_true, ground.ram.plain at size inside)
         (rw (ground.ram.own at size inside, ground.ram.allowed false at size inside,
           ground.ram_normal false at size inside, unlike b.regs.secure,
           not_code {places = places} at.val size ground.sites.apart some_size inside, whole,
-          inside))
+          inside, ground.undebugged))
 
   pub reads_one : (aligned : Bool) (at : Word) (size : ℕ) (w : World)
       → 0 < size
@@ -178,12 +178,13 @@ mod _ {i : Implementation} {b : Core} {places : Places} (ground : Ground i b.sys
           (Memory.write_one aligned (part_of from (core_of b x).regs) at size v i (core_of b x))
           w
         ≡ some ((tt, core_of b x), record w { bytes = write_number w.bytes at.val size v })
-  unfolding Memory.write_one Memory.check Memory.judge Memory.usual serve Prog.bind
+  unfolding Memory.write_one Memory.watched Memory.check Memory.judge Memory.usual serve Prog.bind
       Priority.wants_negative
   writes_part from aligned at size v w whole inside =
       simp (and_true, ground.ram.plain at size inside)
         (rw (ground.ram.own at size inside, ground.ram.allowed true at size inside,
-          ground.ram_normal true at size inside, unlike b.regs.secure, whole, inside))
+          ground.ram_normal true at size inside, unlike b.regs.secure, whole, inside,
+          ground.undebugged))
 
   pub writes_one : (aligned : Bool) (at : Word) (size v : ℕ) (w : World)
       → is_whole at.val size ≡ true
@@ -204,13 +205,14 @@ mod _ {i : Implementation} {b : Core} {places : Places} (ground : Ground i b.sys
       → serve places (Memory.read_one true (origin (core_of b x).regs) at size i (core_of b x)) w
         ≡ some ((w.answers w.touched at.val size % 256 ^ size, core_of b x),
             record w { touched = took at.val size (w.answers w.touched at.val size) ∷ w.touched })
-  unfolding Memory.read_one Memory.check Memory.judge Memory.usual serve Prog.bind
+  unfolding Memory.read_one Memory.watched Memory.check Memory.judge Memory.usual serve Prog.bind
       Priority.wants_negative
   one_device_read at size w some_size whole inside =
       let (no_code, no_ram) = ground.sites.devices_apart at.val size some_size inside in
       simp (and_true, and_false, ground.devices.plain at size inside)
         (rw (ground.devices.own at size inside, ground.devices.allowed false at size inside,
-            unlike b.regs.secure, whole, no_code, no_ram, inside, ground.fits _ refl refl refl)
+            unlike b.regs.secure, whole, no_code, no_ram, inside, ground.fits _ refl refl refl,
+            ground.undebugged)
           refl)
 
   pub reads_device : (at : Word) (size : ℕ) (w : World)
@@ -232,13 +234,14 @@ mod _ {i : Implementation} {b : Core} {places : Places} (ground : Ground i b.sys
       → places.devices at.val size ≡ true
       → serve places (Memory.write_one true (origin (core_of b x).regs) at size v i (core_of b x)) w
         ≡ some ((tt, core_of b x), record w { touched = gave at.val size v ∷ w.touched })
-  unfolding Memory.write_one Memory.check Memory.judge Memory.usual serve Prog.bind
+  unfolding Memory.write_one Memory.watched Memory.check Memory.judge Memory.usual serve Prog.bind
       Priority.wants_negative
   one_device_write at size v w some_size whole inside =
       let (no_code, no_ram) = ground.sites.devices_apart at.val size some_size inside in
       simp (and_true, and_false, ground.devices.plain at size inside)
         (rw (ground.devices.own at size inside, ground.devices.allowed true at size inside,
-            unlike b.regs.secure, whole, no_ram, inside, ground.fits _ refl refl refl)
+            unlike b.regs.secure, whole, no_ram, inside, ground.fits _ refl refl refl,
+            ground.undebugged)
           refl)
 
   pub writes_device : (at : Word) (size v : ℕ) (w : World)

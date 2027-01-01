@@ -4,10 +4,11 @@ from Prim.Native.Nat use suc, zero, ℕ, bit_and, bit_xor, ◌%◌, ◌*◌, ◌
 use ArmM.Base.Bits
 from ArmM.Base.Bits use Word
 use ArmM.Base.List
-from ArmM.Config.Arch use is_m7, is_mainline, is_v7, is_v8
+from ArmM.Config.Arch use Arch, is_m7, is_mainline, is_v7, is_v8
 use ArmM.Exception.Faults
 use ArmM.Exception.Priority
 use ArmM.Machine.Control
+use ArmM.Machine.DebugRegisters
 from ArmM.Machine.Prog use Fault, MemoryFault, SecurityFault, Unknown
 use ArmM.Machine.Protection
 from ArmM.Machine.Protection use Attribution, Permission, Wish
@@ -15,8 +16,10 @@ from ArmM.Machine.Request use Access, MemoryType, Purpose, Request
 from ArmM.Machine.Sem use
     Implementation, Sem, call, change, core, fail, implementation, pure, skip, stuck, when, ◌>>=◌,
     ◌>>◌
+use ArmM.Machine.Watching
 use ArmM.State.Banked
 from ArmM.State.Core use Core
+use ArmM.State.Debug
 use ArmM.State.Regs
 from ArmM.State.Regs use Regs
 from ArmM.State.System use System
@@ -93,29 +96,67 @@ check writes aligned o address size = λ i s. obey (judge i s writes aligned o a
 
 pub data Space : Type 0 where
   own other : Space  -- the reader's copies, or the Non-secure ones for Secure code
-  untracked : Space  -- debug and trace
+  shared : Space  -- debug and trace
 
 unfoldable pub space_of : ℕ → Space
 space_of x = cond (Protection.within 0xe000e000 0xe000efff x) Space.own
-    (cond (Protection.within 0xe002e000 0xe002efff x) Space.other Space.untracked)
+    (cond (Protection.within 0xe002e000 0xe002efff x) Space.other Space.shared)
 
--- Unprivileged code gets a BusFault here, but for STIR if the system allows it.
-unfoldable pub may_enter : Core → Origin → ℕ → Bool
-may_enter s o x =
+-- Unprivileged code gets a BusFault here, but for the instrumentation trace, and for STIR if the system
+-- allows it.
+unfoldable pub may_enter : Arch → Core → Origin → ℕ → Bool
+may_enter a s o x =
     o.privileged || (eqb x 0xe000ef00 && List.has (Banked.at s.system.configuration o.from_secure) 1)
+      || (ltb x 0xe0001000 && is_mainline a)
+
+-- Where a debug register lies from 0xe0000000. Those of the debug control block have a second address,
+-- as the rest of it.
+abbrev pub debug_offset : ℕ → ℕ
+debug_offset x = elim (space_of x) [ Space.other ↦ 0xe000 + x % 4096 | _ ↦ x - 0xe0000000 ]
+
+-- Whether an access has a size and place that debug registers take. Only the ports of the trace take less
+-- than a word.
+abbrev fits_debug : (address size : ℕ) → Bool
+fits_debug x size = eqb size 4 || (ltb x 0xe0000400 && eqb (x % 4) 0)
+
+unfoldable pub debug_read : Origin → (view : Bool) → (address size : ℕ) → Sem ℕ
+debug_read o view x size = do
+  i ← implementation
+  c ← core
+  when (not (fits_debug x size)) (stuck Unknown.unpredictable_register)
+  elim (DebugRegisters.read i c (record { is_debugger = false; secure = view; privileged = o.privileged })
+      (debug_offset x)) [
+    | none ↦ stuck Unknown.not_modelled
+    | some f ↦ do
+      luck ← cond (eqb f.bound 0) (pure 0) (call (Request.any f.bound))
+      change λ _. f.after luck
+      pure (f.value luck % 256 ^ size)
+  ]
+
+unfoldable pub debug_write : Origin → (view : Bool) → (address size value : ℕ) → Sem Unit
+debug_write o view x size v = do
+  i ← implementation
+  c ← core
+  when (not (fits_debug x size)) (stuck Unknown.unpredictable_register)
+  elim (DebugRegisters.write i c (record { is_debugger = false; secure = view; privileged = o.privileged })
+      (debug_offset x) v) [
+    | none ↦ stuck Unknown.not_modelled
+    | some t ↦ change λ _. record t { event = c.event || Faults.signals i.arch c.system t.system }
+  ]
 
 unfoldable pub system_read : Origin → (address size : ℕ) → Sem ℕ
 system_read o x size = do
   i ← implementation
   s ← core
-  when (not (may_enter s o x)) (fail (Fault.bus o.why (Bits.word x)))
+  when (not (may_enter i.arch s o x)) (fail (Fault.bus o.why (Bits.word x)))
   let offset : ℕ = x % 4096
-  when ((ltb size 4 && not (Control.has_parts i.arch offset)) || Control.is_missing i.arch offset)
+  let is_shared : Bool = elim (space_of x) [ Space.shared ↦ true | _ ↦ false ]
+  let is_debug : Bool = is_shared || DebugRegisters.is_here (0xe000 + offset)
+  when (not is_shared && ((ltb size 4 && not (Control.has_parts i.arch offset)) || Control.is_missing i.arch offset))
     (stuck Unknown.unpredictable_register)
-  when (Control.is_identity offset || Control.is_debug offset) (stuck Unknown.not_modelled)
   let from_word : ℕ → ℕ = λ w. w / 256 ^ (x % 4) % 256 ^ size
   let word : ℕ = offset / 4 * 4
-  let see : (view : Bool) → Sem ℕ = λ view. do
+  let see : (view : Bool) → Sem ℕ = λ view. cond is_debug (debug_read o view x size) do
       let open_ : ℕ = Control.open_bits i s view word
       luck ← cond (eqb open_ 0) (pure 0) (call (Request.any 0xffffffff))
       change λ c. Control.after_read i c view word
@@ -123,29 +164,30 @@ system_read o x size = do
   elim (space_of x) [
     | Space.own ↦ see o.from_secure
     | Space.other ↦ cond o.from_secure (see false) (pure 0)
-    | Space.untracked ↦ stuck Unknown.not_modelled
+    | Space.shared ↦ see o.from_secure
   ]
 
 unfoldable pub system_write : Origin → (address size value : ℕ) → Sem Unit
 system_write o x size v = do
   i ← implementation
   s ← core
-  when (not (may_enter s o x)) (fail (Fault.bus o.why (Bits.word x)))
+  when (not (may_enter i.arch s o x)) (fail (Fault.bus o.why (Bits.word x)))
   let offset : ℕ = x % 4096 / 4 * 4
   let lanes : ℕ = (2 ^ size - 1) * 2 ^ (x % 4)
-  when ((ltb size 4 && not (Control.has_parts i.arch offset)) || Control.is_missing i.arch offset)
+  let is_shared : Bool = elim (space_of x) [ Space.shared ↦ true | _ ↦ false ]
+  let is_debug : Bool = is_shared || DebugRegisters.is_here (0xe000 + offset)
+  when (not is_shared && ((ltb size 4 && not (Control.has_parts i.arch offset)) || Control.is_missing i.arch offset))
     (stuck Unknown.unpredictable_register)
-  when (Control.is_debug offset) (stuck Unknown.not_modelled)
-  let write_as : Bool → Sem Unit = λ view.
+  let write_as : Bool → Sem Unit = λ view. cond is_debug (debug_write o view x size v) (
       elim (Control.write i s view (o.from_secure && not view) offset lanes (v * 256 ^ (x % 4))) [
         -- An interrupt that a program makes pending may count as an event.
         | some t ↦ change λ c. record t { event = c.event || Faults.signals i.arch c.system t.system }
         | none ↦ stuck Unknown.unpredictable_register
-      ]
+      ])
   elim (space_of x) [
     | Space.own ↦ write_as o.from_secure
     | Space.other ↦ when o.from_secure (write_as false)
-    | Space.untracked ↦ stuck Unknown.not_modelled
+    | Space.shared ↦ write_as o.from_secure
   ]
 
 -- ## One access, which is aligned
@@ -165,21 +207,39 @@ bus_error o address = do
     (change λ c. record c { system = Faults.record_fault i.arch o.from_secure fault c.system })
     (fail fault)
 
+-- Watchpoints look at an access that has happened. They may also see one that the bus refused, which
+-- `is_sure` says.
+unfoldable pub watched : Origin → Word → (size : ℕ) → (value : Option ℕ) → (writes is_sure : Bool) → Sem Unit
+watched o address size value writes is_sure = do
+  c ← core
+  when (not (Debug.is_idle c.system.debug)) (Watching.access (record {
+    secure = o.from_secure; address = address.val; size = size; value = value; writes = writes;
+    is_part = elim o.whole [ some _ ↦ true | none ↦ false ];
+    is_lazy = elim o.why [ MemoryFault.on_lazy ↦ true | _ ↦ false ];
+    is_sure = is_sure;
+  }))
+
 unfoldable pub read_one : (aligned : Bool) → Origin → Word → (size : ℕ) → Sem ℕ
 read_one aligned o address size = do
   a ← check false aligned o address size
-  cond (in_system_space address.val) (system_read o address.val size) do
+  cond (in_system_space address.val) (do
+    v ← system_read o address.val size
+    watched o address size (some v) false true
+    pure v) do
     found ← call (Request.read a)
     elim found [
-      | some v ↦ pure (v % 256 ^ size)
-      | none ↦ do bus_error o address; v ← call (Request.any 0xffffffff); pure (v % 256 ^ size)
+      | some v ↦ do watched o address size (some (v % 256 ^ size)) false true; pure (v % 256 ^ size)
+      | none ↦ do watched o address size none false false; bus_error o address; v ← call (Request.any 0xffffffff); pure (v % 256 ^ size)
     ]
 
 unfoldable pub write_one : (aligned : Bool) → Origin → Word → (size value : ℕ) → Sem Unit
 write_one aligned o address size v = do
   a ← check true aligned o address size
-  cond (in_system_space address.val) (system_write o address.val size v) do
+  cond (in_system_space address.val) (do
+    system_write o address.val size v
+    watched o address size (some v) true true) do
     ok ← call (Request.write a v)
+    watched o address size (some v) true ok
     when (not ok) (bus_error o address)
 
 abbrev pub is_aligned : Word → ℕ → Bool
@@ -310,8 +370,8 @@ read_exclusive o address size =
         found ← call (Request.read_exclusive (for_all i s a))
         change λ c. record c { mark = some (record { address = address; size = size }) }
         elim found [
-          | some v ↦ pure (v % 256 ^ size)
-          | none ↦ do bus_error o address; v ← call (Request.any 0xffffffff); pure (v % 256 ^ size)
+          | some v ↦ do watched o address size (some (v % 256 ^ size)) false true; pure (v % 256 ^ size)
+          | none ↦ do watched o address size none false false; bus_error o address; v ← call (Request.any 0xffffffff); pure (v % 256 ^ size)
         ]
 
 -- Whether it stored. A mark of another place or size may count or not.
@@ -335,6 +395,6 @@ write_exclusive o address size v =
         cond (in_system_space address.val) (stuck Unknown.unpredictable_instruction) do
           answer ← call (Request.write_exclusive (for_all i s a) v)
           elim answer [
-            | some stored ↦ pure stored
-            | none ↦ do bus_error o address; v ← call (Request.any 1); pure (eqb v 1)
+            | some stored ↦ do watched o address size (some v) true stored; pure stored
+            | none ↦ do watched o address size (some v) true false; bus_error o address; v ← call (Request.any 1); pure (eqb v 1)
           ]

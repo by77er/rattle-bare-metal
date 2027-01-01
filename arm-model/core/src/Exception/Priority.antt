@@ -4,6 +4,7 @@
 from Prim.Native.Nat use ℕ, bit_and, min, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌, ◌*◌
 use ArmM.Base.List
 from ArmM.Config.Arch use Arch, is_mainline
+use ArmM.Exception.Authority
 use ArmM.State.Banked
 from ArmM.State.Banked use Banked
 from ArmM.State.Regs use Masks, Regs
@@ -89,7 +90,8 @@ module _ (a : Arch) (s : System) where
   owner number = a.security
       && cond (leb 16 number)
         (not (List.has s.interrupts.nonsecure (number - 16)))
-        (cond (eqb number nmi || eqb number bus_fault) (not s.faults_nonsecure) true)
+        (cond (eqb number nmi || eqb number bus_fault) (not s.faults_nonsecure)
+          (cond (eqb number debug_monitor) (Authority.monitor_secure a s) true))
 
   -- The most urgent of the active exceptions, by group priority.
   unfoldable pub active_priority : ℕ
@@ -138,6 +140,10 @@ module _ (a : Arch) (s : System) where
   abbrev ready : Faults → ℕ
   ready f = bit_and f.pending (0xff0f + bit_and f.enabled 0xf0)
 
+  -- A debugger can hold PendSV and SysTick back.
+  abbrev held_back : (secure : Bool) → ℕ → ℕ
+  held_back secure x = cond (Authority.holds_back a s secure) (bit_and x 0x3fff) x
+
   -- Which of two exceptions is taken first: by priority, then by number, then Secure before Non-secure.
   unfoldable pub before : Exception → Exception → Bool
   before d e =
@@ -157,17 +163,18 @@ module _ (a : Arch) (s : System) where
     where
       -- Non-secure state takes a HardFault only if AIRCR.BFHFNMINS gives it the faults.
       nonsecure_ready : ℕ
-      nonsecure_ready = bit_and (ready s.faults.nonsecure)
+      nonsecure_ready = bit_and (held_back false (ready s.faults.nonsecure))
           (cond (a.security && not s.faults_nonsecure) 0xfff7 0xffff)
       system_ones : Option (Exception × ℕ)
       system_ones =
           List.over 16 0 nonsecure_ready
             (λ n best. better best (record { number = n; secure = false }))
-            (List.over 16 0 (ready s.faults.secure)
+            (List.over 16 0 (held_back a.security (ready s.faults.secure))
               (λ n best. better best (record { number = n; secure = is_banked n || owner n })) none)
       all : Option (Exception × ℕ)
       all = List.over a.interrupts 16 (bit_and s.interrupts.pending s.interrupts.enabled)
-          (λ n best. better best (record { number = n; secure = owner n })) system_ones
+          (λ n best. cond (Authority.holds_back a s (owner n)) best
+            (better best (record { number = n; secure = owner n }))) system_ones
 
   -- The exception that interrupts code of the priority `now`.
   unfoldable pub preempts : (now : ℕ) → Option Exception

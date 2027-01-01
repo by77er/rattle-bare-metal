@@ -45,10 +45,10 @@ Cortex-A and Cortex-R share only the lower part: words, shifts, flags, and most 
 For the RP2350, in the order of building:
 
 1. **Integers:** all of Armv8-M Mainline's integer and DSP instructions, with IT blocks, exclusives, load-acquire and store-release.
-2. **System:** exception entry, return, tail-chaining, priorities and escalation; faults; NVIC, SysTick and system registers; sleep and events.
+2. **System:** exception entry, return, tail-chaining, priorities and escalation; faults; NVIC, SysTick and system registers; sleep and events. Debug: halting, stepping, breakpoints and watchpoints, by a debugger or by DebugMonitor.
 3. **Security and protection:** Secure and Non-secure state, SAU and the chip's fixed attributes, SG, BXNS, BLXNS, TT; the MPU; stack limits.
 4. **Floats:** the single-precision extension FPv5, with lazy stacking.
-5. **Chip:** address map, fixed attribution, the single-cycle IO block, the GPIO, double-precision and redundancy coprocessors, and two processors with a shared monitor for exclusives.
+5. **Chip:** address map, fixed attribution, the single-cycle IO block, the GPIO, double-precision and redundancy coprocessors, two processors with a shared monitor for exclusives, and the ports by which each can debug the other.
 
 `docs/COVERAGE.md` has the details, with what is left out.
 
@@ -59,12 +59,13 @@ The goal is the whole RP2350 but its Hazard3 (RISC-V) processors. Two things sta
 - Behaviour that Arm calls UNPREDICTABLE. The model stops there and names the reason, so a proof about a program has to rule it out.
 - Voltage, glitches and radiation.
 
+A debugger that hangs on the chip's pins isn't part of the model. What one does is the same as what a processor does to the other through the chip's own ports, so a chip layer can add it as a device.
+
 These are still missing, and are being added in this order:
 
-1. Debug: halting, breakpoints, watchpoints and trace. Until then the debugger is assumed absent. Power states below ordinary sleep come with it.
-2. The boot ROM's code. It is ordinary code that the model could run, but no image of it is included.
-3. A memory system that is as weak as Arm allows, beside the present one.
-4. Time: cycles, wait states and bus priority. A run says which steps happen, not when.
+1. The boot ROM's code. It is ordinary code that the model could run, but no image of it is included.
+2. A memory system that is as weak as Arm allows, beside the present one.
+3. Time: cycles, wait states and bus priority. A run says which steps happen, not when.
 
 Devices outside the processors are [a library of their own](../chips/rp2350/devices).
 

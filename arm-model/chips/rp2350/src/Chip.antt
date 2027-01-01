@@ -21,6 +21,8 @@ from RP2350.Bus use World
 use RP2350.Dcp
 from RP2350.Dcp use Dcp
 use RP2350.Gpioc
+use RP2350.Identity
+use RP2350.Ports
 use RP2350.Private
 use RP2350.Rcp
 from RP2350.Rcp use Rcp
@@ -40,7 +42,7 @@ arch-valid = record { holds = refl }
 
 unfoldable pub processor : Implementation
 processor = record {
-  arch = arch; fixed = Attribution.fixed; region = Attribution.region; secure_debug = true;
+  arch = arch; fixed = Attribution.fixed; region = Attribution.region; plain = Identity.plain;
   coprocessors = λ n. eqb n 0 || eqb n 4 || eqb n 5 || eqb n 7;
   shares_exclusives = λ auxiliary. List.has auxiliary 29;
 }
@@ -120,6 +122,7 @@ module _ {P : Type 0} (devices : Device P) where
     private = record { first = Private.initial; second = Private.initial };
     rcp = record { first = Rcp.initial; second = Rcp.initial };
     dcp = let fresh = Banked.both (Dcp.initial 0) in record { first = fresh; second = fresh };
+    ports = Ports.all;
     devices = ready;
   }
 

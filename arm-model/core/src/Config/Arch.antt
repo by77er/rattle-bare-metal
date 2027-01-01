@@ -25,6 +25,13 @@ pub data Protection : Type 0 where
   -- Regions with a base and a limit, which must not overlap where they are used.
   by_limit : (secure nonsecure : ℕ) → Protection
 
+-- What there is for debugging. DebugMonitor belongs to the Main Extension.
+pub record Units : Type 0 where
+  pub halting : Bool  -- whether a debugger can halt the processor
+  pub breakpoints : ℕ
+  pub watchpoints : ℕ
+  pub tracing : Bool  -- the instrumentation trace, and counters for profiling
+
 pub record Arch : Type 0 where
   pub version : Version
   pub dsp : Bool
@@ -42,6 +49,7 @@ pub record Arch : Type 0 where
   pub interrupts : ℕ
   pub ticks : ℕ  -- SysTick timers: 0, 1, or 2 with security
   pub cpuid : ℕ
+  pub debug : Units
 
 module _ (a : Arch) where
   abbrev pub is_v6 : Bool

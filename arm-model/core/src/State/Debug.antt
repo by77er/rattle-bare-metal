@@ -1,0 +1,76 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- What a processor holds for debugging: the registers of the debug control block, breakpoints,
+-- watchpoints and counters, and those of the instrumentation trace.
+from Prim.Native.Nat use ℕ, bit_and
+use ArmM.Base.List
+from native.Bool use eqb
+from std.Bool use Bool, false, not, ◌&&◌, ◌||◌
+from std.List use List, []
+
+pub record Comparator : Type 0 where
+  pub value : ℕ  -- DWT_COMP
+  pub function : ℕ  -- the part of DWT_FUNCTION that can be written: match, action and size
+  pub matched : Bool
+
+pub record Debug : Type 0 where
+  -- The chip's signals DBGEN, SPIDEN, NIDEN and SPNIDEN, as bits 0 to 3.
+  pub signals : ℕ
+  pub halting : ℕ  -- the control bits of DHCSR
+  pub halted : Bool
+  pub secure_since : Bool  -- DHCSR.S_SDE, as it was when the processor halted
+  -- What happened since the last read of DHCSR: bit 0 an instruction, bit 1 a reset, bit 2 a restart. Bits
+  -- 3 and 4 say that a restart or an instruction may have happened.
+  pub sticky : ℕ
+  pub status : ℕ  -- DFSR
+  pub unsure : ℕ  -- bits of DFSR that may be set or not
+  pub monitor : ℕ  -- DEMCR, but for MON_PEND and SDME
+  pub monitor_secure : Bool  -- DEMCR.SDME, as it was when DebugMonitor became pending or active
+  pub authority : ℕ  -- DAUTHCTRL
+  pub bank : ℕ  -- DSCSR, as far as it picks registers for a debugger
+  pub transfer : ℕ  -- DCRDR
+  pub breaks : Bool  -- FP_CTRL.ENABLE
+  pub breakpoints : List ℕ
+  pub watch : ℕ  -- the part of DWT_CTRL that can be written
+  pub cycles : ℕ
+  pub counts : List ℕ  -- the five counters for profiling, from DWT_CPICNT
+  -- Counters that may have gone on since they were last read: bit 0 the cycles, bits 1 to 5 the others.
+  pub counted : ℕ
+  pub comparators : List Comparator
+  -- What watchpoints have found, and nobody has seen yet: a bit for each comparator, and above them
+  -- bit 16 to halt and bit 17 for DebugMonitor.
+  pub waiting : ℕ
+  -- While code is stepped, what comes after the last instruction unless an exception does: bit 0 to halt and
+  -- bit 1 for DebugMonitor. Bit 2 says that the instruction was Secure code, bit 3 that there was one, and bit 4 that
+  -- DebugMonitor was stepping when it began.
+  pub stepped : ℕ
+  pub stimulus : ℕ  -- ITM_TER
+  pub reserved : ℕ  -- ITM_TPR
+  pub tracing : ℕ  -- ITM_TCR
+  -- Registers that only keep what is written, by address.
+  pub kept : List (ℕ × ℕ)
+
+abbrev pub has : ℕ → ℕ → Bool
+has = List.has
+
+-- DEMCR.TRCENA, for everything that watches or counts
+abbrev pub is_watching : Debug → Bool
+is_watching d = has d.monitor 24
+
+-- Whether nothing here takes part in running code: no debugger has turned itself on, and no breakpoint,
+-- watchpoint, counter or stepping is on.
+unfoldable pub is_idle : Debug → Bool
+is_idle d =
+    not (has d.halting 0 || d.halted || d.breaks) && eqb (bit_and d.monitor 0x1040000) 0
+      && eqb d.waiting 0 && eqb d.stepped 0
+
+abbrev nothing : Comparator
+nothing = record { value = 0; function = 0; matched = false }
+
+unfoldable pub initial : (breakpoints watchpoints : ℕ) → Debug
+initial breakpoints watchpoints = record {
+  signals = 15; halting = 0; halted = false; secure_since = false; sticky = 18; status = 0; unsure = 0;
+  monitor = 0; monitor_secure = false; authority = 0; bank = 0; transfer = 0; breaks = false;
+  breakpoints = List.repeat breakpoints 0; watch = 0; cycles = 0; counts = List.repeat 5 0;
+  counted = 0; comparators = List.repeat watchpoints nothing; waiting = 0; stepped = 0; stimulus = 0;
+  reserved = 0; tracing = 0; kept = [];
+}

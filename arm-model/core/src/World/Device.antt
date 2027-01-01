@@ -3,6 +3,7 @@
 -- interrupts, change by itself between two steps of the processors, and reach memory itself.
 from Prim.Native.Nat use ℕ, bit_or, ◌%◌, ◌-◌, ◌/◌
 use ArmM.Base.Bits
+from ArmM.Debugger use Inspection
 from ArmM.Machine.Request use Access
 use ArmM.World.Store
 from native.Bool use eqb, leb
@@ -13,6 +14,7 @@ from std.Option use Option, none
 pub data Requester : Type 0 where
   processor : (number : ℕ) → Requester
   device : (number : ℕ) → Requester  -- such as a DMA channel
+  debugger : (number : ℕ) → Requester  -- through the access port of a processor
 
 -- An access that a device wants to make.
 pub data Transfer : Type 0 where
@@ -41,6 +43,10 @@ pub record Device (S : Type 0) : Type 0 where
   -- error of the bus.
   pub wants : (choice : ℕ) → S → Option Transfer
   pub served : (choice : ℕ) → (answer : Option ℕ) → S → S
+  -- The same for what debug port `choice` asks of a processor, which answers between two of its
+  -- instructions.
+  pub inspects : (choice : ℕ) → S → Option (ℕ × Inspection)
+  pub inspected : (choice : ℕ) → (answer : Option ℕ) → S → S
 
 module _ {S : Type 0} where
   -- A device that only answers.
@@ -48,7 +54,7 @@ module _ {S : Type 0} where
       (Requester → Access → S → Reply ℕ × S) → (Requester → Access → ℕ → S → Reply Unit × S) → Device S
   passive reads writes = record {
     read = reads; write = writes; lines = λ _ _. 0; advance = λ _ s. s; wants = λ _ _. none;
-    served = λ _ _ s. s;
+    served = λ _ _ s. s; inspects = λ _ _. none; inspected = λ _ _ s. s;
   }
 
   -- The same device, which sees addresses less `base`.
@@ -95,6 +101,8 @@ both mine d e = record {
   advance = λ n s. cond (eqb (n % 2) 0) (d.advance (n / 2) s.0, s.1) (s.0, e.advance (n / 2) s.1);
   wants = λ n s. cond (eqb (n % 2) 0) (d.wants (n / 2) s.0) (e.wants (n / 2) s.1);
   served = λ n a s. cond (eqb (n % 2) 0) (d.served (n / 2) a s.0, s.1) (s.0, e.served (n / 2) a s.1);
+  inspects = λ n s. cond (eqb (n % 2) 0) (d.inspects (n / 2) s.0) (e.inspects (n / 2) s.1);
+  inspected = λ n a s. cond (eqb (n % 2) 0) (d.inspected (n / 2) a s.0, s.1) (s.0, e.inspected (n / 2) a s.1);
 }
 
 -- Let only some accesses through, such as those that a chip's filter allows.

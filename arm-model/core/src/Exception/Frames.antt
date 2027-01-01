@@ -7,6 +7,7 @@ use ArmM.Base.List
 from ArmM.Config.Arch use Arch, has_floats, has_stack_limits, is_mainline
 use ArmM.Exception.Faults
 from ArmM.Exception.Faults use Derived
+use ArmM.Exception.Authority
 use ArmM.Exception.Priority
 from ArmM.Exception.Priority use Exception
 use ArmM.Machine.Memory
@@ -211,7 +212,7 @@ postpone_floats at below_limit = do
     let s4 = set_context_bit secure 3 (not (Regs.handler_mode c.regs)) s3 in
     let s5 = set_context_bit secure 9 below_limit s4 in
     let s6 = set_context_bit true 2 secure s5 in
-    let s7 = set_context_bit true 8 false (set_context_bit true 4 (ready 3 false) s6) in
+    let s7 = set_context_bit true 8 (ready Authority.debug_monitor (i.arch.security && (secure || Authority.monitor_secure i.arch s0))) (set_context_bit true 4 (ready 3 false) s6) in
     let s8 = set_context_bit true 6 (ready 5 (Priority.owner i.arch s0 5)) s7 in
     let s9 = set_context_bit secure 5 (ready 4 secure) s8 in
     let s10 = set_context_bit false 10 (ready 6 false) s9 in

@@ -35,7 +35,7 @@ from native.Bits use
     bit_and-le_right, test_bit, test_bit-bit_and, test_bit-bit_xor, test_bit-mod-two-pow,
     test_bit_def
 from native.Bool use
-    eqb, eqb-eq-false_iff, eqb-eq-true_iff, leb, leb-eq-true_iff, ltb, ltb-eq-true_iff
+    eqb, eqb-eq-false_iff, eqb-eq-true_iff, leb, leb-eq-false_iff, leb-eq-true_iff, ltb, ltb-eq-true_iff
 from std.Bool use Bool, cond, false, true, true≢false, ◌&&◌, ◌||◌
 from std.List use List, ◌∷◌
 from std.Logic use inl, inr
@@ -118,7 +118,7 @@ module _ (crystal_hertz : ℕ) where
   put_there :
       (a v : ℕ) (kind : MemoryType) (ordered : Bool) (s : World Devices) (p : Periphery.Place)
       (d : Devices)
-      → (0x40000000 ≤ a) × (a < 0x50000000)
+      → (0x40000000 ≤ a) × (a < 0x40142000)  -- below the ports for debugging
       → v < 2 ^ 32
       → Periphery.place a ≡ p
       → Periphery.admits (Requester.processor 0) (plain a kind ordered) p ≡ true
@@ -136,6 +136,7 @@ module _ (crystal_hertz : ℕ) where
       let a_is : (Bits.word a).val ≡ a = Bits.val-of-small 32 a (omega high) in
       let v_is : v % 0x100000000 ≡ v = omega small in
       rw (a_is, (leb-eq-true_iff 0x40000000 a).1 low, (leb-eq-true_iff a 0x5fffffff).1 (omega high),
+          (leb-eq-false_iff 0x40142000 a).1 high,
           there, admits, opens, forbids, v_is, takes)
         refl
 

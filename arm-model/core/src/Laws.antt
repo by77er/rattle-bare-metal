@@ -4,5 +4,6 @@ pub mod Arith
 pub mod Registers
 pub mod Store
 pub mod Logic
+pub mod Watching
 pub mod Security
 pub mod Isolation

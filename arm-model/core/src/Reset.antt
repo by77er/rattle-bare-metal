@@ -1,7 +1,7 @@
 -- SPDX-License-Identifier: Apache-2.0
 -- What a processor holds after a reset. The architecture leaves the general registers and the float
 -- registers unknown, so they are parameters.
-from Prim.Native.Nat use ℕ, bit_and, ◌*◌, ◌+◌, ◌/◌
+from Prim.Native.Nat use ℕ, bit_and, bit_or, ◌*◌, ◌+◌, ◌/◌
 use ArmM.Base.Bits
 from ArmM.Base.Bits use Word
 use ArmM.Base.List
@@ -13,11 +13,13 @@ from ArmM.Machine.Request use Request
 from ArmM.Machine.Sem use Sem, call, change, change_regs, implementation, ◌>>=◌
 use ArmM.State.Banked
 from ArmM.State.Core use Activity, Core
+use ArmM.State.Debug
+from ArmM.State.Debug use Debug
 use ArmM.State.Regs
 from ArmM.State.Regs use General, Regs
 from ArmM.State.System use Faults, Mpu, Region, System, Tick
 from native.Bool use eqb
-from std.Bool use Bool, cond, false, true
+from std.Bool use Bool, cond, false, true, ◌&&◌
 from std.List use List, [], ◌∷◌
 from std.Option use none, some
 
@@ -55,6 +57,7 @@ initial_system a vectors = record {
   float_context = cond (has_floats a)
     (record { secure = cond a.security 0xc0000004 0xc0000000; nonsecure = 0x80000000 }) (Banked.both 0);
   float_address = Banked.both z; float_defaults = Banked.both 0;
+  debug = Debug.initial a.debug.breakpoints a.debug.watchpoints;
 }
   where
     count : (secure : Bool) → ℕ
@@ -112,6 +115,7 @@ warm a vectors old =
           enabled = false; all_nonsecure = false; number = s.sau.number; regions = off s.sau.regions;
         };
         float_address = s.float_address;
+        debug = debug s.debug;
         float_context = record {
           secure = bit_and s.float_context.secure 0x7fa + t.float_context.secure;
           nonsecure = bit_and s.float_context.nonsecure 0x62a + t.float_context.nonsecure;
@@ -119,6 +123,19 @@ warm a vectors old =
       };
     }
   where
+    -- Most of it waits for a cold reset. With DEMCR.VC_CORERESET, the processor halts where it may.
+    debug : Debug → Debug
+    debug d =
+        let catches : Bool = Debug.has d.halting 0 && Debug.has d.monitor 0 in
+        record d {
+          halting = bit_and d.halting 0xfffffffd + cond catches 2 0;
+          halted = false;
+          sticky = bit_or d.sticky 18;
+          status = cond catches (bit_or d.status 8) d.status;
+          monitor = bit_and d.monitor 0x1000ff1;
+          waiting = 0;
+          stepped = 0;
+        }
     tick : Tick → Tick
     tick k = record k { enabled = false; interrupts = false; source = false; flagged = false }
     -- No region is on.

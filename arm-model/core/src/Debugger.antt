@@ -1,0 +1,243 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- What a debugger does to one processor through its debug access port: registers by DCRSR and DCRDR
+-- while it is halted, system registers as either state sees them, and memory as the processor's own
+-- bus has it. The units for memory protection don't look at such accesses, but the security attribution
+-- does.
+from Prim.Native.Nat use ℕ, bit_and, bit_xor, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+use ArmM.Base.Bits
+from ArmM.Base.Bits use Word
+use ArmM.Base.List
+from ArmM.Config.Arch use Arch, has_floats, is_mainline, is_v8
+use ArmM.Exception.Authority
+use ArmM.Exception.Faults
+use ArmM.Exception.Frames
+use ArmM.Exception.Priority
+use ArmM.Exec.Special
+use ArmM.Machine.Control
+use ArmM.Machine.DebugRegisters
+from ArmM.Machine.DebugRegisters use Visitor
+use ArmM.Machine.Memory
+use ArmM.Machine.Protection
+from ArmM.Machine.Request use Access, Purpose
+from ArmM.Machine.Sem use Implementation
+use ArmM.State.Banked
+from ArmM.State.Core use Core
+from ArmM.State.Debug use Debug
+use ArmM.State.Regs
+from ArmM.State.Regs use Control, Masks, Regs, Stacks
+from ArmM.State.System use System
+use ArmM.Syntax.Reg
+from ArmM.Syntax.Reg use Reg
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, cond, false, true, not, ◌&&◌, ◌||◌
+from std.Option use Option, none, some
+
+-- One access. `value` is what it writes, at its place in the word, if it writes.
+pub record Inspection : Type 0 where
+  pub address : Word
+  pub size : ℕ
+  pub secure : Bool
+  pub privileged : Bool
+  pub value : Option ℕ
+
+pub data Reach : Type 0 where
+  kept : (answer : Option ℕ) (after : Core) → Reach  -- `none` is an error
+  passes : (a : Access) → Reach  -- to the world outside the processor
+  unknown : Reach
+
+abbrev b2n : Bool → ℕ → ℕ
+b2n b w = cond b w 0
+
+module _ (i : Implementation) (c : Core) where
+  abbrev a : Arch
+  a = i.arch
+  abbrev s : System
+  s = c.system
+  abbrev d : Debug
+  d = s.debug
+  abbrev r : Regs
+  r = c.regs
+
+  abbrev sees_secure : Bool
+  sees_secure = Authority.secure_halting a s
+
+  -- ## Registers, by their number in DCRSR
+
+  abbrev general : ℕ → Reg
+  general k = Reg.named k
+
+  abbrev with_regs : Regs → Core
+  with_regs q = record c { regs = q }
+
+  abbrev stacks : Bool → Stacks
+  stacks view = Banked.at r.stacks view
+
+  abbrev put_stacks : Bool → Stacks → Core
+  put_stacks view t = with_regs (record r { stacks = Banked.put r.stacks view t })
+
+  -- CONTROL, FAULTMASK, BASEPRI and PRIMASK of one state in one word.
+  state_word : (view : Bool) → ℕ
+  state_word view = let m : Masks = Banked.at r.masks view in
+      Special.control_word r view * 0x1000000 + b2n m.faultmask 0x10000 + m.basepri * 0x100 + b2n m.primask 1
+
+  put_state : (view : Bool) → ℕ → Core
+  put_state view x =
+      let has : ℕ → Bool = List.has x in
+      let old : Control = Banked.at r.control view in
+      let g : ℕ = 2 ^ (8 - a.priority_bits) in
+      with_regs (record r {
+        control = Banked.put r.control view (record old { npriv = a.unprivileged && has 24; spsel = has 25 });
+        fpca = cond (has_floats a) (has 26) r.fpca;
+        sfpa = cond (has_floats a && view) (has 27) r.sfpa;
+        masks = Banked.put r.masks view (record {
+          primask = has 0;
+          faultmask = is_mainline a && has 16;
+          basepri = cond (is_mainline a) (x / 256 % 256 / g * g) 0;
+        });
+      })
+
+  -- Whether the registers for floats can be had. Secure contents need leave.
+  shows_floats : Bool
+  shows_floats = has_floats a && (not a.security || sees_secure
+      || (List.has s.nonsecure_coprocessors 10 && not (Frames.context_bit s true 2)))
+
+  abbrev limits : (view : Bool) → Bool
+  limits view = cond view a.security (is_mainline a && is_v8 a)
+
+  -- The view of numbers 24 to 29 and 34 and 35, which name a state. `none` for a reserved number, and
+  -- false in the second place where the register reads as zero and can't be written.
+  read_register : ℕ → Option ℕ
+  read_register k =
+      let secret : ℕ → Option ℕ = λ x. some (cond sees_secure x 0) in
+      let named : Bool = a.security in
+      cond (leb k 12) (some (Regs.get r (general k)).val)
+        (cond (eqb k 13) (some (Regs.sp_of r r.secure).val)
+        (cond (eqb k 14) (some r.lr.val)
+        (cond (eqb k 15) (some r.pc.val)
+        (cond (eqb k 16) (some (Regs.status_word r))
+        (cond (eqb k 17) (some (stacks r.secure).main.val)
+        (cond (eqb k 18) (some (stacks r.secure).process.val)
+        (cond (eqb k 20) (some (state_word r.secure))
+        (cond (eqb k 24 && named) (some (stacks false).main.val)
+        (cond (eqb k 25 && named) (some (stacks false).process.val)
+        (cond (eqb k 26 && named) (secret (stacks true).main.val)
+        (cond (eqb k 27 && named) (secret (stacks true).process.val)
+        (cond (eqb k 28 && named) (secret (stacks true).main_limit.val)
+        (cond (eqb k 29 && named) (secret (stacks true).process_limit.val)
+        (cond (eqb k 30 && limits false) (some (stacks false).main_limit.val)
+        (cond (eqb k 31 && limits false) (some (stacks false).process_limit.val)
+        (cond (eqb k 33 && has_floats a) (some (b2n shows_floats r.fpscr.val))
+        (cond (eqb k 34 && named) (secret (state_word true))
+        (cond (eqb k 35 && named) (some (state_word false))
+        (cond (leb 64 k && leb k 95 && has_floats a)
+          (some (b2n shows_floats (List.nth r.floats (k - 64) (Bits.word 0)).val))
+          none)))))))))))))))))))
+
+  write_register : ℕ → ℕ → Option Core
+  write_register k x =
+      let w : Word = Bits.word x in
+      let at4 : Word = Bits.word (x / 4 * 4) in
+      let at8 : Word = Bits.word (x / 8 * 8) in
+      let secret : Core → Option Core = λ t. some (cond sees_secure t c) in
+      let named : Bool = a.security in
+      let here : Stacks = stacks r.secure in
+      cond (leb k 12 || eqb k 14) (some (with_regs (Regs.set r (general k) w)))
+        (cond (eqb k 13) (some (with_regs (Regs.set_sp_of r r.secure at4)))
+        (cond (eqb k 15) (let to : Word = Bits.word (x / 2 * 2) in some (with_regs (record r { pc = to; next = to })))
+        -- The exception number has to be one that exists.
+        (cond (eqb k 16) (cond (Priority.exists a (x % 512)) (some (with_regs (record r {
+          flags = Regs.real_flags (is_mainline a) a.dsp (Regs.word_flags w);
+          exception = x % 512; block = Regs.block_of_status w; thumb = List.has x 24;
+        }))) none)
+        (cond (eqb k 17) (some (put_stacks r.secure (record here { main = at4 })))
+        (cond (eqb k 18) (some (put_stacks r.secure (record here { process = at4 })))
+        (cond (eqb k 20) (some (put_state r.secure x))
+        (cond (eqb k 24 && named) (some (put_stacks false (record (stacks false) { main = at4 })))
+        (cond (eqb k 25 && named) (some (put_stacks false (record (stacks false) { process = at4 })))
+        (cond (eqb k 26 && named) (secret (put_stacks true (record (stacks true) { main = at4 })))
+        (cond (eqb k 27 && named) (secret (put_stacks true (record (stacks true) { process = at4 })))
+        (cond (eqb k 28 && named) (secret (put_stacks true (record (stacks true) { main_limit = at8 })))
+        (cond (eqb k 29 && named) (secret (put_stacks true (record (stacks true) { process_limit = at8 })))
+        (cond (eqb k 30 && limits false) (some (put_stacks false (record (stacks false) { main_limit = at8 })))
+        (cond (eqb k 31 && limits false) (some (put_stacks false (record (stacks false) { process_limit = at8 })))
+        (cond (eqb k 33 && has_floats a) (some (cond shows_floats (with_regs (record r { fpscr = Regs.real_status w })) c))
+        (cond (eqb k 34 && named) (secret (put_state true x))
+        (cond (eqb k 35 && named) (some (put_state false x))
+        (cond (leb 64 k && leb k 95 && has_floats a)
+          (some (cond shows_floats (with_regs (record r { floats = List.replace r.floats (k - 64) w })) c))
+          none))))))))))))))))))
+
+  -- A write to DCRSR moves a register to or from DCRDR, at once here.
+  transfers : ℕ → Reach
+  transfers x = cond (not d.halted) (Reach.kept (some 0) c)
+      (cond (List.has x 16)
+        (elim (write_register (x % 128) d.transfer) [ some t ↦ Reach.kept (some 0) t | none ↦ Reach.unknown ])
+        (elim (read_register (x % 128)) [
+          | some v ↦ Reach.kept (some 0) (record c { system = record s { debug = record d { transfer = v } } })
+          | none ↦ Reach.unknown
+        ]))
+
+  -- ## System registers
+
+  -- Which state's copies a debugger reaches. The processor's own state says so, unless DSCSR does.
+  abbrev view : Bool
+  view = sees_secure && cond (List.has d.bank 0) (List.has d.bank 1) r.secure
+
+  abbrev noted : Core → Core
+  noted t = record t { event = c.event || Faults.signals a s t.system }
+
+  system_ : Inspection → (luck : ℕ) → Reach
+  system_ q luck =
+      let o : ℕ = q.address.val - 0xe0000000 in
+      let who : Visitor = record { is_debugger = true; secure = view; privileged = q.privileged } in
+      let part : ℕ = o % 4096 in
+      let word : ℕ = part / 4 * 4 in
+      let narrow : ℕ → ℕ = λ x. x / 256 ^ (o % 4) % 256 ^ q.size in
+      let lanes : ℕ = (2 ^ q.size - 1) * 2 ^ (o % 4) in
+      cond (not q.privileged && not (ltb o 0x1000 && is_mainline a)) (Reach.kept none c)
+        (cond (Protection.within 0x2e000 0x2efff o && is_v8 a) (Reach.kept (some 0) c)
+        (cond (eqb o 0xedf4) (elim q.value [ some x ↦ transfers x | none ↦ Reach.kept (some 0) c ])
+        (cond (DebugRegisters.is_here o)
+          (cond (not (eqb q.size 4 || (ltb o 0x400 && eqb (o % 4) 0))) Reach.unknown (elim q.value [
+            | none ↦ elim (DebugRegisters.read i c who o) [
+              | some f ↦ let x : ℕ = luck % (f.bound + 1) in Reach.kept (some (narrow (f.value x))) (f.after x)
+              | none ↦ Reach.unknown
+            ]
+            | some x ↦ elim (DebugRegisters.write i c who o x) [ some t ↦ Reach.kept (some 0) (noted t) | none ↦ Reach.unknown ]
+          ]))
+        (cond (not (Protection.within 0xe000 0xefff o) || Control.is_missing a part
+          || (ltb q.size 4 && not (Control.has_parts a part))) Reach.unknown
+          (elim q.value [
+            -- Such a read clears no flag.
+            | none ↦ Reach.kept (some (narrow (bit_xor (Control.read i c view word) (bit_and luck (Control.open_bits i c view word))))) c
+            | some x ↦ elim (Control.write i c view false word lanes x) [
+              | some t ↦ Reach.kept (some 0) (noted t)
+              | none ↦ Reach.unknown
+            ]
+          ])))))
+
+  -- ## Everything
+
+  -- What is open to a debugger that may not halt the processor.
+  is_open : ℕ → Bool
+  is_open x =
+      let o : ℕ = x % 4096 in
+      let watches : Bool = Authority.may_watch a s false in
+      Protection.within 0xe0000000 0xe00fffff x && (
+        leb 0xfd0 o || Protection.within 0xe0040000 0xe0041fff x || leb 0xe00ff000 x
+          || (ltb x 0xe0002000 && watches))
+
+  -- `luck` settles what the architecture leaves open.
+  unfoldable pub reach : Inspection → (luck : ℕ) → Reach
+  unfolding state_word put_state shows_floats read_register write_register transfers system_ is_open
+  reach q luck =
+      let secure : Bool = q.secure && sees_secure in
+      let x : ℕ = q.address.val in
+      cond (not (eqb (x % q.size) 0)) Reach.unknown
+        (cond (not (Authority.may_halt a s || is_open x)) (Reach.kept none c)
+        (cond (Memory.in_system_space x) (system_ q luck)
+        (let found : Protection.Attribution = Protection.attribute i s false secure q.address in
+          cond (not secure && found.to_secure) (Reach.kept none c) (Reach.passes (record {
+            address = q.address; size = q.size; to_secure = found.to_secure; privileged = q.privileged;
+            purpose = Purpose.data_access; kind = Protection.default_kind x; ordered = false;
+          })))))

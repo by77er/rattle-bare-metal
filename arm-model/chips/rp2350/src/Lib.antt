@@ -9,5 +9,7 @@ pub mod Gpioc
 pub mod Dcp
 pub mod Rcp
 pub mod Private
+pub mod Identity
+pub mod Ports
 pub mod Bus
 pub mod Chip

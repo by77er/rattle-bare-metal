@@ -1,6 +1,6 @@
 -- SPDX-License-Identifier: Apache-2.0
 -- What a processor does next: take an exception, sleep on, or fetch and run one instruction.
-from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌
+from Prim.Native.Nat use ℕ, bit_or, ◌%◌, ◌*◌, ◌+◌, ◌/◌
 use ArmM.Base.Bits
 from ArmM.Base.Bits use Word
 use ArmM.Base.List
@@ -8,6 +8,8 @@ from ArmM.Config.Arch use Arch, is_v7, is_v8
 use ArmM.Decode.Narrow
 from ArmM.Decode.Rows use Context, condition
 use ArmM.Decode.Wide
+use ArmM.Exception.Authority
+use ArmM.Exception.Catching
 use ArmM.Exception.Entry
 use ArmM.Exception.Faults
 use ArmM.Exception.Priority
@@ -18,16 +20,20 @@ use ArmM.Exec.Run
 from ArmM.Machine.Prog use Fault, MemoryFault, SecurityFault, Unknown
 use ArmM.Machine.Memory
 use ArmM.Machine.Protection
+use ArmM.Machine.Watching
 from ArmM.Machine.Protection use Attribution, Permission
 from ArmM.Machine.Request use Purpose, Request
 from ArmM.Machine.Sem use faulted, went
 from ArmM.Machine.Sem use
-    Sem, attempt, call, change, change_regs, core, fail, implementation, pure, regs, skip, stuck, when,
+    Sem, attempt, call, change, change_regs, change_system, on_fault, core, fail, implementation, pure, regs, skip, stuck, when,
     ◌>>=◌, ◌>>◌
 use ArmM.State.Banked
 from ArmM.State.Core use Activity, Core
+use ArmM.State.Debug
+from ArmM.State.Debug use Debug
 use ArmM.State.Regs
 from ArmM.State.Regs use Regs
+from ArmM.State.System use System
 from ArmM.Syntax.Instr use Decoded, Instr
 from native.Bool use eqb, leb
 from std.Bool use Bool, beq, cond, false, true, not, ◌&&◌, ◌||◌
@@ -185,10 +191,11 @@ sleep for_event = do
 
 -- ## A step
 
-unfoldable pub run_one : Sem Unit
-run_one = do
+-- Run an instruction, and let what comes of it count.
+unfoldable pub run_with : Sem After → Sem Unit
+run_with one = do
   i ← implementation
-  result ← attempt instruction
+  result ← attempt one
   elim result [
     | faulted f ↦ change (Faults.pend_fault i f)
     | went after ↦ elim after [
@@ -210,8 +217,12 @@ run_one = do
     ]
   ]
 
-unfoldable pub step : Sem Unit
-step = do
+unfoldable pub run_one : Sem Unit
+run_one = run_with instruction
+
+-- The next thing that happens, if nobody debugs: `run` an instruction, or `enter` a handler.
+unfoldable pub step_with : (run enter : Sem Unit) → Sem Unit
+step_with run enter = do
   i ← implementation
   c ← core
   elim c.activity [
@@ -222,16 +233,83 @@ step = do
             luck ← call (Request.any 1)
             when (eqb luck 1 && not (eqb c.regs.pc.val 0xfffffffe)) do
               change λ d. record d { activity = Activity.running }
-              run_one) skip
+              run) skip
         | some _ ↦ do
           luck ← cond (is_v7 i.arch) (call (Request.any 1)) (pure 0)
           -- The address that the frame then holds is this one or that of the instruction.
           when (eqb luck 1) (change_regs λ r. record r { pc = Bits.word 0xfffffffe; next = Bits.word 0xfffffffe })
-          Entry.interrupt ]
+          enter ]
     | Activity.sleeping for_event ↦ sleep for_event
     | Activity.running ↦
       elim (Priority.preempts i.arch c.system (Priority.execution_priority i.arch c.system c.regs)) [
-        | none ↦ run_one
-        | some _ ↦ Entry.interrupt
+        | none ↦ run
+        | some _ ↦ enter
       ]
   ]
+
+-- ## A step with debugging
+
+-- Breakpoints stand before an instruction, and watchpoints may look at it once it has run or failed.
+unfoldable pub watched_instruction : Sem After
+watched_instruction = do
+  i ← implementation
+  found ← fetch
+  c ← core
+  let s : System = c.system
+  let at : ℕ = c.regs.pc.val
+  let secure : Bool = c.regs.secure
+  hit ← elim (Watching.breaks_at s.debug at found.1) [
+    | Watching.no ↦ pure false
+    | Watching.yes ↦ pure true
+    | Watching.perhaps ↦ do luck ← call (Request.any 1); pure (eqb luck 1)
+  ]
+  let heeded : Bool = Authority.can_halt i.arch s secure
+      || (Authority.can_monitor i.arch s secure && Catching.can_interrupt i.arch s c.regs)
+  -- One that can neither halt nor cause DebugMonitor is ignored, or becomes a fault as BKPT does.
+  luck ← cond (hit && not heeded) (call (Request.any 1)) (pure 1)
+  when (hit && eqb luck 1) (fail Fault.breakpoint)
+  let w : Context = record { in_block = in_block c.regs.block; ends_block = eqb (c.regs.block % 16) 8 }
+  after ← on_fault (Watching.instruction secure at found.1 false)
+      (run_decoded found.1 found.0 (cond found.1 (Wide.decode w found.0) (Narrow.decode w found.0)))
+  Watching.instruction secure at found.1 true
+  change_system λ t. record t { debug = record t.debug { sticky = bit_or t.debug.sticky 1 } }
+  pure after
+
+unfoldable pub watched_run : Sem Unit
+watched_run = do
+  i ← implementation
+  c ← core
+  run_with watched_instruction
+  change (Catching.end_instruction i.arch c.regs.secure
+      (Catching.step_monitors i.arch c.system c.regs c.regs.secure))
+
+unfoldable pub watched_enter : Sem Unit
+watched_enter = do
+  i ← implementation
+  c ← core
+  let x : ℕ = c.system.debug.stepped
+  Entry.interrupt
+  change (Catching.end_entry i.arch (cond (Debug.has x 3) (Debug.has x 2) c.regs.secure)
+      (cond (Debug.has x 3) (Debug.has x 4) (Catching.step_monitors i.arch c.system c.regs c.regs.secure)))
+
+unfoldable pub watched_step : Sem Unit
+watched_step = do
+  i ← implementation
+  before ← core
+  -- What watchpoints have found may take a while to count.
+  luck ← cond (eqb before.system.debug.waiting 0) (pure 0) (call (Request.any 1))
+  when (eqb luck 1) Watching.deliver_now
+  c ← core
+  let d : Debug = c.system.debug
+  let asleep : Bool = elim c.activity [ Activity.sleeping _ ↦ true | _ ↦ false ]
+  let is_calm : Bool = elim (Priority.preempts i.arch c.system (Priority.execution_priority i.arch c.system c.regs))
+      [ none ↦ true | some _ ↦ false ]
+  cond d.halted (cond (Catching.stays_halted d) skip (change Catching.resume))
+    (cond (Catching.stays_halted d && Authority.can_halt i.arch c.system c.regs.secure) (change (Catching.halt i.arch))
+      (cond (not (eqb (d.stepped % 4) 0) && not asleep && is_calm) (change (Catching.end_step i.arch))
+        (step_with watched_run watched_enter)))
+
+unfoldable pub step : Sem Unit
+step = do
+  c ← core
+  cond (Debug.is_idle c.system.debug) (step_with run_one Entry.interrupt) watched_step

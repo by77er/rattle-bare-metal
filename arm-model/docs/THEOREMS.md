@@ -17,8 +17,10 @@ AnTT checks each of these, with no axiom. They are statements about the model, n
 | `after`, `weaken`, `unless_fault`, `unless_stuck`, `either` | Rules for showing that every request of a program fits a condition, and that its result does. |
 | **Security**, `ArmM.Laws.Security` | |
 | `check-outside`, `read-outside`, `write-outside` | A load or store on behalf of Non-secure code never goes out as a Secure access, whatever the SAU, the chip's attribution, the MPU and the answers of memory are. |
+| **Debugging**, `ArmM.Laws.Watching` | |
+| `considers`, `accesses`, `watches` | Watchpoints make no request but for a choice, so they never cause an access to memory. |
 | **Several processors**, `ArmM.Laws.Isolation` | |
-| `run-undisturbed`, `tick-undisturbed`, `event-undisturbed`, `lose-undisturbed` | A move of one processor leaves every other at the same point of its program, with the same registers, for any chip. They affect each other only through memory and devices, marks for exclusives, events and interrupts. |
+| `run-undisturbed`, `tick-undisturbed`, `event-undisturbed`, `lose-undisturbed` | A move of one processor leaves every other at the same point of its program, with the same registers, for any chip. They affect each other only through memory and devices, marks for exclusives, events and interrupts, and where one debugs another through a device. |
 | **Settings**, `CortexM`, `RP2350.Chip` | |
 | `m0-valid` to `m33-valid`, `arch-valid` | The settings of each named processor, and of the RP2350, are a combination that the architecture allows. |
 

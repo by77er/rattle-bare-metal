@@ -55,7 +55,12 @@ It breaks code written for 0.1.0:
 - `Exception.Entry` and `Exception.Return` have other parts, though `Entry.take` and `Step.step` keep their types.
 - Where code may run is `Protection.may_run` for a region, and `default_runs` only for the default map.
 
-**Since 0.2.0, and not yet released:** the double-precision coprocessor, the interpolators, TMDS encoder and platform timer of the SIO, and what [the manuals of Armv6-M and Armv7-M](docs/CHECKED.md#settings-of-other-processors) say differently. It will be 0.3.0, as it breaks code: the world of `RP2350` has a field `dcp`, `Coprocessors.give` takes the value of what is open, the chip's bus shares `advance` between its devices and the SIO's timer, `Memory.Origin`, `Entry.Link` and some functions for faults have more parts, and accesses to memory of two kinds at once stop.
+**Since 0.2.0, and not yet released:** debugging, with breakpoints, watchpoints, stepping and the ports by which one processor debugs the other, the double-precision coprocessor, the interpolators, TMDS encoder and platform timer of the SIO, and what [the manuals of Armv6-M and Armv7-M](docs/CHECKED.md#settings-of-other-processors) say differently. It will be 0.3.0, as it breaks code: the world of `RP2350` has a field `dcp`, `Coprocessors.give` takes the value of what is open, the chip's bus shares `advance` between its devices and the SIO's timer, `Memory.Origin`, `Entry.Link` and some functions for faults have more parts, and accesses to memory of two kinds at once stop. With debugging came:
+
+- `Implementation.plain`, which lists a chip's identification registers, in place of `secure_debug`
+- `Arch.debug` and `System.debug`. A step is what it was while `Debug.is_idle` holds, so a proof about a program needs that fact of its start.
+- `Device.inspects` and `Device.inspected`, `Requester.debugger` and `Choice.inspect`, for devices that debug a processor
+- the field `ports` in the world of `RP2350`, and `Private.answered`
 
 ## Sources
 

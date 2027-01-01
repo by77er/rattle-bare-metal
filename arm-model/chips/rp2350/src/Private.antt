@@ -1,21 +1,25 @@
 -- SPDX-License-Identifier: Apache-2.0
 -- What the chip adds to each processor's private bus, at 0xe0080000: a choice of the interrupts that
--- also count as its NMI, and a register about deep sleep, which is only stored (RP2350 datasheet,
--- 3.7.5.1). Like other device registers they have four addresses, for the four ways of a write.
+-- also count as its NMI, and a register about deep sleep (RP2350 datasheet, 3.7.5.1). What the chip
+-- does with its clocks and power meanwhile is for the devices. Like other device registers they have
+-- four addresses, for the four ways of a write.
 from Prim.Native.Nat use ℕ, bit_and, ◌%◌, ◌*◌, ◌+◌, ◌/◌
 from ArmM.Machine.Request use Access
+use ArmM.Base.List
 use ArmM.World.Device
 from ArmM.World.Device use Reply
 use RP2350.Registers
 from native.Bool use eqb
-from std.Bool use Bool, cond, not
+from std.Bool use Bool, cond, not, true
 
 pub record Private : Type 0 where
   pub nmi : ℕ  -- as a mask of interrupts
   pub sleep : ℕ
+  pub answered : Bool  -- WICENACK, which follows bit 1 of `sleep` some time later
 
+-- The answer to what the reset sets is there before any program could ask.
 abbrev pub initial : Private
-initial = record { nmi = 0; sleep = 2 }
+initial = record { nmi = 0; sleep = 2; answered = true }
 
 unfoldable pub read : Access → Private → Reply ℕ × Private
 read x s =
@@ -24,8 +28,10 @@ read x s =
     cond (not x.privileged) (Reply.refuses, s)
       (cond (eqb o 0) (gives (s.nmi % 0x100000000))
       (cond (eqb o 4) (gives (s.nmi / 0x100000000))
-        -- Bit 2 answers bit 1 at some later time.
-        (Reply.unmodelled, s)))
+      (cond (eqb o 8) (gives (s.sleep + cond s.answered 4 0)) (Reply.unmodelled, s))))
+
+abbrev pub settle : Private → Private
+settle s = record s { answered = List.has s.sleep 1 }
 
 unfoldable pub write : Access → ℕ → Private → Reply Unit × Private
 write x v s =

@@ -50,7 +50,7 @@ if (require.main === module) {
   let i = 0; const max = +limit || 60000;
   for (; i < max; i++) {
     const k = b.random(1000);
-    b.move(k < 960 ? make('run', b.random(16) < (+seed % 13) + 2 ? 0 : 1, b.random(65536)) : k < 990 ? make('tick', b.random(2), T) : k < 995 ? make('event', b.random(2)) : make('lose', b.random(2)));
+    b.move(k < 850 ? make('run', b.random(16) < (+seed % 13) + 2 ? 0 : 1, b.random(65536)) : k < 960 ? make('inspect', b.random(4), b.random(65536)) : k < 990 ? make('tick', b.random(2), T) : k < 995 ? make('event', b.random(2)) : make('lose', b.random(2)));
     if (i % 500 === 0 && b.word(names.done) && b.word(names.done + 4)) break;
     if (i % 500 === 0 && process.env.VERBOSE) console.log(i, b.describe());
   }

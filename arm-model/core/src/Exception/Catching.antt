@@ -1,0 +1,111 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Debug events that come with exceptions and steps: vector catch, which halts the processor at the start
+-- of a handler for faults, and stepping by a debugger or by DebugMonitor.
+from Prim.Native.Nat use ℕ, bit_and, ◌+◌, ◌/◌, ◌%◌
+use ArmM.Base.List
+from ArmM.Config.Arch use Arch, is_mainline
+use ArmM.Exception.Authority
+use ArmM.Exception.Faults
+use ArmM.Exception.Priority
+use ArmM.State.Banked
+from ArmM.State.Core use Activity, Core
+use ArmM.State.Debug
+from ArmM.State.Debug use Debug
+from ArmM.State.Regs use Regs
+from ArmM.State.System use System
+from native.Bool use eqb, ltb
+from std.Bool use Bool, cond, false, true, not, ◌&&◌, ◌||◌
+from std.Option use none
+
+abbrev b2n : Bool → ℕ → ℕ
+b2n b w = cond b w 0
+
+-- ## Vector catch
+
+-- Whether the status of faults has a cause that DEMCR asks for, for the exception that has been taken.
+unfoldable pub catches : Arch → System → Regs → Bool
+catches a s r =
+    let wants : ℕ → Bool = Debug.has s.debug.monitor in
+    let any : ℕ → ℕ → Bool = λ x mask. not (eqb (bit_and x mask) 0) in
+    let status : ℕ = Banked.at s.fault_status r.secure in
+    let usage : ℕ = status / 0x10000 in
+    let n : ℕ → Bool = eqb r.exception in
+    Authority.can_halt a s r.secure && (
+      (n 3 && ((wants 10 && (not (is_mainline a) || any s.hard_status 0xc0000000)) || (wants 9 && any s.hard_status 2)))
+      || (n 4 && ((wants 4 && any status 0x3) || (wants 9 && any status 0x38)))
+      || (n 5 && ((wants 8 && any s.bus_status 0x7) || (wants 9 && any s.bus_status 0x38)))
+      || (n 6 && ((wants 7 && any usage 0x7) || (wants 6 && any usage 0x300) || (wants 9 && any usage 0x10)
+        || (wants 5 && any usage 0x8)))
+      || (n 7 && wants 11 && any s.secure_status 0xbf))
+
+-- ## Stepping
+
+-- Whether DebugMonitor could interrupt the code.
+unfoldable pub can_interrupt : Arch → System → Regs → Bool
+can_interrupt a s r =
+    ltb (Priority.priority a s true (record { number = Authority.debug_monitor; secure = Authority.monitor_secure a s }))
+      (Priority.execution_priority a s r)
+
+-- Whether a step of code of the state `secure` ends here with a halt, or else with DebugMonitor.
+unfoldable pub step_halts : Arch → System → (secure : Bool) → Bool
+step_halts a s secure = Authority.can_halt a s secure && Debug.has s.debug.halting 2 && not (Debug.has s.debug.halting 1)
+
+unfoldable pub step_monitors : Arch → System → Regs → (secure : Bool) → Bool
+step_monitors a s r secure =
+    Debug.has s.debug.monitor 18 && Authority.can_monitor a s secure && can_interrupt a s r
+      && not (List.has (Banked.at s.faults a.security).pending Authority.debug_monitor)
+
+-- Whether anything is stepped at all.
+abbrev pub steps : Debug → Bool
+steps d = (Debug.has d.halting 0 && Debug.has d.halting 2) || Debug.has d.monitor 18
+
+abbrev with_stepped : ℕ → Core → Core
+with_stepped x c = record c { system = record c.system { debug = record c.system.debug { stepped = x } } }
+
+-- An instruction has ended, which began in the state `secure`, and at a priority where DebugMonitor steps
+-- code if `monitored`. An exception may still come before the next one, and the step ends after that.
+unfoldable pub end_instruction : Arch → (secure monitored : Bool) → Core → Core
+end_instruction a secure monitored c =
+    let s : System = c.system in
+    with_stepped (cond (steps s.debug)
+      (8 + b2n secure 4 + b2n monitored 16 + b2n (step_halts a s secure) 1
+        + b2n (monitored && step_monitors a s c.regs secure) 2) 0) c
+
+-- The step ends with no exception.
+unfoldable pub end_step : Arch → Core → Core
+end_step a c =
+    let d : Core = with_stepped 0 c in
+    let x : ℕ = c.system.debug.stepped in
+    cond (Debug.has x 0) (record d { system = Faults.ask_to_halt 1 d.system })
+      (cond (Debug.has x 1) (record d { system = Faults.pend_monitor a 1 d.system }) d)
+
+-- An exception has been taken from code of the state `secure`.
+unfoldable pub end_entry : Arch → (secure monitored : Bool) → Core → Core
+end_entry a secure monitored c =
+    let s : System = c.system in
+    let t : System = cond (step_halts a s secure) (Faults.ask_to_halt 1 s)
+        (cond (monitored && step_monitors a s c.regs secure) (Faults.pend_monitor a 1 s) s) in
+    with_stepped 0 (record c { system = cond (catches a t c.regs) (Faults.ask_to_halt 8 t) t })
+
+-- ## Debug state
+
+-- Leaving sleep this way clears the processor's own mark for exclusives.
+unfoldable pub halt : Arch → Core → Core
+halt a c =
+    let d : Debug = c.system.debug in
+    record c {
+      system = record c.system { debug = record d {
+        halted = true; secure_since = Authority.secure_halting a c.system; stepped = 0;
+      } };
+      mark = elim c.activity [ Activity.sleeping _ ↦ none | _ ↦ c.mark ];
+      activity = Activity.running;
+    }
+
+-- An exception that is pending comes before the first instruction, and then ends a step.
+unfoldable pub resume : Core → Core
+resume c = with_stepped 0
+    (record c { system = record c.system { debug = record c.system.debug { halted = false } } })
+
+-- Whether a debugger keeps the processor halted.
+abbrev pub stays_halted : Debug → Bool
+stays_halted d = eqb (d.halting % 4) 3

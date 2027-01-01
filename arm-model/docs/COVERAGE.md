@@ -15,13 +15,18 @@
 | Memory protection | regions by size (v6-M, v7-M) and by limit (v8-M), PRIVDEFENA, HFNMIENA, attributes |
 | Stack limits | Armv8-M Mainline |
 | NVIC, SysTick, system control space | registers that hold state, and the software trigger register |
-| Sleep | WFI, WFE, SEV, sleep on exit, SEVONPEND |
+| Sleep | WFI, WFE, SEV, sleep on exit, SEVONPEND. Deep sleep (SCR.SLEEPDEEP) is the same for the processor. What the chip switches off meanwhile belongs to its devices. |
+| Debug | Armv8-M Mainline: halting, single steps and DebugMonitor, for each security state; vector catch; breakpoints (FPB); watchpoints on addresses, values, ranges and instructions (DWT); the counters, which may show any value while they run; the registers of the trace units. Cortex-M3 and M4 have the debug control block, the counters and the ITM. |
+| A debugger | `ArmM.Debugger`: registers of a halted processor, and its memory and system registers as its debug port shows them |
 | Bit-banding | `ArmM.World.Banding`, for a chip with Cortex-M3 or M4 that has it. Only words of the alias regions are accesses to bits. |
 
 Left out:
 
 - Vectors (MVE) and the other parts of Armv8.1-M.
-- Debug and trace registers, the identification registers other than CPUID and what describes the MPU and SAU, and CPPWR, which can switch a coprocessor off. An access stops the model.
+- What the trace units send out. Their registers can be set and read, and no program sees more of them, but the packets aren't followed.
+- Breakpoints and watchpoints of Armv7-M, which work in another way, and the debug registers of Armv6-M and Armv8-M Baseline, which software can't reach there. An access stops the model.
+- CPPWR, which can switch a coprocessor off, and identification registers that a chip doesn't list in `Implementation.plain`. An access stops the model.
+- The moment when the cycle counter reaches a watchpoint. It may be any moment while the counter runs.
 - Continuing a load or store of several registers that an interrupt cut short. The model never cuts one short itself.
 - A reset that software asks for, through AIRCR. It stops the model.
 - Caches and tightly coupled memories of Cortex-M7, and all of ACTLR but one bit.
@@ -39,11 +44,15 @@ Left out:
 | GPIO coprocessor | every operation that the datasheet lists | datasheet 3.6.1 |
 | Double-precision coprocessor | every operation that the datasheet lists. Values that it leaves open are any value: two tables of first approximations within a bound, the payload of a NaN, and what comes out of instructions in an order that nobody describes. Non-secure use as coprocessor 5 stops the model. | datasheet 3.6.2, and the routines of `pico-sdk` that use it |
 | Redundancy coprocessor | every operation, with the published functions for canaries and random numbers. A failed check raises the NMI of both processors. Its delays are left out. | datasheet 3.6.3 |
-| Private registers: NMI masks, EPPB | yes, for privileged code | datasheet 3.7.5 |
+| Private registers: NMI masks, EPPB | yes, for privileged code, with the answer about deep sleep that comes some time later | datasheet 3.7.5 |
+| Debug | 8 breakpoints and 4 watchpoints for each processor, with the identification registers of all units. Debugging starts enabled for both security states, as the chip is delivered, and `Outside.debug_signals` changes that. | datasheet 3.7.2 to 3.7.4, and the manual of Cortex-M33 |
+| Debug ports | both processors' ports at 0x40142000 and 0x40144000, each with its two faces, for Secure privileged code of the other processor | datasheet 3.5.6, and Arm's manuals for such a port |
 | Exclusives between the processors | a monitor over the SRAM, in blocks of 16 bytes. Elsewhere an exclusive store writes and still reports failure. | datasheet 2.1.6 |
 
 Left out, and stopping the model:
 
+- The trace macrocell (ETM) and the cross trigger (CTI): their registers read as after a reset, and turning either on stops the model. How the two processors' triggers are connected isn't published at hand.
+- The identification registers of the debug ports, accesses through them that pack several into one, and the rest of the window from 0x40140000, with the funnel for trace.
 - Any access to the SIO that isn't described, such as a read from an empty FIFO, or from an interpolator whose mask ends before it begins.
 - The flash cache's maintenance and memory. Writes through the flash windows go nowhere, as after a reset, even if the program opens them. Address translation stands as after a reset, too.
 - The sharing of GPIO pins between the security states, which starts with none for Non-secure code.

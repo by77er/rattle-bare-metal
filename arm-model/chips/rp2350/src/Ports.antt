@@ -1,0 +1,133 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Self-hosted debug (RP2350 datasheet, 3.5.6): each processor reaches the access port of the other at
+-- 0x40142000 and 0x40144000, and through it that processor's registers and memory, as a debugger does
+-- from outside. Each port shows itself twice, 4 KB apart, with a transfer address of its own.
+--
+-- The ports are Arm's CoreSight SoC-600M, whose registers the datasheet leaves to Arm's manuals
+-- (ADIv6). The rest of the window, with the trace's funnel and formatter, isn't covered.
+from Prim.Native.Nat use bit_and, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+use ArmM.Base.Bits
+use ArmM.Base.List
+from ArmM.Debugger use Inspection
+from ArmM.Machine.Request use Access, Purpose
+use ArmM.World.Device
+from ArmM.World.Device use Reply, Requester
+from native.Bool use eqb, leb
+from std.Bool use Bool, cond, false, true, not, ◌&&◌, ◌||◌
+from std.List use List
+from std.Option use Option, none, some
+from std.Path use refl, ◌≡◌
+
+pub record Port : Type 0 where
+  pub control : ℕ  -- CSW
+  pub address : ℕ  -- TAR
+  pub failed : Bool  -- TRR: an access has gone wrong
+  -- The access under way, and its answer once it is there.
+  pub wish : Option Inspection
+  pub answer : Option (Option ℕ)
+
+-- Both ports are open, for Secure accesses too, unless the one-time memory says otherwise.
+abbrev pub initial : Port
+initial = record { control = 0x3800042; address = 0; failed = false; wish = none; answer = none }
+
+-- Ports 0 and 1 are the two faces of processor 0's, and 2 and 3 those of processor 1's.
+abbrev pub all : List Port
+all = List.repeat 4 initial
+
+abbrev has : ℕ → ℕ → Bool
+has = List.has
+
+abbrev pub is_here : ℕ → Bool
+is_here x = Device.within 0x40142000 0x40145fff x
+
+abbrev at : List Port → ℕ → Port
+at ports n = List.nth ports n initial
+
+-- The offset of an access to memory in the port's space, or none for a register.
+where_to : Port → ℕ → Option ℕ
+where_to s o =
+    cond (leb o 0x3ff) (some (s.address / 1024 * 1024 + o))
+      (cond (eqb o 0xd0c) (some s.address)
+      (cond (Device.within 0xd10 0xd1f o) (some (s.address / 16 * 16 + o % 16)) none))
+
+-- An access to memory through a port. Until the processor answers, the one that asks waits.
+through : Port → (o to : ℕ) → (value : Option ℕ) → Reply ℕ × Port
+through s o to value =
+    let secure : Bool = not (has s.control 30) in
+    let size : ℕ = cond (eqb o 0xd0c) (2 ^ (s.control % 8)) 4 in
+    let steps : ℕ = s.control / 16 % 4 in
+    let hides : Bool = has s.control 16 in
+    -- What an error hands back is unknown, so a hidden one of a read isn't followed.
+    let wrong : Reply ℕ = cond hides (elim value [ some _ ↦ Reply.answers 0 | none ↦ Reply.unmodelled ]) Reply.refuses in
+    elim s.answer [
+      | some (some v) ↦ (Reply.answers v, record s {
+        answer = none;
+        address = cond (eqb o 0xd0c && eqb steps 1)
+          (s.address / 1024 * 1024 + (s.address + size) % 1024) s.address;
+      })
+      | some none ↦ (wrong, record s { answer = none; failed = true })
+      | none ↦ elim s.wish [
+        | some _ ↦ (Reply.stalls, s)
+        | none ↦
+          cond (not (eqb (to % size) 0) || leb 2 steps || leb 3 (s.control % 8)) (Reply.unmodelled, s)
+            (cond (not (has s.control 6) || (secure && not (has s.control 23)) || (s.failed && has s.control 17))
+              (wrong, record s { failed = true })
+              (Reply.stalls, record s { wish = some (record {
+                address = Bits.word to; size = size; secure = secure; privileged = has s.control 25; value = value;
+              }) }))
+      ]
+    ]
+
+registers : Port → (o : ℕ) → (value : Option ℕ) → Reply ℕ × Port
+registers s o value =
+    let gives : ℕ → Reply ℕ × Port = λ v. (Reply.answers v, s) in
+    elim value [
+      | none ↦ cond (eqb o 0xd00) (gives s.control)
+        (cond (eqb o 0xd04) (gives s.address)
+        (cond (eqb o 0xd24) (gives (cond s.failed 1 0))
+        (cond (eqb o 0xdf4) (gives 0x101a0)
+        (cond (eqb o 0xdf8) (gives 0xe00ff003) (Reply.unmodelled, s)))))
+      | some v ↦
+        let accepts : Port → Reply ℕ × Port = λ t. (Reply.answers 0, t) in
+        cond (eqb o 0xd00) (accepts (record s {
+          control = bit_and v 0x4f030037 + bit_and s.control 0x800040;
+        }))
+          (cond (eqb o 0xd04) (accepts (record s { address = v }))
+          (cond (eqb o 0xd24) (accepts (record s { failed = s.failed && not (has v 0) }))
+            (Reply.unmodelled, s)))
+    ]
+
+-- Secure privileged code of one processor reaches the port of the other. Its own one is an error, and
+-- so is a port for another debugger or the DMA (10.6.2).
+unfoldable pub access : Requester → Access → (value : Option ℕ) → List Port → Reply ℕ × List Port
+unfolding where_to through registers
+access who x value ports =
+    let o : ℕ = x.address.val - 0x40142000 in
+    let n : ℕ = o / 0x1000 in
+    let s : Port = at ports n in
+    let is_code : Bool = elim x.purpose [ Purpose.fetching ↦ true | _ ↦ false ] in
+    let may : Bool = elim who [ Requester.processor p ↦ not (eqb p (n / 2)) | _ ↦ false ] in
+    cond (not (may && x.to_secure && x.privileged) || is_code) (Reply.refuses, ports)
+      (cond (not (eqb x.size 4)) (Reply.unmodelled, ports)
+        (let r : Reply ℕ × Port = elim (where_to s (o % 0x1000)) [
+            | some to ↦ through s (o % 0x1000) to value
+            | none ↦ registers s (o % 0x1000) value
+          ] in
+          (r.0, List.replace ports n r.1)))
+
+-- What port `n` asks of its processor.
+unfoldable pub inspects : ℕ → List Port → Option (ℕ × Inspection)
+inspects n ports = elim (at ports n).wish [ none ↦ none | some what ↦ some (n / 2, what) ]
+
+-- As long as nobody uses a port, none asks for anything.
+pub unused : (n : ℕ) → inspects n all ≡ none
+unfolding inspects List.nth List.repeat
+unused zero = refl
+unused (suc zero) = refl
+unused (suc (suc zero)) = refl
+unused (suc (suc (suc zero))) = refl
+unused (suc (suc (suc (suc n)))) = refl
+
+unfoldable pub inspected : ℕ → Option ℕ → List Port → List Port
+inspected n found ports = let s : Port = at ports n in
+    List.replace ports n (record s { wish = none; answer = some found })

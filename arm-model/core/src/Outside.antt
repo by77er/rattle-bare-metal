@@ -38,11 +38,16 @@ nmi_line a c = pend a (record { number = nmi; secure = Priority.owner a c.system
 abbrev pub event : Core → Core
 event c = record c { event = true }
 
+-- The chip's signals that say what a debugger may do: DBGEN, SPIDEN, NIDEN and SPNIDEN as bits 0 to 3.
+unfoldable pub debug_signals : (signals : ℕ) → Core → Core
+debug_signals n c = record c { system = record c.system { debug = record c.system.debug { signals = n } } }
+
 -- One tick of a timer's clock: count down, and start again from the reload value after 0.
 unfoldable pub tick : Arch → (secure : Bool) → Core → Core
 tick a secure c =
     let t : Tick = Banked.at c.system.ticks secure in
-    cond (not t.enabled) c
+    -- It stands still while a debugger has halted the processor.
+    cond (not t.enabled || c.system.debug.halted) c
       (let after : Tick = cond (eqb t.count 0)
           (record t { count = t.reload })
           (record t { count = t.count - 1; flagged = t.flagged || eqb t.count 1 }) in

@@ -13,5 +13,6 @@ pub mod Exec
 pub mod Reset
 pub mod Step
 pub mod Outside
+pub mod Debugger
 pub mod World
 pub mod Laws

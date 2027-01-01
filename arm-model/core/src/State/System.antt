@@ -3,6 +3,7 @@
 from Prim.Native.Nat use ℕ
 from ArmM.Base.Bits use Word
 from ArmM.State.Banked use Banked
+from ArmM.State.Debug use Debug
 from std.Bool use Bool
 from std.List use List
 
@@ -73,3 +74,4 @@ pub record System : Type 0 where
   pub float_context : Banked ℕ  -- FPCCR. Bits that aren't banked are in the Secure copy
   pub float_address : Banked Word  -- FPCAR
   pub float_defaults : Banked ℕ  -- FPDSCR
+  pub debug : Debug

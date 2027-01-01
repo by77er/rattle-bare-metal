@@ -1,0 +1,275 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Breakpoints and watchpoints. What a watchpoint finds counts only later, at the latest at the next
+-- DSB, and the manual leaves some matches open: each of these is a choice here.
+from Prim.Native.Nat use suc, zero, ℕ, bit_or, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+use ArmM.Base.List
+from ArmM.Config.Arch use Arch, is_mainline
+use ArmM.Exception.Authority
+use ArmM.Exception.Faults
+use ArmM.Exception.Priority
+from ArmM.Machine.Prog use Unknown
+from ArmM.Machine.Request use Request
+from ArmM.Machine.Sem use
+    Sem, call, change, change_system, core, implementation, pure, stuck, when, ◌>>=◌, ◌>>◌
+use ArmM.State.Debug
+from ArmM.State.Debug use Comparator, Debug
+from ArmM.State.System use System
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, cond, false, true, not, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+
+pub data Match : Type 0 where
+  no perhaps yes : Match
+
+abbrev either : Bool → Match
+either b = cond b yes no
+
+abbrev weaker : Match → Match
+weaker m = elim m [ no ↦ no | _ ↦ perhaps ]
+
+-- What is watched: one aligned access, or an instruction.
+pub record Event : Type 0 where
+  pub secure : Bool  -- the state that asked for it
+  pub address : ℕ
+  pub size : ℕ
+  pub value : Option ℕ  -- if the bus gave one
+  pub writes : Bool
+  pub is_part : Bool  -- of an unaligned access
+  pub is_lazy : Bool  -- a lazy save of floats
+  pub is_sure : Bool  -- whether the manual promises that it is watched
+
+module _ (a : Arch) (s : System) where
+  abbrev d : Debug
+  d = s.debug
+
+  -- ## The comparators
+
+  abbrev none_such : Comparator
+  none_such = record { value = 0; function = 0; matched = false }
+
+  abbrev at : ℕ → Comparator
+  at k = List.nth d.comparators k none_such
+
+  abbrev kind : ℕ → ℕ  -- DWT_FUNCTION.MATCH
+  kind k = (at k).function % 16
+
+  abbrev action : ℕ → ℕ
+  action k = (at k).function / 16 % 4
+
+  abbrev width : ℕ → ℕ  -- in bytes, from DATAVSIZE
+  width k = 2 ^ ((at k).function / 1024 % 4)
+
+  abbrev is_one : List ℕ → ℕ → Bool
+  is_one [] m = false
+  is_one (x ∷ rest) m = eqb x m || is_one rest m
+
+  -- What comparator `k` can do (DWT_FUNCTION.ID), as Arm's processors have it: bit 0 cycles, 1 instructions,
+  -- 2 values, 3 addresses, 4 links to the one before.
+  abbrev pub abilities : ℕ → ℕ
+  abilities k = cond (eqb k 0) (cond a.debug.tracing 11 10)
+      (cond (eqb (k % 2) 0) 10 (cond (eqb (suc k) a.debug.watchpoints && is_mainline a) 30 26))
+
+  abbrev reads_as : ℕ → ℕ → Bool  -- whether the value repeats what the size needs
+  reads_as k w =
+      let v : ℕ = (at k).value in
+      (eqb w 4 || eqb (v / 0x10000) (v % 0x10000)) && (not (eqb w 1) || eqb (v / 256 % 256) (v % 256))
+
+  -- Settings that promise nothing once they are used.
+  pub is_odd : ℕ → Bool
+  is_odd k =
+      let m : ℕ = kind k in
+      let before : ℕ = cond (eqb k 0) 15 (kind (k - 1)) in
+      let act : ℕ = action k in
+      let act0 : ℕ = action (k - 1) in
+      let w : ℕ = width k in
+      let can : ℕ → Bool = λ bit. List.has (abilities k) bit in
+      let is : List ℕ → Bool = λ l. is_one l m in
+      let fits : Bool = eqb ((at k).value % w) 0 in
+      let orders : Bool = ltb (at (k - 1)).value (at k).value in
+      let traces : Bool = is_mainline a && a.debug.tracing in
+      not (eqb m 0) && (eqb w 8 || eqb m 15
+        || (eqb m 1 && not (can 0))
+        || (is (2 ∷ 3 ∷ []) && not (can 1 && eqb w 2 && eqb ((at k).value % 2) 0))
+        || (is (4 ∷ 5 ∷ 6 ∷ 7 ∷ 12 ∷ 13 ∷ 14 ∷ []) && not (can 3 && fits))
+        || (is (12 ∷ 13 ∷ 14 ∷ []) && not traces)
+        || (is (8 ∷ 9 ∷ 10 ∷ 11 ∷ []) && not (can 2 && is_mainline a && reads_as k w))
+        -- The second of two.
+        || (is (3 ∷ 7 ∷ 11 ∷ []) && not (can 4))
+        || (is (3 ∷ 7 ∷ 11 ∷ []) && not (eqb before 0) && (
+          (eqb m 3 && not (eqb before 2 && orders))
+            || (not (eqb m 3) && not (is_one (4 ∷ 5 ∷ 6 ∷ 12 ∷ 13 ∷ 14 ∷ []) before))
+            || (eqb m 7 && not (eqb w 1 && eqb (width (k - 1)) 1 && orders))
+            || (eqb m 11 && not (eqb w (width (k - 1))))
+            || (eqb m 11 && is_one (4 ∷ 5 ∷ 6 ∷ []) before && is_one (1 ∷ 2 ∷ []) act && eqb act act0)
+            || (eqb act 3 && eqb m 3 && not (eqb act0 0))
+            || (eqb act 3 && eqb m 7 && is_one (4 ∷ 5 ∷ 6 ∷ []) before && is_one (1 ∷ 2 ∷ []) act0)))
+        || (eqb act 0 && is (12 ∷ 13 ∷ 14 ∷ []))
+        || (eqb act 1 && is (3 ∷ 7 ∷ 12 ∷ 13 ∷ 14 ∷ []))
+        || (eqb act 2 && (not traces || is (3 ∷ 7 ∷ [])))
+        || (eqb act 3 && (not traces || is (2 ∷ 8 ∷ 9 ∷ 10 ∷ 11 ∷ []))))
+
+  pub any_odd : Bool
+  any_odd = go a.debug.watchpoints
+    where
+      go : ℕ → Bool
+      go zero = false
+      go (suc k) = is_odd k || go k
+
+  -- Whether comparator `k` may match anything in code of the state `secure`.
+  pub may_match : (secure : Bool) → ℕ → Bool
+  may_match secure k =
+      Debug.is_watching d && not (eqb (kind k) 0) && Authority.may_watch a s secure
+        && (not (eqb (action k) 1) || Authority.can_halt a s secure || Authority.can_monitor a s secure)
+
+  -- Whether the next comparator holds the end of this one's range.
+  abbrev has_limit : ℕ → (limit : ℕ) → Bool
+  has_limit k limit = ltb (suc k) a.debug.watchpoints && eqb (kind (suc k)) limit
+
+  -- Writes, reads or both, from the two lowest bits of the kind.
+  abbrev goes : ℕ → (writes : Bool) → Bool
+  goes m writes = cond (eqb (m % 4) 0) true (cond (eqb (m % 4) 1) writes (not writes))
+
+  -- The address alone, for a comparator that watches data addresses.
+  pub on_address : Event → ℕ → Bool
+  on_address e k =
+      let m : ℕ = kind k in
+      let v : ℕ = (at k).value in
+      let aligned : ℕ → ℕ → ℕ = λ x w. x / w * w in
+      may_match e.secure k && List.has m 2
+        && cond (eqb m 7)
+          (may_match e.secure (k - 1) && goes (kind (k - 1)) e.writes
+            && ltb (at (k - 1)).value (e.address + e.size) && leb e.address v)
+          (not (has_limit k 7) && goes m e.writes && eqb (aligned e.address (width k)) (aligned v e.size))
+
+  -- The value, which lies at its place in the access.
+  pub on_value : Event → ℕ → Match
+  on_value e k =
+      let m : ℕ = kind k in
+      let w : ℕ = width k in
+      let v : ℕ = (at k).value % 256 ^ w in
+      elim e.value [ none ↦ no | some value ↦
+      let piece : ℕ → ℕ = λ place. value / 256 ^ place % 256 ^ w in
+      let some_piece : Bool = eqb (piece 0) v || (ltb w e.size && (eqb (piece w) v
+          || (ltb (2 * w) e.size && (eqb (piece (2 * w)) v || eqb (piece (3 * w)) v)))) in
+      let linked : Bool = eqb m 11 in
+      let place : ℕ = (at (k - 1)).value % e.size / w * w in
+      cond (not (may_match e.secure k && eqb (m / 4) 2
+          && cond linked (on_address e (k - 1)) (goes m e.writes))) no
+        -- How an unaligned access is split is up to the implementer.
+        (cond (ltb e.size w) (cond e.is_part perhaps no)
+          (either (cond linked (eqb (piece place) v) some_piece))) ]
+
+  -- One instruction at an address. A wide one may match by its second half.
+  pub on_instruction : (secure : Bool) → (address : ℕ) → (is_wide : Bool) → ℕ → Match
+  on_instruction secure x is_wide k =
+      let hits : ℕ → Bool = λ y. may_match secure k
+          && cond (eqb (kind k) 2) (not (has_limit k 3) && eqb y (at k).value)
+            (eqb (kind k) 3 && may_match secure (k - 1) && leb (at (k - 1)).value y && leb y (at k).value) in
+      cond (hits x) yes (cond (is_wide && hits (x + 2)) perhaps no)
+
+  -- While the cycles are counted, any of them may be the one that is waited for.
+  pub on_cycle : (secure : Bool) → ℕ → Match
+  on_cycle secure k = cond (eqb (kind k) 1 && Debug.has d.watch 0
+      && not (secure && Debug.has d.watch 23) && may_match false k) perhaps no
+
+-- ## What a match does
+
+-- Settle the open matches, and note the rest. The result has a bit for each comparator that matched,
+-- and whether one of them wants a debug event.
+unfoldable pub gather : (count : ℕ) → (ℕ → Match) → Sem (ℕ × Bool)
+gather zero f = pure (0, false)
+gather (suc k) f = do
+  i ← implementation
+  c ← core
+  rest ← gather k f
+  hit ← elim (f k) [
+    | no ↦ pure false
+    | yes ↦ pure true
+    | perhaps ↦ do luck ← call (Request.any 1); pure (eqb luck 1)
+  ]
+  -- The second of a range only ends it, and the first says what happens.
+  let m : ℕ = kind i.arch c.system k
+  let main : ℕ = cond (eqb m 3 || eqb m 7) (k - 1) k
+  pure (cond hit
+    (List.with rest.0 main, rest.1 || eqb (action i.arch c.system main) 1)
+    rest)
+
+-- A watchpoint that has matched waits to be seen.
+unfoldable pub remember : (secure is_lazy : Bool) → ℕ × Bool → Sem Unit
+remember secure is_lazy found = do
+  i ← implementation
+  c ← core
+  let a : Arch = i.arch
+  let s : System = c.system
+  let e : Priority.Exception =
+    record { number = Authority.debug_monitor; secure = a.security && (secure || Authority.monitor_secure a s) }
+  let in_time : Bool = cond is_lazy (List.has s.float_context.secure 8)
+      (ltb (Priority.priority a s true e) (Priority.execution_priority a s c.regs))
+  -- One that isn't urgent enough may be kept or lost.
+  luck ← cond in_time (pure 1) (call (Request.any 1))
+  let event : ℕ = cond (not found.1) 0
+      (cond (Authority.can_halt a s secure) 0x10000
+        (cond (Authority.can_monitor a s secure && eqb luck 1) 0x20000 0))
+  change_system λ t. record t {
+    debug = record t.debug { waiting = bit_or t.debug.waiting (found.0 + event) };
+  }
+
+unfoldable pub consider : (secure is_lazy : Bool) → (Arch → System → ℕ → Match) → Sem Unit
+unfolding gather remember
+consider secure is_lazy f = do
+  i ← implementation
+  c ← core
+  when (any_odd i.arch c.system) (stuck Unknown.unpredictable_register)
+  found ← gather i.arch.debug.watchpoints (f i.arch c.system)
+  when (not (eqb found.0 0)) (remember secure is_lazy found)
+
+-- A load or store that has happened, or that the bus refused.
+unfoldable pub access : Event → Sem Unit
+access e = do
+  c ← core
+  when (Debug.is_watching c.system.debug)
+    (consider e.secure e.is_lazy λ a s k.
+      let m : Match = cond (on_address a s e k) yes (on_value a s e k) in
+      cond e.is_sure m (weaker m))
+
+-- An instruction that has run, or that failed.
+unfoldable pub instruction : (secure : Bool) → (address : ℕ) → (is_wide is_sure : Bool) → Sem Unit
+instruction secure x is_wide is_sure = do
+  c ← core
+  when (Debug.is_watching c.system.debug) (consider secure false λ a s k.
+      let m : Match = on_instruction a s secure x is_wide k in
+      elim (cond is_sure m (weaker m)) [ no ↦ on_cycle a s secure k | other ↦ other ])
+
+-- What watchpoints have found takes effect.
+unfoldable pub deliver : Arch → System → System
+deliver a s =
+    let w : ℕ = s.debug.waiting in
+    let t : System = record s {
+        debug = record s.debug {
+          waiting = 0;
+          comparators = mark w s.debug.comparators;
+        };
+      } in
+    let t1 : System = cond (List.has w 16) (Faults.ask_to_halt 4 t) t in
+    cond (List.has w 17) (Faults.pend_monitor a 4 t1) t1
+  where
+    mark : ℕ → List Comparator → List Comparator
+    mark w [] = []
+    mark w (x ∷ rest) = record x { matched = x.matched || eqb (w % 2) 1 } ∷ mark (w / 2) rest
+
+unfoldable pub deliver_now : Sem Unit
+deliver_now = do
+  i ← implementation
+  change λ c. cond (eqb c.system.debug.waiting 0) c (record c { system = deliver i.arch c.system })
+
+-- ## Breakpoints
+
+-- Whether a breakpoint stands at an instruction. Whether it may stand at the second half is open.
+unfoldable pub breaks_at : Debug → (address : ℕ) → (is_wide : Bool) → Match
+breaks_at d x is_wide = cond (not d.breaks) no (cond (stands x d.breakpoints) yes
+    (cond (is_wide && stands (x + 2) d.breakpoints) perhaps no))
+  where
+    stands : ℕ → List ℕ → Bool
+    stands y [] = false
+    stands y (b ∷ rest) = eqb b (y + 1) || stands y rest

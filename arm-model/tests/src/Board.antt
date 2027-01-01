@@ -26,6 +26,7 @@ pub record Entry : Type 0 where
   pub event : ℕ → Choice
   pub lose : ℕ → Choice
   pub advance : ℕ → Choice
+  pub inspect : ℕ → ℕ → Choice
 
 zeros : General
 zeros = let z : Word = Bits.word 0 in record {
@@ -46,5 +47,5 @@ chip = record {
       (Chip.world Device.not_covered rom flash sram tt) zeros (List.repeat 32 (Bits.word 0));
   move = Board.move (Chip.chip Device.not_covered);
   run = Choice.run; tick = Choice.tick; event = Choice.event; lose = Choice.lose;
-  advance = Choice.advance;
+  advance = Choice.advance; inspect = Choice.inspect;
 }

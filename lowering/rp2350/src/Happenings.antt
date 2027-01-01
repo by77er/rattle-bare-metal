@@ -78,7 +78,8 @@ pub record Kept (d e : Devices) : Type 0 where
 pub record Left_alone (s t : World Devices) : Type 0 where
   pub flash : t.flash ≡ s.flash
   pub sram : t.sram ≡ s.sram
-  pub private : t.private ≡ s.private
+  pub nmi : t.private.first.nmi ≡ s.private.first.nmi
+  pub ports : t.ports ≡ s.ports
   pub rcp : t.rcp ≡ s.rcp
   pub kept : Kept s.devices t.devices
 
@@ -87,7 +88,8 @@ only_devices :
 only_devices s d kept = record {
   flash = refl;
   sram = refl;
-  private = refl;
+  nmi = refl;
+  ports = refl;
   rcp = refl;
   kept = kept;
 }
@@ -508,7 +510,8 @@ module _ (crystal_hertz : ℕ) where
   leaves Happening.reference_cycle s = record {
     flash = refl;
     sram = refl;
-    private = refl;
+    nmi = refl;
+    ports = refl;
     rcp = refl;
     kept =
         one_of (not (Timing.reference_runs crystal_hertz s.devices.clocks)) (as_it_was _) (record {
@@ -528,7 +531,8 @@ module _ (crystal_hertz : ℕ) where
         (record {
           flash = refl;
           sram = refl;
-          private = refl;
+          nmi = refl;
+          ports = refl;
           rcp = refl;
           kept = record {
             ready = λ _ r. r;

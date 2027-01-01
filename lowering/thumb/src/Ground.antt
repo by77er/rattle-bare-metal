@@ -14,6 +14,7 @@ from ArmM.Machine.Request use Access, MemoryType, Purpose
 from ArmM.Machine.Sem use Implementation
 use ArmM.State.Banked
 from ArmM.State.Core use Activity, Core
+use ArmM.State.Debug
 use ArmM.State.Regs
 from ArmM.State.Regs use Flags, General, Regs
 from ArmM.State.System use System
@@ -96,6 +97,8 @@ module _ (i : Implementation) (system : System) (regs : Regs) where
   pub record Ground (places : Places) : Type 0 where
     pub quiet :
         Priority.preempts i.arch system (Priority.execution_priority i.arch system regs) ≡ none
+    -- Nobody debugs: no breakpoint, watchpoint or stepping is on.
+    pub undebugged : Debug.is_idle system.debug ≡ true
     pub code_own : (at : Word)
         → covers places.code at.val 2 ≡ true
         → (attributed true at).to_secure ≡ regs.secure

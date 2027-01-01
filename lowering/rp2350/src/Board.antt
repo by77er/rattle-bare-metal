@@ -15,6 +15,7 @@ use ArmM.World.Store
 use BarePlatform.Calls
 from Prim.Native.Nat use bit_or, suc, zero, ℕ, ◌%◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
 use RP2350.Bus
+use RP2350.Ports
 from RP2350.Bus use World
 from RP2350.Chip use arch
 from RP2350.Sio use Sio
@@ -58,6 +59,7 @@ pub record Shows (settled : Expects) (s : World Devices) (bytes : ℕ → ℕ) (
   pub sram_is : Keeps sram s.sram bytes
   pub trusted : s.rcp.first.alarm ≡ false
   pub not_urgent : s.private.first.nmi ≡ 0
+  pub no_debugger : (n : ℕ) → Ports.inspects n s.ports ≡ none
   pub as_expected : settled s.devices log
 
 abbrev pub Fit : Core → Type 0
@@ -161,6 +163,7 @@ here x fine = record {
   no_interrupts = fine.no_interrupts;
   no_timers = fine.no_timers;
   no_faults = fine.no_faults;
+  undebugged = fine.undebugged;
 }
 
 -- Devices moved, and nothing else.
@@ -173,6 +176,7 @@ devices_moved shown d sio settled' = record {
   sram_is = shown.sram_is;
   trusted = shown.trusted;
   not_urgent = shown.not_urgent;
+  no_debugger = shown.no_debugger;
   as_expected = settled';
 }
 
@@ -235,6 +239,7 @@ module _ (crystal_hertz : ℕ) where
             no_interrupts = fine.no_interrupts;
             no_timers = fine.no_timers;
             no_faults = fine.no_faults;
+            undebugged = fine.undebugged;
           })
 
   woken : {b c : Core} {x : Here} (event : Bool)
@@ -315,6 +320,7 @@ module _ (crystal_hertz : ℕ) where
       → Manner g.registers platform may_use settled
       → Host chip (places g) platform Fit (Shows settled) (λ _. true) may_use
   unfolding Whole.chip Periphery.bus RP2350.Chip.chip RP2350.Chip.processor Board.tick_once
+      Bus.bus Ports.inspects
   host g manner = record {
     ground = λ {b} fine. ground g b.system b.regs fine;
     delivers = λ {b} q x even fine. delivers b q x even fine;
@@ -338,6 +344,7 @@ module _ (crystal_hertz : ℕ) where
           sram_is = stored sram _ bytes x.address.val x.size v omega shown.sram_is whole inside;
           trusted = shown.trusted;
           not_urgent = shown.not_urgent;
+          no_debugger = shown.no_debugger;
           as_expected = shown.as_expected;
         });
     takes = λ {s} {bytes} {log} x shown whole one may.
@@ -352,9 +359,10 @@ module _ (crystal_hertz : ℕ) where
           flash_is = subst (λ t. Keeps own_flash t _) (sym left.flash) shown.flash_is;
           sram_is = subst (λ t. Keeps sram t _) (sym left.sram) shown.sram_is;
           trusted = ap (λ (r : Bus.Two _). r.first.alarm) left.rcp ∙ shown.trusted;
-          not_urgent = ap (λ (r : Bus.Two _). r.first.nmi) left.private ∙ shown.not_urgent;
+          not_urgent = left.nmi ∙ shown.not_urgent;
+          no_debugger = λ m. ap (Ports.inspects m) left.ports ∙ shown.no_debugger m;
           as_expected = manner.lasts left.kept shown.as_expected;
         };
     calm = λ {s} shown. (rw (shown.trusted, shown.not_urgent, bit_and-zero _) refl,
-        λ n. rests {s = s} n (manner.no_copies shown.as_expected));
+        (λ n. rests {s = s} n (manner.no_copies shown.as_expected), shown.no_debugger));
   }

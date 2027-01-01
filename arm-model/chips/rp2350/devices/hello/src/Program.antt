@@ -8,6 +8,7 @@ use ArmM.Base.List
 from ArmM.Machine.Request use Access, MemoryType, Purpose
 use ArmM.Reset
 from ArmM.State.Core use Core
+use ArmM.State.Debug
 from ArmM.State.Regs use Flags, General
 use ArmM.World.Board
 from ArmM.World.Board use Running
@@ -251,10 +252,14 @@ few P a b c e _ Few.zeroth = b
 few P a b c e _ Few.first = c
 few P a b c e _ Few.second = e
 
+-- A processor whose debug registers are as at power-up.
+abbrev pub undebugged : Core → Core
+undebugged c = record c { system = record c.system { debug = Debug.initial 8 4 } }
+
 module _ (m : Memory) (stored : Stored m.flash) (old : Core) where
   reset : Core
   unfolding Model
-  reset = Reset.warm Bare.arch (Bits.word 0x10000000) old
+  reset = Reset.warm Bare.arch (Bits.word 0x10000000) (undebugged old)
 
   at : (pc : ℕ) → General → Flags → Bool → Running
   unfolding Model reset

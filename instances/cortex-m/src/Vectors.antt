@@ -4,6 +4,7 @@
 use ArmM.Base.Bits
 use ArmM.Base.List
 from ArmM.Config.Arch use Arch
+use ArmM.Exception.Authority
 use ArmM.Exception.Entry
 from ArmM.Exception.Entry use Link
 use ArmM.Exception.Priority
@@ -15,6 +16,7 @@ from ArmM.Machine.Request use Answer, Request
 from ArmM.Machine.Sem use Implementation, change_regs
 use ArmM.Reset
 use ArmM.State.Banked
+use ArmM.State.Debug
 from ArmM.State.Core use Activity, Core
 use ArmM.State.Regs
 from ArmM.State.Regs use General, Regs, Stacks
@@ -25,7 +27,7 @@ from Bare.Table use HoldsTable, Memory, get_or-tabulate, length-tabulate, read, 
 from Prim.Native.Nat use bit_and, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
 from native.Bool use eqb
 from native.List use get_or
-from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.Bool use Bool, and-false, cond, false, not, true, ◌&&◌
 from std.List use List, ◌∷◌
 from std.Option use Option, none, some
 from std.Path use ap, refl, ◌∙◌, ◌≡◌
@@ -126,9 +128,9 @@ of_nothing false = refl
 
 -- After a reset nothing is pending.
 quiet : (a : Arch) (at : Bits.Word) → Priority.due a (Reset.initial_system a at) ≡ none
-unfolding Priority.due Reset.initial_system List.over
+unfolding Priority.due Reset.initial_system List.has List.over Authority.holds_back Debug.initial
 quiet a at =
-    rw (of_nothing (a.security && true)) (ap
+    rw (and-false a.debug.halting, of_nothing (a.security && true)) (ap
       (λ (found : Option (Exception × ℕ)). elim found as (λ _. Option Exception) [
         | none ↦ none
         | some x ↦ some x.0

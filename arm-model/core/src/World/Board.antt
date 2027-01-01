@@ -5,10 +5,11 @@
 --
 -- The requests reach memory one at a time, and each processor makes its own in program order. The
 -- architecture allows more (`docs/SCOPE.md`).
-from Prim.Native.Nat use suc, ℕ, bit_and, bit_or, bit_xor, ◌%◌, ◌*◌, ◌+◌, ◌/◌
+from Prim.Native.Nat use suc, ℕ, bit_and, bit_or, bit_xor, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌^◌
 from ArmM.Base.Bits use Word
 use ArmM.Base.List
 from ArmM.Config.Arch use Arch
+use ArmM.Debugger
 use ArmM.Exception.Priority
 from ArmM.Machine.Prog use Exit, Prog, Unknown, ask, done, ends
 from ArmM.Machine.Request use Access, Answer, MemoryType, Request
@@ -93,6 +94,8 @@ pub data Choice : Type 0 where
   tick : (p : ℕ) (secure : Bool) → Choice  -- of the timer's clock
   advance : (n : ℕ) → Choice  -- a device does something by itself
   transfer : (n : ℕ) → Choice  -- a device makes an access
+  -- A device looks into a processor, as a debugger does. `luck` is as for `run`.
+  inspect : (n luck : ℕ) → Choice
   event : (p : ℕ) → Choice  -- WFE may wake for no reason
   lose : (p : ℕ) → Choice  -- a mark may be lost for no reason
 
@@ -325,6 +328,46 @@ module _ {S : Type 0} (chip : Chip S) where
       told : Machine S → Option ℕ → Machine S
       told after r = record after { world = chip.device.served n r after.world }
 
+  -- A processor that has stopped or is off answers nothing.
+  unfoldable pub serve_inspection : (n luck : ℕ) → Machine S → Machine S
+  serve_inspection n luck m = elim (chip.device.inspects n m.world) [
+    | none ↦ m
+    | some (p, what) ↦
+      let look : (Core → Running) → Core → Machine S = λ back c.
+        elim (Debugger.reach (chip.processor p) c what luck) [
+          | Debugger.kept found after ↦ told (update p (λ x. record x { running = back after }) m) found
+          | Debugger.unknown ↦ stop_all m
+          | Debugger.passes x ↦ elim what.value [
+            | none ↦ let r = chip.device.read (Requester.debugger p) x m.world in
+              let after : Machine S = record m { world = r.1 } in elim r.0 [
+                | Reply.answers v ↦ told after (some v)
+                | Reply.refuses ↦ told after none
+                | Reply.stalls ↦ after
+                | Reply.unmodelled ↦ stop_all m
+              ]
+            | some v ↦ let r = chip.device.write (Requester.debugger p) x (narrow x v) m.world in
+              let after : Machine S = record m { world = r.1 } in elim r.0 [
+                | Reply.answers _ ↦ told (after_store (List.length m.processors) x after) (some 0)
+                | Reply.refuses ↦ told after none
+                | Reply.stalls ↦ after
+                | Reply.unmodelled ↦ stop_all m
+              ]
+          ]
+        ] in
+      elim (processor m p).running [
+        | Running.between c ↦ look Running.between c
+        | Running.waiting c ↦ look Running.waiting c
+        | Running.within _ _ ↦ m
+        | _ ↦ told m none
+      ]
+  ]
+    where
+      told : Machine S → Option ℕ → Machine S
+      told after r = record after { world = chip.device.inspected n r after.world }
+      -- The value stands at its place in the word.
+      narrow : Access → ℕ → ℕ
+      narrow x v = v / 256 ^ (x.address.val % 4) % 256 ^ x.size
+
   -- The timer counts in whatever state its processor is between two instructions.
   unfoldable pub tick_once : Arch → (secure : Bool) → Running → Running
   tick_once a secure r = elim r [
@@ -341,6 +384,7 @@ module _ {S : Type 0} (chip : Chip S) where
       update p (λ q. record q { running = tick_once (chip.processor p).arch secure q.running }) m
     | Choice.advance n ↦ record m { world = chip.device.advance n m.world }
     | Choice.transfer n ↦ serve_device n m
+    | Choice.inspect n luck ↦ serve_inspection n luck m
     | Choice.event p ↦ update p (λ q. record q { woken = true }) m
     | Choice.lose p ↦ update p (lose_mark true) m
   ])

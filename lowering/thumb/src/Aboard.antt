@@ -115,7 +115,8 @@ pub record Host {S : Type 0} (chip : Chip S) (places : Places) (platform : Calls
       → shows (chip.device.advance n s) bytes log
   pub calm : {s : S} {bytes : ℕ → ℕ} {log : List Touch}
       → shows s bytes log
-      → (chip.urgent 0 s ≡ false) × ((n : ℕ) → chip.device.wants n s ≡ none)
+      → (chip.urgent 0 s ≡ false)
+        × (((n : ℕ) → chip.device.wants n s ≡ none) × ((n : ℕ) → chip.device.inspects n s ≡ none))
 
 -- A run that hasn't been at an end before.
 pub data Untroubled (i : Implementation) (places : Places) (over : ℕ → Bool)
@@ -695,7 +696,7 @@ module _ {S : Type 0} {chip : Chip S} {places : Places} {platform : Calls.Chip}
     other_move : (m : Machine S) (x : Choice) (at : At m)
         → fair x
         → At (Board.move chip x m) ⊎ Ended at.place
-    unfolding Board.move Board.run_processor Board.serve_device List.nth List.replace
+    unfolding Board.move Board.run_processor Board.serve_device Board.serve_inspection List.nth List.replace
     other_move m (Choice.run zero luck) at _ = elim (own_move m luck at) [
       | inl after ↦ inl (heard _ after)
       | inr end ↦ inr end
@@ -743,7 +744,11 @@ module _ {S : Type 0} {chip : Chip S} {places : Places} {platform : Calls.Chip}
     other_move m (Choice.transfer n) at _ = inl (
         heard _ (
           subst (λ o. At (Board.serve_device chip n o)) (sym at.is)
-            (rw ((host.calm at.shown).1 n) (subst At at.is at))))
+            (rw ((host.calm at.shown).1.0 n) (subst At at.is at))))
+    other_move m (Choice.inspect n luck) at _ = inl (
+        heard _ (
+          subst (λ o. At (Board.serve_inspection chip n luck o)) (sym at.is)
+            (rw ((host.calm at.shown).1.1 n) (subst At at.is at))))
     other_move m (Choice.event zero) at _ = inl (
         heard _ (
           subst (λ n. At (Board.update chip 0 (λ q. record q { woken = true }) n)) (sym at.is)
@@ -803,6 +808,7 @@ module _ {S : Type 0} {chip : Chip S} {places : Places} {platform : Calls.Chip}
         one (Choice.tick _ _) = tt
         one (Choice.advance n) = all n
         one (Choice.transfer _) = tt
+        one (Choice.inspect _ _) = tt
         one (Choice.event _) = tt
         one (Choice.lose _) = tt
 

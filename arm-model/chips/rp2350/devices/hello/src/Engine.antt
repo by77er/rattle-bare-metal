@@ -122,6 +122,7 @@ module _ {S O : Type 0} (chip : Chip S) where
       pub silent : {w : S} {o : O} → P w o → (p : ℕ) → chip.device.lines p w ≡ 0
       pub easy : {w : S} {o : O} → P w o → (p : ℕ) → chip.urgent p w ≡ false
       pub alone : {w : S} {o : O} → P w o → (n : ℕ) → chip.device.wants n w ≡ none
+      pub unasked : {w : S} {o : O} → P w o → (n : ℕ) → chip.device.inspects n w ≡ none
       pub reads : {w : S} {o : O}
           → P w o
           → (x : Access) (v : ℕ) → code x ≡ some v
@@ -193,8 +194,8 @@ module _ {S O : Type 0} (chip : Chip S) where
           → (w : S) (o : O) → P w o
           → (b : Bool) (a : ℕ) (k : Bool) (x : Choice) → may x ≡ true
           → Always n (move x (scene r b a k w o))
-      unfolding Board.move Board.listen Board.run_processor Board.serve_device Board.tick_once
-          List.nth List.replace
+      unfolding Board.move Board.listen Board.run_processor Board.serve_device
+          Board.serve_inspection Board.tick_once List.nth List.replace
       others n f lives turn w o p b a k (Choice.run zero luck) e = turn w o p b a k luck
       others n f lives turn w o p b a k (Choice.run (suc zero) luck) e =
           idle n w o p lives (Choice.run (suc zero) luck) refl b a k
@@ -214,6 +215,8 @@ module _ {S O : Type 0} (chip : Chip S) where
             (lives _ _ after b (bit_or a 0) k)
       others n f lives turn w o p b a k (Choice.transfer q) e =
           rw (steady.alone p q) (idle n w o p lives (Choice.transfer q) refl b a k)
+      others n f lives turn w o p b a k (Choice.inspect q luck) e =
+          rw (steady.unasked p q) (idle n w o p lives (Choice.inspect q luck) refl b a k)
       others n f lives turn w o p b a k (Choice.event zero) e =
           idle n w o p lives (Choice.event zero) refl true a k
       others n f lives turn w o p b a k (Choice.event (suc zero)) e =

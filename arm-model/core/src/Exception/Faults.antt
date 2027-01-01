@@ -7,11 +7,13 @@ use ArmM.Base.Bits
 from ArmM.Base.Bits use Word
 use ArmM.Base.List
 from ArmM.Config.Arch use Arch, is_m3_or_m4, is_v7, is_v8
+use ArmM.Exception.Authority
 use ArmM.Exception.Priority
 from ArmM.Exception.Priority use Exception
 from ArmM.Machine.Prog use Fault, MemoryFault, SecurityFault
 from ArmM.Machine.Sem use Implementation
 use ArmM.State.Banked
+use ArmM.State.Debug
 from ArmM.State.Core use Activity, Core
 from ArmM.State.System use Faults, System
 from native.Bool use eqb, leb, ltb
@@ -104,6 +106,25 @@ record_fault a secure f s = elim f [
   | Fault.already_pending ↦ s
 ]
 
+-- ## Debug events. `cause` is a bit of DFSR.
+
+abbrev mark_debug : (cause : ℕ) → System → System
+mark_debug cause s = record s { debug = record s.debug { status = bit_or s.debug.status cause } }
+
+-- DHCSR.C_HALT. The processor halts once it may.
+unfoldable pub ask_to_halt : (cause : ℕ) → System → System
+ask_to_halt cause s = let t : System = mark_debug cause s in
+    record t { debug = record t.debug { halting = bit_or t.debug.halting 2 } }
+
+-- DEMCR.MON_PEND
+unfoldable pub pend_monitor : Arch → (cause : ℕ) → System → System
+pend_monitor a cause s =
+    let t : System = mark_debug cause (Authority.settle_monitor a s) in
+    let f : Faults = Banked.at t.faults a.security in
+    record t {
+      faults = Banked.put t.faults a.security (record f { pending = List.with f.pending Authority.debug_monitor });
+    }
+
 -- ## Which exception
 
 unfoldable pub exception_of : Implementation → System → (secure : Bool) → Fault → Exception
@@ -113,10 +134,8 @@ exception_of i s secure f = elim f [
   | Fault.bus _ _ ↦ record { number = Priority.bus_fault; secure = Priority.owner i.arch s 5 }
   | Fault.security _ _ ↦ record { number = Priority.secure_fault; secure = true }
   | Fault.vector_table to_secure ↦ record { number = Priority.hard_fault; secure = to_secure }
-  -- DebugMonitor would take it if it were enabled, for the state of the code or for a debugger's.
   | Fault.breakpoint ↦ record {
-    number = Priority.hard_fault;
-    secure = i.arch.security && (secure || i.secure_debug || not s.faults_nonsecure);
+    number = Authority.debug_monitor; secure = i.arch.security && (secure || Authority.monitor_secure i.arch s);
   }
   | Fault.invalid_return to_secure ↦
     record { number = Priority.usage_fault; secure = secure || to_secure }
@@ -150,8 +169,12 @@ signals a old new =
       || (a.security && wakes false others)
 
 abbrev pub is_enabled : Arch → System → Exception → Bool
-is_enabled a s e = leb 8 e.number || eqb e.number Priority.hard_fault
-    || List.has (Banked.at s.faults (Priority.copy_of a s e.number e.secure)).enabled e.number
+is_enabled a s e =
+    -- What Secure code causes needs leave to go to DebugMonitor.
+    cond (eqb e.number Authority.debug_monitor)
+      (Debug.has s.debug.monitor 16 && (not e.secure || Authority.monitor_secure a s))
+      (leb 8 e.number || eqb e.number Priority.hard_fault
+        || List.has (Banked.at s.faults (Priority.copy_of a s e.number e.secure)).enabled e.number)
 
 -- Whether HardFault runs in Secure state for a cause that belongs to the state `secure`.
 abbrev hard_state : Arch → System → (secure : Bool) → Bool
@@ -215,9 +238,14 @@ unfoldable pub pend_fault : Implementation → Fault → Core → Core
 pend_fault i f c = elim f [
   | Fault.already_pending ↦ cond (is_locked c) (lock_here i.arch c) c
   | Fault.breakpoint ↦
-    let r = note i Fault.breakpoint c in
-    let d : Core = settle i.arch r.0 r.1 in
-    cond r.0.locks d (record d { system = mark_hard 0x80000000 d.system })
+    cond (Authority.can_halt i.arch c.system c.regs.secure) (record c { system = ask_to_halt 2 c.system })
+      (let x : Derived = (note i Fault.breakpoint c).0 in
+        let s : System = Authority.settle_monitor i.arch c.system in
+        cond (not (x.escalated || x.locks)) (record c { system = pend_monitor i.arch 2 s })
+          -- Whether DFSR says so as well is left open.
+          (let d : Core = settle i.arch (record x { escalated = false })
+              (record c { system = record s { debug = record s.debug { unsure = bit_or s.debug.unsure 2 } } }) in
+            cond x.locks d (record d { system = mark_hard 0x80000000 d.system })))
   | g ↦
     let r = note i g c in
     -- The second half of an instruction may have failed.

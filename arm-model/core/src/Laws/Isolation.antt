@@ -1,7 +1,7 @@
 -- SPDX-License-Identifier: Apache-2.0
 -- A processor's move leaves the registers of every other processor as they were. They meet only in
--- memory and devices, in marks, and in events and interrupts, which a processor takes in when it
--- starts its next step.
+-- memory and devices, in marks, in events and interrupts, and where a device lets one debug another
+-- (`Choice.inspect`). A processor takes in events and interrupts when it starts its next step.
 from Prim.Native.Nat use suc, zero, ℕ
 use ArmM.Base.List
 use ArmM.Exception.Priority

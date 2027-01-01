@@ -31,13 +31,15 @@ This was reading, not proof: someone can have misread a rule on either side. Whe
 | Integer, DSP, load and store, branch and system instructions | C2 | every one that Armv8.0-M has, with its UNPREDICTABLE cases |
 | Float instructions | C2 | every one of FPv5 |
 | System registers | D1 | those that the model has |
+| Debug: authentication, halting, stepping, DebugMonitor, vector catch, registers through DCRSR | B13, D1 | yes, for Armv8.0-M |
+| DWT, FPB, ITM | B14, D1, E2 | what software and a debugger can see. Packets aren't modelled. |
 | The manual's own definitions | E2 | those behind the rows above |
 
 Not checked, because the model doesn't have it or stops there:
 
 - vectors (B5), pointer authentication (B6), low-overhead loops and branch future (B3.28, B3.29), custom instructions (B3.37)
 - the order of accesses between processors (B7.1, B7.2, B7.18) and caches (B7.19 to B7.29). Accesses happen one at a time here, which is stronger than the manual promises.
-- debug, trace, performance monitors and error records (B13 to B16, F)
+- trace packets, performance monitors and error records (B14 to B16, F), and the debugging of unprivileged code alone, which Armv8.1-M adds
 
 ## Settings of other processors
 
@@ -63,6 +65,7 @@ Not checked, because the model doesn't have it or stops there:
 | SIO: GPIO, FIFOs, doorbells, spinlocks, both sets | 3.1.1 to 3.1.6, 3.1.11 | yes, with erratum RP2350-E2 |
 | SIO: interpolators, TMDS, RISC-V timer | 3.1.8 to 3.1.10 | yes, with erratum RP2350-E1. Every value that the datasheet prints for its examples comes out. |
 | Interrupt numbers, NMI mask, private registers | 3.2, 3.7.5 | yes |
+| Debug units, and a processor that debugs the other | 3.5.6, 3.7.2 to 3.7.4 | yes |
 | GPIO coprocessor | 3.6.1 | yes |
 | Double-precision coprocessor | 3.6.2 | every instruction that it lists. What it leaves open was read from the routines in `pico-sdk`, see below. |
 | Redundancy coprocessor, with the canary and random functions | 3.6.3 | yes |
@@ -82,6 +85,13 @@ The model takes what Arm's design of that number does, if its reference manual s
 - **Registers that a version lacks** stop the model, as reads and writes of them promise nothing there.
 - **Changing MPU_RBAR before MPU_RASR** while the region and the MPU are on stops the model if the base doesn't fit the old size in between.
 
+### Where debugging leaves a choice
+
+- **When a watchpoint takes effect** is open until the next DSB, so the model lets it come at any step before.
+- **What an unaligned access has to do with a watched value** is up to the processor, which may split it in several ways. The model allows a match in more cases than the manual.
+- **A pending exception less urgent than DebugMonitor** may come just before it after a step. The model always takes DebugMonitor first.
+- **Settings of watchpoints that promise nothing** stop the model at the next access or instruction that is watched.
+
 ## What can't be read from a manual
 
 - **The number that TT reports for the ROM's callable part** comes from the published boot ROM source, and the other region numbers aren't known.
@@ -90,4 +100,6 @@ The model takes what Arm's design of that number does, if its reference manual s
 - **What the double-precision coprocessor does between its instructions.** The datasheet names each step, and the SDK's routines only work if the steps mean what the model says. Inferred in this way: the scale of each register, that a result is rounded before it is tested for being too small, which flags a comparison gives, and that the coprocessor isn't in use after a reset. Its tables hold first approximations to 1/x and 1/√x. Nobody publishes them, so the model takes any value within 1/256 of the right one. The SDK's routines give exact results for all of these.
 - **What writes of more than 24 bits to an interpolator's adder do**, and its overflow flags while lanes are crossed. The model stops.
 - **Whether a random number is taken before or after the generator moves on.** The model takes it before.
+- **Which value an identification register has where the datasheet prints a decimal number as if it were hexadecimal**, as it does for ID_ISAR0 and ID_PFR1. The model takes the manual of Cortex-M33 and the header of `pico-sdk`.
+- **The debug ports' identification registers** and some bits of CSW after a reset. The datasheet names the part, CoreSight SoC-600M, and leaves the rest to Arm. The registers' places come from Arm's manual for a close relative, and the model stops where that doesn't help.
 - **A read from an empty FIFO**, and registers beyond the SIO's list. The model stops.

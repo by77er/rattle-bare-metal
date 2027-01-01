@@ -5,4 +5,6 @@ pub mod Prog
 pub mod Sem
 pub mod Protection
 pub mod Control
+pub mod Watching
+pub mod DebugRegisters
 pub mod Memory

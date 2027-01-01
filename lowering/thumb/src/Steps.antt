@@ -56,9 +56,9 @@ module _ {i : Implementation} {places : Places} where
         ≡ some ((After.goes_on, core_of (trying b x) y), v)
       → serve places (Step.step i (core_of b x)) w
         ≡ some ((tt, core_of b (record y { pc = y.next })), v)
-  unfolding Step.step Step.run_one serve Prog.bind Priority.execution_priority
+  unfolding Step.step Step.step_with Step.run_one Step.run_with serve Prog.bind Priority.execution_priority
       Priority.masked_priority
-  steps {b} {x} {y} {w} {v} ground fetched decoded provided runs = rw ground.quiet (
+  steps {b} {x} {y} {w} {v} ground fetched decoded provided runs = rw (ground.undebugged, ground.quiet) (
       goes_on places
         (tries places Step.instruction i (core_of b x)
           (instructed (trying b x) {x = x} {y = y} fetched decoded provided runs))

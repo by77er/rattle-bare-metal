@@ -10,6 +10,8 @@ from ArmM.World.Device use Device, Reply, Requester
 use ArmM.World.Store
 from ArmM.World.Store use Tree
 from RP2350.Dcp use Dcp
+use RP2350.Ports
+from RP2350.Ports use Port
 use RP2350.Private
 from RP2350.Private use Private
 from RP2350.Rcp use Rcp
@@ -17,6 +19,7 @@ use RP2350.Sio
 from RP2350.Sio use Sio
 from native.Bool use eqb, leb, ltb
 from std.Bool use Bool, cond, false, true, not, ◌&&◌, ◌||◌
+from std.List use List
 from std.Option use Option
 
 -- What each of the two processors has for itself.
@@ -38,11 +41,12 @@ pub record World (P : Type 0) : Type 0 where
   pub private : Two Private
   pub rcp : Two Rcp
   pub dcp : Two (Banked Dcp)  -- the instance of each security state
+  pub ports : List Port  -- for debugging
   pub devices : P
 
 -- The parts of the address map.
 pub data Place : Type 0 where
-  rom flash sram devices sio private : Place
+  rom flash sram devices sio private ports : Place
   empty : Place  -- an error of the bus
   uncovered : Place
 
@@ -55,11 +59,18 @@ place x =
       (cond (at 0x10000000 0x11ffffff || at 0x14000000 0x15ffffff || at 0x1c000000 0x1dffffff)
         Place.flash
         (cond (at 0x20000000 0x20081fff) Place.sram
+          (cond (at 0x40142000 0x40145fff) Place.ports
           (cond (at 0x40000000 0x5fffffff) Place.devices
             (cond (at 0xd0000000 0xd003ffff) Place.sio
               (cond (at 0xe0080000 0xe0083fff) Place.private
                 (cond (at 0x10000000 0x1fffffff || at 0xd0040000 0xdfffffff || at 0xe0084000 0xe00fefff)
-                  Place.uncovered Place.empty))))))
+                  Place.uncovered Place.empty)))))))
+
+-- With time, the register about deep sleep answers.
+abbrev pub answer_sleep : {P : Type 0} → World P → World P
+answer_sleep s = record s {
+  private = record { first = Private.settle s.private.first; second = Private.settle s.private.second };
+}
 
 module _ {P : Type 0} (devices : Device P) where
   abbrev memory : Access → Tree → Reply ℕ
@@ -81,7 +92,11 @@ module _ {P : Type 0} (devices : Device P) where
   holds_code x = ltb x.address.val 0x40000000
 
   private_to : Requester → Option ℕ
-  private_to who = elim who [ Requester.processor p ↦ Option.some p | Requester.device _ ↦ Option.none ]
+  private_to who = elim who [
+    | Requester.processor p ↦ Option.some p
+    | Requester.debugger p ↦ Option.some p
+    | Requester.device _ ↦ Option.none
+  ]
 
   unfoldable read : Requester → Access → World P → Reply ℕ × World P
   unfolding private_to
@@ -90,6 +105,7 @@ module _ {P : Type 0} (devices : Device P) where
     | Place.flash ↦ (cond (shuts_out x) Reply.refuses (memory (in_flash x) s.flash), s)
     | Place.sram ↦ (memory x s.sram, s)
     | Place.devices ↦ let r = devices.read who x s.devices in (r.0, record s { devices = r.1 })
+    | Place.ports ↦ let r = Ports.access who x Option.none s.ports in (r.0, record s { ports = r.1 })
     | Place.sio ↦ elim (private_to who) [
       | Option.some p ↦ let r = Sio.read p x s.sio in (r.0, record s { sio = r.1 })
       | Option.none ↦ (Reply.unmodelled, s)
@@ -111,6 +127,7 @@ module _ {P : Type 0} (devices : Device P) where
     | Place.sram ↦
       (Device.accepts, record s { sram = Store.write s.sram x.address.val x.size v })
     | Place.devices ↦ let r = devices.write who x v s.devices in (r.0, record s { devices = r.1 })
+    | Place.ports ↦ let r = Ports.access who x (Option.some v) s.ports in (taken r.0, record s { ports = r.1 })
     | Place.sio ↦ elim (private_to who) [
       | Option.some p ↦ let r = Sio.write p x v s.sio in (r.0, record s { sio = r.1 })
       | Option.none ↦ (Reply.unmodelled, s)
@@ -125,6 +142,14 @@ module _ {P : Type 0} (devices : Device P) where
     | Place.empty ↦ (Reply.refuses, s)
     | Place.uncovered ↦ (Reply.unmodelled, s)
   ]
+    where
+      taken : Reply ℕ → Reply Unit
+      taken r = elim r [
+        | Reply.answers _ ↦ Device.accepts
+        | Reply.refuses ↦ Reply.refuses
+        | Reply.stalls ↦ Reply.stalls
+        | Reply.unmodelled ↦ Reply.unmodelled
+      ]
 
   -- Devices have the interrupts 0 to 24 and 30 to 45. The rest are those of the SIO, and some that only
   -- programs raise.
@@ -137,8 +162,10 @@ module _ {P : Type 0} (devices : Device P) where
     read = read; write = write; lines = lines;
     -- The SIO's timer moves with two clocks, which are as free here as the devices are.
     advance = λ n s.
-        cond (ltb (n % 4) 2) (record s { sio = Sio.tick (eqb (n % 4) 0) s.sio })
+        cond (ltb (n % 4) 2) (answer_sleep (record s { sio = Sio.tick (eqb (n % 4) 0) s.sio }))
           (record s { devices = devices.advance (n / 4) s.devices });
     wants = λ n s. devices.wants n s.devices;
     served = λ n a s. record s { devices = devices.served n a s.devices };
+    inspects = λ n s. Ports.inspects n s.ports;
+    inspected = λ n a s. record s { ports = Ports.inspected n a s.ports };
   }

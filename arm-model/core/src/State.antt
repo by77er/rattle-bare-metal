@@ -2,5 +2,6 @@
 -- What a processor remembers.
 pub mod Banked
 pub mod Regs
+pub mod Debug
 pub mod System
 pub mod Core

@@ -11,6 +11,7 @@ from Peripherals.Pl022.Port use Wires
 from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
 use RP2350.Bus
 from RP2350.Bus use World
+use RP2350.Ports
 use RP2350.Registers
 from RP2350.Registers use Way
 use RP2350.Sio
@@ -307,7 +308,7 @@ admits who x p = x.to_secure && elim p [
 ]
   where
     strict : Bool
-    strict = x.privileged && elim who [ Requester.processor _ ↦ true | Requester.device _ ↦ false ]
+    strict = x.privileged && elim who [ Requester.device _ ↦ false | _ ↦ true ]
 
 -- With `put`, the state of a block goes back into that of all.
 abbrev reading : {A : Type 0} → (A → Devices) → Read A → Read Devices
@@ -846,8 +847,9 @@ module _ (crystal_hertz : ℕ) where
       let clocks : Clocks → World Devices = λ x. to (record d { clocks = x }) in
       elim h [
         | crystal_cycle ↦ clocks (record d.clocks { crystal = Crystal.cycle d.clocks.crystal })
-        -- The SIO has the timer that RISC-V specifies.
-        | reference_cycle ↦ record s {
+        -- The SIO has the timer that RISC-V specifies. The controller that wakes a processor from deep
+        -- sleep answers too, which doesn't need the system's clock.
+        | reference_cycle ↦ record (Bus.answer_sleep s) {
           devices = after_reference d;
           sio =
               cond (Ticks.ticks_now d.ticks.risc_v && Clocks.reference_runs crystal_hertz d.clocks)
@@ -909,7 +911,7 @@ module _ (crystal_hertz : ℕ) where
   rest = Bus.bus (Device.passive (λ _ _ d. (Reply.unmodelled, d)) λ _ _ _ d. (Reply.unmodelled, d))
 
   abbrev pub is_here : ℕ → Bool
-  is_here = Device.within 0x40000000 0x5fffffff
+  is_here a = Device.within 0x40000000 0x5fffffff a && not (Ports.is_here a)
 
   abbrev is_code : Access → Bool
   is_code x = elim x.purpose [ Purpose.fetching ↦ true | _ ↦ false ]
@@ -917,7 +919,7 @@ module _ (crystal_hertz : ℕ) where
   -- The SIO stands beside the processors, where nothing else gets to.
   abbrev is_apart : Requester → Access → Bool
   is_apart who x =
-      elim who [ Requester.processor _ ↦ false | Requester.device _ ↦ true ]
+      elim who [ Requester.device _ ↦ true | _ ↦ false ]
       && Device.within 0xd0000000 0xd003ffff x.address.val
 
   unfoldable pub bus : Device (World Devices)
@@ -935,4 +937,6 @@ module _ (crystal_hertz : ℕ) where
     wants = λ n s.
         cond (Clocks.system_runs crystal_hertz s.devices.clocks) (dma_wants n s.devices) none;
     served = λ n a s. record s { devices = dma_served n a s.devices };
+    inspects = rest.inspects;
+    inspected = rest.inspected;
   }
