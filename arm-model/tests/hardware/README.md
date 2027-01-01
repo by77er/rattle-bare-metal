@@ -2,7 +2,7 @@
 
 These compare the model with a real Cortex-M33. Each case is a start state, a short program made of random instructions, and the end state that the model computes. Where the architecture allows several ends, the case lists them all.
 
-**They have only run on QEMU so far, where 3,000 cases agree.** They also compile for a Pico 2, but none was at hand.
+**They have only run on QEMU so far, where over 3,000 cases agree.** They also compile for a Pico 2, but none was at hand.
 
 | File | Does |
 |---|---|

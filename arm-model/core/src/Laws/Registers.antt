@@ -1,14 +1,14 @@
 -- SPDX-License-Identifier: Apache-2.0
 -- What an instruction reads from a register is what was last written there.
-from Prim.Native.Nat use ℕ, ◌*◌, ◌/◌
+from Prim.Native.Nat use ◌*◌, ◌/◌
 use ArmM.Base.Bits
 from ArmM.Base.Bits use Word
 use ArmM.State.Banked
 from ArmM.State.Banked use Banked
 use ArmM.State.Regs
-from ArmM.State.Regs use Control, Regs, Stacks
+from ArmM.State.Regs use Regs, Stacks
 from ArmM.Syntax.Reg use Reg
-from std.Bool use Bool, cond, false, true, not, ◌&&◌
+from std.Bool use Bool, cond, false, true
 from std.Path use refl, ◌≡◌
 
 -- What a register keeps of a value: SP loses its two lowest bits.

@@ -5,3 +5,4 @@ pub mod Registers
 pub mod Store
 pub mod Logic
 pub mod Security
+pub mod Isolation

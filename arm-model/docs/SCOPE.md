@@ -93,6 +93,6 @@ QEMU and Unicorn share code, so they count as one witness, and QEMU has known ga
 
 ## Sources
 
-- *Armv8-M Architecture Reference Manual*, Arm DDI 0553. Arm doesn't permit copying it, so the rules here are written afresh and refer to it by name.
+- *Armv8-M Architecture Reference Manual*, Arm DDI 0553. Arm doesn't permit copying it, so the rules here are in words of their own and refer to it by name. The full text wasn't at hand, so they haven't been compared with it rule by rule.
 - *RP2350 Datasheet*, Raspberry Pi, and the headers of `pico-sdk` (BSD-3-Clause), from which register reset values and the address map come.
 - The structure follows Rattle's `x86-model` (Apache-2.0).

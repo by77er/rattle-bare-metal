@@ -115,19 +115,19 @@ abbrev pub lose_mark_of : (block : ℕ) → Processor → Processor
 lose_mark_of b q = cond (holds_mark b q) (lose_mark true q) q
 
 -- An access is shared if the memory's attributes say so. Devices always are.
-abbrev is_shared : Access → Bool
+abbrev pub is_shared : Access → Bool
 is_shared x = elim x.kind [ MemoryType.device ↦ true | MemoryType.normal b ↦ b ]
 
 module _ {S : Type 0} (chip : Chip S) where
-  abbrev update : (p : ℕ) → (Processor → Processor) → Machine S → Machine S
+  abbrev pub update : (p : ℕ) → (Processor → Processor) → Machine S → Machine S
   update p f m = record m { processors = List.replace m.processors p (f (processor m p)) }
 
-  abbrev block_of : Access → ℕ
+  abbrev pub block_of : Access → ℕ
   block_of x = x.address.val / chip.block
 
   -- A store takes the marks that others have on its block. `p` is the storing processor, or a number
   -- that none has.
-  abbrev after_store : (p : ℕ) → Access → Machine S → Machine S
+  abbrev pub after_store : (p : ℕ) → Access → Machine S → Machine S
   after_store p x m = record m {
     processors = each_other p 0 (lose_mark_of (block_of x)) m.processors;
   }
@@ -141,7 +141,7 @@ module _ {S : Type 0} (chip : Chip S) where
     unknown : Served A
 
   -- What an access of a device or memory comes to.
-  abbrev from_device :
+  unfoldable pub from_device :
       {A B : Type 0} → (A → Machine S → Served B) → (refused : B) → Machine S → Reply A × S → Served B
   from_device good refused m r =
       let after : Machine S = record m { world = r.1 } in elim r.0 [
@@ -151,7 +151,7 @@ module _ {S : Type 0} (chip : Chip S) where
         | Reply.unmodelled ↦ Served.unknown
       ]
 
-  abbrev from_coprocessor :
+  unfoldable pub from_coprocessor :
       {A B : Type 0} → (A → B) → (refused : B) → Machine S → Reply A × S → Served B
   from_coprocessor good refused m r =
       let after : Machine S = record m { world = r.1 } in elim r.0 [
@@ -161,26 +161,26 @@ module _ {S : Type 0} (chip : Chip S) where
         | Reply.unmodelled ↦ Served.unknown
       ]
 
-  unfoldable serve_read : (p : ℕ) → Access → (marks : Bool) → Machine S → Served (Option ℕ)
+  unfoldable pub serve_read : (p : ℕ) → Access → (marks : Bool) → Machine S → Served (Option ℕ)
   serve_read p x marks m = from_device
       (λ v after. Served.answer (some v)
         (cond marks (update p (λ y. record y { mark = some (block_of x) }) after) after))
       none m (chip.device.read (Requester.processor p) x m.world)
 
-  unfoldable serve_write : (p : ℕ) → Access → ℕ → Machine S → Served Bool
+  unfoldable pub serve_write : (p : ℕ) → Access → ℕ → Machine S → Served Bool
   serve_write p x v m = from_device (λ _ after. Served.answer true (after_store p x after))
       false m (chip.device.write (Requester.processor p) x v m.world)
 
   -- Outside what the monitor watches, a shared exclusive load is an error of the bus, or leaves no
   -- mark, so that the store never succeeds.
-  unfoldable serve_read_exclusive : (p luck : ℕ) → Access → Machine S → Served (Option ℕ)
+  unfoldable pub serve_read_exclusive : (p luck : ℕ) → Access → Machine S → Served (Option ℕ)
   unfolding serve_read
   serve_read_exclusive p luck x m =
       cond (not (is_shared x)) (serve_read p x false m)
         (cond (chip.watches x.address.val) (serve_read p x true m)
           (cond (eqb (luck % 2) 0) (Served.answer none m) (serve_read p x false m)))
 
-  unfoldable serve_write_exclusive : (p : ℕ) → Access → ℕ → Machine S → Served (Option Bool)
+  unfoldable pub serve_write_exclusive : (p : ℕ) → Access → ℕ → Machine S → Served (Option Bool)
   serve_write_exclusive p x v m =
       cond (is_shared x && not (chip.watches x.address.val && holds_mark (block_of x) (processor m p)))
         (Served.answer (some false) m)
@@ -191,7 +191,7 @@ module _ {S : Type 0} (chip : Chip S) where
               (after_store p x after)))
           none m (chip.device.write (Requester.processor p) x v m.world))
 
-  unfoldable serve : (p luck : ℕ) → (q : Request) → Machine S → Served (Answer q)
+  unfoldable pub serve : (p luck : ℕ) → (q : Request) → Machine S → Served (Answer q)
   unfolding serve_read serve_write serve_read_exclusive serve_write_exclusive
   serve p luck (Request.read x) m = serve_read p x false m
   serve p luck (Request.write x v) m = serve_write p x v m
@@ -213,21 +213,23 @@ module _ {S : Type 0} (chip : Chip S) where
 
   -- ## Interrupts
 
+  -- What the processors from number `p` on are asked now, and what arrived since they last looked.
+  unfoldable pub hear : S → (p : ℕ) → List Processor → List Processor
+  hear s p [] = []
+  hear s p (q ∷ rest) =
+      let now : ℕ = 2 * chip.device.lines p s + cond (chip.urgent p s) 1 0 in
+      record q {
+        asked = now; arrived = bit_or q.arrived (bit_xor now (bit_and now q.asked));
+      } ∷ hear s (suc p) rest
+
   -- Note which interrupts are asked for now.
   unfoldable pub listen : Machine S → Machine S
-  listen m = record m { processors = go 0 m.processors }
-    where
-      go : ℕ → List Processor → List Processor
-      go p [] = []
-      go p (q ∷ rest) =
-          let now : ℕ = 2 * chip.device.lines p m.world + cond (chip.urgent p m.world) 1 0 in
-          record q {
-            asked = now; arrived = bit_or q.arrived (bit_xor now (bit_and now q.asked));
-          } ∷ go (suc p) rest
+  unfolding hear
+  listen m = record m { processors = hear m.world 0 m.processors }
 
   -- Hand a processor what arrived. An interrupt that is still asked for counts again once its
   -- handler has ended.
-  unfoldable deliver : Arch → Processor → Core → Core
+  unfoldable pub deliver : Arch → Processor → Core → Core
   deliver a q c =
       let lines : ℕ = q.asked / 2 in
       let again : ℕ = bit_xor lines (bit_and lines c.system.interrupts.active) in
@@ -235,19 +237,19 @@ module _ {S : Type 0} (chip : Chip S) where
       let c2 : Core = cond (eqb (q.arrived % 2) 1) (Outside.nmi_line a c1) c1 in
       cond q.woken (Outside.event c2) c2
 
-  abbrev received : Processor → Processor
+  abbrev pub received : Processor → Processor
   received q = record q { arrived = 0; woken = false }
 
   -- ## Moves
 
   -- What a program comes to, up to its next request.
-  unfoldable settle : (start : Core) → Prog (Unit × Core) → Running
+  unfoldable pub settle : (start : Core) → Prog (Unit × Core) → Running
   settle start (done r) = Running.between r.1
   settle start (ask q k) = Running.within start (ask q k)
   settle start (ends (Exit.stuck why)) = Running.stopped why
   settle start (ends (Exit.fault f kept)) = Running.stopped Unknown.not_modelled
 
-  unfoldable go_on : (p luck : ℕ) → (start : Core) → Prog (Unit × Core) → Machine S → Machine S
+  unfoldable pub go_on : (p luck : ℕ) → (start : Core) → Prog (Unit × Core) → Machine S → Machine S
   unfolding settle serve
   go_on p luck start (ask q k) m = elim (serve p luck q m) [
     | Served.answer a after ↦ update p (λ x. record x { running = settle start (k a) }) after
@@ -280,7 +282,7 @@ module _ {S : Type 0} (chip : Chip S) where
           ]
       ]
 
-  abbrev stop_all : Machine S → Machine S
+  abbrev pub stop_all : Machine S → Machine S
   stop_all m = record m {
     processors = each_other (List.length m.processors) 0
       (λ q. record q { running = Running.stopped Unknown.not_modelled }) m.processors;
@@ -314,7 +316,7 @@ module _ {S : Type 0} (chip : Chip S) where
       told after r = record after { world = chip.device.served n r after.world }
 
   -- The timer counts in whatever state its processor is between two instructions.
-  unfoldable tick_once : Arch → (secure : Bool) → Running → Running
+  unfoldable pub tick_once : Arch → (secure : Bool) → Running → Running
   tick_once a secure r = elim r [
     | Running.between c ↦ Running.between (Outside.tick a secure c)
     | Running.waiting c ↦ Running.waiting (Outside.tick a secure c)

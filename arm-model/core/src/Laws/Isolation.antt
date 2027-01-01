@@ -1,0 +1,276 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- A processor's move leaves the registers of every other processor as they were. They meet only in
+-- memory and devices, in marks, and in events and interrupts, which a processor takes in when it
+-- starts its next step.
+from Prim.Native.Nat use suc, zero, ℕ
+use ArmM.Base.List
+use ArmM.Exception.Priority
+use ArmM.Step
+use ArmM.World.Board
+from ArmM.World.Board use Chip, Choice, Machine, Processor, Running
+from ArmM.Machine.Prog use Prog, Unknown, ask, done, ends
+from ArmM.Machine.Request use Access, Answer, Request
+from ArmM.Machine.Sem use Implementation
+from ArmM.State.Core use Core
+from ArmM.World.Device use Reply
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, true, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+-- ## Lists of processors
+
+pub nth-replace_other : {A : Type 0} (l : List A) (p q : ℕ) (x d : A) → ¬ (p ≡ q)
+    → List.nth (List.replace l p x) q d ≡ List.nth l q d
+unfolding List.nth List.replace
+nth-replace_other [] p q x d h = refl
+nth-replace_other (a ∷ l) zero zero x d h = absurd (h refl)
+nth-replace_other (a ∷ l) zero (suc q) x d h = refl
+nth-replace_other (a ∷ l) (suc p) zero x d h = refl
+nth-replace_other (a ∷ l) (suc p) (suc q) x d h =
+    nth-replace_other l p q x d λ e. h (ap suc e)
+
+-- What processor `q` is doing.
+abbrev pub doing : List Processor → ℕ → Running
+doing l q = (List.nth l q (Board.fresh Running.off)).running
+
+keeps-each_other : (skipped here : ℕ) (f : Processor → Processor) (l : List Processor) (q : ℕ)
+    → ((x : Processor) → (f x).running ≡ x.running)
+    → doing (Board.each_other skipped here f l) q ≡ doing l q
+unfolding List.nth Board.each_other
+keeps-each_other skipped here f [] q h = refl
+keeps-each_other skipped here f (x ∷ l) zero h = go (eqb here skipped)
+  where
+    go : (b : Bool) → (cond b x (f x)).running ≡ x.running
+    go true = refl
+    go false = h x
+keeps-each_other skipped here f (x ∷ l) (suc q) h = keeps-each_other skipped (suc here) f l q h
+
+module _ {S : Type 0} (chip : Chip S) (p : ℕ) where
+  -- All but processor `p` do in the second list what they do in the first.
+  abbrev pub Kept : (l k : List Processor) → Type 0
+  Kept l k = (q : ℕ) → ¬ (p ≡ q) → doing k q ≡ doing l q
+
+  abbrev pub Undisturbed : (m n : Machine S) → Type 0
+  Undisturbed m n = Kept m.processors n.processors
+
+  still : (l : List Processor) → Kept l l
+  still l q h = refl
+
+  then : {l k j : List Processor} → Kept l k → Kept k j → Kept l j
+  then f g q h = g q h ∙ f q h
+
+  replaced : (l : List Processor) (x : Processor) → Kept l (List.replace l p x)
+  replaced l x q h = ap (λ y. y.running) (nth-replace_other l p q x _ h)
+
+  loses : (b : Bool) (x : Processor) → (Board.lose_mark b x).running ≡ x.running
+  loses b x = go x.mark
+    where
+      go : (o : Option ℕ)
+          → (elim o as (λ _. Processor) [
+              | none ↦ x
+              | some _ ↦ record x { mark = none; woken = x.woken || b }
+            ]).running ≡ x.running
+      go none = refl
+      go (some _) = refl
+
+  loses_of : (b : ℕ) (x : Processor) → (Board.lose_mark_of b x).running ≡ x.running
+  loses_of b x = go (Board.holds_mark b x)
+    where
+      go : (c : Bool) → (cond c (Board.lose_mark true x) x).running ≡ x.running
+      go true = loses true x
+      go false = refl
+
+  stored : (who : ℕ) (a : Access) (m : Machine S) → Undisturbed m (Board.after_store chip who a m)
+  stored who a m q h =
+      keeps-each_other who 0 _ m.processors q (loses_of (Board.block_of chip a))
+
+  -- ## Serving a request
+
+  unfoldable pub Fine : {A : Type 0} → Machine S → Board.Served chip A → Type 0
+  Fine m r = elim r [
+    | Board.Served.answer a after ↦ Undisturbed m after
+    | Board.Served.again after ↦ Undisturbed m after
+    | Board.Served.abandoned after ↦ Undisturbed m after
+    | Board.Served.unknown ↦ Unit
+  ]
+
+  answered : {A : Type 0} (m : Machine S) (a : A) (after : Machine S)
+      → Undisturbed m after → Fine m (Board.Served.answer a after)
+  unfolding Fine
+  answered m a after h = h
+
+  from_device_fine : {A B : Type 0} (good : A → Machine S → Board.Served chip B) (refused : B)
+      (m : Machine S) (r : Reply A × S)
+      → ((a : A) (after : Machine S) → Undisturbed m after → Fine m (good a after))
+      → Fine m (Board.from_device chip good refused m r)
+  unfolding Fine Board.from_device
+  from_device_fine good refused m (Reply.answers a, s) h = h a _ (still m.processors)
+  from_device_fine good refused m (Reply.refuses, s) h = still m.processors
+  from_device_fine good refused m (Reply.stalls, s) h = still m.processors
+  from_device_fine good refused m (Reply.unmodelled, s) h = tt
+
+  from_coprocessor_fine : {A B : Type 0} (good : A → B) (refused : B) (m : Machine S)
+      (r : Reply A × S) → Fine m (Board.from_coprocessor chip good refused m r)
+  unfolding Fine Board.from_coprocessor
+  from_coprocessor_fine good refused m (Reply.answers a, s) = still m.processors
+  from_coprocessor_fine good refused m (Reply.refuses, s) = still m.processors
+  from_coprocessor_fine good refused m (Reply.stalls, s) = still m.processors
+  from_coprocessor_fine good refused m (Reply.unmodelled, s) = tt
+
+  either : {A : Type 0} {m : Machine S} (b : Bool) (x y : Board.Served chip A)
+      → Fine m x → Fine m y → Fine m (cond b x y)
+  either true x y f g = f
+  either false x y f g = g
+
+  either_machine : (m : Machine S) (b : Bool) (x y : Machine S)
+      → Undisturbed m x → Undisturbed m y → Undisturbed m (cond b x y)
+  either_machine m true x y f g = f
+  either_machine m false x y f g = g
+
+  read_fine : (x : Access) (marks : Bool) (m : Machine S) → Fine m (Board.serve_read chip p x marks m)
+  unfolding Board.serve_read
+  read_fine x marks m = from_device_fine _ _ m _ λ v after h. answered m _ _
+      (either_machine m marks _ after (then h (replaced after.processors _)) h)
+
+  write_fine : (x : Access) (v : ℕ) (m : Machine S) → Fine m (Board.serve_write chip p x v m)
+  unfolding Board.serve_write
+  write_fine x v m = from_device_fine _ _ m _ λ _ after h. answered m _ _ (then h (stored p x after))
+
+  write_exclusive_fine :
+      (x : Access) (v : ℕ) (m : Machine S) → Fine m (Board.serve_write_exclusive chip p x v m)
+  unfolding Board.serve_write_exclusive
+  write_exclusive_fine x v m = either _ _ _ (answered m _ m (still m.processors))
+      (from_device_fine _ _ m _ λ _ after h. answered m _ _
+        (either_machine m (Board.is_shared x) _ _
+          (then (then h (stored p x after)) (replaced (Board.after_store chip p x after).processors _))
+          (then h (stored p x after))))
+
+  pub serve_fine : (luck : ℕ) (q : Request) (m : Machine S) → Fine m (Board.serve chip p luck q m)
+  unfolding Board.serve Board.serve_read_exclusive
+  serve_fine luck (Request.read x) m = read_fine x false m
+  serve_fine luck (Request.write x v) m = write_fine x v m
+  serve_fine luck (Request.read_exclusive x) m =
+      either _ _ _ (read_fine x false m) (either _ _ _ (read_fine x true m)
+        (either _ _ _ (answered m _ m (still m.processors)) (read_fine x false m)))
+  serve_fine luck (Request.write_exclusive x v) m = write_exclusive_fine x v m
+  serve_fine luck Request.clear_exclusive m = answered m _ m (still m.processors)
+  serve_fine luck (Request.barrier which option) m = answered m _ m (still m.processors)
+  serve_fine luck Request.send_event m =
+      answered m _ _ λ q h. keeps-each_other p 0 _ m.processors q (λ x. refl)
+  serve_fine luck (Request.any bound) m = answered m _ m (still m.processors)
+  serve_fine luck (Request.unknown r usual) m = answered m _ m (still m.processors)
+  serve_fine luck (Request.unknown_float r usual) m = answered m _ m (still m.processors)
+  serve_fine luck (Request.coprocessor secure op crd) m = from_coprocessor_fine _ _ m _
+  serve_fine luck (Request.to_coprocessor secure op values) m = from_coprocessor_fine _ _ m _
+  serve_fine luck (Request.from_coprocessor secure op count) m = from_coprocessor_fine _ _ m _
+
+  -- ## A move
+
+  go_on_fine : (luck : ℕ) (start : Core) (rest : Prog (Unit × Core)) (m : Machine S)
+      → Undisturbed m (Board.go_on chip p luck start rest m)
+  unfolding Fine Board.go_on
+  go_on_fine luck start (done r) m = replaced m.processors _
+  go_on_fine luck start (ends e) m = replaced m.processors _
+  go_on_fine luck start (ask q k) m = go (Board.serve chip p luck q m) (serve_fine luck q m)
+    where
+      go : (r : Board.Served chip (Answer q)) → Fine m r
+          → Undisturbed m (elim r as (λ _. Machine S) [
+              | Board.Served.answer a after ↦
+                Board.update chip p (λ x. record x { running = Board.settle chip start (k a) }) after
+              | Board.Served.again after ↦ after
+              | Board.Served.abandoned after ↦
+                Board.update chip p (λ x. record x { running = Running.waiting start }) after
+              | Board.Served.unknown ↦
+                Board.update chip p
+                  (λ x. record x { running = Running.stopped Unknown.not_modelled }) m
+            ])
+      go (Board.Served.answer a after) h = then h (replaced after.processors _)
+      go (Board.Served.again after) h = h
+      go (Board.Served.abandoned after) h = then h (replaced after.processors _)
+      go Board.Served.unknown h = replaced m.processors _
+
+  -- Noting which interrupts are asked for changes nothing else.
+  hears : (s : S) (here : ℕ) (l : List Processor) (q : ℕ)
+      → doing (Board.hear chip s here l) q ≡ doing l q
+  unfolding List.nth Board.hear
+  hears s here [] q = refl
+  hears s here (x ∷ l) zero = refl
+  hears s here (x ∷ l) (suc q) = hears s (suc here) l q
+
+  heard : (m : Machine S) → Undisturbed m (Board.listen chip m)
+  unfolding Board.listen
+  heard m q h = hears m.world 0 m.processors q
+
+  runs : (luck : ℕ) (m : Machine S) → Undisturbed m (Board.run_processor chip p luck m)
+  unfolding Board.run_processor
+  runs luck m = go (Board.processor m p).running
+    where
+      i : Implementation
+      i = chip.processor p
+      then_core : Core → Core
+      then_core = Board.deliver chip i.arch (Board.processor m p)
+      wakes : (c : Core) (o : Option Priority.Exception)
+        → Undisturbed m (elim o as (λ _. Machine S) [
+          | none ↦ Board.update chip p
+            (λ x. record (Board.received chip x) { running = Running.waiting c }) m
+          | some _ ↦ Board.update chip p
+            (λ x. record (Board.received chip x) { running = Running.between c })
+            (record m { world = chip.coprocessors.abandoned p m.world })
+        ])
+      wakes c none = replaced m.processors _
+      wakes c (some _) = replaced m.processors _
+      go : (r : Running) → Undisturbed m (elim r as (λ _. Machine S) [
+          | Running.off ↦ m
+          | Running.stopped _ ↦ m
+          | Running.within start rest ↦ Board.go_on chip p luck start rest m
+          | Running.between c0 ↦
+            let c : Core = then_core c0 in
+            Board.update chip p
+              (λ x. record (Board.received chip x) { running = Board.settle chip c (Step.step i c) }) m
+          | Running.waiting start ↦
+            let c : Core = then_core start in
+            let now : ℕ = Priority.execution_priority i.arch c.system c.regs in
+            elim (Priority.preempts i.arch c.system now) [
+              | none ↦ Board.update chip p
+                (λ x. record (Board.received chip x) { running = Running.waiting c }) m
+              | some _ ↦ Board.update chip p
+                (λ x. record (Board.received chip x) { running = Running.between c })
+                (record m { world = chip.coprocessors.abandoned p m.world })
+            ]
+        ])
+      go Running.off = still m.processors
+      go (Running.stopped _) = still m.processors
+      go (Running.within start rest) = go_on_fine luck start rest m
+      go (Running.between c) = replaced m.processors _
+      go (Running.waiting start) =
+          let c : Core = then_core start in
+          wakes c (Priority.preempts i.arch c.system
+            (Priority.execution_priority i.arch c.system c.regs))
+
+  -- Whatever processor `p` does in a move, the others stay at the same point of their programs, with
+  -- the same registers.
+  pub run-undisturbed : (luck : ℕ) (m : Machine S)
+      → Undisturbed m (Board.move chip (Choice.run p luck) m)
+  unfolding Board.move
+  run-undisturbed luck m = then (runs luck m) (heard (Board.run_processor chip p luck m))
+
+  -- The same holds for a tick of its timers, an event for it, and the loss of its mark.
+  pub tick-undisturbed : (secure : Bool) (m : Machine S)
+      → Undisturbed m (Board.move chip (Choice.tick p secure) m)
+  unfolding Board.move
+  tick-undisturbed secure m = then (replaced m.processors _) (heard 
+        (Board.update chip p
+          (λ x. record x { running = Board.tick_once chip (chip.processor p).arch secure x.running })
+          m))
+
+  pub event-undisturbed : (m : Machine S) → Undisturbed m (Board.move chip (Choice.event p) m)
+  unfolding Board.move
+  event-undisturbed m = then (replaced m.processors _) (heard 
+        (Board.update chip p (λ x. record x { woken = true }) m))
+
+  pub lose-undisturbed : (m : Machine S) → Undisturbed m (Board.move chip (Choice.lose p) m)
+  unfolding Board.move
+  lose-undisturbed m = then (replaced m.processors _) (heard 
+        (Board.update chip p (Board.lose_mark true) m))

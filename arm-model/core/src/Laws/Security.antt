@@ -9,13 +9,13 @@ from ArmM.Machine.Request use Access, Request
 use ArmM.Machine.Memory
 from ArmM.Machine.Memory use Origin, Verdict
 from ArmM.Machine.Prog use Fault
-from ArmM.Machine.Sem use Implementation, Sem, call, fail, pure, when, ◌>>=◌, ◌>>◌
+from ArmM.Machine.Sem use Implementation, Sem, call, fail, pure, when, ◌>>=◌
 use ArmM.Machine.Protection
 use ArmM.Machine.Prog
 from ArmM.State.Core use Core
 from std.Bool use Bool, cond, false, true, not, ◌&&◌
 from std.Option use Option, none, some
-from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+from std.Path use refl, ◌≡◌
 
 -- The accesses among the requests are Non-secure ones.
 abbrev pub Outside : Request → Type 0
