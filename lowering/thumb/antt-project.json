@@ -2,9 +2,14 @@
   "name": "ThumbLowering",
   "mounts": {
     "ArmM": "../../arm-model/core",
-    "Wasm": "../../.deps/rattle-wasm/model",
+    "RattleDenotation": "../../.deps/rattle-semantics/denotation",
+    "RattleIeee": "../../.deps/rattle-semantics/ieee",
+    "RattleIntegers": "../../.deps/rattle-semantics/integers",
+    "RattleLanguage": "../../.deps/rattle-semantics/language",
+    "RattleMemory": "../../.deps/rattle-semantics/memory",
+    "RattleTrees": "../../.deps/rattle-semantics/trees",
     "native": "../../.deps/antt-lib/native",
     "std": "../../.deps/antt-lib"
   },
-  "native-extensions": ["nat"]
+  "native-extensions": ["nat", "char", "string"]
 }

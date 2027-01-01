@@ -22,7 +22,7 @@ use ThumbLowering.Assembly
 from ThumbLowering.Ground use Ground, Here, core_of
 from ThumbLowering.Reaching use reads, writes
 from ThumbLowering.World use Places, World, covers, goes_on, serve
-from Wasm.Memory use read_number, write_number
+from ThumbLowering.Bytes use read_number, write_number
 from std.Bool use Bool, cond, false, true
 from std.Option use some
 from std.Path use refl, ◌≡◌

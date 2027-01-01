@@ -2,81 +2,95 @@
 
 How a verified Rattle program becomes code for a Cortex-M processor, and what is proved of that code. The state of the work is in the [README](../README.md).
 
-## The route: through WebAssembly
+## The route
 
 ```
-Rattle → MIR → WebAssembly → Thumb → bytes in flash
-         └ proved: rattle-wasm ┘└ proved here ┘
+Rattle → MIR → commands → Thumb → bytes in flash
+         └──── proved here ────┘
 ```
 
-[`rattle-wasm`](https://github.com/by77er/rattle-wasm) already compiles Rattle's MIR, for whole programs, and proves that the WebAssembly keeps what was verified of the program. WebAssembly is a small language of 32-bit addresses, 32- and 64-bit numbers and structured control, and has an exact model. So only the second half is new, and its proof never mentions Rattle.
+MIR is the language that Rattle's compiler lowers to and that its proofs are about. The lowering takes it straight to Thumb, in two parts that share one small language.
 
-| | Through WebAssembly | Straight from MIR |
-|---|---|---|
-| What is left to prove | some 60 instructions | layouts, aggregates, calls, atomics and the linker again, 50,000 lines in `rattle-wasm` |
-| Whole programs | as soon as the second half covers the instructions | last |
-| Code | slower: values pass through a frame in memory, and every access is checked | could be better |
+1. **Statements to commands.** A command computes with 32-bit words, and means a function of memory's bytes. This part knows MIR's types, layouts and memory, and no instruction.
+2. **Commands to Thumb.** One proof against [`arm-model`](../../arm-model) covers every command. This part knows registers, encodings and the processor, and nothing of MIR.
 
-The aim is what can be proved first, and speed later. Later work can improve the second half without touching the first.
+Control flow, which is structured in MIR, is compiled directly: a block's end or a loop's start is an address, and an `exit` is a jump to it.
+
+The split follows Rattle's own [bootstrap backend](https://github.com/anthropics/rattle/blob/main/bootstrap/BACKEND.md), which compiles whole programs to x86-64 this way with a proof. Its text can't be reused here: it is written for 64-bit words and for the target `x86_64`, down to the memory relation.
 
 ## The theorem
 
-For a module `m` that compiles to an image, a processor of the Arm model that starts at the image's entry, and any devices:
+For a MIR body, a processor of the Arm model at the start of its code, and memory that holds what MIR's memory and locals hold:
 
-> If WebAssembly's own run of `m` ends, then the processor gets, in some number of steps, to where that ending belongs: past the code with the same result, or at the place for a trap. On the way it has touched the same device registers, in the same order, with the same widths and values, and its memory holds what the module's memory holds.
+> For every number `k`, either the processor makes at least `k` steps without going wrong, or it gets to an end that MIR can get to as well: past the code, at the target of an `exit`, returned with MIR's value, or at the place for MIR's kind of abort. At each of them memory holds what MIR's memory and locals hold then. Or else MIR itself can fault, which a verified program can't.
 
-- **The processor is the whole model**, `ArmM.Step.step`: it fetches halfwords from memory, decodes them and checks every access. Nothing is said of an abstract assembly language in the statement.
+- **The processor is the whole model,** `ArmM.Step.step`. It fetches halfwords from memory, decodes them and checks every access. The statement mentions no abstract assembly language.
 - **It never faults and never does what the architecture leaves open.** Both would end the model's run, and the theorem says that the run goes on.
-- **All behaviours are covered.** With one processor and no interrupts, the model has one run for given device answers.
-- With the first half: what MIR can't do, the processor doesn't do.
-
-A run that never ends, as most firmware has, needs a statement of its own: for any number of steps, what the processor has touched is the beginning of what the module touches. It follows from the same simulation if each round of a loop takes at least one step. It is the next theorem after the first slices.
+- **Endless programs are covered.** Most firmware never returns. Then the theorem holds for every `k`, so the processor goes on for ever without going wrong. Once device registers are in, what it has touched is at every point what MIR may have touched.
+- **The direction is the right one.** What the processor does, MIR can do. So what was proved of the MIR holds of the chip, as far as the model is right.
 
 ## What can be observed
 
 A Linux process is observed by its system calls and its exit status. A bare chip has neither. What counts here is:
 
 1. the list of accesses to device registers, each with its address, width and value, in order;
-2. how the program ends, if it does: returned or trapped.
+2. how the program ends, if it does: returned or aborted, and how.
 
-Registers, memory and time don't count. A device may answer a read with anything, and its answer may depend on all that was touched before. [`platform`](../../platform) gives Rattle the same accesses as calls of its platform, one call for each. In WebAssembly they are calls of imported functions, and here each becomes one load or store of that width.
+Registers, memory and time don't count. A device may answer a read with anything, and its answer may depend on all that was touched before. [`platform`](../../platform) gives Rattle the same accesses as calls of its platform, and here each becomes one load or store of that width.
+
+## The width of a pointer
+
+Rattle's semantics take the target as a parameter: layouts, `usize`, memory and the bounds on addresses follow its pointer size. So does the lowering. It takes any little-endian target with 32- or 64-bit pointers, and the theorem is about that target's MIR.
+
+| Programs verified for | Work with this lowering | Cost |
+|---|---|---|
+| `x86_64-linux`, the only target that Rattle's compiler has today | yes, if they use nothing of Linux | `usize` and pointers take 8 bytes, and arithmetic on `usize` takes two instructions or more |
+| a 32-bit target | yes, once Rattle's compiler has one | none |
+
+Either way an address that exists is below 2^32, because the blocks of MIR's memory lie in the chip's RAM. That is a premise of the theorem, which startup code has to meet.
+
+**What Rattle needs for a 32-bit target.** Read from its source at commit `3237c1496`, and not built:
+
+- **The compiler** knows one target. Its name is in `compiler/resolve`, what `cfg` answers in `compiler/syntax/expand`, the limits on a type's size in `compiler/limits`, and the target, the system calls and the loader of the final statement (`IsVerified`) in the prover. These are small changes, and a patch for them would live in this repository.
+- **`core` can stay as it is.** Its crate has no `#![targets]` line, so its goals already hold for a 32-bit `usize`. The exceptions are functions that ask for the host fact `Has64BitPointers`: the 64-bit atomics, and those with a `usize` or `isize` constant that needs 64 bits. A program links only the items of the standard library that its own crates reach, so they cost nothing until something uses them.
+
+**64-bit atomics.** `core` offers `AtomicU64` and `AtomicI64` and doesn't use them itself. On a 32-bit target `max_atomic_size` is 4, so Rattle's type checker refuses them there, as Rust has none for these chips. For a program with 64-bit pointers they can't be refused, since every `AtomicUsize` is one. While one core runs with interrupts off, two loads or two stores are one step to everything that can look. With interrupts they need a short masked section, and with the second core a hardware lock. Each of these is a later step with its own proof.
 
 ## The code
 
 | Thing | Where it lives |
 |---|---|
-| Locals and the operand stack | 8 bytes each in a frame in memory, at a fixed offset from R11 |
-| The module's memory | one range of RAM, from the address in R10; R9 holds its size |
-| Scratch | R0 to R7, never across two WebAssembly instructions |
+| A local | in the frame, as the bytes of its type's layout, at a fixed offset from R11 |
+| MIR's memory | where MIR says: a block has the same addresses on the chip |
+| Scratch | R0 to R7, never across two statements |
 | SP | not used by compiled code, so it stays ready for interrupts |
-| A trap | a jump to one address |
+| An abort | a jump to one address for each kind |
 
-- **Bounds are checked**, as WebAssembly says. The first half proves that a module made from a verified program never fails the check, so a later version can leave it out.
-- The frame's layout is known when compiling, so there is no stack at run time but that of calls.
+- Locals in memory make the slow part of the code. Keeping them in registers is a later pass, and doesn't change the theorem.
+- No access is checked at run time. Verified MIR makes no wrong one, and the theorem says nothing where MIR faults.
 - All code is Thumb for the Main Extension (Armv7-M, Armv8-M Mainline). Cortex-M0 and M23 lack some of the encodings.
 
 ## Order of work
 
-1. **Code without calls:** constants, locals, sums, products, comparisons, loads and stores, blocks, loops, branches. It is what `rattle-wasm`'s first compiler makes of a MIR body without calls, so the two theorems join into one from MIR to Thumb.
-2. **Device registers**, one load or store each.
-3. **Calls**, and the rest of the integer instructions.
-4. **Whole modules:** globals, tables, data, growth of memory. Then `rattle-wasm`'s theorem about whole programs applies.
-5. **The chip:** the same run on `ArmM.World.Board` with the RP2350's memory map, startup code, and a bootable image.
-6. Interrupts, and the second core.
+1. **Bodies without calls:** integers, `bool`s and pointers, loads and stores, conditions, blocks, loops, `exit`, `return` and aborts.
+2. **Device registers,** one load or store each, and the list of them in the theorem.
+3. **Functions:** calls, arguments, results, frames and the check for room, and then generic functions by copies.
+4. **The rest of the values:** structs, enums and arrays, which are bytes too, the other operators, `switch`, storage on the stack, statics and tables.
+5. **Whole programs:** the claim of Rattle's verdict, `IsVerified`, carried to the chip.
+6. **The chip:** the same run on `ArmM.World.Board` with the RP2350's memory map, startup code, and a bootable image.
+7. Interrupts, and the second core.
 
-## What changes, and what is left out
+## What is left out
 
 | Topic | Here |
 |---|---|
-| **64-bit atomics** | One core without interrupts runs one thing at a time, so plain loads and stores do. With a second core they need a lock or `LDREXD`, which a Cortex-M33 doesn't have. |
-| **Atomic fetches** | The same. Later they are loops of `LDREX` and `STREX`, which retry when another core interferes. |
-| **Threads** | None, as in `rattle-wasm`. |
-| **Linux's system calls** | None. A program that makes one needs a host that refuses it. |
-| **Floats** | Later. The chip's floats are 32-bit, so `f64` needs routines. |
-| **`usize`** | `rattle-wasm` starts from programs verified for x86-64, where `usize` has 64 bits. Such programs run on the chip, with 64-bit arithmetic on addresses. Programs verified for a 32-bit target need the first half for that target, which is separate work. |
+| **Atomic fetches** | With one core and no interrupts, a load and a store. Later a loop of `LDREX` and `STREX`, which retries when another core interferes. |
+| **Threads, mapping, Linux's system calls** | None. A target that lacks them makes the type checker refuse programs with them. |
+| **Floats** | Later. The RP2350's are 32-bit, so `f64` needs routines or its coprocessor. |
+| **Vectors, 128-bit integers** | Later, as routines. |
 
 ## What it rests on
 
-- The Arm model says what the processor does. It was written without Arm's full manual and compared with simulators only ([arm-model](../../arm-model/README.md)).
-- WebAssembly's model is not trusted in the joined theorem: it stands on both sides and cancels out.
+- The Arm model says what the processor does. What it was compared with is in [its README](../../arm-model/README.md).
+- Rattle's semantics say what MIR means, and its compiler makes the MIR. They are Rattle's own trusted base.
 - The proofs use the Arm model's definitions in a few modules (`Ground`, `Steps`, `Reaching`, `Effects`). If a rule of the model changes, only those follow.

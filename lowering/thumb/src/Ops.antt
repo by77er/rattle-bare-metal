@@ -26,7 +26,7 @@ from ThumbLowering.Ground use Ground, Here, core_of, narrow_fetched, wide_fetche
 from ThumbLowering.Reaching use covered
 from ThumbLowering.Steps use meaning, past, steps, trying
 from ThumbLowering.World use Places, World, covers, serve
-from Wasm.Memory use read_number, write_number
+from ThumbLowering.Bytes use read_number, write_number
 from native.Bool use leb, leb-eq-false_iff, leb-eq-true_iff
 from std.Bool use Bool, cond, false, true, ◌||◌
 from std.List use List, [], ◌∷◌
@@ -166,7 +166,7 @@ abbrev pub stored : World → Word → Word → World
 stored w at v = record w { bytes = write_number w.bytes at.val 4 v.val }
 
 -- From just before an instruction, of which `next` is the address of the one after it.
-abbrev effect : Op → Here → World → Here × World
+abbrev pub effect : Op → Here → World → Here × World
 effect op x w = elim op [
   | pair p d m ↦ (after_pair x p d m, w)
   | byte o d n ↦ (after_byte x o d n, w)

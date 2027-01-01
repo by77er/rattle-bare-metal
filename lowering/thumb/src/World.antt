@@ -8,7 +8,7 @@ from ArmM.Machine.Request use Access, Request
 use ArmM.Machine.Sem
 from ArmM.Machine.Sem use Implementation, Sem, went
 from ArmM.State.Core use Core
-from Wasm.Memory use read_number, write_number
+from ThumbLowering.Bytes use read_number, write_number
 from native.Bool use leb
 from std.Bool use Bool, cond, true, ◌&&◌
 from std.List use List, ◌∷◌

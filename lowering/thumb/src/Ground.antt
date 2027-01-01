@@ -1,6 +1,6 @@
 -- SPDX-License-Identifier: Apache-2.0
 -- What compiled code needs of the processor that it runs on, and that it finds its next instruction.
-from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌^◌, ◌≤◌
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
 use ArmM.Base.Bits
 from ArmM.Base.Bits use Word
 use ArmM.Base.List
@@ -20,7 +20,7 @@ from ArmM.State.Regs use Flags, General, Regs
 from ArmM.State.System use System
 use ArmM.Step
 from ThumbLowering.World use Area, Places, World, covers, goes_on, serve
-from Wasm.Memory use read_number
+from ThumbLowering.Bytes use read_number
 from std.Bool use Bool, false, true, not, ◌&&◌
 from std.Logic use ◌⊎◌
 from std.Option use none, some
@@ -81,7 +81,7 @@ module _ (i : Implementation) (system : System) (regs : Regs) where
     -- The processor has the large instruction set, and lets loads and stores be unaligned.
     pub mainline : is_mainline i.arch ≡ true
     pub unaligned : List.has (Banked.at system.configuration regs.secure) 3 ≡ false
-    pub code_fits : places.code.end ≤ 2 ^ 32
+    pub code_fits : places.code.end < 2 ^ 32
     pub ram_fits : places.ram.end ≤ 2 ^ 32
     -- Nothing is both code and memory for data.
     pub apart : (places.code.end ≤ places.ram.start) ⊎ (places.ram.end ≤ places.code.start)

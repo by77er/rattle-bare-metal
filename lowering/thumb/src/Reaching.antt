@@ -14,7 +14,7 @@ from ArmM.State.Regs use Regs
 from ThumbLowering.Ground use Ground, Here, core_of
 from ThumbLowering.World use Area, Places, World, covers, goes_on, serve
 from ThumbLowering.Known use both_true
-from Wasm.Memory use read_number, write_number
+from ThumbLowering.Bytes use read_number, write_number
 from native.Bool use leb, leb-eq-true_iff
 from std.Bool use Bool, false, true, not, ◌&&◌
 from std.Logic use ◌⊎◌

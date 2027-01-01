@@ -1,5 +1,6 @@
 -- SPDX-License-Identifier: Apache-2.0
--- WebAssembly to Thumb, with its proof against the model of Cortex-M processors.
+-- Rattle's MIR to Thumb, with its proof against the model of Cortex-M processors.
+pub mod Bytes
 pub mod World
 pub mod Ground
 pub mod Steps
