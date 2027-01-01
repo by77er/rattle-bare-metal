@@ -1,0 +1,54 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Entry points for running the watchdog alone, through its registers. It is nothing once it has
+-- fired, as it is on the chip, and then every access stops.
+from Prim.Native.Nat use ℕ, ◌%◌
+use RP2350.Registers as Chip
+use RP2350Devices.Face
+use RP2350Devices.Machines.Watchdog
+from RP2350Devices.Machines.Watchdog use Watchdog
+use RP2350Devices.Registers.Watchdog as Registers
+from RP2350Devices.Registers.Watchdog use Beside
+from native.Bool use eqb
+from std.Bool use false
+from std.Option use Option, none, some
+
+pub record State : Type 0 where
+  pub watchdog : Option Watchdog
+  pub beside : Beside
+
+-- 2 ^ 32 stands for a stop. `paused` is the bit of noise that loses a tick while a debugger could
+-- have halted a processor, and `selected` that a block would be reset by one that fires.
+pub record Entry : Type 0 where
+  pub initial : State
+  pub tick : (paused : ℕ) → State → State
+  pub read : (offset : ℕ) → State → ℕ × State
+  pub write : (selected address value : ℕ) → State → ℕ × State
+  pub known : State → ℕ
+
+pub entry : Entry
+entry = record {
+  initial = record { watchdog = some Watchdog.initial; beside = Registers.initial };
+  tick = λ p s. elim s.watchdog [
+    | none ↦ s
+    | some x ↦ record s {
+      watchdog = Registers.settled (Watchdog.tick (Registers.paused (eqb p 1) s.beside) x);
+    }
+  ];
+  read = λ o s. elim s.watchdog [
+    | none ↦ (0x100000000, s)
+    | some x ↦ elim (Face.reads (Registers.face false) o (s.beside, x)) [
+      | none ↦ (0x100000000, s)
+      | some r ↦ (r.0, record { beside = r.1.0; watchdog = Registers.settled r.1.1 })
+    ]
+  ];
+  write = λ sel a v s. elim s.watchdog [
+    | none ↦ (0x100000000, s)
+    | some x ↦
+        elim (Face.writes (Registers.face (eqb sel 1)) (Chip.way_of a) (a % 0x1000) v
+          (s.beside, x)) [
+            | none ↦ (0x100000000, s)
+            | some r ↦ (0, record { beside = r.0; watchdog = Registers.settled r.1 })
+          ]
+  ];
+  known = λ s. elim s.watchdog [ none ↦ 0 | some _ ↦ 1 ];
+}

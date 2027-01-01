@@ -1,0 +1,130 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- The registers of the watchdog (12.9). Beside the counter stand the bits that pause it for a
+-- debugger, the reason for the last reset that it made, and eight words that a reset leaves alone.
+from Peripherals.Words use bit, field, flag
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌
+from RP2350.Registers use Way
+use RP2350Devices.Block
+from RP2350Devices.Face use Face
+use RP2350Devices.Machines.Watchdog
+from RP2350Devices.Machines.Watchdog use Cause, Input, Order, Watchdog
+from native.Bool use eqb
+from std.Bool use Bool, cond, not, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+
+-- The eight scratch words, to which only a program itself gives a meaning.
+pub record Eight : Type 0 where
+  pub w0 : ℕ
+  pub w1 : ℕ
+  pub w2 : ℕ
+  pub w3 : ℕ
+  pub w4 : ℕ
+  pub w5 : ℕ
+  pub w6 : ℕ
+  pub w7 : ℕ
+
+abbrev pub empty : Eight
+empty = record { w0 = 0; w1 = 0; w2 = 0; w3 = 0; w4 = 0; w5 = 0; w6 = 0; w7 = 0 }
+
+pub record Beside : Type 0 where
+  -- Bits 26 to 24 of CTRL: which debuggers pause it. All three are set after a reset.
+  pub pauses : ℕ
+  pub reason : Option Cause  -- of the last reset that it made, and none since power-up
+  pub scratch : Eight
+
+abbrev pub initial : Beside
+initial = record { pauses = 7; reason = none; scratch = empty }
+
+-- ## Words
+
+-- CTRL, without the bit that fires it, which clears itself and so always reads as 0. The time left
+-- is read only.
+abbrev control : Beside → Watchdog → ℕ
+control b s = flag s.on 0x40000000 + b.pauses * 0x1000000 + s.left
+
+-- REASON: bit 1 for one that the program itself fired, bit 0 for one whose time ran out.
+abbrev pub reason : Beside → ℕ
+reason b = elim b.reason [ none ↦ 0 | some c ↦ elim c [ Cause.asked ↦ 2 | Cause.time_is_up ↦ 1 ] ]
+
+-- Whether a tick is lost now. A device can't see that a debugger has halted a processor, so while
+-- any of the three bits is set, let either happen.
+abbrev pub paused : (noise : Bool) → Beside → Bool
+paused noise b = noise && not (eqb b.pauses 0)
+
+-- What a chip keeps of a watchdog: nothing once it has fired, because nobody says what becomes of
+-- one that resets nothing, and nothing in the model can be reset by one yet.
+abbrev pub settled : Watchdog → Option Watchdog
+settled s = elim s.fired [ none ↦ some s | some _ ↦ none ]
+
+-- ## Reading
+
+-- LOAD is write only, and what a read of it gives isn't said.
+unfoldable pub read : (offset : ℕ) → Beside → Watchdog → Option (ℕ × List Order)
+read o b s = Block.at o [
+  (0x00, gives (control b s)),
+  (0x08, gives (reason b)),
+  (0x0c, gives b.scratch.w0),
+  (0x10, gives b.scratch.w1),
+  (0x14, gives b.scratch.w2),
+  (0x18, gives b.scratch.w3),
+  (0x1c, gives b.scratch.w4),
+  (0x20, gives b.scratch.w5),
+  (0x24, gives b.scratch.w6),
+  (0x28, gives b.scratch.w7),
+]
+  where
+    gives : ℕ → Option (ℕ × List Order)
+    gives v = some (v, [])
+
+-- ## Writing
+
+-- A 1 in bit 31 fires it at once. What that means in a write that clears or flips bits isn't said.
+abbrev fires : Way → (value : ℕ) → Option (List Order)
+fires w v =
+    cond (not (bit v 31)) (some [])
+      (elim w [ Way.put ↦ some [ Order.trigger ] | Way.raise ↦ some [ Order.trigger ] | _ ↦ none ])
+
+-- `selected` says that a reset of some block would follow a watchdog that fires. Until the model
+-- can reset anything, a write that leaves such a watchdog on, or fired, stops it.
+module _ (selected : Bool) where
+  unfoldable pub write : Way → (offset value : ℕ) → Beside → Watchdog → Option (Beside × List Order)
+  write w o v b s = Block.at o [
+    (0x00,
+        let new : ℕ = Block.stored w 0x47000000 (control b s) v in
+          elim (fires w v) [
+            | none ↦ none
+            | some l ↦
+                Block.only_if (not (selected && (bit new 30 || bit v 31)))
+                  (some (record b { pauses = field new 24 3 }, Order.switch (bit new 30) ∷ l))
+          ]),
+    -- Write only, so what a write that sets, clears or flips its bits loads isn't said.
+    (0x04, Block.plainly w (some (b, [ Order.load (field v 0 24) ]))),
+    (0x08, some (b, [])),  -- read only
+    (0x0c, keeps (record b.scratch { w0 = kept b.scratch.w0 })),
+    (0x10, keeps (record b.scratch { w1 = kept b.scratch.w1 })),
+    (0x14, keeps (record b.scratch { w2 = kept b.scratch.w2 })),
+    (0x18, keeps (record b.scratch { w3 = kept b.scratch.w3 })),
+    (0x1c, keeps (record b.scratch { w4 = kept b.scratch.w4 })),
+    (0x20, keeps (record b.scratch { w5 = kept b.scratch.w5 })),
+    (0x24, keeps (record b.scratch { w6 = kept b.scratch.w6 })),
+    (0x28, keeps (record b.scratch { w7 = kept b.scratch.w7 })),
+  ]
+    where
+      kept : ℕ → ℕ
+      kept old = Block.stored w 0xffffffff old v
+
+      keeps : Eight → Option (Beside × List Order)
+      keeps e = some (record b { scratch = e }, [])
+
+  unfoldable inputs : List Order → List Input
+  inputs [] = []
+  inputs (o ∷ rest) = Input.order o ∷ inputs rest
+
+  pub face : Face Watchdog.machine Beside
+  unfolding read write
+  face = record {
+    before = [];
+    read = λ o b s. elim (read o b s) [ none ↦ none | some r ↦ some (r.0, inputs r.1) ];
+    write = λ w o v b s. elim (write w o v b s) [ none ↦ none | some r ↦ some (r.0, inputs r.1) ];
+  }

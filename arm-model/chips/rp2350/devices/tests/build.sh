@@ -1,7 +1,8 @@
 #!/bin/sh
 # SPDX-License-Identifier: Apache-2.0
-# Compiles the chip with its devices to JavaScript, which `run.js` runs, and the PIO, the DMA,
-# the PWM, the ADC, an SPI and an I2C block alone for `pio.js`, `dma.js`, `pwm.js`, `adc.js`, `spi.js` and `i2c.js`.
+# Compiles the chip with its devices to JavaScript, which `run.js` runs, and the PIO, the DMA, the PWM,
+# the ADC, the watchdog, an SPI and an I2C block alone for `pio.js`, `dma.js`, `pwm.js`, `adc.js`,
+# `watchdog.js`, `spi.js` and `i2c.js`.
 set -eu
 cd "$(dirname "$0")"
 mkdir -p ../out
@@ -19,3 +20,5 @@ antt print --standalone src/I2c.antt entry |
   python3 -I ../../../../tools/to_js.py ../out/i2c.js DeviceTests.I2c.entry
 antt print --standalone src/Adc.antt entry |
   python3 -I ../../../../tools/to_js.py ../out/adc.js DeviceTests.Adc.entry
+antt print --standalone src/Watchdog.antt entry |
+  python3 -I ../../../../tools/to_js.py ../out/watchdog.js DeviceTests.Watchdog.entry

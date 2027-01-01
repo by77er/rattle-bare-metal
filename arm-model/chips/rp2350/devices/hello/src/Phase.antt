@@ -16,6 +16,7 @@ use RP2350Devices.Machines.Adc
 use RP2350Devices.Machines.Dma.Controller
 use RP2350Devices.Machines.Pio.Blocks
 use RP2350Devices.Machines.Pwm.Block as Pwms
+use RP2350Devices.Machines.Watchdog
 use RP2350Devices.Pll
 use RP2350Devices.Registers.Adc as AdcRegisters
 use RP2350Devices.Registers.Dma as DmaRegisters
@@ -23,6 +24,7 @@ use RP2350Devices.Registers.I2c as I2cRegisters
 use RP2350Devices.Registers.Pio as PioRegisters
 use RP2350Devices.Registers.Pwm as PwmRegisters
 use RP2350Devices.Registers.Spi as SpiRegisters
+use RP2350Devices.Registers.Watchdog as WatchdogRegisters
 use RP2350Devices.Ticks
 use RP2350Devices.Timer
 use RP2350Devices.Uart
@@ -185,6 +187,8 @@ build m s d = record {
     i2c1 = I2cRegisters.fresh;
     adc = Adc.initial;
     adc_beside = AdcRegisters.initial;
+    watchdog = some Watchdog.initial;
+    watchdog_beside = WatchdogRegisters.initial;
   };
   ports = Ports.all;
 }

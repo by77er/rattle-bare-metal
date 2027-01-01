@@ -37,6 +37,8 @@ from RP2350Devices.Machines.Pio.Unit use Pio
 use RP2350Devices.Machines.Pwm.Block as Pwms
 from RP2350Devices.Machines.Pwm.Block use Pwm
 use RP2350Devices.Machines.Pwm.Slice
+use RP2350Devices.Machines.Watchdog
+from RP2350Devices.Machines.Watchdog use Watchdog
 use RP2350Devices.Pins
 from RP2350Devices.Pins use Pins, Signal
 use RP2350Devices.Pll
@@ -49,6 +51,7 @@ from RP2350Devices.Registers.Pio use Gates
 use RP2350Devices.Registers.Pwm as PwmRegisters
 use RP2350Devices.Registers.Spi as SpiRegisters
 from RP2350Devices.Registers.Spi use Spi
+use RP2350Devices.Registers.Watchdog as WatchdogRegisters
 use RP2350Devices.Resets
 from RP2350Devices.Resets use Name, Resets
 use RP2350Devices.Ticks
@@ -88,6 +91,9 @@ pub record Devices : Type 0 where
   pub i2c1 : I2c
   pub adc : Adc
   pub adc_beside : AdcRegisters.Beside
+  -- Nothing once it has fired, because nobody says what a watchdog does that resets nothing.
+  pub watchdog : Option Watchdog
+  pub watchdog_beside : WatchdogRegisters.Beside
 
 abbrev pub initial : Devices
 initial = record {
@@ -111,6 +117,8 @@ initial = record {
   i2c1 = I2cRegisters.fresh;
   adc = Adc.initial;
   adc_beside = AdcRegisters.initial;
+  watchdog = some Watchdog.initial;
+  watchdog_beside = WatchdogRegisters.initial;
 }
 
 -- ## Resets
@@ -280,6 +288,7 @@ pub data Place : Type 0 where
   dma : Place
   pwm : Place
   adc i2c0 i2c1 spi0 spi1 : Place
+  watchdog : Place
   missing : Place  -- not modelled
 
 unfoldable pub place : (address : ℕ) → Place
@@ -306,8 +315,9 @@ place a =
                                         cond (eqb b 0x10026) Place.i2c1 (
                                           cond (eqb b 0x10020) Place.spi0 (
                                             cond (eqb b 0x10022) Place.spi1 (
-                                              cond (eqb b 0x10028) Place.adc
-                                                Place.missing)))))))))))))))))))))
+                                              cond (eqb b 0x10028) Place.adc (
+                                                cond (eqb b 0x10036) Place.watchdog
+                                                  Place.missing))))))))))))))))))))))
 
 -- The reset that a place has to have left before it can be used.
 abbrev needs : Place → Option Name
@@ -330,6 +340,7 @@ needs = elim [
   | Place.i2c1 ↦ some Name.i2c1
   | Place.spi0 ↦ some Name.spi0
   | Place.spi1 ↦ some Name.spi1
+  -- The watchdog, like the clocks and the tick generators, has none in the controller.
   | _ ↦ none
 ]
 
@@ -343,6 +354,7 @@ admits who x p = x.to_secure && elim p [
   | Place.clocks ↦ strict
   | Place.ticks ↦ strict
   | Place.crystal ↦ strict
+  | Place.watchdog ↦ strict
   | Place.pll_sys ↦ strict
   | Place.pll_usb ↦ strict
   | _ ↦ true
@@ -511,6 +523,18 @@ unfoldable pub adc_cycles : (count : ℕ) → Devices → Adc → Adc
 unfolding Adc.cycle
 adc_cycles zero d s = s
 adc_cycles (suc n) d s = adc_cycles n d (Adc.cycle (adc_noise d / 2 ^ 8) (adc_shows d) s)
+
+-- ## The watchdog
+
+-- One bit of its own: whether a tick is lost now, for a debugger that may have halted a processor.
+abbrev watchdog_noise : Devices → Bool
+watchdog_noise d = List.has d.pins.noise 2560
+
+-- Which blocks a watchdog that fires would reset: `RESETS.WDSEL`, and `PSM.WDSEL` and the power
+-- manager's, which aren't modelled at all. Nothing in the model can reset a processor yet, so
+-- `Resets.write` takes no mask but 0 and this is always false.
+abbrev watchdog_selects : Devices → Bool
+watchdog_selects d = not (eqb d.resets.watched 0)
 
 -- ## The DMA
 
@@ -758,6 +782,13 @@ module _ (crystal_hertz : ℕ) where
     | Place.adc ↦
         reading (λ r. record d { adc_beside = r.0; adc = r.1 })
           (Face.reads (AdcRegisters.face (adc_noise d)) o (d.adc_beside, d.adc))
+    | Place.watchdog ↦ elim d.watchdog [
+      | none ↦ none
+      | some x ↦
+          reading
+            (λ r. record d { watchdog_beside = r.0; watchdog = WatchdogRegisters.settled r.1 })
+            (Face.reads (WatchdogRegisters.face (watchdog_selects d)) o (d.watchdog_beside, x))
+    ]
     | Place.pwm ↦
         reading (λ r. record d { pwm_gates = r.0; pwm = r.1 })
           (Face.reads (PwmRegisters.face (pwm_noise d)) o (d.pwm_gates, d.pwm))
@@ -835,6 +866,13 @@ module _ (crystal_hertz : ℕ) where
     | Place.adc ↦
         writing (λ r. record d { adc_beside = r.0; adc = r.1 })
           (Face.writes (AdcRegisters.face (adc_noise d)) w o v (d.adc_beside, d.adc))
+    | Place.watchdog ↦ elim d.watchdog [
+      | none ↦ none
+      | some x ↦
+          writing
+            (λ r. record d { watchdog_beside = r.0; watchdog = WatchdogRegisters.settled r.1 })
+            (Face.writes (WatchdogRegisters.face (watchdog_selects d)) w o v (d.watchdog_beside, x))
+    ]
     | Place.pwm ↦
         writing (λ r. record d { pwm_gates = r.0; pwm = r.1 })
           (Face.writes (PwmRegisters.face (pwm_noise d)) w o v (d.pwm_gates, d.pwm))
@@ -932,10 +970,20 @@ module _ (crystal_hertz : ℕ) where
     ticks = Ticks.cycle d.ticks;
     timer0 = ticked Name.timer0 d.ticks.timer0 d.timer0;
     timer1 = ticked Name.timer1 d.ticks.timer1 d.timer1;
+    watchdog = cond (Ticks.ticks_now d.ticks.watchdog) counted d.watchdog;
   })
     where
       ticked : Name → Ticks.Generator → Timer → Timer
       ticked n g t = tick_if (ready n d && not t.counts_system && Ticks.ticks_now g) t
+
+      -- It has no reset of its own, so only its generator holds it up.
+      counted : Option Watchdog
+      counted = elim d.watchdog [
+        | none ↦ none
+        | some s ↦
+            WatchdogRegisters.settled
+              (Watchdog.tick (WatchdogRegisters.paused (watchdog_noise d) d.watchdog_beside) s)
+      ]
 
   -- Whether SPI's clock, clk_peri, has a cycle with this one of clk_sys. It must not be the faster one
   -- (12.3.4.4), so it has one at most. If it is the same clock, it has one for sure.

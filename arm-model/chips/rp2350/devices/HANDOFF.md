@@ -16,7 +16,7 @@ Model **every device of the RP2350 except its RISC-V cores**, with nothing left 
 
 ## What is done
 
-All of it is on `main`, and everything passes: 988 declarations in `src`, 459 in `hello`, 26 in `tests`, 330 in `peripherals`, and 325 in `lowering/rp2350`, which builds on this. What each theorem says is in [`README.md`](README.md).
+All of it is on `main`, and everything passes: 1025 declarations in `src`, 459 in `hello`, 29 in `tests`, 330 in `peripherals`, and 325 in `lowering/rp2350`, which builds on this. What each theorem says is in [`README.md`](README.md).
 
 | Device | State machine | Registers | Proved | Version |
 |---|---|---|---|---|
@@ -27,20 +27,23 @@ All of it is on `main`, and everything passes: 988 declarations in `src`, 459 in
 | SPI (Arm PL022) | `arm-model/peripherals/src/Pl022` | `src/Registers/Spi.antt` | every word that a master sends arrives | unreleased |
 | I2C (DesignWare) | `arm-model/peripherals/src/DwI2c` | `src/Registers/I2c.antt` | all that a master signals is heard | unreleased |
 | ADC | `src/Machines/Adc.antt` | `src/Registers/Adc.antt` | one sample in exactly 96 cycles | unreleased |
+| Watchdog | `src/Machines/Watchdog.antt` | `src/Registers/Watchdog.antt` | fires on time, never before, and never at all if loaded in time | unreleased |
 
 "Unreleased" is on purpose: they stand beside breaking changes of `arm-model` that have no version yet. Release them together, and add the lines to [`tags.sh`](../../../../tags.sh) then. The owner pushes the tags.
 
 ## What is in progress
 
-The branch **`rp2350-devices/watchdog`** has one commit on top of `main`: `src/Machines/Watchdog.antt`. The watchdog counts and fires there, with three theorems (`not_before`, `on_time`, `never`), all accepted. It has no registers yet and isn't connected. The always-on timer is only designed. Both designs are at the end of this file.
+The watchdog is done and connected: machine, registers, `tests/watchdog.js`, and every check green. It has no reset in the controller, so `hello` only had to name its two new fields of `Devices`. What is still open there: a watchdog that has fired turns unknown and stops the model, and `Resets.write` takes no set of blocks for it to reset. Lifting that is the work described under ["What a firing watchdog still needs"](#what-a-firing-watchdog-still-needs).
 
-**The one thing to do next:** take that branch, write `src/Registers/Watchdog.antt`, connect it, and do the always-on timer.
+The always-on timer is only designed, in ["Design: the always-on timer"](#design-the-always-on-timer) at the end of this file. The design of the watchdog is there too, and the model follows it.
+
+**The one thing to do next:** the always-on timer (12.10, registers in 6.4).
 
 ## What is left, in order
 
 The order is by what real programs need most. Sections are those of the datasheet.
 
-1. **Watchdog** (12.9) and **always-on timer** (12.10, registers in 6.4).
+1. The **always-on timer** (12.10, registers in 6.4).
 2. **Flash and PSRAM** through the XIP cache (4.4) and the QMI (12.14), with the cache's own memory, streaming and maintenance. `RP2350.Bus` in `..` has flash as plain memory so far, and stops in the windows that go round the cache.
 3. **Boot RAM** (4.3), **ACCESSCTRL** (10.6), the **bus fabric's** priorities and counters (2.1), and the **pins of bank 1**: QSPI and USB (9).
 4. **Chip-level resets** (7.3), the **power-on state machine** (7.4), **power-on reset and brownout** (7.6), the **power manager** (6.2, 6.4) with the **regulator** (6.3), **ROSC** (8.3), **LPOSC** (8.4), the **glitch detector** (10.9).
@@ -52,13 +55,18 @@ The order is by what real programs need most. Sections are those of the datashee
 
 Not part of this, since they belong to the processors and the model in [`..`](..): the double-precision coprocessor, the rest of the SIO, the boot ROM, debugging, sleep and time.
 
-### What chip-level resets need from the core
+### What a firing watchdog still needs
 
-**This is in the core now:** `Device.holds` and `Choice.restart`, as [the model's handoff](../../../HANDOFF.md#what-to-know-before-you-change-something) says. What follows was written before that.
+The core can reset a processor: `Device.holds p` says that processor `p` is held in reset, `Choice.restart p luck` makes that take effect, and a later one lets it start again with any values in its registers. [The model's handoff](../../../HANDOFF.md#what-to-know-before-you-change-something) is the current word on it, under "How a device resets a processor"; read that before using it. Everything else, such as the SIO, a device can reset itself, because it works on the whole `World Devices`.
 
-Nothing in `arm-model/core` lets a device reset a processor. `Device` could get `resets : (p : ℕ) → S → Bool`, with a processor at `Running.off` for as long as that holds, and then a choice that starts it from the ROM with anything in the registers that a reset leaves alone. Everything else, such as the SIO, a device can reset itself, because it works on the whole `World Devices`.
+What is missing is above it, in the proofs. A watchdog that can fire breaks what `lowering/rp2350/src/Happenings.antt` says every move keeps (`Kept`: blocks stay out of their resets), and the same in `hello/src/Stays.antt`. Both then need to know that the watchdog is off. Until that is carried through, the model stays as it is now:
 
-A watchdog that can fire breaks what `lowering/rp2350/src/Happenings.antt` says every move keeps (`Kept`: blocks stay out of their resets), and the same in `hello/src/Stays.antt`. Both then need to know that the watchdog is off. Until all that is there, let the model stop where a watchdog that could reset something is switched on. Nothing outside this folder has to change for that.
+- `Resets.write` takes no set of blocks for the watchdog to reset but the empty one (`RESETS.WDSEL`, offset 4). A check in `write_place` for the resets would disturb `hello` and `lowering/rp2350` instead, which is why it sits in `Resets.write`.
+- `PSM.WDSEL` (0x40018008) and the power manager's `WDSEL` (offset 0x30) aren't modelled at all, so a program that touches them stops the model anyway.
+- `Registers.Watchdog.face` takes `selected`, which `Devices.watchdog_selects` reads off `RESETS.WDSEL`. A write that would leave a watchdog that resets something on, or fired, stops the model. With the above, `selected` is always false today; the check is there for the day it isn't.
+- A watchdog that has fired turns unknown (`Devices.watchdog : Option Watchdog`, through `Registers.Watchdog.settled`), because nobody says what one does that resets nothing.
+
+So the work is: let the three `WDSEL` registers take blocks, strengthen `Kept` and `Stays` with "the watchdog is off, or resets nothing", and then let a firing watchdog hold the processors and restart them.
 
 ## The shape of a device
 
@@ -69,7 +77,7 @@ A watchdog that can fire breaks what `lowering/rp2350/src/Happenings.antt` says 
 - **The registers** are a `RP2350Devices.Face.Face machine Beside`: a read gives a word and a list of inputs, and a write a new `Beside` and a list of inputs. `Beside` holds what only the registers need, such as interrupt masks. `Face.reads` and `Face.writes` run the inputs, so that a theorem about the machine holds on the chip.
 - **Small theorems** about the machine alone, as in the table above.
 
-`src/Machines/Adc.antt` with `src/Registers/Adc.antt` is the smallest whole example. Commit `f7c22b2` shows everything that adding it touched.
+`src/Machines/Watchdog.antt` with `src/Registers/Watchdog.antt` is the smallest whole example, and `src/Machines/Adc.antt` with `src/Registers/Adc.antt` the smallest that proves something about timing. Commit `f7c22b2` shows everything that adding the ADC touched, a reset among it.
 
 ## Adding a device, step by step
 
@@ -81,7 +89,7 @@ A watchdog that can fire breaks what `lowering/rp2350/src/Happenings.antt` says 
    - its cycle in `after_system`, or in `after_reference` for clk_ref
    - its interrupts in `lines` (3.2), its requests in `offer` (12.6.4.1) and its pins in `signals` (9.4)
    - in `may_leave`, whether it needs its clock to leave its reset
-3. Pick bits of `pins.noise` that nobody uses. In use are 0 to 63, 64 to 447 (PIO), 448 to 1023 (DMA), 1024 to 1535 (PWM), 1536 to 1664 (SPI), 2048 to 2175 (I2C) and 2304 to 2463 (ADC). **Begin at 2560.**
+3. Pick bits of `pins.noise` that nobody uses. In use are 0 to 63, 64 to 447 (PIO), 448 to 1023 (DMA), 1024 to 1535 (PWM), 1536 to 1664 (SPI), 2048 to 2175 (I2C), 2304 to 2463 (ADC) and 2560 to 2815 (the watchdog, of which only 2560 is used). **Begin at 2816.**
 4. If it has a reset, give it a name in `src/Resets.antt` and mend `hello`:
    - put the reset's number at the **end** of `spares` in `hello/src/Facts.antt`, since other proofs go by position
    - one more `off.1…` in the list for `system_cycle` in `hello/src/Stays.antt`
@@ -115,7 +123,7 @@ tools/check-all.sh
 tools/check-all.sh --no-cache     # the verdict that counts, because AnTT trusts its cache
 
 ./build.sh                        # check, then compile the chip and the tests to JavaScript in out/
-for t in pio pwm dma spi i2c adc; do node tests/$t.js 5 & done; wait
+for t in pio pwm dma spi i2c adc watchdog; do node tests/$t.js 5 & done; wait
 examples/build.sh                 # with clang, ld.lld and llvm-objcopy
 git checkout hello/src/Image.antt # which that writes, and another LLVM may write differently
 ```
@@ -170,15 +178,9 @@ Read the figures too, with `pdftoppm`: for timing they often say more than the t
 - This work owns this folder and `arm-model/peripherals`. Look at who uses what you change, above all `lowering/rp2350`.
 - Commit messages are one line in the style of `git log`. A release bumps the version in `README.md` by the rules there.
 
-## Design: the watchdog
+## The watchdog, as built
 
-Base 0x400d8000, Secure and privileged processors only, no reset in the reset controller. Its tick is the generator `watchdog` in `Ticks`, which already runs.
-
-- `Beside` holds the three bits that pause it for a debugger, all 1 after a reset, the reason for the last reset, and eight scratch words.
-- `CTRL`: trigger (bit 31, clears itself), on (30), pauses (26 to 24), and the time left (23 to 0, read only). `LOAD` is write only. `REASON`: forced (1), timer (0).
-- Which devices a reset reaches is set elsewhere: `RESETS.WDSEL`, `PSM.WDSEL` (0x40018008) and the power manager's `WDSEL` (offset 0x30). Until the core can reset a processor, refuse any write that leaves the watchdog on, or fired, with something selected. `RESETS.WDSEL` is the odd one, because a check in `write_place` for the resets would disturb `hello` and `lowering/rp2350`. So let `Resets.write` refuse a mask that isn't 0 for now.
-- Where a debugger halts a processor isn't visible to a device. While a pause bit is set, let any tick get lost, by a bit of `noise`.
-- A watchdog that fired with nothing selected: nobody says what it does then, so make it unknown (`Option`, as for SPI's `port`).
+Base 0x400d8000, block 0x10036 in `place`, Secure and privileged processors only, no reset in the reset controller, and its tick comes from the generator `watchdog` in `Ticks`. The registers are `src/Registers/Watchdog.antt` and what they do is in [`README.md`](README.md#the-watchdog-and-what-is-proved-of-it); what is open and what stops is in [`docs/COVERAGE.md`](docs/COVERAGE.md). What is still held back, and why, is above under ["What a firing watchdog still needs"](#what-a-firing-watchdog-still-needs).
 
 ## Design: the always-on timer
 

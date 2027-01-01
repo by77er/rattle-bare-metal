@@ -1,6 +1,6 @@
 # Devices of the RP2350
 
-What a program needs to start the chip, tell the time, switch pins and talk over a wire: clocks, resets, GPIO, timers, UARTs, SPI, I2C, the ADC, the PIO, the DMA and PWM, as models that the chip in [`..`](..) can run with. Each device is a module of its own, and the chip's model is left as it is.
+What a program needs to start the chip, tell the time, switch pins and talk over a wire: clocks, resets, GPIO, timers, UARTs, SPI, I2C, the ADC, the watchdog, the PIO, the DMA and PWM, as models that the chip in [`..`](..) can run with. Each device is a module of its own, and the chip's model is left as it is.
 
 With them come proofs: about a small program in machine code that boots, prints a line and blinks an LED, about a program of the PIO that sends over a serial line, about copies and paced transfers by the DMA, about the waveforms of PWM, and about what is heard over SPI and I2C.
 
@@ -97,6 +97,20 @@ Both I2C blocks are Synopsys' [DesignWare controller](../../../peripherals/src/D
 
 **Tested:** [`tests/adc.js`](tests/adc.js) runs 11 cases through the registers, among them the examples of the datasheet. In [`adc.s`](examples/adc.s) processor 0 lights GPIO 25 whenever an input is over the middle.
 
+## The watchdog, and what is proved of it
+
+[`Watchdog`](src/Machines/Watchdog.antt) counts down the ticks that were loaded, fires when they run out, and can be fired by the program itself. Beside it stand the bits that pause it for a debugger, the reason for the last reset it made, and the eight scratch words that a reset leaves alone.
+
+**Proved** there, for every number of ticks and every pattern of pauses:
+
+- `not_before`: after any ticks of which fewer were counted than were loaded, it is still at work, and exactly as many are left as were counted.
+- `on_time`: it fires with the very tick that the load promised, neither sooner nor later.
+- `never`: a program that loads it again, each time before that tick, is never stopped by it, however many rounds it plays.
+
+Which blocks a watchdog that fires would reset is set outside it, in `RESETS.WDSEL` and in two registers of blocks that aren't modelled. Nothing in the model can reset a processor yet, so `Resets.write` takes no blocks there, and a watchdog that has fired turns unknown, which stops the model: nobody says what one does that resets nothing.
+
+**Tested:** [`tests/watchdog.js`](tests/watchdog.js) runs 13 cases through the registers, tick by tick.
+
 ## The first program, and what is proved of it
 
 [`hello.s`](examples/hello.s) is 90 instructions long. It switches the crystal on, brings the processor to 150 MHz through the PLL, sets up the timer, UART 0 on GPIO 0 and the LED on GPIO 25, sends `Hello, RP2350`, and then changes the LED every 500000 ticks of the timer.
@@ -135,6 +149,7 @@ node tests/pwm.js 20
 node tests/spi.js 20
 node tests/i2c.js 5
 node tests/adc.js 20
+node tests/watchdog.js 20
 BY_CYCLE=1 node tests/run.js out/pio.bin 1 12 0    # after examples/build.sh
 DMA=1 BY_CYCLE=1 node tests/run.js out/dma.bin 1 12 0
 MOVES=60000 DMA=1 BY_CYCLE=1 node tests/run.js out/pwm.bin 1 1 99
@@ -147,4 +162,4 @@ MOVES=40000 ADC=1 node tests/run.js out/adc.bin 1 1 9999
 
 ## Version
 
-0.2.0, for this folder as a whole, by [the rules of this repository](../../../../README.md#versioning). It needs `arm-model` 0.2 and `arm-model/peripherals` 0.1. The DMA, PWM, SPI, I2C and the ADC came after it and have no version yet, as they stand beside changes of `arm-model` that have none either. Licence: Apache-2.0. Nothing of the datasheet is copied.
+0.2.0, for this folder as a whole, by [the rules of this repository](../../../../README.md#versioning). It needs `arm-model` 0.2 and `arm-model/peripherals` 0.1. The DMA, PWM, SPI, I2C, the ADC and the watchdog came after it and have no version yet, as they stand beside changes of `arm-model` that have none either. Licence: Apache-2.0. Nothing of the datasheet is copied.
