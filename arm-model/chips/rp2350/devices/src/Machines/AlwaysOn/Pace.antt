@@ -1,0 +1,108 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- How the always-on timer (12.10) turns cycles of its source clock into its own ticks. A tick takes
+-- `divisor` cycles, in units of a 65536th of one, and `left` is what of that is still to run. Every
+-- cycle takes a whole one off, and every tick puts a period back, so that nothing is rounded away
+-- and the count never drifts from the clock, however long it runs.
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from native.Bool use ltb, ltb-eq-false_iff, ltb-eq-true_iff
+from native.Nat use add-mul
+from std.Bool use Bool, cond, false, true
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+-- One cycle, in the units that `divisor` and `left` are counted in.
+abbrev pub one : ℕ
+one = 0x10000
+
+pub record Pace : Type 0 where
+  pub divisor : ℕ
+  pub left : ℕ
+
+-- The cycle that comes is the one that ticks: less than a whole cycle is left before it.
+abbrev pub due : Pace → Bool
+due s = ltb s.left one
+
+unfoldable pub next : Pace → Pace
+next s =
+    cond (due s) (record s { left = s.left + s.divisor - one }) (record s { left = s.left - one })
+
+-- ## Its time
+
+unfoldable pub later : ℕ → Pace → Pace
+later zero s = s
+later (suc n) s = later n (next s)
+
+unfoldable pub ticks : ℕ → Pace → ℕ
+ticks zero s = 0
+ticks (suc n) s = cond (due s) 1 0 + ticks n (next s)
+
+-- What a period has to be for the count to mean anything. A divisor under two cycles is refused by
+-- the registers, and nothing else can put `left` a whole period or more away from the next tick.
+pub record Sound (s : Pace) : Type 0 where
+  pub divisor : 2 * one ≤ s.divisor
+  pub left : s.left < s.divisor
+
+-- What one cycle does, in numbers.
+pub record Turned (s t : Pace) (given : ℕ) : Type 0 where
+  pub sound : Sound t
+  pub divisor : t.divisor ≡ s.divisor
+  pub time : t.left + one ≡ s.left + given * s.divisor
+
+pub turns : (s : Pace) → Sound s → Turned s (next s) (cond (due s) 1 0)
+unfolding next
+turns s ok = go (due s) refl
+  where
+    go : (b : Bool)
+        → ltb s.left one ≡ b
+        → Turned s
+            (cond b
+              (record s { left = s.left + s.divisor - one })
+              (record s { left = s.left - one }))
+            (cond b 1 0)
+    go true e =
+        let soon : s.left < one = (ltb-eq-true_iff s.left one).0 e in
+        record {
+          sound = record { divisor = ok.divisor; left = omega (soon, ok.divisor) };
+          divisor = refl;
+          time = omega (soon, ok.divisor);
+        }
+    go false e =
+        let far : one ≤ s.left = (ltb-eq-false_iff s.left one).0 e in
+        record {
+          sound = record { divisor = ok.divisor; left = omega (far, ok.left) };
+          divisor = refl;
+          time = omega far;
+        }
+
+-- After `n` cycles of the source, of which `ticks n s` ticked, exactly that many whole periods have
+-- gone by since the cycle before the first of them, to the exact 65536th of a cycle. So the time
+-- that the ticks stand for and the time that the cycles stand for never part by a whole period.
+pub no_drift :
+    (n : ℕ) (s : Pace) → Sound s → (later n s).left + one * n ≡ s.left + ticks n s * s.divisor
+unfolding later ticks
+no_drift zero s ok = omega
+no_drift (suc n) s ok =
+    let t = turns s ok in
+    let all = no_drift n (next s) t.sound in
+    let more : ticks (suc n) s * s.divisor
+        ≡ cond (due s) 1 0 * s.divisor + ticks n (next s) * s.divisor =
+      add-mul (cond (due s) 1 0) (ticks n (next s)) s.divisor in
+    let kept = ap (λ p. ticks n (next s) * p) t.divisor in omega (all, t.time, more, kept)
+
+pub still_sound :
+    (n : ℕ) (s : Pace) → Sound s → Sound (later n s) × ((later n s).divisor ≡ s.divisor)
+unfolding later
+still_sound zero s ok = (ok, refl)
+still_sound (suc n) s ok =
+    let t = turns s ok in
+    let (sound, same) = still_sound n (next s) t.sound in (sound, same ∙ t.divisor)
+
+-- The same as bounds: the time that the ticks stand for is never a whole period away from the time
+-- that the cycles stand for, however many of them have gone by.
+pub steady : (n : ℕ) (s : Pace)
+    → Sound s
+    → (ticks n s * s.divisor < one * n + s.divisor) × (one * n < ticks n s * s.divisor + s.divisor)
+steady n s ok =
+    let all = no_drift n s ok in
+    let (sound, same) = still_sound n s ok in
+    let near : (later n s).left < s.divisor = rw same at sound.left in
+    (omega (all, near), omega (all, ok.left))

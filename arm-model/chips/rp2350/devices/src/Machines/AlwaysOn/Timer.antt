@@ -1,0 +1,214 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- The always-on timer (12.10): a clock of 64 bits that counts milliseconds off the low-power
+-- oscillator, off clk_ref or off a pin, with one alarm. Its registers (6.4) are not written yet, and
+-- nor are the pin as a source and the correction by a pulse each second: orders that ask for either
+-- stop the model, so that nothing rests on a guess about them.
+use ArmM.Base.List
+from Peripherals.Machine use Machine
+from Peripherals.Words use only_if
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌^◌
+use RP2350Devices.Machines.AlwaysOn.Pace
+from RP2350Devices.Machines.AlwaysOn.Pace use one
+from native.Bool use leb, leb-eq-false_iff
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.Option use Option, none, some
+from std.Path use refl, ◌≡◌
+
+pub data Source : Type 0 where
+  slow : Source  -- the low-power oscillator, some 32 kHz
+  reference : Source  -- clk_ref, which the crystal drives
+  pin : Source  -- a thousand pulses a second on a pin, which isn't modelled yet
+
+abbrev pub same : Source → Source → Bool
+same a b = elim a [
+  | slow ↦ elim b [ slow ↦ true | _ ↦ false ]
+  | reference ↦ elim b [ reference ↦ true | _ ↦ false ]
+  | pin ↦ elim b [ pin ↦ true | _ ↦ false ]
+]
+
+abbrev pub span : ℕ
+span = 2 ^ 64
+
+pub record Timer : Type 0 where
+  pub running : Bool
+  pub time : ℕ  -- milliseconds, 64 bits
+  pub start : ℕ  -- what a start or a clear loads, 64 bits
+  pub clearing : Bool  -- a clear that the next cycle of either clock takes over
+  pub alarm : ℕ  -- 64 bits
+  pub armed : Bool
+  pub rang : Bool
+  pub slow_divisor : ℕ  -- cycles of the oscillator in a tick, in 65536ths of one
+  pub reference_divisor : ℕ  -- the same of clk_ref
+  pub source : Source  -- which drives it now
+  pub asked : Source  -- which it has been told to use
+  pub second : Bool  -- a pulse each second on a pin corrects the count
+  pub level : Bool  -- what the chosen pin last showed
+  pub left : ℕ  -- until the next tick, in the same 65536ths
+
+-- 32.768 kHz to the nearest 65536th of a cycle, and 12 MHz exactly. What 6.4 gives these registers
+-- after a reset has still to be read there.
+abbrev pub slow_period : ℕ
+slow_period = 32 * one + 50332
+
+abbrev pub reference_period : ℕ
+reference_period = 12000 * one
+
+abbrev pub initial : Timer
+initial = record {
+  running = false;
+  time = 0;
+  start = 0;
+  clearing = false;
+  alarm = 0;
+  armed = false;
+  rang = false;
+  slow_divisor = slow_period;
+  reference_divisor = reference_period;
+  source = Source.slow;
+  asked = Source.slow;
+  second = false;
+  level = false;
+  left = slow_period;
+}
+
+-- How long a tick of the clock that drives it takes now. The pin gives a tick of its own, so there
+-- is nothing to divide, which no sound period can say: a cycle on the pin stops the model instead.
+abbrev pub period : Source → Timer → ℕ
+period k s = elim k [ slow ↦ s.slow_divisor | reference ↦ s.reference_divisor | pin ↦ one ]
+
+abbrev pub pace : Timer → Pace.Pace
+pace s = record { divisor = period s.source s; left = s.left }
+
+-- ## One millisecond
+
+-- The alarm rings for sure with the tick that reaches its time.
+unfoldable pub tick : Timer → Timer
+tick s =
+    let t : ℕ = (s.time + 1) % span in
+    record s { time = t; rang = s.rang || (s.armed && leb s.alarm t) }
+
+-- ## One cycle of the clock that drives it
+
+-- A source that has been asked for takes over with a tick of the old one, and its own first tick
+-- comes up to two of its cycles late.
+unfoldable pub taken : (noise : ℕ) → Timer → Timer
+taken noise s =
+    cond (same s.asked s.source) (record s { left = (Pace.next (pace s)).left })
+      (record s { source = s.asked; left = period s.asked s + one * (noise % 3) })
+
+-- `none` where nobody has said what happens: on the pin, or with the correction by a pulse each
+-- second, which two places of the datasheet tell differently.
+unfoldable pub cycle : (noise : ℕ) → Timer → Option Timer
+unfolding tick taken
+cycle noise s = cond (s.second || same s.source Source.pin || same s.asked Source.pin) none (
+    cond s.clearing (some (record s { time = s.start; clearing = false; left = period s.source s }))
+      (cond (not s.running) (some s)
+        (some (cond (Pace.due (pace s)) (taken noise (tick s)) (taken noise s)))))
+
+-- ## Orders
+
+pub data Order : Type 0 where
+  run : (on : Bool) → Order
+  clear : Order
+  write_time : (value : ℕ) → Order  -- what a start or a clear loads
+  write_alarm : (value : ℕ) → Order
+  arm : (on : Bool) → Order
+  forget : Order  -- the alarm has rung no more
+  divide : (which : Source) (divisor : ℕ) → Order
+  choose : (which : Source) (sync : Bool) → Order
+
+-- Starting loads the time that was written and begins on the oscillator. Setting the bit again while
+-- it runs loads nothing, since programs set the other bits of the same register that way; 12.10
+-- doesn't say so outright, so this rests on how the bits are used.
+unfoldable pub obey : (noise : ℕ) → Order → Timer → Option Timer
+obey noise o s = elim o [
+  | Order.run on ↦ some (
+      cond (not on) (record s { running = false })
+        (cond s.running s (record s {
+          running = true;
+          time = s.start;
+          clearing = false;
+          source = Source.slow;
+          asked = Source.slow;
+          left = s.slow_divisor;
+        })))
+  | Order.clear ↦ some (record s { clearing = true })
+  -- What it counts from must not change while it counts, nor the alarm's time while it is on.
+  | Order.write_time v ↦ only_if (not s.running) (some (record s { start = v % span }))
+  | Order.write_alarm v ↦ only_if (not s.armed) (some (record s { alarm = v % span }))
+  | Order.arm on ↦ some (
+      cond (not on) (record s { armed = false })
+        -- Armed on a time that has gone by, it may ring at any moment.
+        (record s { armed = true; rang = s.rang || (leb s.alarm s.time && List.has noise 0) }))
+  | Order.forget ↦ some (record s { rang = false })
+  | Order.divide which d ↦ only_if (leb (2 * one) d && not (s.running && same which s.source)) (
+      some (elim which [
+        | slow ↦ record s { slow_divisor = d }
+        | reference ↦ record s { reference_divisor = d }
+        | pin ↦ s
+      ]))
+  -- The pin and the correction by a pulse each second aren't modelled yet.
+  | Order.choose which sync ↦
+      only_if (not sync && not (same which Source.pin)) (some (record s { asked = which }))
+]
+
+-- ## The machine
+
+pub data Input : Type 0 where
+  -- A cycle of whichever clock drives it, with what the chosen pin shows. The oscillator runs even
+  -- when clk_ref doesn't, so on the chip this hangs on a bit of noise that may come at any time.
+  passes : (noise : ℕ) (level : Bool) → Input
+  order : (noise : ℕ) → Order → Input
+
+unfoldable pub step : Input → Timer → Option Timer
+unfolding cycle obey
+step i s = elim i [
+  | Input.passes noise level ↦ cycle noise (record s { level = level })
+  | Input.order noise o ↦ obey noise o s
+]
+
+abbrev pub machine : Machine
+machine = record {
+  State = Timer;
+  Input = Input;
+  Output = Bool;
+  initial = initial;
+  step = step;
+  output = λ s. s.rang;
+}
+
+-- ## The alarm
+
+-- An alarm that is on and whose time is still ahead.
+pub record Waiting (s : Timer) : Type 0 where
+  pub armed : s.armed ≡ true
+  pub ahead : s.rang ≡ false → s.time < s.alarm
+
+keeps : (s : Timer) → Waiting s → Waiting (tick s)
+unfolding tick
+keeps s w = record { armed = w.armed; ahead = λ quiet. soon (rang quiet) }
+  where
+    now : ℕ
+    now = (s.time + 1) % span
+
+    -- It is on, so nothing but its time being ahead can keep it quiet.
+    rang : (s.rang || (s.armed && leb s.alarm now)) ≡ false → leb s.alarm now ≡ false
+    rang quiet = go s.rang (leb s.alarm now) (rw w.armed at quiet)
+      where
+        go : (a c : Bool) → (a || (true && c)) ≡ false → c ≡ false
+        go false false _ = refl
+        go a c e = absurd (cc only e)
+
+    soon : leb s.alarm now ≡ false → now < s.alarm
+    soon e = omega ((leb-eq-false_iff s.alarm now).0 e)
+
+unfoldable pub ticked : ℕ → Timer → Timer
+ticked zero s = s
+ticked (suc n) s = ticked n (tick s)
+
+-- As long as it hasn't rung, its time hasn't come: however many milliseconds go by, an alarm that
+-- was on and still ahead either has rung or is ahead yet.
+pub not_yet : (n : ℕ) (s : Timer) → Waiting s → Waiting (ticked n s)
+unfolding ticked
+not_yet zero s w = w
+not_yet (suc n) s w = not_yet n (tick s) (keeps s w)

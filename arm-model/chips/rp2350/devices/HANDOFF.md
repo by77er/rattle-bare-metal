@@ -16,7 +16,7 @@ Model **every device of the RP2350 except its RISC-V cores**, with nothing left 
 
 ## What is done
 
-All of it is on `main`, and everything passes: 1025 declarations in `src`, 459 in `hello`, 29 in `tests`, 330 in `peripherals`, and 325 in `lowering/rp2350`, which builds on this. What each theorem says is in [`README.md`](README.md).
+All of it is on `main`, and everything passes: 1058 declarations in `src`, 461 in `hello`, 29 in `tests`, 330 in `peripherals`, and 325 in `lowering/rp2350`, which builds on this. What each theorem says is in [`README.md`](README.md).
 
 | Device | State machine | Registers | Proved | Version |
 |---|---|---|---|---|
@@ -35,15 +35,24 @@ All of it is on `main`, and everything passes: 1025 declarations in `src`, 459 i
 
 The watchdog is done and connected: machine, registers, `tests/watchdog.js`, and every check green. It has no reset in the controller, so `hello` only had to name its two new fields of `Devices`. What is still open there: a watchdog that has fired turns unknown and stops the model, and `Resets.write` takes no set of blocks for it to reset. Lifting that is the work described under ["What a firing watchdog still needs"](#what-a-firing-watchdog-still-needs).
 
-The always-on timer is only designed, in ["Design: the always-on timer"](#design-the-always-on-timer) at the end of this file. The design of the watchdog is there too, and the model follows it.
+The **always-on timer** has its machine, in `src/Machines/AlwaysOn`, and no registers. It follows the design in ["Design: the always-on timer"](#design-the-always-on-timer) at the end of this file, which is still the brief for the rest of it. What is there:
 
-**The one thing to do next:** the always-on timer (12.10, registers in 6.4).
+- `Pace.antt`: cycles of the source clock become ticks of a millisecond, by counting a whole cycle down and a period back up in 65536ths, so that no fraction is lost. `no_drift` and `steady` are the theorems that the count never parts from the clock by a whole period, however long it runs.
+- `Timer.antt`: the state as the design lists it, the millisecond, one cycle of the clock that drives it, the orders, and `not_yet` — an alarm that is on and still ahead has either rung or is ahead yet, however many milliseconds go by.
+
+What is left there, in order:
+
+1. The **registers** (6.4). The layout isn't in this file: read it off the datasheet before writing `src/Registers/AlwaysOn.antt`. The reset values of the two divisors (`slow_period` and `reference_period` in `Timer.antt`, 32.768 and 12000.0) were taken from the design note, not read, and have to be checked there too.
+2. **The pin as a source** (GPIO 12, 20, 14 or 22, falling edges that the oscillator samples) and **the correction by a pulse each second**. Both stop the model now: `cycle` gives `none` for them and `obey` refuses the orders that ask for them, so nothing rests on a guess. The design says what they do.
+3. Then connect it as ["Adding a device, step by step"](#adding-a-device-step-by-step) says, with a bit of `noise` for the cycle of the oscillator, which runs when clk_ref doesn't, and interrupt 45.
+
+**The one thing to do next:** the always-on timer's registers, step 1 above.
 
 ## What is left, in order
 
 The order is by what real programs need most. Sections are those of the datasheet.
 
-1. The **always-on timer** (12.10, registers in 6.4).
+1. The rest of the **always-on timer** (12.10, registers in 6.4): see ["What is in progress"](#what-is-in-progress).
 2. **Flash and PSRAM** through the XIP cache (4.4) and the QMI (12.14), with the cache's own memory, streaming and maintenance. `RP2350.Bus` in `..` has flash as plain memory so far, and stops in the windows that go round the cache.
 3. **Boot RAM** (4.3), **ACCESSCTRL** (10.6), the **bus fabric's** priorities and counters (2.1), and the **pins of bank 1**: QSPI and USB (9).
 4. **Chip-level resets** (7.3), the **power-on state machine** (7.4), **power-on reset and brownout** (7.6), the **power manager** (6.2, 6.4) with the **regulator** (6.3), **ROSC** (8.3), **LPOSC** (8.4), the **glitch detector** (10.9).

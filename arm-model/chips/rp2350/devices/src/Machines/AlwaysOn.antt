@@ -1,0 +1,5 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- The always-on timer (12.10), whose registers are in the power manager (6.4): a clock of 64 bits in
+-- milliseconds that runs on the low-power oscillator, on clk_ref or on a pin, with one alarm.
+pub mod Pace
+pub mod Timer

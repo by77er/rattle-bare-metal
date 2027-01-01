@@ -111,6 +111,17 @@ Which blocks a watchdog that fires would reset is set outside it, in `RESETS.WDS
 
 **Tested:** [`tests/watchdog.js`](tests/watchdog.js) runs 13 cases through the registers, tick by tick.
 
+## The always-on timer, so far
+
+[`Machines/AlwaysOn`](src/Machines/AlwaysOn) has the clock of 64 bits that counts milliseconds off the low-power oscillator or off clk_ref, with one alarm. It has no registers yet, so nothing on the chip reaches it; [the handoff](HANDOFF.md#what-is-in-progress) says what is left.
+
+**Proved:**
+
+- [`Pace.no_drift`](src/Machines/AlwaysOn/Pace.antt): a tick takes a period counted in 65536ths of a cycle, and every cycle takes a whole one off while every tick puts a period back, so no fraction is ever rounded away. After any number of cycles the ticks and the cycles stand for the same time to the exact 65536th, and by `steady` they never part by a whole period.
+- [`Timer.not_yet`](src/Machines/AlwaysOn/Timer.antt): an alarm that is on and whose time is still ahead has, after any number of milliseconds, either rung or its time still ahead.
+
+The pin as a source and the correction by a pulse each second stop the model, so that nothing rests on a guess about them.
+
 ## The first program, and what is proved of it
 
 [`hello.s`](examples/hello.s) is 90 instructions long. It switches the crystal on, brings the processor to 150 MHz through the PLL, sets up the timer, UART 0 on GPIO 0 and the LED on GPIO 25, sends `Hello, RP2350`, and then changes the LED every 500000 ticks of the timer.
