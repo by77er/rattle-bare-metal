@@ -234,6 +234,21 @@ reads_part-now m v at size luck ordered ha all below pinned =
     ap (λ s. Store.part (Weak.held m (at / 4) s) at size) pinned
       ∙ ap (λ w. Store.part w at size) (held-now m (at / 4) ha all below)
 
+-- A store at the present moment leaves the settled memory exactly as the board's own write would leave
+-- its tree. With `reads_part-now`, this is the whole of `ArmM.World.Board` inside
+-- `ArmM.World.Weak`, at the memory: drive the weak memory with every access looking at the present
+-- moment and it keeps the board's tree step for step. What is left of that proof is the stepping, not
+-- the memory, and it waits on the moves of `ArmM.World.WeakBoard`.
+pub settled-writes_part : (m : Memory) (v : View) (p at size value luck : ℕ) (ordered : Bool)
+    → at / 4 < 2 ^ Store.depth → Addressed m.writes → Below m.now m.writes
+    → Weak.looks_at m v (at / 4) luck ≡ m.now
+    → Weak.settled (Weak.writes_part m v p at size value luck ordered).0
+      ≡ Store.write (Weak.settled m) at size value
+unfolding Weak.fold Store.write
+settled-writes_part m v p at size value luck ordered ha all below pinned =
+    ap (λ w. Store.set Store.depth (Weak.settled m) (at / 4) (Store.with_part w at size value))
+      (ap (Weak.held m (at / 4)) pinned ∙ held-now m (at / 4) ha all below)
+
 -- ## A view never goes back
 
 position-looked : (v : View) (a s : ℕ) → Store.get Store.depth (Weak.looked v a s).ahead a ≡ s
