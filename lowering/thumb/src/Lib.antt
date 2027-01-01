@@ -26,3 +26,4 @@ pub mod Arithmetic
 pub mod Operators
 pub mod Operands
 pub mod Reading
+pub mod Putting
