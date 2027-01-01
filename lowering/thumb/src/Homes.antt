@@ -11,6 +11,8 @@ from RattleLanguage.Syntax use Ty
 from RattleLanguage.Types use Concrete
 from RattleLanguage.Value use Value
 from ThumbLowering.Blocks use Shown
+use ThumbLowering.Terms
+from ThumbLowering.Terms use Term
 from native.List use get_elem?
 from std.List use List, [], ◌∷◌
 from std.Option use Option, none-ne-some, some, some-injective
@@ -24,6 +26,10 @@ pub record Home : Type 0 where
 
 abbrev pub end_of_home : Home → ℕ
 end_of_home h = h.offset + h.layout.size
+
+-- Its address, in compiled code.
+abbrev pub at_home : Home → ℕ → Term
+at_home home i = Terms.frame (home.offset + i)
 
 -- The next multiple of 4.
 abbrev pub rounded : ℕ → ℕ

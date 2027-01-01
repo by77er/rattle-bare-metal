@@ -33,7 +33,7 @@ mod _ (base : ℕ) (places : Places) where
   pub record Steady (terms : ℕ → Term) (a size b length : ℕ) (bytes : ℕ → ℕ) : Type 0 where
     pub inside : 0 < size → covers places.ram a size ≡ true
     pub few : (i : ℕ) → depth (terms i) ≤ 6
-    pub is : (changed : ℕ → ℕ) (i : ℕ) → Keeps b length bytes changed → i < size
+    pub is : (changed : ℕ → ℕ) (i : ℕ) → ((k : ℕ) → changed k < 256) → Keeps b length bytes changed → i < size
         → (value base changed (terms i) ≡ a + i) × Readable base changed places.ram (terms i)
 
   pub record Copied (a b size at : ℕ) (bytes changed : ℕ → ℕ) : Type 0 where
@@ -43,7 +43,7 @@ mod _ (base : ℕ) (places : Places) where
 
   mod _ (to from : ℕ → Term) (a b size : ℕ) (bytes : ℕ → ℕ)
       (steady_to : Steady to a size a size bytes) (steady_from : Steady from b size a size bytes)
-      (apart : Apart a size b size) where
+      (apart : 0 < size → Apart a size b size) where
     part : (c at n : ℕ) → covers places.ram c size ≡ true → at + n ≤ size → covers places.ram (c + at) n ≡ true
     part c at n all fits =
         let (low, high) = covered places.ram c size all in covering places.ram (c + at) n omega (omega (high, fits))
@@ -57,8 +57,8 @@ mod _ (base : ℕ) (places : Places) where
             (after base (store unit (to at) (Terms.load unit (from at))) changed)
     one unit at changed fits some so_far =
         let n : ℕ = bytes_of unit in
-        let (to_is, to_reads) = steady_to.is changed at so_far.kept omega in
-        let (from_is, from_reads) = steady_from.is changed at so_far.kept omega in
+        let (to_is, to_reads) = steady_to.is changed at so_far.small so_far.kept omega in
+        let (from_is, from_reads) = steady_from.is changed at so_far.small so_far.kept omega in
         let v : ℕ = read_number changed (b + at) n in
         let done : Copied a b size (at + n) bytes (write_number changed (a + at) n v) = record {
           same = λ i less. by_order i less (compare i at);
@@ -81,7 +81,7 @@ mod _ (base : ℕ) (places : Places) where
             ap (write_number changed (a + at) n v) {y = a + at + k} omega
             ∙ inside changed (a + at) n v k omega
             ∙ byte_of_read changed (b + at) n k so_far.small omega
-            ∙ so_far.kept (b + at + k) (elim apart [ inl low ↦ inr omega | inr high ↦ inl omega ])
+            ∙ so_far.kept (b + at + k) (elim (apart omega) [ inl low ↦ inr omega | inr high ↦ inl omega ])
             ∙ ap bytes {y = b + i} omega
 
     some_bytes : (unit : Size) → 0 < bytes_of unit

@@ -166,7 +166,7 @@ mod _ (target : Target) where
     in_digits : (size n : ℕ) (p : Provenance) → number_bytes target.endianness size n p ≡ digits n p
     in_digits size n p = ap (λ o. number_bytes o size n p) little
 
-    abbrev Encodes : ℕ → Layout → Type 0
+    abbrev pub Encodes : ℕ → Layout → Type 0
     Encodes size layout =
         (layout.size ≡ size)
         × ((nans : ℕ) (v : Value) (encoded : Bytes) → layout.encode nans v ≡ some encoded → IsNumber size v encoded)
@@ -190,7 +190,7 @@ mod _ (target : Target) where
           | _ ↦ λ encoded never. absurd (none-ne-some _ never)
         ])
 
-    of_scalar : (ty : Ty) (layout : Layout) (span : Span)
+    pub of_scalar : (ty : Ty) (layout : Layout) (span : Span)
         → numeric target (scalar ty) ≡ some span
         → scalar_layout target ty ≡ some layout
         → Encodes (length_of span) layout

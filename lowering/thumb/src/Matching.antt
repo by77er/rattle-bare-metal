@@ -10,10 +10,8 @@ from RattleMemory.Memory use Memory
 from ThumbLowering.Blocks use Holds, untouched
 from ThumbLowering.Bytes use compare
 from ThumbLowering.Copies use Keeps, Steady
-from ThumbLowering.Homes use HasValue, Home, Planned, end_of_home, has_still, lay_out, placed
+from ThumbLowering.Homes use HasValue, Home, Planned, at_home, end_of_home, has_still, lay_out, placed
 from ThumbLowering.Reaching use covered, covering
-use ThumbLowering.Terms
-from ThumbLowering.Terms use Term
 from ThumbLowering.World use Places, covers
 from native.Bool use eqb, eqb-eq-false_iff, eqb-eq-true_iff
 from native.List use get_elem?
@@ -128,14 +126,10 @@ mod _ (s : Setting) where
         by_local y other w other_is false differ given =
             others y other w (λ same. (eqb-eq-false_iff y target).0 differ (omega (same, target_is))) other_is given
 
-  -- A home's address, in compiled code.
-  abbrev pub at_home : Home → ℕ → Term
-  at_home home i = Terms.frame (home.offset + i)
-
   pub home_steady : (x : ℕ) (home : Home) (b length : ℕ) (bytes : ℕ → ℕ) → IsHome x home
       → Steady s.base s.places (at_home home) (s.base + home.offset) home.layout.size b length bytes
   home_steady x home b length bytes is = record {
     inside = λ _. within x home is;
     few = λ i. omega;
-    is = λ changed i _ less. (omega ((covered s.places.ram _ _ (within x home is)).1, s.low), tt);
+    is = λ changed i _ _ less. (omega ((covered s.places.ram _ _ (within x home is)).1, s.low), tt);
   }

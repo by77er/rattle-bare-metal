@@ -69,7 +69,7 @@ mod _ (base : ℕ) (places : Places) where
 
     piece : (unit : Size) (k : ℕ) → k + bytes_of unit ≤ length → 0 < bytes_of unit → Piece unit k
     piece unit k fits some =
-        let (at_is, at_reads) = steady.is bytes k (λ _ _. refl) omega in
+        let (at_is, at_reads) = steady.is bytes k small (λ _ _. refl) omega in
         let (low, high) = covered places.ram a length (steady.inside omega) in
         record {
           reads = (at_reads, ap (λ n. covers places.ram n (bytes_of unit)) at_is
@@ -136,7 +136,7 @@ mod _ (base : ℕ) (places : Places) where
       → bytes_of unit ≤ 4
       → StoredOne to a w bytes unit
   store_one to a w bytes small usable unit steady some few =
-      let (to_is, to_reads) = steady.is bytes 0 (λ _ _. refl) some in
+      let (to_is, to_reads) = steady.is bytes 0 small (λ _ _. refl) some in
       let inside_it = steady.inside some in
       let at : value base bytes (to 0) ≡ a = to_is ∙ omega in
       let v : ℕ = value base bytes w.low in
@@ -167,7 +167,7 @@ mod _ (base : ℕ) (places : Places) where
       let it = store_one to a w bytes small usable Instr.word steady omega omega in
       record { roomy = it.roomy; can = it.can; kept = it.kept; small = it.small; is = it.is ∙ omega }
   puts eight to a w bytes small usable steady =
-      let (to_is, to_reads) = steady.is bytes 0 (λ _ _. refl) omega in
+      let (to_is, to_reads) = steady.is bytes 0 small (λ _ _. refl) omega in
       let inside_it = steady.inside omega in
       let (start, end) = covered places.ram a 8 inside_it in
       let at : value base bytes (to 0) ≡ a = to_is ∙ omega in

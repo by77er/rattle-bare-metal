@@ -11,6 +11,7 @@ from RattleLanguage.Proofs.Value use eq_of_eqb_IntTy
 use RattleLanguage.Syntax
 from RattleLanguage.Syntax use BinaryOp, IntTy, Ty, eq, ge, gt, le, lt, ne, non_null, raw_pointer
 from RattleLanguage.Target use Target, word_bytes
+from RattleLanguage.Types use scalar
 from RattleLanguage.Value use Pointer, Value, bool, eqb_IntTy, fits, int, ptr, to_bits
 use RattleLanguage.Value
 from ThumbLowering.Arithmetic use
@@ -18,7 +19,7 @@ from ThumbLowering.Arithmetic use
     or_good, xor_good
 from ThumbLowering.Known use both_true
 from ThumbLowering.Numbers use
-    Span, int_span, length_of, one, pointer_length, pointer_span, value_number
+    Span, int_span, length_of, numeric, one, pointer_length, pointer_span, value_number
 from ThumbLowering.Operators use Delivers, as_flag, as_not, as_wide, int_operate, int_right, not_below, same_equality, same_order
 use ThumbLowering.Terms
 from ThumbLowering.Terms use Term, value
@@ -42,13 +43,7 @@ Shape target ty v = elim ty [
 ]
 
 abbrev pub span_of : Target → Ty → Option Span
-span_of target ty = elim ty [
-  | Ty.bool ↦ some one
-  | Ty.int own ↦ int_span own
-  | raw_pointer ↦ some (pointer_span target)
-  | non_null ↦ some (pointer_span target)
-  | _ ↦ none
-]
+span_of target ty = numeric target (scalar ty)
 
 mod _ (target : Target) where
   abbrev Shapes : Ty → Layout → Type 0
