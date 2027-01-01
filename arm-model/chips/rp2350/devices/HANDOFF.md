@@ -16,11 +16,11 @@ Model **every device of the RP2350 except its RISC-V cores**, with nothing left 
 
 ## What is done
 
-All of it is on `main`, and everything passes: 1066 declarations in `src`, 461 in `hello`, 37 in `tests`, 330 in `peripherals`, and 325 in `lowering/rp2350`, which builds on this. What each theorem says is in [`README.md`](README.md).
+All of it is on `main`, and everything passes: 1074 declarations in `src`, 461 in `hello`, 40 in `tests`, 330 in `peripherals`, and 325 in `lowering/rp2350`, which builds on this. What each theorem says is in [`README.md`](README.md).
 
 | Device | State machine | Registers | Proved | Version |
 |---|---|---|---|---|
-| Resets, crystal, PLLs, clocks, ticks, timers, pins, UARTs | in one piece, `src/*.antt` | the same file | through the program in `hello` | 0.1.0 |
+| Resets, crystal, PLLs, clocks, ticks, timers, pins, UARTs | in one piece, `src/*.antt` | the same file | through the program in `hello`, and the tick generators pace exactly | 0.1.0 |
 | PIO | `src/Machines/Pio` | `src/Registers/Pio.antt` | dividers, a serial sender's timing, blocks beside each other | 0.2.0 |
 | DMA | `src/Machines/Dma` | `src/Registers/Dma.antt` | copies, no overrun, channels beside each other | unreleased |
 | PWM | `src/Machines/Pwm` | `src/Registers/Pwm.antt` | waveforms, when levels change | unreleased |
@@ -133,7 +133,7 @@ tools/check-all.sh
 tools/check-all.sh --no-cache     # the verdict that counts, because AnTT trusts its cache
 
 ./build.sh                        # check, then compile the chip and the tests to JavaScript in out/
-for t in pio pwm dma spi i2c adc watchdog alwayson; do node tests/$t.js 5 & done; wait
+for t in pio pwm dma spi i2c adc watchdog alwayson ticks; do node tests/$t.js 5 & done; wait
 examples/build.sh                 # with clang, ld.lld and llvm-objcopy
 git checkout hello/src/Image.antt # which that writes, and another LLVM may write differently
 ```

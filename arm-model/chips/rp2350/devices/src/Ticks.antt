@@ -1,14 +1,17 @@
 -- SPDX-License-Identifier: Apache-2.0
 -- Six generators that each make one tick in so many cycles of clk_ref, for the processors, the two
 -- timers, the watchdog and the RISC-V timer.
-from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌
 from RP2350.Registers use Way
 use RP2350Devices.Block
 from RP2350Devices.Block use Read, Write, flag
-from native.Bool use eqb, ltb
+from native.Bool use eqb, eqb-eq-false_iff, eqb-eq-true_iff, ltb
+from native.Nat use add-mul
 from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
 from std.List use [], ◌∷◌
+from std.Logic use ◌≢◌
 from std.Option use some
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
 
 pub record Generator : Type 0 where
   pub enabled : Bool
@@ -101,3 +104,87 @@ write w o v s =
                 (some (with_generator s k (record g { cycles = new })))),
         (8, some s),
       ])
+
+-- ## What a generator's count comes to
+
+-- After `n` cycles of clk_ref.
+unfoldable pub later : ℕ → Generator → Generator
+later zero g = g
+later (suc n) g = later n (step g)
+
+-- How many of those cycles ticked.
+unfoldable pub made : ℕ → Generator → ℕ
+made zero g = 0
+made (suc n) g = cond (ticks_now g) 1 0 + made n (step g)
+
+-- What a generator has to be for its count to stand for anything: it runs, its period is not none,
+-- and its count is inside that period. `settle` starts one so, and neither a period of none nor
+-- another period while it runs is taken.
+pub record Sound (g : Generator) : Type 0 where
+  pub running : g.running ≡ true
+  pub cycles : 0 < g.cycles
+  pub left : g.left < g.cycles
+
+-- What one cycle of clk_ref does, in numbers.
+pub record Turned (g h : Generator) (given : ℕ) : Type 0 where
+  pub sound : Sound h
+  pub cycles : h.cycles ≡ g.cycles
+  pub time : h.left + 1 ≡ g.left + given * g.cycles
+
+pub turns : (g : Generator) → Sound g → Turned g (step g) (cond (ticks_now g) 1 0)
+turns g ok = go g.running (eqb g.left 0) refl refl
+  where
+    go : (r b : Bool)
+        → g.running ≡ r
+        → eqb g.left 0 ≡ b
+        → Turned g
+            (cond r (record g { left = cond b (g.cycles - 1) (g.left - 1) }) g)
+            (cond (r && b) 1 0)
+    go true true _ e =
+        let now : g.left ≡ 0 = (eqb-eq-true_iff g.left 0).0 e in
+        record {
+          sound = record { running = ok.running; cycles = ok.cycles; left = omega ok.cycles };
+          cycles = refl;
+          time = omega (ok.cycles, now);
+        }
+    go true false _ e =
+        let yet : g.left ≢ 0 = (eqb-eq-false_iff g.left 0).0 e in
+        record {
+          sound = record { running = ok.running; cycles = ok.cycles; left = omega (ok.left, yet) };
+          cycles = refl;
+          time = omega yet;
+        }
+    go false b e _ = absurd (cc only (rw ok.running at e))
+
+-- After `n` cycles of clk_ref, of which `made n g` ticked, exactly that many whole periods have gone
+-- by since the cycle before the first of them. So the ticks and the cycles never part.
+pub no_drift :
+    (n : ℕ) (g : Generator) → Sound g → (later n g).left + n ≡ g.left + made n g * g.cycles
+unfolding later made
+no_drift zero g ok = omega
+no_drift (suc n) g ok =
+    let t = turns g ok in
+    let all = no_drift n (step g) t.sound in
+    let more : made (suc n) g * g.cycles
+        ≡ cond (ticks_now g) 1 0 * g.cycles + made n (step g) * g.cycles =
+      add-mul (cond (ticks_now g) 1 0) (made n (step g)) g.cycles in
+    let kept = ap (λ p. made n (step g) * p) t.cycles in omega (all, t.time, more, kept)
+
+pub still_sound :
+    (n : ℕ) (g : Generator) → Sound g → Sound (later n g) × ((later n g).cycles ≡ g.cycles)
+unfolding later
+still_sound zero g ok = (ok, refl)
+still_sound (suc n) g ok =
+    let t = turns g ok in
+    let (sound, same) = still_sound n (step g) t.sound in (sound, same ∙ t.cycles)
+
+-- The same as bounds: however many cycles of clk_ref have gone by, the time that the ticks stand for
+-- and the time that the cycles stand for are never a whole period apart.
+pub steady : (n : ℕ) (g : Generator)
+    → Sound g
+    → (made n g * g.cycles < n + g.cycles) × (n < made n g * g.cycles + g.cycles)
+steady n g ok =
+    let all = no_drift n g ok in
+    let (sound, same) = still_sound n g ok in
+    let near : (later n g).left < g.cycles = rw same at sound.left in
+    (omega (all, near), omega (all, ok.left))

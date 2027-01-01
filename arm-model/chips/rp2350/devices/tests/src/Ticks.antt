@@ -1,0 +1,38 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Entry points for running the six tick generators (8.5) alone, through their registers. The way to
+-- write comes from the address, as on the chip. An access that the model has nothing to say about
+-- answers `stop` and leaves the generators as they were, so that a test can go on after it.
+from Prim.Native.Nat use ℕ, ◌%◌
+use RP2350.Registers as Chip
+use RP2350Devices.Ticks
+from RP2350Devices.Ticks use Ticks
+from std.Bool use cond
+from std.Option use none, some
+
+-- 2 ^ 32 stands for a stop, as in the other tests.
+abbrev stop : ℕ
+stop = 0x100000000
+
+pub record Entry : Type 0 where
+  pub initial : Ticks
+  pub cycle : Ticks → Ticks
+  -- Generator `k` takes up what it has been told, beginning anywhere in its period.
+  pub settle : (k phase : ℕ) → Ticks → Ticks
+  pub read : (offset : ℕ) → Ticks → ℕ × Ticks
+  pub write : (address value : ℕ) → Ticks → ℕ × Ticks
+  pub ticking : (k : ℕ) → Ticks → ℕ
+  pub left : (k : ℕ) → Ticks → ℕ
+
+pub entry : Entry
+entry = record {
+  initial = Ticks.initial;
+  cycle = Ticks.cycle;
+  settle = Ticks.settle;
+  read = λ o s. elim (Ticks.read o s) [ none ↦ (stop, s) | some r ↦ (r.0, r.1) ];
+  write = λ a v s. elim (Ticks.write (Chip.way_of a) (a % 0x1000) v s) [
+    | none ↦ (stop, s)
+    | some y ↦ (0, y)
+  ];
+  ticking = λ k s. cond (Ticks.ticks_now (Ticks.generator s k)) 1 0;
+  left = λ k s. (Ticks.generator s k).left;
+}

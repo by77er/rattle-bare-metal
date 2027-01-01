@@ -28,6 +28,17 @@ New devices come in two parts, and the older ones will follow:
 
 So whatever a program does to such a device is a run of its machine, and a theorem about the machine is one about the device on the chip.
 
+## The tick generators, and what is proved of them
+
+All six of them, in [`Ticks.antt`](src/Ticks.antt): one tick in so many cycles of clk_ref, for the two processors, the two timers, the watchdog and the RISC-V timer. They are what the timers and the watchdog count, so what they are worth is what those are worth.
+
+**Proved**, for a generator that runs with a period and a count inside it, which is how `settle` starts one and all that a write may leave it:
+
+- `no_drift`: after any number of cycles of clk_ref, the count it has left plus the cycles that have gone by is the count it began with plus a whole period for each tick it made. Nothing is rounded away, however long it runs.
+- `steady`: the same as bounds. The time that its ticks stand for and the time that the cycles stand for are never a whole period apart. So a watchdog loaded with *n*, on a generator whose period is *c*, fires *n · c* cycles of clk_ref later, give or take one period: `Watchdog.on_time` gives the tick it fires on, and `steady` what a tick is worth in cycles. That last step is still by hand — nothing in the model puts the two together as one theorem.
+
+**Tested:** [`tests/ticks.js`](tests/ticks.js) runs 8 cases through the registers, cycle by cycle, and counts what `steady` bounds.
+
 ## The PIO, and what is proved of it
 
 [`Machines/Pio`](src/Machines/Pio) has the three blocks with their twelve state machines: all nine instructions, side-set and delays, autopush and autopull, joined queues and queues as registers, the dividers, and the flags that reach from block to block. A state machine whose next step the datasheet calls undefined has none in the model.
@@ -165,6 +176,7 @@ node tests/i2c.js 5
 node tests/adc.js 20
 node tests/watchdog.js 20
 node tests/alwayson.js 20
+node tests/ticks.js 20
 BY_CYCLE=1 node tests/run.js out/pio.bin 1 12 0    # after examples/build.sh
 DMA=1 BY_CYCLE=1 node tests/run.js out/dma.bin 1 12 0
 MOVES=60000 DMA=1 BY_CYCLE=1 node tests/run.js out/pwm.bin 1 1 99
