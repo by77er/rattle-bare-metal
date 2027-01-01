@@ -29,26 +29,36 @@ from std.Logic use inl, inr, ◌⊎◌
 from std.Option use Option, none, none-ne-some, some, some-injective
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
--- The program writes nothing else to devices.
-abbrev pub Gives_only : (may_give : (address size value : ℕ) → Bool) → List Touch → Type 0
-Gives_only may_give [] = Unit
-Gives_only may_give (took _ _ _ ∷ log) = Gives_only may_give log
-Gives_only may_give (gave address size value ∷ log) =
-    (may_give address size value ≡ true) × Gives_only may_give log
+-- A read or a write of a device.
+pub data Wish : Type 0 where
+  to_take : (address size : ℕ) → Wish
+  to_give : (address size value : ℕ) → Wish
 
-pub later_given : (may_give : (address size value : ℕ) → Bool) (more log : List Touch)
-    → Gives_only may_give (more ++ log)
-    → Gives_only may_give log
-later_given may_give [] log all = all
-later_given may_give (took _ _ _ ∷ more) log all = later_given may_give more log all
-later_given may_give (gave _ _ _ ∷ more) log (_, all) = later_given may_give more log all
+-- Which of them are fine, after what has been done with the devices before.
+abbrev pub May_use : Type 0
+May_use = (before : List Touch) → Wish → Bool
+
+abbrev pub wish_of : Touch → Wish
+wish_of (took address size _) = to_take address size
+wish_of (gave address size value) = to_give address size value
+
+-- The program does nothing else with devices.
+abbrev pub Uses_only : (may_use : May_use) → List Touch → Type 0
+Uses_only may_use [] = Unit
+Uses_only may_use (touch ∷ log) = (may_use log (wish_of touch) ≡ true) × Uses_only may_use log
+
+pub earlier_uses : (may_use : May_use) (more log : List Touch)
+    → Uses_only may_use (more ++ log)
+    → Uses_only may_use log
+earlier_uses may_use [] log all = all
+earlier_uses may_use (_ ∷ more) log (_, all) = earlier_uses may_use more log all
 
 -- How the rest of the machine has to behave. `fit` is about a processor's state beside what compiled
 -- code changes, and `shows` says that the chip's world has these bytes after this log.
--- It only has to take the writes to devices that `may_give` names.
+-- It only has to do what `may_use` names with devices.
 pub record Host {S : Type 0} (chip : Chip S) (places : Places) (platform : Calls.Chip)
     (fit : Core → Type 0) (shows : S → (ℕ → ℕ) → List Touch → Type 0) (allowed : ℕ → Bool)
-    (may_give : (address size value : ℕ) → Bool) : Type 0 where
+    (may_use : May_use) : Type 0 where
   pub ground : {b : Core} → fit b → Ground (chip.processor 0) b.system b.regs places
   -- What arrives between two instructions leaves it fit.
   pub delivers : {b : Core} (q : Processor) (x : Here)
@@ -84,6 +94,7 @@ pub record Host {S : Type 0} (chip : Chip S) (places : Places) (platform : Calls
       → shows s bytes log
       → is_whole x.address.val x.size ≡ true
       → (places.devices x.address.val x.size && places.fits x) ≡ true
+      → may_use log (to_take x.address.val x.size) ≡ true
       → (value : ℕ) × (after : S) × (chip.device.read (Requester.processor 0) x s
           ≡ (Reply.answers value, after))
         × ((w : Calls.Width)
@@ -94,7 +105,7 @@ pub record Host {S : Type 0} (chip : Chip S) (places : Places) (platform : Calls
       → shows s bytes log
       → is_whole x.address.val x.size ≡ true
       → (places.devices x.address.val x.size && places.fits x) ≡ true
-      → may_give x.address.val x.size v ≡ true
+      → may_use log (to_give x.address.val x.size v) ≡ true
       → (after : S) × (chip.device.write (Requester.processor 0) x v s ≡ (Reply.answers tt, after))
         × shows after bytes (gave x.address.val x.size v ∷ log)
   -- What happens by itself.
@@ -162,9 +173,8 @@ module _ {S : Type 0} (chip : Chip S) where
 
 module _ {S : Type 0} {chip : Chip S} {places : Places} {platform : Calls.Chip}
     {fit : Core → Type 0} {shows : S → (ℕ → ℕ) → List Touch → Type 0} {allowed : ℕ → Bool}
-    {may_give : (address size value : ℕ) → Bool}
-    (host : Host chip places platform fit shows allowed may_give) (over : ℕ → Bool) (x0 : Here)
-    (bytes0 : ℕ → ℕ) where
+    {may_use : May_use} (host : Host chip places platform fit shows allowed may_use)
+    (over : ℕ → Bool) (x0 : Here) (bytes0 : ℕ → ℕ) where
   abbrev i : Implementation
   i = chip.processor 0
 
@@ -182,7 +192,7 @@ module _ {S : Type 0} {chip : Chip S} {places : Places} {platform : Calls.Chip}
       → Good platform answers
       → (n : ℕ) (y : Here) (v : World) → Gets answers n y v
       → over y.pc.val ≡ false
-      → (z : Here) × (u : World) × Once i places y v z u × Gives_only may_give u.touched
+      → (z : Here) × (u : World) × Once i places y v z u × Uses_only may_use u.touched
 
   -- In the middle of a step, with `rest` still to do. After it the code is at `z`, `n` steps from its
   -- start. What the processor does before the first step counts as such a middle too.
@@ -191,7 +201,7 @@ module _ {S : Type 0} {chip : Chip S} {places : Places} {platform : Calls.Chip}
     pub z : Here
     pub u : World
     pub gets : Gets answers n z u
-    pub given : Gives_only may_give u.touched
+    pub uses : Uses_only may_use u.touched
     pub left : serve places rest (world_of answers bytes log) ≡ some ((tt, core_of b z), u)
 
   abbrev pub For_all : List Touch → (Answers → Type 0) → Type 0
@@ -390,7 +400,7 @@ module _ {S : Type 0} {chip : Chip S} {places : Places} {platform : Calls.Chip}
     z = it.z;
     u = it.u;
     gets = it.gets;
-    given = it.given;
+    uses = it.uses;
     left = sym same ∙ it.left;
   }
 
@@ -404,6 +414,22 @@ module _ {S : Type 0} {chip : Chip S} {places : Places} {platform : Calls.Chip}
         mid (given_by platform log) (given_good platform log possible)
           (given_agrees platform log) in
       none-ne-some _ (sym (never (given_by platform log)) ∙ it.left)
+
+  -- The wish behind the next access to a device is a fine one.
+  wished : {n : ℕ} {b : Core} {rest rest' : Prog (Unit × Core)} {bytes : ℕ → ℕ} {log : List Touch}
+      → Possible platform log
+      → For_all log (λ answers. Mid answers n b rest bytes log)
+      → (touch : Touch)
+      → serve places rest (world_of (given_by platform log) bytes log)
+        ≡ serve places rest' (world_of (given_by platform log) bytes (touch ∷ log))
+      → may_use log (wish_of touch) ≡ true
+  wished {rest' = rest'} {log = log} possible mid touch same =
+      let one =
+        mid (given_by platform log) (given_good platform log possible)
+          (given_agrees platform log) in
+      let grown = only_grows places rest' _ _ one.u (sym same ∙ one.left) in
+      (earlier_uses may_use grown.more (touch ∷ log)
+        (subst (Uses_only may_use) grown.is one.uses)).0
 
   answered_read :
       (world : S) (me : Processor) (others : List Processor) (start b : Core) (n luck : ℕ)
@@ -437,12 +463,29 @@ module _ {S : Type 0} {chip : Chip S} {places : Places} {platform : Calls.Chip}
           λ answers good agrees. onwards (mid answers good agrees) (rw (whole, c_is, r_is) refl))
   answered_read world me others start b n luck x k bytes log idle even shown possible fine mid true
         false false true whole c_is r_is d_is =
-      let (value, world', is, good_value, shown') = host.takes x shown whole d_is in
-      subst At (sym (after_read world world' me others start luck x _ k is)) (
-        resumed world' me others start b n _ bytes (took x.address.val x.size value ∷ log) idle even
-          shown' (good_value, possible) fine
-          λ answers good (here, agrees).
-            onwards (mid answers good agrees) (rw (whole, c_is, r_is, d_is, here) refl))
+      let value0 : ℕ = given_by platform log log x.address.val x.size in
+      let right =
+        wished {rest' = k (some value0)} possible mid (took x.address.val x.size value0)
+          (rw (whole, c_is, r_is, d_is) refl) in
+      by_value (host.takes x shown whole d_is right)
+    where
+      by_value :
+          (value : ℕ) × (after : S) × (chip.device.read (Requester.processor 0) x world
+              ≡ (Reply.answers value, after))
+            × ((w : Calls.Width)
+                → Calls.bytes w ≡ x.size
+                → Good_answer platform log w x.address.val value)
+            × shows after bytes (took x.address.val x.size value ∷ log)
+          → At (
+              Board.go_on chip 0 luck start
+                (ask (Request.read x) k)
+                (record { world = world; processors = me ∷ others }))
+      by_value (value, world', is, good_value, shown') =
+          subst At (sym (after_read world world' me others start luck x _ k is)) (
+            resumed world' me others start b n _ bytes (took x.address.val x.size value ∷ log) idle
+              even shown' (good_value, possible) fine
+              λ answers good (here, agrees).
+                onwards (mid answers good agrees) (rw (whole, c_is, r_is, d_is, here) refl))
   answered_read world me others start b n luck x k bytes log idle even shown possible fine mid true
         false false false whole c_is r_is d_is =
       absurd (stuck possible mid λ answers. rw (whole, c_is, r_is, d_is) refl)
@@ -466,7 +509,7 @@ module _ {S : Type 0} {chip : Chip S} {places : Places} {platform : Calls.Chip}
           Board.go_on chip 0 luck start
             (ask (Request.write x v) k)
             (record { world = world; processors = me ∷ others }))
-  unfolding serve onwards
+  unfolding serve
   answered_write world me others start b n luck x v k bytes log idle even shown possible fine mid
         true true _ whole r_is _ =
       let (world', is, shown') = host.stores x v shown whole r_is in
@@ -476,16 +519,9 @@ module _ {S : Type 0} {chip : Chip S} {places : Places} {platform : Calls.Chip}
           λ answers good agrees. onwards (mid answers good agrees) (rw (whole, r_is) refl))
   answered_write world me others start b n luck x v k bytes log idle even shown possible fine mid
         true false true whole r_is d_is =
-      let one =
-        mid (given_by platform log) (given_good platform log possible)
-          (given_agrees platform log) in
-      let goes_on =
-        onwards {rest' = k true} {bytes' = bytes} {log' = gave x.address.val x.size v ∷ log} one
+      let right =
+        wished {rest' = k true} possible mid (gave x.address.val x.size v)
           (rw (whole, r_is, d_is) refl) in
-      let grown = only_grows places (k true) _ _ one.u goes_on.left in
-      let (right, _) =
-        later_given may_give grown.more (gave x.address.val x.size v ∷ log)
-          (subst (Gives_only may_give) grown.is one.given) in
       let (world', is, shown') = host.gives x v shown whole d_is right in
       subst At (sym (after_write world world' me others start luck x v k is)) (
         resumed world' me _ start b n _ bytes (gave x.address.val x.size v ∷ log)
@@ -536,7 +572,7 @@ module _ {S : Type 0} {chip : Chip S} {places : Places} {platform : Calls.Chip}
                       z = z;
                       u = u;
                       gets = Untroubled.then_on (gets answers good agrees) going once;
-                      given = given;
+                      uses = given;
                       left = once.makes c (host.ground fit_c);
                     };
           })

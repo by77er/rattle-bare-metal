@@ -1,0 +1,78 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- The image of a program, as the words that go into flash.
+use ArmM.World.Store
+from ArmM.World.Store use Tree
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌
+from ThumbLowering.Linking use written
+from ThumbLowering.Ops use jump
+from ThumbLowering.Walking use all_bytes
+from ThumbLowering.World use Area
+from ThumbOnRp2350.Booting use Compiled, Image, code_of, plan_of
+from ThumbOnRp2350.Setup use Pin
+from ThumbOnRp2350.Startup use startup
+from ThumbOnRp2350.Waking use start
+from native.Bool use eqb
+from std.Bool use cond
+from std.List use List, [], ◌++◌, ◌∷◌
+
+-- How much the startup code takes, whatever the numbers in it.
+abbrev pub startup_size : List Pin → ℕ
+startup_size pins =
+    all_bytes (startup start (record { entry = 0; base = 0; limit = 0; home = 0; pins = pins }))
+
+-- The block that the boot ROM looks for (datasheet, 5.9). It says that this is an image for the Arm
+-- processors in Secure state. There is only this block, so its link leads to itself.
+abbrev pub block : List ℕ
+block = [ 0xded3, 0xffff, 0x0142, 0x1021, 0x01ff, 0x0000, 0x0000, 0x0000, 0x3579, 0xab12 ]
+
+-- Where the program goes after the startup code, which ends at `home`: the places where a run stays
+-- once it is over, and the block on a multiple of 4.
+abbrev pub home_after : List Pin → ℕ
+home_after pins = start + startup_size pins
+
+abbrev pub gap : (home : ℕ) → ℕ
+gap home = home % 4
+
+abbrev pub image_of : (c : Compiled) (stack : Area) → List Pin → Image c
+image_of c stack pins =
+    let home : ℕ = home_after pins in
+    record { home = home; begin = home + 24 + gap home + 20; stack = stack; pins = pins }
+
+-- To itself, for ever.
+abbrev stay : (at : ℕ) → List ℕ
+stay at = written at [ jump at ]
+
+abbrev low : ℕ → ℕ
+low w = w % 0x10000
+
+abbrev high : ℕ → ℕ
+high w = w / 0x10000
+
+abbrev filling : (home : ℕ) → List ℕ
+filling home = cond (eqb (gap home) 0) [] [ 0 ]
+
+unfoldable pub halves_of : (c : Compiled) → Image c → List ℕ
+halves_of c it =
+    let home : ℕ = it.home in
+    [ low it.stack.end, high it.stack.end, low (start + 1), high (start + 1) ]
+    ++ written start (startup start (plan_of c it))
+    ++ stay home
+    ++ stay (home + 4)
+    ++ stay (home + 8)
+    ++ stay (home + 12)
+    ++ stay (home + 16)
+    ++ stay (home + 20)
+    ++ filling home
+    ++ block
+    ++ written it.begin (code_of c it)
+
+unfoldable pub packed : List ℕ → List ℕ
+packed [] = []
+packed [ a ] = [ a ]
+packed (a ∷ (b ∷ rest)) = (a + 0x10000 * b) ∷ packed rest
+
+unfoldable pub words_of : (c : Compiled) → Image c → List ℕ
+words_of c it = packed (halves_of c it)
+
+unfoldable pub flash_of : (c : Compiled) → Image c → Tree
+flash_of c it = Store.load Tree.blank 0 (words_of c it)

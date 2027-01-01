@@ -90,7 +90,7 @@ The aim is all of MIR that a bare chip can run, on both Arm cores. Each step com
 4. **The chip's premises:** that the RP2350 with its memory map and devices meets what the theorem asks of a processor (`Ground`) and of its devices (`Host`). Done for its flash, SRAM and first registers.
 5. **The rest of the values:** structs, enums and arrays, which are bytes too, the other operators, `switch`, storage on the stack, statics and tables, calls through pointers and `dyn`, and 128-bit integers and vectors as routines.
 6. **Whole programs:** the claim of Rattle's verdict, `IsVerified`, carried to the chip.
-7. **A bootable image:** startup code, and the block that the RP2350's boot ROM looks for. The startup code is done.
+7. **A bootable image:** startup code, and the block that the RP2350's boot ROM looks for. Done for a first example, which runs on the modelled chip. Next to come is `clk_sys` from the PLL.
 8. **Floats:** `f32` with the processor's own instructions. `f64` by routines, or by the RP2350's coprocessor once the Arm model has it.
 9. **Interrupts:** what a handler may touch, and that the code it interrupts can't tell.
 10. **Both cores:** atomics as loops of `LDREX` and `STREX` or with the chip's hardware locks, against the weaker memory order of two cores. Until then, an atomic operation on one core without interrupts is a load and a store.

@@ -23,10 +23,11 @@ use ThumbLowering.Placing
 from ThumbLowering.Walking use Ready, all_bytes
 from ThumbLowering.World use Places, covers
 from ThumbOnRp2350.Board use Fit, Shows, chip, host
-from ThumbOnRp2350.Happenings use No_copies, On_ring, Unlocked
+from ThumbOnRp2350.Happenings use Idle, No_copies, Timed, Unlocked
+use ThumbOnRp2350.Preparing
+from ThumbOnRp2350.Preparing use Starting, platform
 from ThumbOnRp2350.Processor use places, sites, sram
-use ThumbOnRp2350.Releasing
-from ThumbOnRp2350.Releasing use Starting, may_give, platform
+from ThumbOnRp2350.Setup use good, may_use
 from ThumbOnRp2350.Startup use Plan, Ready_to_go, starts_up, startup
 use ThumbOnRp2350.Waking
 from ThumbOnRp2350.Waking use
@@ -43,7 +44,9 @@ pub record Fresh (s : World Devices) : Type 0 where
   pub not_urgent : s.private.first.nmi ≡ 0
   pub unlocked : Unlocked s.devices
   pub no_copies : No_copies s.devices
-  pub on_ring : On_ring s.devices.clocks
+  pub timed : Timed s.devices.clocks
+  pub asleep : s.devices.clocks.crystal.on ≡ false
+  pub idle : Idle s.devices.ticks.timer0
 
 -- The halfword at an address, as a fetch sees it.
 abbrev pub half_of : (ℕ → ℕ) → ℕ → ℕ
@@ -61,6 +64,7 @@ pub record Front (flash_has sram_has : Tree) (p : Plan) (end : ℕ) : Type 0 whe
   pub before : end ≤ p.entry
   pub in_flash : end ≤ 0x12000000
   pub room : covers sram p.base 4 ≡ true
+  pub pins : good p.pins ≡ true
   pub small : (p.entry < 2 ^ 32) × (p.limit < 2 ^ 32) × (p.home < 2 ^ 32)
 
 module _ (crystal_hertz : ℕ) (s : World Devices) (old : Core) (p : Plan) (end : ℕ)
@@ -75,8 +79,8 @@ module _ (crystal_hertz : ℕ) (s : World Devices) (old : Core) (p : Plan) (end 
   here = places (layout end front.in_flash)
 
   abbrev pub own_host :
-      Host (chip crystal_hertz) here platform Fit (Shows Starting) (λ _. true) may_give
-  own_host = host crystal_hertz (layout end front.in_flash) (Releasing.manner crystal_hertz)
+      Host (chip crystal_hertz) here platform Fit (Shows Starting) (λ _. true) may_use
+  own_host = host crystal_hertz (layout end front.in_flash) (Preparing.manner crystal_hertz)
 
   abbrev pub over : ℕ → Bool
   over pc = eqb pc p.entry
@@ -93,18 +97,19 @@ module _ (crystal_hertz : ℕ) (s : World Devices) (old : Core) (p : Plan) (end 
       → Good platform answers
       → (n : ℕ) → Far own_host over (first_here old) bytes0 (Ready_to_go p bytes0) answers n
   unfolding Bits.of Whole.chip Bare.chip Bare.processor
-  far answers good n =
+  far answers right n =
       let it =
         starts_up (sites (layout end front.in_flash)) p n (first_here old)
           (record { bytes = bytes0; touched = []; answers = answers })
-          (record { same = λ _ _. refl; small = small_bytes s.flash s.sram }) ready (refl, refl)
-          (λ log. (good log Calls.word Releasing.done).0) front.room front.small refl in
+          (record { same = λ _ _. refl; small = small_bytes s.flash s.sram }) ready (λ _. refl)
+          (λ log address. (right log Calls.word address).0) front.room front.small front.pins
+          refl in
       record {
         steps = it.steps;
         z = it.y;
         u = it.v;
         goes = it.goes;
-        given = it.given;
+        uses = it.uses;
         far = elim it.far [
           | inl out ↦ inl ((eqb-eq-true_iff it.y.pc.val p.entry).1 out.there, out)
           | inr more ↦ inr more
@@ -152,8 +157,12 @@ module _ (crystal_hertz : ℕ) (s : World Devices) (old : Core) (p : Plan) (end 
       as_expected = record {
         unlocked = fresh.unlocked;
         no_copies = fresh.no_copies;
-        on_ring = fresh.on_ring;
-        ready = λ never. absurd (true≢false (sym never));
+        timed = fresh.timed;
+        asleep = λ _. fresh.asleep;
+        delayed = λ never. absurd (omega never);
+        idle = λ _. fresh.idle;
+        cycles = λ never. absurd (omega never);
+        ready = λ _ never. absurd (true≢false (sym never));
       };
     };
     possible = tt;
@@ -164,7 +173,7 @@ module _ (crystal_hertz : ℕ) (s : World Devices) (old : Core) (p : Plan) (end 
             z = first_here old;
             u = record { bytes = bytes0; touched = []; answers = answers };
             gets = Untroubled.starts;
-            given = tt;
+            uses = tt;
             left = wakes end front.in_flash some_code old bytes0 stack answers refl front.first;
           };
   }
@@ -199,3 +208,26 @@ module _ (crystal_hertz : ℕ) (s : World Devices) (old : Core) (p : Plan) (end 
                   ends_apart {b = first_core} first_ground now.place there now.possible in
               arrives first rest is now y c running fine ready
         ]
+
+-- The model's own state after a reset is such a one, whatever the memories hold.
+pub fresh : (crystal_hertz : ℕ) (rom flash_has sram_has : Tree)
+    → Fresh (Whole.world crystal_hertz rom flash_has sram_has)
+unfolding ArmM.Base.List.has
+fresh crystal_hertz rom flash_has sram_has = record {
+  trusted = refl;
+  not_urgent = refl;
+  unlocked = refl;
+  no_copies = (refl, refl);
+  timed = record {
+    asked = inl refl;
+    main = refl;
+    now = inr (inl refl);
+    other = refl;
+    peripheral = (refl, refl);
+    stream = (refl, refl);
+    usb = (refl, refl);
+    adc = (refl, refl);
+  };
+  asleep = refl;
+  idle = (refl, refl);
+}

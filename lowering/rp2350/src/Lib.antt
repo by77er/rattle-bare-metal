@@ -4,8 +4,11 @@ pub mod Processor
 pub mod Happenings
 pub mod Board
 pub mod Registers
-pub mod Releasing
+pub mod Setup
+pub mod Preparing
 pub mod Startup
 pub mod Waking
 pub mod Arrival
 pub mod Booting
+pub mod Building
+pub mod Beacon

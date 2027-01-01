@@ -13,6 +13,7 @@ use RP2350Devices.Block
 use RP2350Devices.Chip as Whole
 use RP2350Devices.Devices as Periphery
 from RP2350Devices.Devices use Devices
+from RP2350Devices.Resets use Name
 use RP2350Devices.Timer
 from ThumbLowering.Devices use Fitted
 from ThumbLowering.Logs use given_by, given_good
@@ -185,7 +186,7 @@ registers = record { has = has; there = there }
 
 -- What startup code leaves, and nothing changes: the timer runs or can run, and the DMA is held in reset.
 pub record Settled (d : Devices) (log : List Touch) : Type 0 where
-  pub ready : Ready d
+  pub ready : Ready Name.timer0 d
   pub unlocked : Unlocked d
   pub no_copies : No_copies d
 
@@ -241,7 +242,7 @@ module _ (crystal_hertz : ℕ) where
   Writes_well x v s = writing x v s ≡ (Reply.answers tt, record s { sio = (writing x v s).1.sio })
 
   read_plain : (a : ℕ) (kind : MemoryType) (ordered : Bool) (s : World Devices)
-      → Ready s.devices × Unlocked s.devices
+      → Ready Name.timer0 s.devices × Unlocked s.devices
       → Which a
       → Reads_well (plain a kind ordered) s
   unfolding plain Periphery.bus Periphery.read Periphery.place Periphery.read_place Periphery.admits
@@ -266,7 +267,7 @@ module _ (crystal_hertz : ℕ) where
         (rw settled.0 (small _), rw settled.0 refl)
 
   write_plain : (a : ℕ) (kind : MemoryType) (ordered : Bool) (v : ℕ) (s : World Devices)
-      → Ready s.devices × Unlocked s.devices
+      → Ready Name.timer0 s.devices × Unlocked s.devices
       → Which a
       → Writes_well (plain a kind ordered) v s
   unfolding plain Periphery.bus Periphery.write Periphery.place Periphery.write_place
@@ -290,7 +291,7 @@ module _ (crystal_hertz : ℕ) where
 
   pub reads_well : (x : Access) (s : World Devices)
       → Usual x
-      → Ready s.devices × Unlocked s.devices
+      → Ready Name.timer0 s.devices × Unlocked s.devices
       → listed x.address.val ≡ true
       → Reads_well x s
   reads_well x s it settled one =
@@ -299,23 +300,23 @@ module _ (crystal_hertz : ℕ) where
 
   pub writes_well : (x : Access) (v : ℕ) (s : World Devices)
       → Usual x
-      → Ready s.devices × Unlocked s.devices
+      → Ready Name.timer0 s.devices × Unlocked s.devices
       → listed x.address.val ≡ true
       → Writes_well x v s
   writes_well x v s it settled one =
       subst (λ x. Writes_well x v s) (written_out x it)
         (write_plain x.address.val x.kind x.ordered v s settled (which x.address.val one))
 
-  pub manner : Manner crystal_hertz registers platform (λ _ _ _. true) Settled
+  pub manner : Manner crystal_hertz registers platform (λ _ _. true) Settled
   unfolding Whole.chip
   manner = record {
     lasts = λ kept settled. record {
-      ready = kept.ready settled.ready;
+      ready = kept.ready Name.timer0 settled.ready;
       unlocked = kept.unlocked settled.unlocked;
       no_copies = kept.no_copies settled.no_copies;
     };
     no_copies = λ settled. settled.no_copies;
-    takes = λ x s log settled one.
+    takes = λ x s log settled one _.
         let (one, usual) = known x one in
         let (answers, same) = reads_well x s usual (settled.ready, settled.unlocked) one in
         let (value, low, is) = answer_is {size = x.size} (reading x s) answers in

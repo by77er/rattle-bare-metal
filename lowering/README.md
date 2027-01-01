@@ -1,6 +1,6 @@
 # lowering
 
-Compiling Rattle to Thumb, with a proof against [`arm-model`](../arm-model). **Work in progress: it compiles whole functions and their calls, for a part of the language, and doesn't make a bootable program yet.**
+Compiling Rattle to Thumb, with a proof against [`arm-model`](../arm-model). **Work in progress: it compiles whole functions and their calls, for a part of the language, and makes an image that the RP2350 can start.**
 
 It takes Rattle's MIR straight to Thumb, for targets with 32- or 64-bit pointers. [The design](docs/DESIGN.md) says what the theorem is, how the code looks, and what comes next.
 
@@ -34,6 +34,7 @@ It takes Rattle's MIR straight to Thumb, for targets with 32- or 64-bit pointers
 | `Logs`, `Aboard` | One processor of a whole machine that runs compiled code, while devices and interrupt lines act in between | proved |
 | `Chips` | That a compiled program on such a machine does what MIR may do | proved |
 | `Arriving` | The same machine for code written by hand, which ends somewhere | proved |
+| `Stepping` | Code from a list of steps that sets up devices: a number to a register, or a wait for a bit of one | proved |
 | `Placing` | Whether the halfwords in memory are some code, as a computation | proved |
 | `Examples` | The code of two small functions, one of which calls itself | |
 
@@ -62,12 +63,19 @@ Proved means that AnTT checks it, with no axiom. It is about the Arm model, whic
 
 ## On the RP2350
 
-[`rp2350`](rp2350) has the code that starts a program on this chip, and a theorem about the whole of it, from the chip's reset on: `whole_story` in [`Booting`](rp2350/src/Booting.antt). Take a compiled program whose first function has no arguments and is never at fault, an image of it in flash, and any order of the chip's moves, while its clocks, UARTs, PIO and other devices do what the model lets them. Then the startup code still runs, and has used nothing but the reset controller. Or the program runs, and all that `on_chip` says holds: its accesses so far are how a run of MIR begins, and it ends only as MIR can.
+[`rp2350`](rp2350) has the code that starts a program on this chip, and a theorem about the whole of it, from the chip's reset on: `whole_story` in [`Booting`](rp2350/src/Booting.antt). Take a compiled program whose first function has no arguments and is never at fault, an image of it in flash, and any order of the chip's moves, while its clocks, UARTs, PIO and other devices do what the model lets them. Then the startup code still runs, and has done with devices only what its list of steps says. Or the program runs, and all that `on_chip` says holds: its accesses so far are how a run of MIR begins, and it ends only as MIR can.
 
-- **Startup:** [`Startup`](rp2350/src/Startup.antt) is written by hand. It lets `TIMER0` out of its reset, waits until it is ready, sets the limit of the stack, and goes to the first function.
+- **Startup:** [`Setup`](rp2350/src/Setup.antt) lists what it does. It starts the crystal and lets `clk_ref` come from it, gives `TIMER0` a tick of 12 of its cycles, lets the pins, their pads and `TIMER0` out of their resets, and gives each pin that the image names its function. Then [`Startup`](rp2350/src/Startup.antt) sets the limit of the stack and goes to the first function. That the chip takes each of these steps is proved in [`Preparing`](rp2350/src/Preparing.antt), in any order of what else happens. That each wait ends isn't proved, because nothing promises when a crystal is stable.
+- **Time:** the tick is a microsecond with a crystal of 12 MHz, as on a Pico 2. The theorem says nothing about how long anything takes. `clk_sys` stays at the ring oscillator, so the processor is slow for now.
 - **Registers:** the program uses only those in [`Registers`](rp2350/src/Registers.antt), a word at a time: the GPIO's inputs, outputs and output enables, and the raw time of `TIMER0`. What one answers isn't promised, so a program must be right for any answer.
-- **The chip before:** as its reset leaves it, which the boot ROM may change in ways that the model doesn't have yet. The DMA stays in its reset, because it would move data on its own, and the other processor stays off.
+- **The chip before:** as its reset leaves it (`fresh` in [`Arrival`](rp2350/src/Arrival.antt)), which the boot ROM may change in ways that the model doesn't have yet. The DMA stays in its reset, because it would move data on its own, and the other processor stays off.
 - **Memory:** code is in the first 32 MB of flash, and the stack is in the SRAM. A program has no statics yet.
+
+[`Beacon`](rp2350/src/Beacon.antt) is a first example, which changes the level of GPIO 25 every half second. `flashed` proves that its image of 712 bytes has what the theorem asks of the flash. That the program is never at fault, which the theorem also asks, isn't proved for it yet. The image begins with a vector table and has the block that the boot ROM looks for. This writes it to a file:
+
+```sh
+rp2350/image.py beacon.bin
+```
 
 Registers that only take writes, such as those that set and clear GPIO bits, can't be listed yet, because Rattle's platform has one list for reads and writes.
 
@@ -79,6 +87,8 @@ In the last run, 480 programs with 0.9 MB of code and 5974 calls all agreed, and
 
 Register accesses in them go to ordinary memory. So the test sees their addresses, widths and values, and not their order or number.
 
+[`tests/rp2350.py`](tests/rp2350.py) runs the image of `Beacon` on the modelled RP2350, compiled to JavaScript, from its reset on. The devices move in an order that a seed picks, and the half second is shortened to 40 ticks of the timer. It watches GPIO 25 from outside. In all 12 runs so far, the pin changed when the program says.
+
 This checks what the proof takes for granted: that the Arm model and Rattle's semantics, as used here, mean what they should. No chip has run any of this code.
 
 ## Checking it
@@ -87,8 +97,9 @@ This checks what the proof takes for granted: that the Arm model and Rattle's se
 ANTT_HOME=/path/to/rattle/antt ./check.sh --no-cache
 ```
 
-It needs AnTT and a checkout of Rattle at commit `3237c1496`. The test also needs clang, lld and `qemu-system-arm`:
+It needs AnTT and a checkout of Rattle at commit `3237c1496`. The first test also needs clang, lld and `qemu-system-arm`:
 
 ```sh
 tests/qemu.py 60 1    # how many programs, 60 at most, and a seed
+tests/rp2350.py 8 1   # how many runs, and the first seed. It needs node
 ```

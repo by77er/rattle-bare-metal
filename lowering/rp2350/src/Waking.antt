@@ -21,7 +21,7 @@ use ThumbLowering.World as Model
 from ThumbLowering.World use covers, serve
 from ThumbOnRp2350.Board use Fit, own_flash
 from ThumbOnRp2350.Processor use Layout, after_reset, flash, places, sram
-use ThumbOnRp2350.Releasing
+use ThumbOnRp2350.Setup
 from native.Bool use leb, leb-eq-false_iff
 from std.Bool use Bool, and-false, cond, false, true
 from std.List use []
@@ -42,7 +42,7 @@ abbrev pub layout : (end : ℕ) → end ≤ 0x12000000 → Layout
 layout end small = record {
   code = record { start = 0x10000000; end = end };
   in_flash = (omega, small);
-  registers = Releasing.registers;
+  registers = Setup.registers;
 }
 
 abbrev pub warm : Core → Core

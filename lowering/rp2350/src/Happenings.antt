@@ -1,30 +1,36 @@
 -- SPDX-License-Identifier: Apache-2.0
 -- What the devices leave alone, whatever they do by themselves: both memories, what each processor has
--- for itself, and that the first timer is there to be read.
+-- for itself, and what startup code has got ready.
 use ArmM.Base.List
 from Prim.Native.Nat use bit_or, ℕ, ◌%◌, ◌+◌, ◌^◌
 from RP2350.Bus use World
 use RP2350Devices.Clocks as Timing
-from RP2350Devices.Clocks use Clocks, Gated, Switched
+from RP2350Devices.Clocks use Clocks, Gated, Source, Switched
+use RP2350Devices.Crystal
+from RP2350Devices.Crystal use Crystal
 use RP2350Devices.Devices as Periphery
 from RP2350Devices.Devices use Devices, Happening
 use RP2350Devices.Machines.Dma.Controller
 from RP2350Devices.Machines.Dma.Controller use Dma
+use RP2350Devices.Pll
 from RP2350Devices.Pll use Pll
 use RP2350Devices.Resets
-from RP2350Devices.Resets use Resets
+from RP2350Devices.Resets use Name, Resets
+use RP2350Devices.Ticks
+from RP2350Devices.Ticks use Generator, Ticks
 use RP2350Devices.Timer
 from RP2350Devices.Timer use Timer
 from RP2350Devices.Uart use Uart
 from native.Bits use test_bit-bit_or, test_bit-two-pow, test_bit_def
 from native.Bool use eqb, eqb-eq-false_iff, eqb-eq-true_iff, ltb
-from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.Bool use Bool, cond, false, not, true, true≢false, ◌&&◌, ◌||◌
+from std.Logic use inl, inr, ◌⊎◌
 from std.Option use Option, none, some
-from std.Path use refl, sym, ◌∙◌, ◌≡◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
--- The first timer has left its reset.
-abbrev pub Ready : Devices → Type 0
-Ready d = Resets.is_ready Resets.timer0 d.resets ≡ true
+-- A device has left its reset.
+abbrev pub Ready : Name → Devices → Type 0
+Ready name d = Resets.is_ready name d.resets ≡ true
 
 -- Nobody has locked it.
 abbrev pub Unlocked : Devices → Type 0
@@ -35,25 +41,39 @@ abbrev pub No_copies : Devices → Type 0
 No_copies d =
     (Resets.is_held Resets.dma d.resets ≡ true) × (Resets.is_ready Resets.dma d.resets ≡ false)
 
--- The clocks come from the ring oscillator, as after a reset, and those with a switch of their own are off.
+-- A clock with a switch of its own that is off.
 abbrev pub Off : Gated → Type 0
 Off g = (g.enabled ≡ false) × (g.on ≡ false)
 
-pub record On_ring (c : Clocks) : Type 0 where
-  pub asked : c.reference.source ≡ 0
-  pub now : c.reference.now ≡ some 0
+-- What comes through the switch of clk_ref: nothing, the ring oscillator, or the crystal once it is stable.
+abbrev pub Comes_through : (stable : Bool) → Option ℕ → Type 0
+Comes_through stable now = (now ≡ none) ⊎ (now ≡ some 0) ⊎ ((now ≡ some 2) × (stable ≡ true))
+
+-- The clocks as after a reset, but for clk_ref, which may come from the crystal.
+pub record Timed (c : Clocks) : Type 0 where
+  pub asked : (c.reference.source ≡ 0) ⊎ (c.reference.source ≡ 2)
+  pub main : c.reference.other ≡ 0
+  pub now : Comes_through (Crystal.stable c.crystal) c.reference.now
   pub other : c.system.other ≡ 2
   pub peripheral : Off c.peripheral
   pub stream : Off c.stream
   pub usb : Off c.usb
   pub adc : Off c.adc
 
+-- A tick generator that does nothing.
+abbrev pub Idle : Generator → Type 0
+Idle g = (g.enabled ≡ false) × (g.running ≡ false)
+
 -- What the devices of a program need to stay as they are.
 pub record Kept (d e : Devices) : Type 0 where
-  pub ready : Ready d → Ready e
+  pub ready : (name : Name) → Ready name d → Ready name e
   pub unlocked : Unlocked d → Unlocked e
   pub no_copies : No_copies d → No_copies e
-  pub on_ring : On_ring d.clocks → On_ring e.clocks
+  pub timed : Timed d.clocks → Timed e.clocks
+  pub crystal_on : e.clocks.crystal.on ≡ d.clocks.crystal.on
+  pub startup : e.clocks.crystal.startup ≡ d.clocks.crystal.startup
+  pub idle : Idle d.ticks.timer0 → Idle e.ticks.timer0
+  pub cycles : e.ticks.timer0.cycles ≡ d.ticks.timer0.cycles
 
 pub record Left_alone (s t : World Devices) : Type 0 where
   pub flash : t.flash ≡ s.flash
@@ -82,7 +102,16 @@ one_of true one _ = one
 one_of false _ other = other
 
 as_it_was : (d : Devices) → Kept d d
-as_it_was d = record { ready = λ r. r; unlocked = λ u. u; no_copies = λ q. q; on_ring = λ c. c }
+as_it_was d = record {
+  ready = λ _ r. r;
+  unlocked = λ u. u;
+  no_copies = λ q. q;
+  timed = λ c. c;
+  crystal_on = refl;
+  startup = refl;
+  idle = λ i. i;
+  cycles = refl;
+}
 
 -- The clock and the alarms of a timer don't lock it.
 ticked : (b : Bool) (t : Timer) → (cond b (Timer.tick t) t).locked ≡ t.locked
@@ -99,8 +128,26 @@ ticked true t = by_pause t.paused
 with_uart : (d : Devices) (u : ℕ) (x : Uart) → Kept d (Periphery.with_uart d u x)
 with_uart d u x =
     one_of (eqb u 0)
-      (record { ready = λ r. r; unlocked = λ l. l; no_copies = λ q. q; on_ring = λ c. c })
-      (record { ready = λ r. r; unlocked = λ l. l; no_copies = λ q. q; on_ring = λ c. c })
+      (record {
+        ready = λ _ r. r;
+        unlocked = λ l. l;
+        no_copies = λ q. q;
+        timed = λ c. c;
+        crystal_on = refl;
+        startup = refl;
+        idle = λ i. i;
+        cycles = refl;
+      })
+      (record {
+        ready = λ _ r. r;
+        unlocked = λ l. l;
+        no_copies = λ q. q;
+        timed = λ c. c;
+        crystal_on = refl;
+        startup = refl;
+        idle = λ i. i;
+        cycles = refl;
+      })
 
 has_or : (a b i : ℕ) → List.has (bit_or a b) i ≡ (List.has a i || List.has b i)
 unfolding List.has
@@ -108,16 +155,15 @@ has_or a b i =
     rw (← test_bit_def (bit_or a b) i, ← test_bit_def a i, ← test_bit_def b i)
       (test_bit-bit_or a b i)
 
-released_too : (n : ℕ) (r : Resets)
-    → Resets.is_ready Resets.timer0 r ≡ true
-    → Resets.is_ready Resets.timer0 (Resets.release n r) ≡ true
+released_too : (n : ℕ) (r : Resets) (name : Name)
+    → Resets.is_ready name r ≡ true
+    → Resets.is_ready name (Resets.release n r) ≡ true
 unfolding Resets.release
-released_too n r ready = by_case (ltb n 29 && not (List.has r.held n))
+released_too n r name ready = by_case (ltb n 29 && not (List.has r.held n))
   where
     by_case : (b : Bool)
-        → Resets.is_ready Resets.timer0 (cond b (record r { ready = bit_or r.ready (2 ^ n) }) r)
-          ≡ true
-    by_case true = rw (has_or r.ready (2 ^ n) 23, ready) refl
+        → Resets.is_ready name (cond b (record r { ready = bit_or r.ready (2 ^ n) }) r) ≡ true
+    by_case true = rw (has_or r.ready (2 ^ n) (Resets.number name), ready) refl
     by_case false = ready
 
 still_held : (n : ℕ) (r : Resets)
@@ -152,18 +198,162 @@ not_released n r (held, off) = by_number (eqb n 2) refl
     by_number false is =
         by_case _ ((eqb-eq-false_iff 2 n).1 λ same. (eqb-eq-false_iff n 2).0 is (sym same))
 
+still_on : (x : Crystal) → (Crystal.cycle x).on ≡ x.on
+unfolding Crystal.cycle
+still_on x = by_case x.on refl
+  where
+    by_case : (b : Bool) {y : Crystal} → y.on ≡ x.on → (cond b y x).on ≡ x.on
+    by_case true is = is
+    by_case false _ = refl
+
+still_started : (x : Crystal) → (Crystal.cycle x).startup ≡ x.startup
+unfolding Crystal.cycle
+still_started x = by_case x.on refl
+  where
+    by_case : (b : Bool) {y : Crystal} → y.startup ≡ x.startup → (cond b y x).startup ≡ x.startup
+    by_case true is = is
+    by_case false _ = refl
+
+still_stable : (x : Crystal) → Crystal.stable x ≡ true → Crystal.stable (Crystal.cycle x) ≡ true
+unfolding Crystal.cycle
+still_stable x is = by_case x.on refl is
+  where
+    by_case : (on : Bool)
+        → x.on ≡ on
+        → (on && eqb x.starting 0) ≡ true
+        → Crystal.stable (Crystal.cycle x) ≡ true
+    by_case true on zero = rw (on, (eqb-eq-true_iff x.starting 0).0 zero) refl
+    by_case false _ never = absurd (true≢false (sym never))
+
+pub comes_still : {a b : Bool} (now : Option ℕ)
+    → (a ≡ true → b ≡ true)
+    → Comes_through a now
+    → Comes_through b now
+comes_still now f (inl is) = inl is
+comes_still now f (inr (inl is)) = inr (inl is)
+comes_still now f (inr (inr (is, stable))) = inr (inr (is, f stable))
+
+-- A tick generator keeps its period, and does nothing while it is off.
+still_idle : (g : Generator) → Idle g → Idle (Ticks.step g)
+still_idle g (off, rests) = rw rests (off, refl)
+
+same_cycles : (g : Generator) → (Ticks.step g).cycles ≡ g.cycles
+same_cycles g = by_case g.running
+  where
+    by_case : (b : Bool) {n : ℕ} → (cond b (record g { left = n }) g).cycles ≡ g.cycles
+    by_case true = refl
+    by_case false = refl
+
+-- The same when any of them starts or stops.
+abbrev Like : Generator → Generator → Type 0
+Like g h = (Idle g → Idle h) × (h.cycles ≡ g.cycles)
+
+other_one : (k : ℕ) (t : Ticks) (g : Generator)
+    → eqb k 2 ≡ false
+    → (Ticks.with_generator t k g).timer0 ≡ t.timer0
+other_one k t g is = rw is (by_case (eqb k 0) (eqb k 1) (eqb k 3) (eqb k 4))
+  where
+    by_case : (x y z u : Bool)
+        → (cond x
+            (record t { processor0 = g })
+            (cond y
+              (record t { processor1 = g })
+              (cond z
+                (record t { timer1 = g })
+                (cond u (record t { watchdog = g }) (record t { risc_v = g }))))).timer0
+          ≡ t.timer0
+    by_case true _ _ _ = refl
+    by_case false true _ _ = refl
+    by_case false false true _ = refl
+    by_case false false false true = refl
+    by_case false false false false = refl
+
+settles : (k phase : ℕ) (t : Ticks) → Like t.timer0 (Ticks.settle k phase t).timer0
+unfolding Ticks.settle
+settles k phase t = by_number (eqb k 2) refl
+  where
+    one : (on : Bool) {runs : Bool} {n : ℕ}
+        → t.timer0.enabled ≡ on
+        → Like t.timer0
+            (cond on
+              (cond runs t (record t { timer0 = record t.timer0 { running = true; left = n } }))
+              (record t { timer0 = record t.timer0 { running = false } })).timer0
+    one false off = (λ idle. (idle.0, refl), refl)
+    one true {runs = true} on = (λ idle. idle, refl)
+    one true {runs = false} on = (λ idle. absurd (true≢false (sym on ∙ idle.0)), refl)
+
+    none_of : (on runs : Bool) {u v : Ticks}
+        → u.timer0 ≡ t.timer0
+        → v.timer0 ≡ t.timer0
+        → (cond on (cond runs t u) v).timer0 ≡ t.timer0
+    none_of false _ _ is = is
+    none_of true true _ _ = refl
+    none_of true false is _ = is
+
+    by_number : (b : Bool) → eqb k 2 ≡ b → Like t.timer0 (Ticks.settle k phase t).timer0
+    by_number true is =
+        subst (λ k. Like t.timer0 (Ticks.settle k phase t).timer0)
+          (sym ((eqb-eq-true_iff k 2).0 is)) (one t.timer0.enabled refl)
+    by_number false is =
+        subst (Like t.timer0) (sym (none_of _ _ (other_one k t _ is) (other_one k t _ is)))
+          (λ idle. idle, refl)
+
 module _ (crystal_hertz : ℕ) where
-  reference_stays : (c : Clocks) → On_ring c → On_ring (Timing.follow_reference crystal_hertz c)
+  -- What one more step of the switch of clk_ref leaves.
+  switched : {stable : Bool} (runs : ℕ → Bool) (s : Switched) (now : Option ℕ) (source : ℕ)
+      → runs 2 ≡ stable
+      → Comes_through stable s.now
+      → (source ≡ 0) ⊎ (source ≡ 2)
+      → let r : Switched = elim now [
+        | none ↦ cond (runs source) (record s { now = some source }) s
+        | some n ↦ cond (eqb n source) s (record s { now = none })
+      ] in
+        (r.source ≡ s.source) × (r.other ≡ s.other) × Comes_through stable r.now
+  switched {stable = stable} runs s none source runs_is now asked = by_case (runs source) refl
+    where
+      by_case : (b : Bool)
+          → runs source ≡ b
+          → let r : Switched = cond b (record s { now = some source }) s in
+            (r.source ≡ s.source) × (r.other ≡ s.other) × Comes_through stable r.now
+      by_case false _ = (refl, refl, now)
+      by_case true goes = (refl, refl,
+          elim asked [
+            | inl is ↦ inr (inl (ap some is))
+            | inr is ↦ inr (inr (ap some is, sym runs_is ∙ subst (λ n. runs n ≡ true) is goes))
+          ])
+  switched {stable = stable} runs s (some n) source _ now _ = by_case (eqb n source)
+    where
+      by_case : (b : Bool)
+          → let r : Switched = cond b s (record s { now = none }) in
+            (r.source ≡ s.source) × (r.other ≡ s.other) × Comes_through stable r.now
+      by_case true = (refl, refl, now)
+      by_case false = (refl, refl, inl refl)
+
+  reference_stays : (c : Clocks) → Timed c → Timed (Timing.follow_reference crystal_hertz c)
   unfolding Timing.follow_reference
-  reference_stays c it = record {
-    asked = rw (it.now, it.asked) refl;
-    now = rw (it.now, it.asked) refl;
-    other = it.other;
-    peripheral = it.peripheral;
-    stream = it.stream;
-    usb = it.usb;
-    adc = it.adc;
-  }
+  reference_stays c it =
+      let (source, other, now) =
+        switched runs c.reference c.reference.now c.reference.source refl it.now it.asked in
+      record {
+        asked = elim it.asked [ inl is ↦ inl (source ∙ is) | inr is ↦ inr (source ∙ is) ];
+        main = other ∙ it.main;
+        now = now;
+        other = it.other;
+        peripheral = it.peripheral;
+        stream = it.stream;
+        usb = it.usb;
+        adc = it.adc;
+      }
+    where
+      runs : ℕ → Bool
+      runs n = elim (Timing.source_of_reference c.reference n) [
+        | Source.ring ↦ true
+        | Source.low_power ↦ true
+        | Source.crystal ↦ Crystal.stable c.crystal
+        | Source.pll_sys ↦ Crystal.stable c.crystal && Pll.usable crystal_hertz c.pll_sys
+        | Source.pll_usb ↦ Crystal.stable c.crystal && Pll.usable crystal_hertz c.pll_usb
+        | _ ↦ false
+      ]
 
   followed : (runs : Bool) (s : Switched) (now : Option ℕ)
       → (elim now as (λ _. Switched) [
@@ -179,10 +369,11 @@ module _ (crystal_hertz : ℕ) where
       by_case true = refl
       by_case false = refl
 
-  system_stays : (c : Clocks) → On_ring c → On_ring (Timing.follow_system crystal_hertz c)
+  system_stays : (c : Clocks) → Timed c → Timed (Timing.follow_system crystal_hertz c)
   unfolding Timing.follow_system
   system_stays c it = record {
     asked = it.asked;
+    main = it.main;
     now = it.now;
     other = followed _ c.system c.system.now ∙ it.other;
     peripheral = it.peripheral;
@@ -191,12 +382,12 @@ module _ (crystal_hertz : ℕ) where
     adc = it.adc;
   }
 
-  gated_stay : (n : ℕ) (c : Clocks) → On_ring c → On_ring (Timing.settle crystal_hertz n c)
+  gated_stay : (n : ℕ) (c : Clocks) → Timed c → Timed (Timing.settle crystal_hertz n c)
   unfolding Timing.settle
   gated_stay n c it = by_case (eqb n 0) (eqb n 1) (eqb n 2)
     where
       by_case : (x y z : Bool) {p q r s : Bool}
-          → On_ring (
+          → Timed (
               cond x
                 (record c { peripheral = record c.peripheral { on = c.peripheral.enabled && p } })
                 (cond y
@@ -206,6 +397,7 @@ module _ (crystal_hertz : ℕ) where
                     (record c { adc = record c.adc { on = c.adc.enabled && s } }))))
       by_case true _ _ = record {
         asked = it.asked;
+        main = it.main;
         now = it.now;
         other = it.other;
         peripheral = (it.peripheral.0, rw it.peripheral.0 refl);
@@ -215,6 +407,7 @@ module _ (crystal_hertz : ℕ) where
       }
       by_case false true _ = record {
         asked = it.asked;
+        main = it.main;
         now = it.now;
         other = it.other;
         peripheral = it.peripheral;
@@ -224,6 +417,7 @@ module _ (crystal_hertz : ℕ) where
       }
       by_case false false true = record {
         asked = it.asked;
+        main = it.main;
         now = it.now;
         other = it.other;
         peripheral = it.peripheral;
@@ -233,6 +427,7 @@ module _ (crystal_hertz : ℕ) where
       }
       by_case false false false = record {
         asked = it.asked;
+        main = it.main;
         now = it.now;
         other = it.other;
         peripheral = it.peripheral;
@@ -242,10 +437,11 @@ module _ (crystal_hertz : ℕ) where
       }
 
   slipped : {c : Clocks} {p q : Pll} (b : Bool)
-      → On_ring c
-      → On_ring (cond b (record c { pll_sys = p }) (record c { pll_usb = q }))
+      → Timed c
+      → Timed (cond b (record c { pll_sys = p }) (record c { pll_usb = q }))
   slipped true it = record {
     asked = it.asked;
+    main = it.main;
     now = it.now;
     other = it.other;
     peripheral = it.peripheral;
@@ -255,6 +451,7 @@ module _ (crystal_hertz : ℕ) where
   }
   slipped false it = record {
     asked = it.asked;
+    main = it.main;
     now = it.now;
     other = it.other;
     peripheral = it.peripheral;
@@ -263,23 +460,50 @@ module _ (crystal_hertz : ℕ) where
     adc = it.adc;
   }
 
+  -- None of this is about the crystal.
+  settled_apart : (n : ℕ) (c : Clocks) → (Timing.settle crystal_hertz n c).crystal ≡ c.crystal
+  unfolding Timing.settle
+  settled_apart n c = by_case (eqb n 0) (eqb n 1) (eqb n 2)
+    where
+      by_case : (x y z : Bool) {p q r s : Gated}
+          → (cond x
+              (record c { peripheral = p })
+              (cond y
+                (record c { stream = q })
+                (cond z (record c { usb = r }) (record c { adc = s })))).crystal
+            ≡ c.crystal
+      by_case true _ _ = refl
+      by_case false true _ = refl
+      by_case false false true = refl
+      by_case false false false = refl
+
+  slipped_apart : {c : Clocks} {p q : Pll} (b : Bool)
+      → (cond b (record c { pll_sys = p }) (record c { pll_usb = q })).crystal ≡ c.crystal
+  slipped_apart true = refl
+  slipped_apart false = refl
+
   pub leaves :
       (h : Happening) (s : World Devices) → Left_alone s (Periphery.happens crystal_hertz h s)
   unfolding Timer.ring Periphery.happens Periphery.after_reference Periphery.after_system
-      Periphery.after_baud
+      Periphery.after_baud Ticks.cycle Timing.follow_reference Timing.follow_system
   leaves Happening.crystal_cycle s = only_devices s _ (record {
-    ready = λ r. r;
+    ready = λ _ r. r;
     unlocked = λ l. l;
     no_copies = λ q. q;
-    on_ring = λ c. record {
+    timed = λ c. record {
       asked = c.asked;
-      now = c.now;
+      main = c.main;
+      now = comes_still _ (still_stable s.devices.clocks.crystal) c.now;
       other = c.other;
       peripheral = c.peripheral;
       stream = c.stream;
       usb = c.usb;
       adc = c.adc;
     };
+    crystal_on = still_on s.devices.clocks.crystal;
+    startup = still_started s.devices.clocks.crystal;
+    idle = λ i. i;
+    cycles = refl;
   })
   leaves Happening.reference_cycle s = record {
     flash = refl;
@@ -288,10 +512,14 @@ module _ (crystal_hertz : ℕ) where
     rcp = refl;
     kept =
         one_of (not (Timing.reference_runs crystal_hertz s.devices.clocks)) (as_it_was _) (record {
-          ready = λ r. r;
+          ready = λ _ r. r;
           unlocked = λ l. ticked _ s.devices.timer0 ∙ l;
           no_copies = λ q. q;
-          on_ring = λ c. c;
+          timed = λ c. c;
+          crystal_on = refl;
+          startup = refl;
+          idle = still_idle s.devices.ticks.timer0;
+          cycles = same_cycles s.devices.ticks.timer0;
         });
   }
   leaves Happening.system_cycle s =
@@ -303,10 +531,14 @@ module _ (crystal_hertz : ℕ) where
           private = refl;
           rcp = refl;
           kept = record {
-            ready = λ r. r;
+            ready = λ _ r. r;
             unlocked = λ l. ticked _ s.devices.timer0 ∙ l;
             no_copies = λ q. q;
-            on_ring = λ c. c;
+            timed = λ c. c;
+            crystal_on = refl;
+            startup = refl;
+            idle = λ i. i;
+            cycles = refl;
           };
         })
   leaves (Happening.baud u starts) s =
@@ -317,54 +549,126 @@ module _ (crystal_hertz : ℕ) where
           ready = released_too n s.devices.resets;
           unlocked = λ l. l;
           no_copies = λ q. (still_held n s.devices.resets q.0, not_released n s.devices.resets q);
-          on_ring = λ c. c;
+          timed = λ c. c;
+          crystal_on = refl;
+          startup = refl;
+          idle = λ i. i;
+          cycles = refl;
         }))
         (only_devices s s.devices (as_it_was _))
   leaves Happening.reference_follows s = only_devices s _ (record {
-    ready = λ r. r;
+    ready = λ _ r. r;
     unlocked = λ l. l;
     no_copies = λ q. q;
-    on_ring = reference_stays s.devices.clocks;
+    timed = reference_stays s.devices.clocks;
+    crystal_on = refl;
+    startup = refl;
+    idle = λ i. i;
+    cycles = refl;
   })
   leaves Happening.system_follows s = only_devices s _ (record {
-    ready = λ r. r;
+    ready = λ _ r. r;
     unlocked = λ l. l;
     no_copies = λ q. q;
-    on_ring = system_stays s.devices.clocks;
+    timed = system_stays s.devices.clocks;
+    crystal_on = refl;
+    startup = refl;
+    idle = λ i. i;
+    cycles = refl;
   })
   leaves (Happening.clock_follows n) s = only_devices s _ (record {
-    ready = λ r. r;
+    ready = λ _ r. r;
     unlocked = λ l. l;
     no_copies = λ q. q;
-    on_ring = gated_stay n s.devices.clocks;
+    timed = gated_stay n s.devices.clocks;
+    crystal_on = ap (λ (x : Crystal). x.on) (settled_apart n s.devices.clocks);
+    startup = ap (λ (x : Crystal). x.startup) (settled_apart n s.devices.clocks);
+    idle = λ i. i;
+    cycles = refl;
   })
   leaves (Happening.pll_locks n) s = either _ (only_devices s s.devices (as_it_was _)) (
       only_devices s _ (record {
-        ready = λ r. r;
+        ready = λ _ r. r;
         unlocked = λ l. l;
         no_copies = λ q. q;
-        on_ring = slipped (eqb n 0);
+        timed = slipped (eqb n 0);
+        crystal_on = ap (λ (x : Crystal). x.on) (slipped_apart (eqb n 0));
+        startup = ap (λ (x : Crystal). x.startup) (slipped_apart (eqb n 0));
+        idle = λ i. i;
+        cycles = refl;
       }))
   leaves (Happening.pll_slips n notes) s = only_devices s _ (record {
-    ready = λ r. r;
+    ready = λ _ r. r;
     unlocked = λ l. l;
     no_copies = λ q. q;
-    on_ring = slipped (eqb n 0);
+    timed = slipped (eqb n 0);
+    crystal_on = ap (λ (x : Crystal). x.on) (slipped_apart (eqb n 0));
+    startup = ap (λ (x : Crystal). x.startup) (slipped_apart (eqb n 0));
+    idle = λ i. i;
+    cycles = refl;
   })
   leaves (Happening.generator_follows k phase) s =
-      only_devices s _
-        (record { ready = λ r. r; unlocked = λ l. l; no_copies = λ q. q; on_ring = λ c. c })
+      let (idle, cycles) = by_number (ltb k 6) in
+      only_devices s _ (record {
+        ready = λ _ r. r;
+        unlocked = λ l. l;
+        no_copies = λ q. q;
+        timed = λ c. c;
+        crystal_on = refl;
+        startup = refl;
+        idle = idle;
+        cycles = cycles;
+      })
+    where
+      t : Ticks
+      t = s.devices.ticks
+
+      by_number : (b : Bool) → Like t.timer0 (cond b (Ticks.settle k phase t) t).timer0
+      by_number true = settles k phase t
+      by_number false = (λ idle. idle, refl)
   leaves (Happening.alarm_rings n) s = only_devices s _ (
       one_of (eqb n 0)
-        (record { ready = λ r. r; unlocked = λ l. l; no_copies = λ q. q; on_ring = λ c. c })
-        (record { ready = λ r. r; unlocked = λ l. l; no_copies = λ q. q; on_ring = λ c. c }))
+        (record {
+          ready = λ _ r. r;
+          unlocked = λ l. l;
+          no_copies = λ q. q;
+          timed = λ c. c;
+          crystal_on = refl;
+          startup = refl;
+          idle = λ i. i;
+          cycles = refl;
+        })
+        (record {
+          ready = λ _ r. r;
+          unlocked = λ l. l;
+          no_copies = λ q. q;
+          timed = λ c. c;
+          crystal_on = refl;
+          startup = refl;
+          idle = λ i. i;
+          cycles = refl;
+        }))
   leaves (Happening.modem u lines) s = only_devices s _ (with_uart _ (u % 2) _)
-  leaves (Happening.noise m) s =
-      only_devices s _
-        (record { ready = λ r. r; unlocked = λ l. l; no_copies = λ q. q; on_ring = λ c. c })
-  leaves (Happening.outside driven high) s =
-      only_devices s _
-        (record { ready = λ r. r; unlocked = λ l. l; no_copies = λ q. q; on_ring = λ c. c })
+  leaves (Happening.noise m) s = only_devices s _ (record {
+    ready = λ _ r. r;
+    unlocked = λ l. l;
+    no_copies = λ q. q;
+    timed = λ c. c;
+    crystal_on = refl;
+    startup = refl;
+    idle = λ i. i;
+    cycles = refl;
+  })
+  leaves (Happening.outside driven high) s = only_devices s _ (record {
+    ready = λ _ r. r;
+    unlocked = λ l. l;
+    no_copies = λ q. q;
+    timed = λ c. c;
+    crystal_on = refl;
+    startup = refl;
+    idle = λ i. i;
+    cycles = refl;
+  })
   -- It does nothing while it is held in reset.
   leaves (Happening.controller n) s = only_devices s _ (one_of _ by_dma (as_it_was _))
     where
@@ -375,10 +679,14 @@ module _ (crystal_hertz : ℕ) where
           → Kept d (elim m [ none ↦ d | some x ↦ record d { dma = Controller.step i x } ])
       moved i none = as_it_was d
       moved i (some x) = record {
-        ready = λ r. r;
+        ready = λ _ r. r;
         unlocked = λ l. l;
         no_copies = λ q. q;
-        on_ring = λ c. c;
+        timed = λ c. c;
+        crystal_on = refl;
+        startup = refl;
+        idle = λ i. i;
+        cycles = refl;
       }
 
       by_dma :

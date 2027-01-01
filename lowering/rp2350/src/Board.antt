@@ -22,7 +22,7 @@ use RP2350Devices.Chip as Whole
 use RP2350Devices.Clocks
 use RP2350Devices.Devices as Periphery
 from RP2350Devices.Devices use Devices
-from ThumbLowering.Aboard use Host
+from ThumbLowering.Aboard use Host, May_use, to_give, to_take
 from ThumbLowering.Bytes use outside, read_number, same_read
 from ThumbLowering.Ground use Here, core_of
 from ThumbLowering.Logs use Good_answer
@@ -180,14 +180,15 @@ module _ (crystal_hertz : ℕ) where
   abbrev pub chip : Board.Chip (World Devices)
   chip = Whole.chip crystal_hertz
 
-  -- The devices do as a program expects, whatever else happens, if it writes only what it may.
-  pub record Manner (registers : Registers) (platform : Calls.Chip)
-      (may_give : (address size value : ℕ) → Bool) (settled : Expects) : Type 0 where
+  -- The devices do as a program expects, whatever else happens, if it uses them only as it may.
+  pub record Manner (registers : Registers) (platform : Calls.Chip) (may_use : May_use)
+      (settled : Expects) : Type 0 where
     pub lasts : {d e : Devices} {log : List Touch} → Kept d e → settled d log → settled e log
     pub no_copies : {d : Devices} {log : List Touch} → settled d log → No_copies d
     pub takes : (x : Access) (s : World Devices) (log : List Touch)
         → settled s.devices log
         → registers.has x.address.val x.size && fits x ≡ true
+        → may_use log (to_take x.address.val x.size) ≡ true
         → (value : ℕ) × (d : Devices) × (chip.device.read (Requester.processor 0) x s
             ≡ (Reply.answers value, record s { devices = d }))
           × ((w : Calls.Width)
@@ -197,7 +198,7 @@ module _ (crystal_hertz : ℕ) where
     pub gives : (x : Access) (v : ℕ) (s : World Devices) (log : List Touch)
         → settled s.devices log
         → registers.has x.address.val x.size && fits x ≡ true
-        → may_give x.address.val x.size v ≡ true
+        → may_use log (to_give x.address.val x.size v) ≡ true
         → (d : Devices) × (sio : Sio) × (chip.device.write (Requester.processor 0) x v s
             ≡ (Reply.answers tt, record s { devices = d; sio = sio }))
           × settled d (gave x.address.val x.size v ∷ log)
@@ -310,11 +311,9 @@ module _ (crystal_hertz : ℕ) where
       by_case true = refl
       by_case false = refl
 
-  pub host :
-      {platform : Calls.Chip} {may_give : (address size value : ℕ) → Bool} {settled : Expects}
-      (g : Layout)
-      → Manner g.registers platform may_give settled
-      → Host chip (places g) platform Fit (Shows settled) (λ _. true) may_give
+  pub host : {platform : Calls.Chip} {may_use : May_use} {settled : Expects} (g : Layout)
+      → Manner g.registers platform may_use settled
+      → Host chip (places g) platform Fit (Shows settled) (λ _. true) may_use
   unfolding Whole.chip Periphery.bus RP2350.Chip.chip RP2350.Chip.processor Board.tick_once
   host g manner = record {
     ground = λ {b} fine. ground g b.system b.regs fine;
@@ -341,8 +340,8 @@ module _ (crystal_hertz : ℕ) where
           not_urgent = shown.not_urgent;
           as_expected = shown.as_expected;
         });
-    takes = λ {s} {bytes} {log} x shown whole one.
-        let (value, d, is, good, settled') = manner.takes x s log shown.as_expected one in
+    takes = λ {s} {bytes} {log} x shown whole one may.
+        let (value, d, is, good, settled') = manner.takes x s log shown.as_expected one may in
         (value, _, is, good, devices_moved shown d s.sio settled');
     gives = λ {s} {bytes} {log} x v shown whole one may.
         let (d, sio, is, settled') = manner.gives x v s log shown.as_expected one may in

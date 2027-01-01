@@ -10,6 +10,7 @@ from RP2350.Bus use World
 use RP2350.Chip as Bare
 use RP2350Devices.Chip as Whole
 from RP2350Devices.Devices use Devices
+from RP2350Devices.Resets use Name
 from RattleDenotation.Context use concrete
 from RattleDenotation.Operations use call
 from RattleDenotation.Program use Program
@@ -51,7 +52,7 @@ from ThumbOnRp2350.Board use Fit, Shows, chip, host
 from ThumbOnRp2350.Processor use Layout, ground, places, sites, sram
 use ThumbOnRp2350.Registers
 from ThumbOnRp2350.Registers use Settled
-from ThumbOnRp2350.Releasing use is_out
+from ThumbOnRp2350.Setup use All_out, Pin
 from ThumbOnRp2350.Startup use Plan, Ready_to_go
 use ThumbOnRp2350.Waking
 from ThumbOnRp2350.Waking use awake, bytes_of, first_here, small_bytes
@@ -107,6 +108,7 @@ pub record Image (c : Compiled) : Type 0 where
   pub home : ℕ  -- the end of the startup code
   pub begin : ℕ  -- of the program's own code
   pub stack : Area
+  pub pins : List Pin  -- with the devices that they serve
 
 module _ (c : Compiled) where
   abbrev pub labels_of : Image c → (begin : ℕ) → Labels
@@ -121,6 +123,7 @@ module _ (c : Compiled) where
     base = it.stack.start;
     limit = it.stack.end;
     home = it.home;
+    pins = it.pins;
   }
 
   pub record Flashed (it : Image c) (flash_has sram_has : Tree) : Type 0 where
@@ -287,7 +290,7 @@ module _ (crystal_hertz : ℕ) (c : Compiled) (it : Image c) (s : World Devices)
     pub handed_over : (m : Machine (World Devices)) (b : Core) (at : At_start m)
         → at.me.running ≡ Board.between (core_of b y)
         → Fit b
-        → (at.bytes ≡ bytes1) × (is_out at.log ≡ true)
+        → (at.bytes ≡ bytes1) × All_out at.log
         → At own_host over y bytes1 m
     handed_over m b at running fine (bytes_are, out) = record {
       world = at.world;
@@ -306,7 +309,7 @@ module _ (crystal_hertz : ℕ) (c : Compiled) (it : Image c) (s : World Devices)
               trusted = at.shown.trusted;
               not_urgent = at.shown.not_urgent;
               as_expected = record {
-                ready = at.shown.as_expected.ready out;
+                ready = at.shown.as_expected.ready Name.timer0 out.2;
                 unlocked = at.shown.as_expected.unlocked;
                 no_copies = at.shown.as_expected.no_copies;
               };
@@ -355,8 +358,8 @@ module _ (crystal_hertz : ℕ) (c : Compiled) (it : Image c) (s : World Devices)
     abbrev pub reset : Machine (World Devices)
     reset = Whole.start_after crystal_hertz (Bits.word 0x10000000) s old
 
-    -- After any history of the whole chip, the startup code still runs, and has used nothing but the
-    -- reset controller. Or the program runs, and does what MIR says.
+    -- After any history of the whole chip, the startup code still runs, and has done nothing but what
+    -- `Setup` says. Or the program runs, and does what MIR says.
     pub data Story (history : List Choice) : Type 0 where
       starting : At_start (Board.moves (chip crystal_hertz) history reset) → Story history
       running : (first rest : List Choice)

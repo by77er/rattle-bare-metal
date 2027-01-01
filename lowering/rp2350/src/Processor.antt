@@ -191,7 +191,8 @@ module _ (g : Layout) (s : System) (r : Regs) (plain : Plain s r) where
   clear writes at size small inside =
       let (low, high) = covered sram at.val size inside in
       let none_between : size / 32 ≡ 0 = omega small in
-      let first : at.val + 0 ≡ (Bits.word (at.val + 0)).val = sym (Bits.val-of-small 32 (at.val + 0) (omega high)) in
+      let first : at.val + 0 ≡ (Bits.word (at.val + 0)).val =
+        sym (Bits.val-of-small 32 (at.val + 0) (omega high)) in
       let last : at.val + (size - 1) ≡ (Bits.word (at.val + (size - 1))).val =
         sym (Bits.val-of-small 32 (at.val + (size - 1)) (omega (small, high))) in
       rw (one_region at size inside, none_between,

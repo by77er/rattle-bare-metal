@@ -7,7 +7,7 @@ from ArmM.World.Board use Chip
 use BarePlatform.Calls
 from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌≤◌
 use ThumbLowering.Aboard
-from ThumbLowering.Aboard use Gives_only, Host, Place, Untroubled, later_given
+from ThumbLowering.Aboard use Host, May_use, Place, Untroubled, Uses_only, earlier_uses
 from ThumbLowering.Chips use one_more, remaining
 from ThumbLowering.Ground use Ground, Here, core_of
 from ThumbLowering.Logs use Answers, Good, Possible, given_agrees, given_by, given_good
@@ -20,9 +20,8 @@ from std.Path use refl, subst, sym, ◌∙◌, ◌≡◌
 
 module _ {S : Type 0} {chip : Chip S} {places : Places} {platform : Calls.Chip}
     {fit : Core → Type 0} {shows : S → (ℕ → ℕ) → List Touch → Type 0} {allowed : ℕ → Bool}
-    {may_give : (address size value : ℕ) → Bool}
-    (host : Host chip places platform fit shows allowed may_give) (over : ℕ → Bool) (x0 : Here)
-    (bytes0 : ℕ → ℕ) (Lands : Here → World → Type 0) where
+    {may_use : May_use} (host : Host chip places platform fit shows allowed may_use)
+    (over : ℕ → Bool) (x0 : Here) (bytes0 : ℕ → ℕ) (Lands : Here → World → Type 0) where
   abbrev start_of : Answers → World
   start_of answers = record { bytes = bytes0; touched = []; answers = answers }
 
@@ -32,7 +31,7 @@ module _ {S : Type 0} {chip : Chip S} {places : Places} {platform : Calls.Chip}
     pub z : Here
     pub u : World
     pub goes : Goes (chip.processor 0) places steps x0 (start_of answers) z u
-    pub given : Gives_only may_give u.touched
+    pub uses : Uses_only may_use u.touched
     pub far : ((over z.pc.val ≡ true) × Lands z u) ⊎ (n ≤ steps)
 
   module _ (far : (answers : Answers) → Good platform answers → (n : ℕ) → Far answers n)
@@ -56,8 +55,8 @@ module _ {S : Type 0} {chip : Chip S} {places : Places} {platform : Calls.Chip}
         let (less, to, after, once, _, others) = one_more {over = over} rest going k_is long in
         let grown = goes_grow others in
         (to, after, once,
-          later_given may_give grown.more after.touched
-            (subst (Gives_only may_give) grown.is it.given))
+          earlier_uses may_use grown.more after.touched
+            (subst (Uses_only may_use) grown.is it.uses))
 
     lands : (answers : Answers)
         → Good platform answers

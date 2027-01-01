@@ -1,35 +1,31 @@
 -- SPDX-License-Identifier: Apache-2.0
--- The code that runs before a program. It lets the first timer out of its reset, waits for it, and then
+-- The code that runs before a program. It sets up the clocks, the timer and the pins (`Setup`), and then
 -- goes to the program's first function with an empty stack.
-use ArmM.Arith
 use ArmM.Base.Bits
-use ArmM.Base.List as Lists
 from ArmM.Machine.Sem use Implementation
-use ArmM.State.Regs
 use ArmM.Syntax.Instr
-from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
-from ThumbLowering.Aboard use Gives_only
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from ThumbLowering.Aboard use Uses_only
 use ThumbLowering.Assembly
 use ThumbLowering.Branching
-from ThumbLowering.Branching use test_to
 from ThumbLowering.Bytes use write_number
 use ThumbLowering.Commands
-from ThumbLowering.Computing use Computed, turns
-use ThumbLowering.Devices
+from ThumbLowering.Computing use Computed
 from ThumbLowering.Effects use val
 use ThumbLowering.Evaluating
-from ThumbLowering.Evaluating use code, long_constant, makes_long, quiet_long
+from ThumbLowering.Evaluating use long_constant, makes_long, quiet_long
 from ThumbLowering.Ground use Here, Sites
-from ThumbLowering.Ops use Loaded, Op, device, does, jump, near, settle, shift
+from ThumbLowering.Ops use Loaded, Op, does, jump, near, settle
 from ThumbLowering.Reaching use covered
 from ThumbLowering.Registers use Upper
-use ThumbLowering.Terms
+from ThumbLowering.Stepping use After, Right, all_code, goes_on
 from ThumbLowering.Walking use
     Comes, Goes, Leads, Ready, all_bytes, first_then, goes_both, goes_past, holding, in_turn,
-    one_step, ready_apart, stays
-from ThumbLowering.World use Places, Touch, World, covers, gave, took
-from ThumbOnRp2350.Releasing use clears, done, is_out, its_bit, may_give
-from native.Bool use eqb, eqb-eq-false_iff, eqb-eq-true_iff
+    one_step, ready_apart
+from ThumbLowering.World use Places, Touch, World, covers
+use ThumbOnRp2350.Setup
+from ThumbOnRp2350.Setup use
+    All_out, Pin, all_steps, at_last, good, may_use, steps_fine, steps_there
 from std.Bool use Bool, cond, false, true
 from std.List use List, [], ◌++◌, ◌∷◌
 from std.Logic use inl, inr, ◌⊎◌
@@ -41,23 +37,7 @@ pub record Plan : Type 0 where
   pub base : ℕ  -- of its frame
   pub limit : ℕ  -- the end of the room for frames
   pub home : ℕ  -- where that function returns to
-
-abbrev pub release : List Op
-release =
-    code Assembly.t0 (Terms.number clears)
-    ++ (code Assembly.t1 (Terms.number its_bit)
-        ++ [ device false Instr.word Assembly.t1 Assembly.t0 ])
-
-abbrev pub poll : List Op
-poll = code Assembly.t0 (Terms.number done) ++ [ device true Instr.word Assembly.t0 Assembly.t0 ]
-
--- The bit of the timer, alone.
-abbrev pub its : List Op
-its = [ shift Assembly.left Assembly.t0 Assembly.t0 7,
-    shift Assembly.right Assembly.t0 Assembly.t0 30 ]
-
-abbrev pub wait : (again : ℕ) → List Op
-wait again = poll ++ (its ++ test_to again)
+  pub pins : List Pin  -- and which device they serve
 
 abbrev pub leave : Plan → List Op
 leave p = [ settle false Assembly.t0, jump p.entry ]
@@ -72,7 +52,7 @@ abbrev pub prepare : Plan → List Op
 prepare p = (long_constant Assembly.t0 p.limit ++ [ settle true Assembly.t0 ]) ++ frame p
 
 abbrev pub startup : (at : ℕ) → Plan → List Op
-startup at p = release ++ (wait (at + all_bytes release) ++ prepare p)
+startup at p = all_code at (all_steps p.pins) ++ prepare p
 
 -- The memory and the registers as the program's first function finds them.
 pub record Ready_to_go (p : Plan) (bytes0 : ℕ → ℕ) (y : Here) (v : World) : Type 0 where
@@ -80,16 +60,7 @@ pub record Ready_to_go (p : Plan) (bytes0 : ℕ → ℕ) (y : Here) (v : World) 
   pub frame : y.general.g11 ≡ Bits.word p.base
   pub limit : y.general.g9 ≡ Bits.word p.limit
   pub bytes : v.bytes ≡ write_number bytes0 p.base 4 p.home
-  pub out : is_out v.touched ≡ true
-
-its_value : (v : ℕ) → v < 2 ^ 32 → v * 2 ^ 8 % 2 ^ 32 / 2 ^ 31 % 2 ^ 32 ≡ cond (Lists.has v 23) 1 0
-unfolding Lists.has
-its_value v small = by_bit (eqb (v / 2 ^ 23 % 2) 1) refl
-  where
-    by_bit :
-        (b : Bool) → eqb (v / 2 ^ 23 % 2) 1 ≡ b → v * 2 ^ 8 % 2 ^ 32 / 2 ^ 31 % 2 ^ 32 ≡ cond b 1 0
-    by_bit true is = omega (small, (eqb-eq-true_iff (v / 2 ^ 23 % 2) 1).0 is)
-    by_bit false is = omega (small, (eqb-eq-false_iff (v / 2 ^ 23 % 2) 1).0 is)
+  pub out : All_out v.touched
 
 module _ {i : Implementation} {places : Places} {image : ℕ → ℕ} (sites : Sites i places) where
   again_loaded : {w : World} (log : List Touch)
@@ -105,98 +76,6 @@ module _ {i : Implementation} {places : Places} {image : ℕ → ℕ} (sites : S
   puts t n x w loaded small ready =
       Evaluating.by_turns sites w loaded (long_constant t n) x _ (quiet_long t n) ready
         (makes_long t x n small)
-
-  releases : (x : Here) (w : World)
-      → Loaded places image w
-      → Ready places image x.pc.val release
-      → places.devices clears 4 ≡ true
-      → Leads i places x w
-          (x.pc.val + all_bytes release)
-          (record w { touched = gave clears 4 its_bit ∷ w.touched })
-          λ _. Unit
-  releases x w loaded ready known =
-      holding (λ _ _. tt)
-        (Devices.gives sites x.general.g11.val Instr.word (Terms.number clears)
-          (Terms.number its_bit) x w clears its_bit omega omega loaded ready tt tt refl refl refl
-          known refl omega)
-
-  -- Its bit, as 0 or 1.
-  bit_is : {x : Here} {v : ℕ}
-      → (val x Assembly.t0).val ≡ v
-      → (val (turns its x) Assembly.t0).val ≡ cond (Lists.has v 23) 1 0
-  unfolding Regs.set_general Regs.get_general Arith.shift Bits.shl Bits.shr Bits.of
-  bit_is {x} {v} is =
-      its_value (val x Assembly.t0).val (Bits.val-lt {n = 32} (val x Assembly.t0))
-      ∙ ap (λ n. cond (Lists.has n 23) 1 0) is
-
-  takes_bit : (x : Here) (w : World) (v : ℕ)
-      → Loaded places image w
-      → Ready places image x.pc.val its
-      → (val x Assembly.t0).val ≡ v
-      → Comes i places x w
-          (x.pc.val + all_bytes its)
-          λ y. (val y Assembly.t0).val ≡ cond (Lists.has v 23) 1 0
-  takes_bit x w v loaded ready is =
-      Evaluating.by_turns sites w loaded its x _ quiet ready (bit_is {x = x} is)
-    where
-      quiet : Evaluating.AllQuiet its
-      quiet = (record { plain = tt; needs = λ _ _. tt; same = λ _ _. refl },
-          (record { plain = tt; needs = λ _ _. tt; same = λ _ _. refl }, tt))
-
-  -- One round of the wait, which ends where it began or after it.
-  pub record Asked (x : Here) (w : World) (n : ℕ) : Type 0 where
-    pub steps : ℕ
-    pub y : Here
-    pub log : List Touch
-    pub goes : Goes i places steps x w y (record w { touched = log })
-    pub given : Gives_only may_give w.touched → Gives_only may_give log
-    pub far :
-        ((y.pc.val ≡ x.pc.val + all_bytes (wait x.pc.val)) × (is_out log ≡ true))
-        ⊎ ((y.pc.val ≡ x.pc.val) × (n ≤ steps))
-
-  asks : (x : Here) (w : World)
-      → Loaded places image w
-      → Ready places image x.pc.val (wait x.pc.val)
-      → places.devices done 4 ≡ true
-      → w.answers w.touched done 4 < 2 ^ 32
-      → Asked x w 1
-  asks x w loaded ready known small =
-      let v : ℕ = w.answers w.touched done 4 in
-      let w' : World = record w { touched = took done 4 v ∷ w.touched } in
-      let loaded' : Loaded places image w' = again_loaded _ loaded in
-      let (ready1, rest) = ready_apart places image x.pc.val poll (its ++ test_to x.pc.val) ready in
-      let (ready2, ready3) =
-        ready_apart places image (x.pc.val + all_bytes poll) its (test_to x.pc.val) rest in
-      let first =
-        Devices.takes sites x.general.g11.val Instr.word (Terms.number done) x w done omega loaded
-          ready1 tt refl refl known refl small in
-      let second =
-        takes_bit first.y w' v loaded'
-          (subst (λ n. Ready places image n its) (sym first.there) ready2) first.holds.1 in
-      let at : second.y.pc.val ≡ x.pc.val + all_bytes poll + all_bytes its =
-        second.there ∙ ap (λ n. n + all_bytes its) first.there in
-      let third =
-        Branching.tests sites (Lists.has v 23) x.pc.val second.y w' loaded'
-          (subst (λ n. Ready places image n (test_to x.pc.val)) (sym at) ready3) second.holds in
-      record {
-        steps = first.steps + (second.steps + suc third.steps);
-        y = third.y;
-        log = w'.touched;
-        goes = goes_both first.goes (goes_both second.goes third.goes);
-        given = λ all. all;
-        far = by_bit (Lists.has v 23) refl third.y third.there at omega;
-      }
-    where
-      by_bit : (b : Bool) {steps : ℕ}
-          → Lists.has (w.answers w.touched done 4) 23 ≡ b
-          → (y : Here) {at : ℕ} → y.pc.val ≡ cond b (at + 8) x.pc.val
-          → at ≡ x.pc.val + all_bytes poll + all_bytes its
-          → 1 ≤ steps
-          → ((y.pc.val ≡ x.pc.val + all_bytes (wait x.pc.val))
-              × (Lists.has (w.answers w.touched done 4) 23 ≡ true))
-            ⊎ ((y.pc.val ≡ x.pc.val) × (1 ≤ steps))
-      by_bit true is y there at some = inl (there ∙ ap (λ n. n + 8) at ∙ omega, is)
-      by_bit false is y there at some = inr (there, some)
 
   -- The frame or the limit.
   settles : (of_limit : Bool) (x : Here) (w : World) (n : ℕ)
@@ -237,65 +116,12 @@ module _ {i : Implementation} {places : Places} {image : ℕ → ℕ} (sites : S
       first_then (first ready_a)
         λ y at holds. second y holds (subst (λ n. Ready places image n c) (sym at) ready_c)
 
-  -- As many rounds as that takes, or `n` steps.
-  waits : (n : ℕ) (x : Here) (w : World)
-      → ((log : List Touch) → w.answers log done 4 < 2 ^ 32)
-      → Loaded places image w
-      → Ready places image x.pc.val (wait x.pc.val)
-      → places.devices done 4 ≡ true
-      → Asked x w n
-  waits zero x w small loaded ready known = record {
-    steps = 0;
-    y = x;
-    log = w.touched;
-    goes = stays;
-    given = λ all. all;
-    far = inr (refl, omega);
-  }
-  waits (suc n) x w small loaded ready known =
-      by_end (asks x w loaded ready known (small w.touched)) λ it back.
-        waits n it.y (record w { touched = it.log }) small (again_loaded it.log loaded)
-          (subst (λ n. Ready places image n (wait n)) (sym back) ready) known
-    where
-      by_end : (it : Asked x w 1)
-          → ((it : Asked x w 1)
-              → it.y.pc.val ≡ x.pc.val
-              → Asked it.y (record w { touched = it.log }) n)
-          → Asked x w (suc n)
-      by_end it later = by_far it.far
-        where
-          by_far :
-              ((it.y.pc.val ≡ x.pc.val + all_bytes (wait x.pc.val)) × (is_out it.log ≡ true))
-                ⊎ ((it.y.pc.val ≡ x.pc.val) × (1 ≤ it.steps))
-              → Asked x w (suc n)
-          by_far (inl out) = record {
-            steps = it.steps;
-            y = it.y;
-            log = it.log;
-            goes = it.goes;
-            given = it.given;
-            far = inl out;
-          }
-          by_far (inr (back, some)) =
-              let rest = later it back in
-              record {
-                steps = it.steps + rest.steps;
-                y = rest.y;
-                log = rest.log;
-                goes = goes_both it.goes rest.goes;
-                given = λ all. rest.given (it.given all);
-                far = elim rest.far [
-                  | inl (there, out) ↦ inl (there ∙ ap (λ n. n + all_bytes (wait n)) back, out)
-                  | inr (there, more) ↦ inr (there ∙ back, omega (some, more))
-                ];
-              }
-
   prepares : (p : Plan) (x : Here) (w : World)
       → Loaded places image w
       → Ready places image x.pc.val (prepare p)
       → covers places.ram p.base 4 ≡ true
       → (p.entry < 2 ^ 32) × (p.limit < 2 ^ 32) × (p.home < 2 ^ 32)
-      → is_out w.touched ≡ true
+      → All_out w.touched
       → Leads i places x w p.entry
           (record w { bytes = write_number w.bytes p.base 4 p.home })
           λ y. Ready_to_go p w.bytes y (record w { bytes = write_number w.bytes p.base 4 p.home })
@@ -365,51 +191,48 @@ module _ {i : Implementation} {places : Places} {image : ℕ → ℕ} (sites : S
     pub y : Here
     pub v : World
     pub goes : Goes i places steps x w y v
-    pub given : Gives_only may_give v.touched
+    pub uses : Uses_only may_use v.touched
     pub far : Ready_to_go p w.bytes y v ⊎ (n ≤ steps)
 
   pub starts_up : (p : Plan) (n : ℕ) (x : Here) (w : World)
       → Loaded places image w
       → Ready places image x.pc.val (startup x.pc.val p)
-      → (places.devices clears 4 ≡ true) × (places.devices done 4 ≡ true)
-      → ((log : List Touch) → w.answers log done 4 < 2 ^ 32)
+      → ((address : ℕ) → places.devices address 4 ≡ Setup.has address 4)
+      → ((log : List Touch) (address : ℕ) → w.answers log address 4 < 2 ^ 32)
       → covers places.ram p.base 4 ≡ true
       → (p.entry < 2 ^ 32) × (p.limit < 2 ^ 32) × (p.home < 2 ^ 32)
+      → good p.pins ≡ true
       → w.touched ≡ []
       → Started_up p x w n
-  starts_up p n x w loaded ready known small room fits new =
-      let again : ℕ = x.pc.val + all_bytes release in
-      let (ready1, rest) =
-        ready_apart places image x.pc.val release (wait again ++ prepare p) ready in
-      let (ready2, ready3) = ready_apart places image again (wait again) (prepare p) rest in
-      let first = releases x w loaded ready1 known.0 in
-      let w1 : World = record w { touched = gave clears 4 its_bit ∷ w.touched } in
-      let second =
-        waits n first.y w1 small (again_loaded _ loaded)
-          (subst (λ n. Ready places image n (wait n)) (sym first.there) ready2) known.1 in
-      let given : Gives_only may_give second.log =
-        second.given (refl, subst (Gives_only may_give) (sym new) tt) in
-      elim second.far [
-        | inl (there, out) ↦
-            let third =
-              prepares p second.y (record w { touched = second.log }) (again_loaded _ loaded)
-                (subst (λ n. Ready places image n (prepare p))
-                  (sym (there ∙ ap (λ n. n + all_bytes (wait n)) first.there)) ready3)
-                room fits out in
+  starts_up p n x w loaded ready known small room fits fine new =
+      let steps : List Op = all_code x.pc.val (all_steps p.pins) in
+      let (ready1, ready2) = ready_apart places image x.pc.val steps (prepare p) ready in
+      let first =
+        goes_on sites may_use n (all_steps p.pins) x w small loaded
+          (steps_there places p.pins known fine) ready1 (subst (Uses_only may_use) (sym new) tt)
+          (subst (Right may_use (all_steps p.pins)) (sym new) (steps_fine p.pins fine)) in
+      elim first.far [
+        | inl (there, after) ↦
+            let out =
+              at_last p.pins first.log
+                (subst (λ log. After (all_steps p.pins) log first.log) new after) in
+            let second =
+              prepares p first.y (record w { touched = first.log }) (again_loaded _ loaded)
+                (subst (λ n. Ready places image n (prepare p)) (sym there) ready2) room fits out in
             record {
-              steps = first.steps + (second.steps + third.steps);
-              y = third.y;
+              steps = first.steps + second.steps;
+              y = second.y;
               v = _;
-              goes = goes_both first.goes (goes_both second.goes third.goes);
-              given = given;
-              far = inl third.holds;
+              goes = goes_both first.goes second.goes;
+              uses = first.uses;
+              far = inl second.holds;
             }
-        | inr (there, more) ↦ record {
-          steps = first.steps + second.steps;
-          y = second.y;
+        | inr more ↦ record {
+          steps = first.steps;
+          y = first.y;
           v = _;
-          goes = goes_both first.goes second.goes;
-          given = given;
-          far = inr (omega more);
+          goes = first.goes;
+          uses = first.uses;
+          far = inr more;
         }
       ]

@@ -1,0 +1,469 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- What startup code sets up before a program, as a list of steps. It starts the crystal and lets
+-- clk_ref come from it, gives the first timer its tick of a microsecond, lets the pins, their pads and
+-- the timer out of their resets, and then says which device each pin serves.
+use ArmM.Base.List as Lists
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+use RP2350Devices.Resets
+from RP2350Devices.Resets use Name
+from ThumbLowering.Aboard use May_use, to_give, to_take
+use ThumbLowering.Stepping
+from ThumbLowering.Stepping use After, All_there, Reads, Right, Step, put, until
+from ThumbLowering.World use Places, Touch, gave, took
+from ThumbOnRp2350.Board use both
+from ThumbOnRp2350.Processor use Registers
+from native.Bool use
+    eqb, eqb-eq-false_iff, eqb-eq-true_iff, leb, leb-eq-true_iff, ltb, ltb-eq-true_iff
+from std.Bool use Bool, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## The registers
+
+-- XOSC
+abbrev pub crystal_control : ℕ
+crystal_control = 0x40048000
+
+abbrev pub crystal_status : ℕ
+crystal_status = 0x40048004
+
+abbrev pub crystal_startup : ℕ
+crystal_startup = 0x4004800c
+
+-- CLOCKS
+abbrev pub reference_control : ℕ
+reference_control = 0x40010030
+
+abbrev pub reference_selected : ℕ
+reference_selected = 0x40010038
+
+-- TICKS, for the first timer
+abbrev pub tick_control : ℕ
+tick_control = 0x40108018
+
+abbrev pub tick_cycles : ℕ
+tick_cycles = 0x4010801c
+
+-- RESETS, where a write here clears the bits that it has, and RESET_DONE
+abbrev pub clears : ℕ
+clears = 0x40023000
+
+abbrev pub done : ℕ
+done = 0x40020008
+
+-- CTRL of a pin in IO_BANK0, and its register in PADS_BANK0
+abbrev pub control_at : (pin : ℕ) → ℕ
+control_at k = 0x40028004 + 8 * k
+
+abbrev pub pad_at : (pin : ℕ) → ℕ
+pad_at k = 0x40038004 + 4 * k
+
+-- ## The steps
+
+-- The device that a pin is to serve, by its number in CTRL: 5 is for the program itself.
+pub record Pin : Type 0 where
+  pub number : ℕ
+  pub serves : ℕ
+
+abbrev pub good : List Pin → Bool
+good [] = true
+good (p ∷ rest) = (ltb p.number 48 && ltb p.serves 32) && good rest
+
+-- The timer, the pins and their pads.
+abbrev pub wanted : ℕ
+wanted = 0x800240
+
+-- The crystal has 47 * 256 cycles to become stable, which is about 1 ms at 12 MHz.
+abbrev pub first_steps : List Step
+first_steps = [ put crystal_startup 47, put crystal_control 0xfabaa0, until crystal_status 31,
+    put reference_control 2, until reference_selected 2, put tick_cycles 12, put tick_control 1,
+    put clears wanted, until done 6, until done 9, until done 23 ]
+
+-- The pad then lets its input through, drives up to 4 mA, and isn't isolated any more.
+abbrev pub pin_steps : List Pin → List Step
+pin_steps [] = []
+pin_steps (p ∷ rest) =
+    put (control_at p.number) p.serves ∷ (put (pad_at p.number) 0x56 ∷ pin_steps rest)
+
+abbrev pub all_steps : List Pin → List Step
+all_steps pins = first_steps ++ pin_steps pins
+
+-- ## What may be used, and when
+
+-- How many writes there were.
+abbrev pub writes : List Touch → ℕ
+writes [] = 0
+writes (took _ _ _ ∷ log) = writes log
+writes (gave _ _ _ ∷ log) = suc (writes log)
+
+-- It was seen out of its reset, which nobody asked for again.
+abbrev pub out : Name → List Touch → Bool
+out name [] = false
+out name (gave a _ _ ∷ log) = not (eqb a clears) && out name log
+out name (took a _ v ∷ log) = (eqb a done && Lists.has v (Resets.number name)) || out name log
+
+abbrev pub is_control : ℕ → Bool
+is_control a = (leb 0x40028000 a && ltb a 0x40028180) && eqb (a % 8) 4
+
+abbrev pub is_pad : ℕ → Bool
+is_pad a = (leb 0x40038004 a && ltb a 0x400380c4) && eqb (a % 4) 0
+
+abbrev turn : (number address value : ℕ) (log : List Touch) → (address value : ℕ) → Bool
+turn n a v log b u = eqb (writes log) n && (eqb b a && eqb u v)
+
+abbrev fine_write : (log : List Touch) (address value : ℕ) → Bool
+fine_write log a v =
+    turn 0 crystal_startup 47 log a v
+    || (turn 1 crystal_control 0xfabaa0 log a v
+        || (turn 2 reference_control 2 log a v
+            || (turn 3 tick_cycles 12 log a v
+                || (turn 4 tick_control 1 log a v
+                    || (turn 5 clears wanted log a v
+                        || ((is_control a
+                              && (ltb v 32 && (leb 6 (writes log) && out Name.io_bank log)))
+                            || (is_pad a
+                                && (ltb v 0x100 && (leb 6 (writes log) && out Name.pads log)))))))))
+
+abbrev fine_read : (address : ℕ) → Bool
+fine_read a = eqb a crystal_status || (eqb a reference_selected || eqb a done)
+
+unfoldable pub may_use : May_use
+may_use log = elim [
+  | to_take a size ↦ eqb size 4 && fine_read a
+  | to_give a size v ↦ eqb size 4 && fine_write log a v
+]
+
+-- One of two.
+either : (b : Bool) {c : Bool} {P : Type 0} → (b || c) ≡ true → (b ≡ true → P) → (c ≡ true → P) → P
+either true _ this _ = this refl
+either false one _ other = other one
+
+pub data Read_of (a : ℕ) : Type 0 where
+  of_status : a ≡ crystal_status → Read_of a
+  of_selected : a ≡ reference_selected → Read_of a
+  of_done : a ≡ done → Read_of a
+
+pub data Write_of (log : List Touch) (a v : ℕ) : Type 0 where
+  first : writes log ≡ 0 → a ≡ crystal_startup → v ≡ 47 → Write_of log a v
+  second : writes log ≡ 1 → a ≡ crystal_control → v ≡ 0xfabaa0 → Write_of log a v
+  third : writes log ≡ 2 → a ≡ reference_control → v ≡ 2 → Write_of log a v
+  fourth : writes log ≡ 3 → a ≡ tick_cycles → v ≡ 12 → Write_of log a v
+  fifth : writes log ≡ 4 → a ≡ tick_control → v ≡ 1 → Write_of log a v
+  sixth : writes log ≡ 5 → a ≡ clears → v ≡ wanted → Write_of log a v
+  of_control :
+      is_control a ≡ true → v < 32 → 6 ≤ writes log → out Name.io_bank log ≡ true → Write_of log a v
+  of_pad :
+      is_pad a ≡ true → v < 0x100 → 6 ≤ writes log → out Name.pads log ≡ true → Write_of log a v
+
+same : (a b : ℕ) → eqb a b ≡ true → a ≡ b
+same a b is = (eqb-eq-true_iff a b).0 is
+
+pub read_of :
+    (log : List Touch) (a size : ℕ) → may_use log (to_take a size) ≡ true → (size ≡ 4) × Read_of a
+unfolding may_use
+read_of log a size one =
+    let (four, one) = both (eqb size 4) _ one in
+    (same size 4 four,
+      either _ one (λ is. of_status (same a _ is))
+        λ one. either _ one (λ is. of_selected (same a _ is)) λ is. of_done (same a _ is))
+
+pub write_of : (log : List Touch) (a size v : ℕ)
+    → may_use log (to_give a size v) ≡ true
+    → (size ≡ 4) × Write_of log a v
+unfolding may_use
+write_of log a size v one =
+    let (four, one) = both (eqb size 4) _ one in
+    (same size 4 four,
+      either _ one (at first) λ one. either _ one (at second) λ one. either _ one (at third) λ one.
+        either _ one (at fourth) λ one. either _ one (at fifth) λ one.
+          either _ one (at sixth) λ one.
+            either _ one
+              (λ is.
+                let (there, rest) = both (is_control a) _ is in
+                let (small, rest) = both (ltb v 32) _ rest in
+                let (many, seen) = both (leb 6 (writes log)) _ rest in
+                of_control there ((ltb-eq-true_iff v 32).0 small) ((leb-eq-true_iff 6 _).0 many)
+                  seen)
+              λ is.
+                let (there, rest) = both (is_pad a) _ is in
+                let (small, rest) = both (ltb v 0x100) _ rest in
+                let (many, seen) = both (leb 6 (writes log)) _ rest in
+                of_pad there ((ltb-eq-true_iff v 0x100).0 small) ((leb-eq-true_iff 6 _).0 many)
+                  seen)
+  where
+    at : {n b u : ℕ}
+        → (writes log ≡ n → a ≡ b → v ≡ u → Write_of log a v)
+        → turn n b u log a v ≡ true
+        → Write_of log a v
+    at make is =
+        let (count, rest) = both (eqb (writes log) _) _ is in
+        let (there, what) = both (eqb a _) _ rest in
+        make (same _ _ count) (same _ _ there) (same _ _ what)
+
+-- To the processor, all of them are words among the peripherals.
+abbrev pub has : (address size : ℕ) → Bool
+has address size = eqb size 4 && (leb 0x40000000 address && ltb address 0x50000000)
+
+pub inside : (address size : ℕ)
+    → has address size ≡ true
+    → (0x40000000 ≤ address) × (address + size ≤ 0xd0040000)
+inside address size one =
+    let (four, rest) = both (eqb size 4) _ one in
+    let (low, high) = both (leb 0x40000000 address) _ rest in
+    ((leb-eq-true_iff _ address).0 low,
+      omega ((ltb-eq-true_iff address _).0 high, same size 4 four))
+
+abbrev pub registers : Registers
+registers = record { has = has; there = inside }
+
+-- ## The steps are fine in their order
+
+no_writes : (a : ℕ) (more log : List Touch) → Reads a more → writes (more ++ log) ≡ writes log
+no_writes a [] log _ = refl
+no_writes a (took _ _ _ ∷ more) log (_, _, rest) = no_writes a more log rest
+no_writes a (gave _ _ _ ∷ _) log never = absurd never
+
+or_else : (b : Bool) {c : Bool} → c ≡ true → (b || c) ≡ true
+or_else true _ = refl
+or_else false is = is
+
+still_out : (name : Name) (a : ℕ) (more log : List Touch)
+    → Reads a more
+    → out name log ≡ true
+    → out name (more ++ log) ≡ true
+still_out name a [] log _ is = is
+still_out name a (took _ _ _ ∷ more) log (_, _, rest) is =
+    or_else _ (still_out name a more log rest is)
+still_out name a (gave _ _ _ ∷ _) log never _ = absurd never
+
+now_out : (name : Name) (v : ℕ) (log : List Touch)
+    → Lists.has v (Resets.number name) ≡ true
+    → out name (took done 4 v ∷ log) ≡ true
+now_out name v log is = rw is refl
+
+also : {A B : Type 0} → A → B → A × B
+also a b = (a, b)
+
+good_one : (p : Pin) (rest : List Pin)
+    → good (p ∷ rest) ≡ true
+    → (p.number < 48) × (p.serves < 32) × (good rest ≡ true)
+good_one p rest all =
+    let (one, others) = both (ltb p.number 48 && ltb p.serves 32) _ all in
+    let (number, serves) = both (ltb p.number 48) _ one in
+    ((ltb-eq-true_iff p.number 48).0 number, (ltb-eq-true_iff p.serves 32).0 serves, others)
+
+is_its_control : (k : ℕ) → k < 48 → is_control (control_at k) ≡ true
+is_its_control k small =
+    rw ((leb-eq-true_iff 0x40028000 (control_at k)).1 omega,
+        (ltb-eq-true_iff (control_at k) 0x40028180).1 (omega small))
+      ((eqb-eq-true_iff (control_at k % 8) 4).1 omega)
+
+is_its_pad : (k : ℕ) → k < 48 → is_pad (pad_at k) ≡ true
+is_its_pad k small =
+    rw ((leb-eq-true_iff 0x40038004 (pad_at k)).1 omega,
+        (ltb-eq-true_iff (pad_at k) 0x400380c4).1 (omega small))
+      ((eqb-eq-true_iff (pad_at k % 4) 0).1 omega)
+
+-- Setting a pin asks for no reset.
+pub unasked : (name : Name) (a v : ℕ) (log : List Touch)
+    → clears < a
+    → out name (gave a 4 v ∷ log) ≡ out name log
+unasked name a v log more =
+    ap (λ b. not b && out name log) ((eqb-eq-false_iff a clears).1 λ is. omega (is, more))
+
+fine_pin : (log : List Touch) (a v : ℕ)
+    → ((is_control a && (ltb v 32 && (leb 6 (writes log) && out Name.io_bank log)))
+        || (is_pad a && (ltb v 0x100 && (leb 6 (writes log) && out Name.pads log))))
+      ≡ true
+    → fine_write log a v ≡ true
+fine_pin log a v is = or_else (turn 0 crystal_startup 47 log a v) (
+    or_else (turn 1 crystal_control 0xfabaa0 log a v) (
+      or_else (turn 2 reference_control 2 log a v) (
+        or_else (turn 3 tick_cycles 12 log a v)
+          (or_else (turn 4 tick_control 1 log a v) (or_else (turn 5 clears wanted log a v) is)))))
+
+pins_fine : (pins : List Pin) (log : List Touch)
+    → good pins ≡ true
+    → 6 ≤ writes log
+    → (out Name.io_bank log ≡ true) × (out Name.pads log ≡ true)
+    → Right may_use (pin_steps pins) log
+unfolding may_use
+pins_fine [] log _ _ _ = tt
+pins_fine (p ∷ rest) log all many (bank, pads) =
+    let (number, serves, others) = good_one p rest all in
+    let log1 : List Touch = gave (control_at p.number) 4 p.serves ∷ log in
+    let bank1 : out Name.io_bank log1 ≡ true =
+      unasked Name.io_bank (control_at p.number) p.serves log omega ∙ bank in
+    let pads1 : out Name.pads log1 ≡ true =
+      unasked Name.pads (control_at p.number) p.serves log omega ∙ pads in
+    let its_pad : (is_pad (pad_at p.number)
+          && (ltb 0x56 0x100 && (leb 6 (writes log1) && out Name.pads log1)))
+        ≡ true =
+      rw (is_its_pad p.number number, (leb-eq-true_iff 6 (writes log1)).1 (omega many)) pads1 in
+    (fine_pin log (control_at p.number) p.serves (
+        or_first
+          {b = is_control (control_at p.number)
+            && (ltb p.serves 32 && (leb 6 (writes log) && out Name.io_bank log))}
+          (rw (is_its_control p.number number, (ltb-eq-true_iff p.serves 32).1 serves,
+              (leb-eq-true_iff 6 (writes log)).1 many)
+            bank)),
+      also
+        (fine_pin log1 (pad_at p.number) 0x56 (
+          or_else
+            (is_control (pad_at p.number)
+              && (ltb 0x56 32 && (leb 6 (writes log1) && out Name.io_bank log1)))
+            its_pad))
+        (pins_fine rest _ others (omega many)
+          (unasked Name.io_bank (pad_at p.number) 0x56 log1 omega ∙ bank1,
+            unasked Name.pads (pad_at p.number) 0x56 log1 omega ∙ pads1)))
+  where
+    or_first : {b c : Bool} → b ≡ true → (b || c) ≡ true
+    or_first {c = c} is = ap (λ b. b || c) is
+
+pins_keep : (name : Name) (pins : List Pin) (before after : List Touch)
+    → After (pin_steps pins) before after
+    → out name before ≡ true
+    → out name after ≡ true
+pins_keep name [] before after is seen = subst (λ log. out name log ≡ true) (sym is) seen
+pins_keep name (p ∷ rest) before after all seen = pins_keep name rest _ after all (
+    unasked name (pad_at p.number) 0x56 (gave (control_at p.number) 4 p.serves ∷ before) omega
+    ∙ unasked name (control_at p.number) p.serves before omega
+    ∙ seen)
+
+-- The log once the crystal is told to start, once clk_ref is to come from it, and once the resets
+-- are asked for.
+abbrev started : List Touch
+started = [ gave crystal_control 4 0xfabaa0, gave crystal_startup 4 47 ]
+
+abbrev chosen : (v1 : ℕ) (more1 : List Touch) → List Touch
+chosen v1 more1 = gave reference_control 4 2 ∷ (took crystal_status 4 v1 ∷ (more1 ++ started))
+
+abbrev early : (v1 : ℕ) (more1 : List Touch) (v2 : ℕ) (more2 : List Touch) → List Touch
+early v1 more1 v2 more2 =
+    gave clears 4 wanted
+    ∷ (gave tick_control 4 1
+        ∷ (gave tick_cycles 4 12 ∷ (took reference_selected 4 v2 ∷ (more2 ++ chosen v1 more1))))
+
+-- And once all three are out of them.
+abbrev late :
+    (v3 : ℕ) (more3 : List Touch) (v4 : ℕ) (more4 : List Touch) (v5 : ℕ) (more5 : List Touch)
+    → List Touch
+    → List Touch
+late v3 more3 v4 more4 v5 more5 log =
+    took done 4 v5 ∷ (more5 ++ (took done 4 v4 ∷ (more4 ++ (took done 4 v3 ∷ (more3 ++ log)))))
+
+abbrev pub All_out : List Touch → Type 0
+All_out log =
+    (out Name.io_bank log ≡ true) × (out Name.pads log ≡ true) × (out Name.timer0 log ≡ true)
+
+all_out :
+    (v3 : ℕ) (more3 : List Touch) (v4 : ℕ) (more4 : List Touch) (v5 : ℕ) (more5 log : List Touch)
+    → Reads done more4 × Reads done more5
+    → (Lists.has v3 6 ≡ true) × (Lists.has v4 9 ≡ true) × (Lists.has v5 23 ≡ true)
+    → All_out (late v3 more3 v4 more4 v5 more5 log)
+all_out v3 more3 v4 more4 v5 more5 log (reads4, reads5) (is3, is4, is5) =
+    let log3 : List Touch = took done 4 v3 ∷ (more3 ++ log) in
+    let log4 : List Touch = took done 4 v4 ∷ (more4 ++ log3) in
+    (still_out Name.io_bank done (took done 4 v5 ∷ more5) log4 (refl, refl, reads5)
+        (still_out Name.io_bank done (took done 4 v4 ∷ more4) log3 (refl, refl, reads4)
+          (now_out Name.io_bank v3 (more3 ++ log) is3)),
+      still_out Name.pads done (took done 4 v5 ∷ more5) log4 (refl, refl, reads5)
+        (now_out Name.pads v4 (more4 ++ log3) is4),
+      now_out Name.timer0 v5 (more5 ++ log4) is5)
+
+pub steps_fine : (pins : List Pin) → good pins ≡ true → Right may_use (all_steps pins) []
+unfolding may_use
+steps_fine pins all = (refl, (refl, (λ _ _. refl,
+    λ v1 more1 reads1 _.
+      let count1 : writes (more1 ++ started) ≡ 2 = no_writes _ more1 started reads1 in
+      (rw count1 refl, (λ _ _. refl,
+        λ v2 more2 reads2 _.
+          let count2 : writes (more2 ++ chosen v1 more1) ≡ 3 =
+            no_writes _ more2 (chosen v1 more1) reads2 ∙ ap suc count1 in
+          (rw count2 refl, (rw count2 refl, (rw count2 refl, (λ _ _. refl,
+            λ v3 more3 reads3 is3. (λ _ _. refl,
+              λ v4 more4 reads4 is4. (λ _ _. refl,
+                λ v5 more5 reads5 is5.
+                  let (bank, pads, _) =
+                    all_out v3 more3 v4 more4 v5 more5 (early v1 more1 v2 more2) (reads4, reads5)
+                      (is3, is4, is5) in
+                  let many : 6 ≤ writes
+                        (late v3 more3 v4 more4 v5 more5 (early v1 more1 v2 more2)) =
+                    omega
+                      (no_writes done more5
+                          (took done 4 v4
+                            ∷ (more4 ++ (took done 4 v3 ∷ (more3 ++ early v1 more1 v2 more2))))
+                          reads5,
+                        no_writes done more4 (took done 4 v3 ∷ (more3 ++ early v1 more1 v2 more2))
+                          reads4,
+                        no_writes done more3 (early v1 more1 v2 more2) reads3, count2) in
+                  pins_fine pins (late v3 more3 v4 more4 v5 more5 (early v1 more1 v2 more2)) all
+                    many (bank, pads))))))))))))
+
+-- And at their end, the three are out of their resets.
+pub at_last : (pins : List Pin) (log : List Touch) → After (all_steps pins) [] log → All_out log
+at_last pins log (v1, more1, _, _, (v2, more2, _, _, (v3, more3, _, is3, (v4, more4, reads4, is4,
+        (v5, more5, reads5, is5, rest))))) =
+    let before : List Touch = late v3 more3 v4 more4 v5 more5 (early v1 more1 v2 more2) in
+    let (bank, pads, timer) =
+      all_out v3 more3 v4 more4 v5 more5 (early v1 more1 v2 more2) (reads4, reads5)
+        (is3, is4, is5) in
+    (pins_keep Name.io_bank pins before log rest bank,
+      pins_keep Name.pads pins before log rest pads,
+      pins_keep Name.timer0 pins before log rest timer)
+
+one_more : (places : Places) (a b : List Step)
+    → All_there places a
+    → All_there places b
+    → All_there places (a ++ b)
+one_more places [] b _ all = all
+one_more places (_ ∷ a) b (one, rest) all = (one, one_more places a b rest all)
+
+pub steps_there : (places : Places) (pins : List Pin)
+    → ((address : ℕ) → places.devices address 4 ≡ has address 4)
+    → good pins ≡ true
+    → All_there places (all_steps pins)
+steps_there places pins known all =
+    one_more places first_steps (pin_steps pins)
+      (also (fixed _ _ refl refl omega omega) (
+        also (fixed _ _ refl refl omega omega) (
+          also (wait _ _ refl refl omega omega) (
+            also (fixed _ _ refl refl omega omega) (
+              also (wait _ _ refl refl omega omega) (
+                also (fixed _ _ refl refl omega omega) (
+                  also (fixed _ _ refl refl omega omega) (
+                    also (fixed _ _ refl refl omega omega) (
+                      also (wait _ _ refl refl omega omega) (
+                        also (wait _ _ refl refl omega omega)
+                          (also (wait _ _ refl refl omega omega) tt)))))))))))
+      (each pins all)
+  where
+    fixed : (a v : ℕ)
+        → has a 4 ≡ true
+        → a % 4 ≡ 0
+        → a < 2 ^ 32
+        → v < 2 ^ 32
+        → Stepping.There places (put a v)
+    fixed a v is even low small = (known a ∙ is, even, low, small)
+
+    wait : (a b : ℕ)
+        → has a 4 ≡ true
+        → a % 4 ≡ 0
+        → a < 2 ^ 32
+        → (1 ≤ b) × (b ≤ 31)
+        → Stepping.There places (until a b)
+    wait a b is even low (some, most) = (known a ∙ is, even, low, some, most)
+
+    among : (a : ℕ) → 0x40000000 ≤ a → a < 0x50000000 → has a 4 ≡ true
+    among a low high = rw ((leb-eq-true_iff _ a).1 low) ((ltb-eq-true_iff a _).1 high)
+
+    each : (pins : List Pin) → good pins ≡ true → All_there places (pin_steps pins)
+    each [] _ = tt
+    each (p ∷ rest) all =
+        let (number, serves, others) = good_one p rest all in
+        (fixed (control_at p.number) p.serves (among (control_at p.number) omega (omega number))
+            omega (omega number) (omega serves),
+          also
+            (fixed (pad_at p.number) 0x56 (among (pad_at p.number) omega (omega number)) omega
+              (omega number) omega)
+            (each rest others))

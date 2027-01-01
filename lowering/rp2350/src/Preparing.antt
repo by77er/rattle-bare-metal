@@ -1,0 +1,587 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- The chip does what startup code asks of it: every step that `Setup` says is fine is one that the
+-- devices take, whatever else they do in between.
+use ArmM.Base.Bits
+use ArmM.Base.List
+from ArmM.Machine.Request use Access, MemoryType
+from ArmM.World.Device use Reply, Requester
+use BarePlatform.Calls
+from Prim.Native.Nat use bit_and, bit_xor, ℕ, ◌%◌, ◌*◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+use RP2350.Bus
+from RP2350.Bus use World
+use RP2350.Registers as Own
+use RP2350Devices.Block
+use RP2350Devices.Chip as Whole
+use RP2350Devices.Clocks as Timing
+from RP2350Devices.Clocks use Clocks
+use RP2350Devices.Crystal
+from RP2350Devices.Crystal use Crystal
+use RP2350Devices.Devices as Periphery
+from RP2350Devices.Devices use Devices
+use RP2350Devices.Pins
+use RP2350Devices.Resets
+from RP2350Devices.Resets use Name
+use RP2350Devices.Ticks
+use RP2350Devices.Timer
+from ThumbLowering.Aboard use to_give
+from ThumbLowering.World use Touch, gave
+from ThumbOnRp2350.Board use Manner, both
+from ThumbOnRp2350.Happenings use
+    Comes_through, Idle, No_copies, Ready, Timed, Unlocked, comes_still
+from ThumbOnRp2350.Registers use Usual, plain, reading, some_value, usual, writing, written_out
+use ThumbOnRp2350.Setup
+from ThumbOnRp2350.Setup use clears, done, may_use, out, wanted, writes
+from native.Bits use
+    bit_and-le_right, test_bit, test_bit-bit_and, test_bit-bit_xor, test_bit-mod-two-pow,
+    test_bit_def
+from native.Bool use
+    eqb, eqb-eq-false_iff, eqb-eq-true_iff, leb, leb-eq-true_iff, ltb, ltb-eq-true_iff
+from std.Bool use Bool, cond, false, true, true≢false, ◌&&◌, ◌||◌
+from std.List use List, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- A program could find any number in those registers.
+abbrev pub platform : Calls.Chip
+platform = record {
+  has = λ r. Setup.has r.address r.width;
+  answers = λ _ _ _. true;
+  can_answer = λ _ w _. (0, some_value w, refl);
+}
+
+-- What holds of the devices after so many steps.
+pub record Starting (d : Devices) (log : List Touch) : Type 0 where
+  pub unlocked : Unlocked d
+  pub no_copies : No_copies d
+  pub timed : Timed d.clocks
+  pub asleep : writes log ≤ 1 → d.clocks.crystal.on ≡ false
+  pub delayed : writes log ≡ 1 → d.clocks.crystal.startup ≡ some 47
+  pub idle : writes log ≤ 3 → Idle d.ticks.timer0
+  pub cycles : writes log ≡ 4 → d.ticks.timer0.cycles ≡ 12
+  pub ready : (name : Name) → out name log ≡ true → Ready name d
+
+or_true : (b : Bool) → (b || true) ≡ true
+or_true true = refl
+or_true false = refl
+
+either : (b c : Bool) {P : Type 0} → (b || c) ≡ true → (b ≡ true → P) → (c ≡ true → P) → P
+either true _ _ this _ = this refl
+either false c one _ other = other one
+
+module _ (crystal_hertz : ℕ) where
+  sounds : (c : Clocks) → Timed c → Timing.sound crystal_hertz c ≡ true
+  unfolding Timing.sound Timing.system_runs Timing.reference_runs
+  sounds c it = by_reference it.now
+    where
+      -- clk_sys comes from clk_ref or from the ring oscillator.
+      by_system : {P : Type 0} (now : Option ℕ)
+          → c.system.now ≡ now
+          → (c.system.now ≡ none → P)
+          → ((n : ℕ) → c.system.now ≡ some n → eqb n 0 ≡ true → P)
+          → ((n : ℕ) → c.system.now ≡ some n → eqb n 0 ≡ false → P)
+          → P
+      by_system none is nothing _ _ = nothing is
+      by_system {P = P} (some n) is _ zero other = by_zero (eqb n 0) refl
+        where
+          by_zero : (b : Bool) → eqb n 0 ≡ b → P
+          by_zero true which = zero n is which
+          by_zero false which = other n is which
+
+      by_reference :
+          Comes_through (Crystal.stable c.crystal) c.reference.now
+          → Timing.sound crystal_hertz c ≡ true
+      by_reference (inl r) =
+          by_system c.system.now refl
+            (λ s. rw (r, s, it.peripheral.1, it.stream.1, it.usb.1, it.adc.1) refl)
+            (λ n s zero. rw (r, s, zero, it.peripheral.1, it.stream.1, it.usb.1, it.adc.1) refl)
+            λ n s zero.
+              rw (r, s, zero, it.other, it.peripheral.1, it.stream.1, it.usb.1, it.adc.1) refl
+      by_reference (inr (inl r)) =
+          by_system c.system.now refl
+            (λ s. rw (r, s, it.peripheral.1, it.stream.1, it.usb.1, it.adc.1) refl)
+            (λ n s zero. rw (r, s, zero, it.peripheral.1, it.stream.1, it.usb.1, it.adc.1) refl)
+            λ n s zero.
+              rw (r, s, zero, it.other, it.peripheral.1, it.stream.1, it.usb.1, it.adc.1) refl
+      by_reference (inr (inr (r, runs))) =
+          let (on, steady) = both c.crystal.on _ runs in
+          by_system c.system.now refl
+            (λ s. rw (r, s, on, steady, it.peripheral.1, it.stream.1, it.usb.1, it.adc.1) refl)
+            (λ n s zero.
+              rw (r, s, zero, on, steady, it.peripheral.1, it.stream.1, it.usb.1, it.adc.1) refl)
+            λ n s zero.
+              rw
+                (r, s, zero, it.other, on, steady, it.peripheral.1, it.stream.1, it.usb.1, it.adc.1)
+                refl
+
+  -- A write to a device, by what the device makes of it.
+  put_there :
+      (a v : ℕ) (kind : MemoryType) (ordered : Bool) (s : World Devices) (p : Periphery.Place)
+      (d : Devices)
+      → (0x40000000 ≤ a) × (a < 0x50000000)
+      → v < 2 ^ 32
+      → Periphery.place a ≡ p
+      → Periphery.admits (Requester.processor 0) (plain a kind ordered) p ≡ true
+      → Periphery.is_open s.devices p ≡ true
+      → Periphery.forbids crystal_hertz true (plain a kind ordered) p s.devices ≡ false
+      → Periphery.write_place crystal_hertz 3 p
+          (Own.way_of a)
+          (a % 0x1000 / 4 * 4)
+          v s.sio s.devices
+        ≡ some d
+      → writing crystal_hertz (plain a kind ordered) v s
+        ≡ (Reply.answers tt, record s { devices = d })
+  unfolding plain Periphery.bus Periphery.write Bus.bus Bits.of
+  put_there a v kind ordered s p d (low, high) small there admits opens forbids takes =
+      let a_is : (Bits.word a).val ≡ a = Bits.val-of-small 32 a (omega high) in
+      let v_is : v % 0x100000000 ≡ v = omega small in
+      rw (a_is, (leb-eq-true_iff 0x40000000 a).1 low, (leb-eq-true_iff a 0x5fffffff).1 (omega high),
+          there, admits, opens, forbids, v_is, takes)
+        refl
+
+  -- What a write does to the devices, and that this is a right start for the next one.
+  abbrev Put : (a v : ℕ) (kind : MemoryType) (ordered : Bool) → World Devices → List Touch → Type 0
+  Put a v kind ordered s log =
+      (d : Devices) × (writing crystal_hertz (plain a kind ordered) v s
+        ≡ (Reply.answers tt, record s { devices = d }))
+      × Starting d (gave a 4 v ∷ log)
+
+  abbrev with_crystal : Devices → Crystal → Devices
+  with_crystal d x = record d { clocks = record d.clocks { crystal = x } }
+
+  timed_by : (c : Clocks) (x : Crystal)
+      → Timed c
+      → (Crystal.stable c.crystal ≡ true → Crystal.stable x ≡ true)
+      → Timed (record c { crystal = x })
+  timed_by c x it stays = record {
+    asked = it.asked;
+    main = it.main;
+    now = comes_still _ stays it.now;
+    other = it.other;
+    peripheral = it.peripheral;
+    stream = it.stream;
+    usb = it.usb;
+    adc = it.adc;
+  }
+
+  put_first : (kind : MemoryType) (ordered : Bool) (s : World Devices) (log : List Touch)
+      → Starting s.devices log
+      → writes log ≡ 0
+      → Put Setup.crystal_startup 47 kind ordered s log
+  unfolding plain Periphery.write_place Periphery.admits Periphery.forbids Periphery.place
+      Crystal.write Block.at Own.way_of Own.apply
+  put_first kind ordered s log it count =
+      let on = it.asleep (omega count) in
+      let x : Crystal = record s.devices.clocks.crystal { on = false; startup = some 47 } in
+      let timed =
+        timed_by s.devices.clocks x it.timed
+          λ stable. absurd (true≢false (sym (both _ _ stable).0 ∙ on)) in
+      (with_crystal s.devices x,
+        put_there _ 47 kind ordered s Periphery.Place.crystal _ (omega, omega) omega refl refl refl
+          refl (rw (on, sounds _ timed) refl),
+        record {
+          unlocked = it.unlocked;
+          no_copies = it.no_copies;
+          timed = timed;
+          asleep = λ _. refl;
+          delayed = λ _. refl;
+          idle = λ _. it.idle (omega count);
+          cycles = λ never. absurd (omega (never, count));
+          ready = it.ready;
+        })
+
+  put_second : (kind : MemoryType) (ordered : Bool) (s : World Devices) (log : List Touch)
+      → Starting s.devices log
+      → writes log ≡ 1
+      → Put Setup.crystal_control 0xfabaa0 kind ordered s log
+  unfolding plain Periphery.write_place Periphery.admits Periphery.forbids Periphery.place
+      Crystal.write Block.at Own.way_of Own.apply
+  put_second kind ordered s log it count =
+      let on = it.asleep (omega count) in
+      let x : Crystal = record s.devices.clocks.crystal {
+        control = 0xfabaa0;
+        on = true;
+        range = 0;
+        bad_write = s.devices.clocks.crystal.bad_write || false || false;
+        startup = some 47;
+        starting = 47 * 256;
+      } in
+      let timed =
+        timed_by s.devices.clocks x it.timed
+          λ stable. absurd (true≢false (sym (both _ _ stable).0 ∙ on)) in
+      (with_crystal s.devices x,
+        put_there _ 0xfabaa0 kind ordered s Periphery.Place.crystal _ (omega, omega) omega refl refl
+          refl refl (rw (on, it.delayed count, sounds _ timed) refl),
+        record {
+          unlocked = it.unlocked;
+          no_copies = it.no_copies;
+          timed = timed;
+          asleep = λ never. absurd (omega (never, count));
+          delayed = λ never. absurd (omega (never, count));
+          idle = λ _. it.idle (omega count);
+          cycles = λ never. absurd (omega (never, count));
+          ready = it.ready;
+        })
+
+  put_third : (kind : MemoryType) (ordered : Bool) (s : World Devices) (log : List Touch)
+      → Starting s.devices log
+      → writes log ≡ 2
+      → Put Setup.reference_control 2 kind ordered s log
+  unfolding plain Periphery.write_place Periphery.admits Periphery.forbids Periphery.place
+      Timing.write Block.at Own.way_of Own.apply
+  put_third kind ordered s log it count =
+      let c : Clocks = record s.devices.clocks {
+        reference = record s.devices.clocks.reference { source = 2; other = 0 };
+      } in
+      let timed : Timed c = record {
+        asked = inr refl;
+        main = refl;
+        now = it.timed.now;
+        other = it.timed.other;
+        peripheral = it.timed.peripheral;
+        stream = it.timed.stream;
+        usb = it.timed.usb;
+        adc = it.timed.adc;
+      } in
+      (record s.devices { clocks = c },
+        put_there _ 2 kind ordered s Periphery.Place.clocks _ (omega, omega) omega refl refl refl
+          refl (rw (it.timed.main, sounds _ timed) refl),
+        record {
+          unlocked = it.unlocked;
+          no_copies = it.no_copies;
+          timed = timed;
+          asleep = λ never. absurd (omega (never, count));
+          delayed = λ never. absurd (omega (never, count));
+          idle = λ _. it.idle (omega count);
+          cycles = λ never. absurd (omega (never, count));
+          ready = it.ready;
+        })
+
+  put_fourth : (kind : MemoryType) (ordered : Bool) (s : World Devices) (log : List Touch)
+      → Starting s.devices log
+      → writes log ≡ 3
+      → Put Setup.tick_cycles 12 kind ordered s log
+  unfolding plain Periphery.write_place Periphery.admits Periphery.forbids Periphery.place
+      Ticks.write Block.at Own.way_of Own.apply
+  put_fourth kind ordered s log it count =
+      let (off, rests) = it.idle (omega count) in
+      (record s.devices {
+        ticks = record s.devices.ticks { timer0 = record s.devices.ticks.timer0 { cycles = 12 } };
+      },
+        put_there _ 12 kind ordered s Periphery.Place.ticks _ (omega, omega) omega refl refl refl
+          refl (rw (off, rests, or_true (eqb 12 s.devices.ticks.timer0.cycles)) refl),
+        record {
+          unlocked = it.unlocked;
+          no_copies = it.no_copies;
+          timed = it.timed;
+          asleep = λ never. absurd (omega (never, count));
+          delayed = λ never. absurd (omega (never, count));
+          idle = λ never. absurd (omega (never, count));
+          cycles = λ _. refl;
+          ready = it.ready;
+        })
+
+  put_fifth : (kind : MemoryType) (ordered : Bool) (s : World Devices) (log : List Touch)
+      → Starting s.devices log
+      → writes log ≡ 4
+      → Put Setup.tick_control 1 kind ordered s log
+  unfolding plain Periphery.write_place Periphery.admits Periphery.forbids Periphery.place
+      Ticks.write Block.at Own.way_of Own.apply
+  put_fifth kind ordered s log it count =
+      (record s.devices {
+        ticks = record s.devices.ticks {
+          timer0 = record s.devices.ticks.timer0 { enabled = true };
+        };
+      },
+        put_there _ 1 kind ordered s Periphery.Place.ticks _ (omega, omega) omega refl refl refl
+          refl (rw (it.cycles count) refl),
+        record {
+          unlocked = it.unlocked;
+          no_copies = it.no_copies;
+          timed = it.timed;
+          asleep = λ never. absurd (omega (never, count));
+          delayed = λ never. absurd (omega (never, count));
+          idle = λ never. absurd (omega (never, count));
+          cycles = λ never. absurd (omega (never, count));
+          ready = it.ready;
+        })
+
+  -- The registers of the reset controller after that write.
+  abbrev held_after : ℕ → ℕ
+  held_after held = bit_and 0x1fffffff (bit_and held (bit_xor wanted 0xffffffff))
+
+  abbrev released : Devices → Devices
+  released d =
+      let held : ℕ = held_after d.resets.held in
+      Periphery.restart (record d {
+        resets = record d.resets { held = held; ready = Block.clear d.resets.ready held };
+      })
+
+  still_held : (held : ℕ) → List.has held 2 ≡ true → List.has (held_after held) 2 ≡ true
+  unfolding List.has test_bit
+  still_held held is =
+      rw (← test_bit_def (held_after held) 2,
+          test_bit-bit_and 0x1fffffff (bit_and held (bit_xor wanted 0xffffffff)) 2,
+          test_bit-bit_and held (bit_xor wanted 0xffffffff) 2, test_bit_def held 2, is)
+        refl
+
+  still_off :
+      (ready held : ℕ) → List.has ready 2 ≡ false → List.has (Block.clear ready held) 2 ≡ false
+  unfolding List.has
+  still_off ready held is =
+      rw (← test_bit_def (Block.clear ready held) 2, test_bit-bit_xor ready (bit_and ready held) 2,
+          test_bit-bit_and ready held 2, test_bit_def ready 2, is)
+        refl
+
+  unlocked_after : (d : Devices) → Unlocked d → Unlocked (released d)
+  unfolding Periphery.restart
+  unlocked_after d it = by_case (List.has (held_after d.resets.held) 23)
+    where
+      by_case : (b : Bool) → (cond b Timer.initial d.timer0).locked ≡ false
+      by_case true = refl
+      by_case false = it
+
+  timed_after : (d : Devices) → Timed d.clocks → Timed (released d).clocks
+  unfolding Periphery.restart
+  timed_after d it = record {
+    asked = it.asked;
+    main = it.main;
+    now = it.now;
+    other = it.other;
+    peripheral = it.peripheral;
+    stream = it.stream;
+    usb = it.usb;
+    adc = it.adc;
+  }
+
+  put_sixth : (kind : MemoryType) (ordered : Bool) (s : World Devices) (log : List Touch)
+      → Starting s.devices log
+      → writes log ≡ 5
+      → Put clears wanted kind ordered s log
+  unfolding plain Periphery.write_place Periphery.admits Periphery.forbids Periphery.place
+      Resets.write Block.at Own.way_of Own.apply
+  put_sixth kind ordered s log it count = (released s.devices,
+      put_there _ wanted kind ordered s Periphery.Place.resets _ (omega, omega) omega refl refl refl
+        refl (rw (sounds _ (timed_after s.devices it.timed)) refl),
+      record {
+        unlocked = unlocked_after s.devices it.unlocked;
+        no_copies = (still_held s.devices.resets.held it.no_copies.0,
+            still_off s.devices.resets.ready _ it.no_copies.1);
+        timed = timed_after s.devices it.timed;
+        asleep = λ never. absurd (omega (never, count));
+        delayed = λ never. absurd (omega (never, count));
+        idle = λ never. absurd (omega (never, count));
+        cycles = λ never. absurd (omega (never, count));
+        ready = λ _ never. absurd (true≢false (sym never));
+      })
+
+  way_is : (a : ℕ) → a / 0x1000 % 4 ≡ 0 → Own.way_of a ≡ Own.Way.put
+  unfolding Own.way_of
+  way_is a is = rw is refl
+
+  at_bank : (a : ℕ) → a / 0x4000 ≡ 0x1000a → Periphery.place a ≡ Periphery.Place.bank
+  unfolding Periphery.place
+  at_bank a is = rw is refl
+
+  at_pads : (a : ℕ) → a / 0x4000 ≡ 0x1000e → Periphery.place a ≡ Periphery.Place.pads
+  unfolding Periphery.place
+  at_pads a is = rw is refl
+
+  -- Pins and pads don't matter to the next steps.
+  other_pins : (d : Devices) (log : List Touch) (pins : Pins.Pins) (a v : ℕ)
+      → clears < a
+      → 6 ≤ writes log
+      → Starting d log
+      → Starting (record d { pins = pins }) (gave a 4 v ∷ log)
+  other_pins d log pins a v more many it = record {
+    unlocked = it.unlocked;
+    no_copies = it.no_copies;
+    timed = it.timed;
+    asleep = λ never. absurd (omega (never, many));
+    delayed = λ never. absurd (omega (never, many));
+    idle = λ never. absurd (omega (never, many));
+    cycles = λ never. absurd (omega (never, many));
+    ready = λ name seen. it.ready name (sym (Setup.unasked name a v log more) ∙ seen);
+  }
+
+  masked : (m v : ℕ) → v < 0x100 → bit_and m v < 0x100
+  masked m v small = omega (bit_and-le_right m v, small)
+
+  put_control :
+      (a v : ℕ) (kind : MemoryType) (ordered : Bool) (s : World Devices) (log : List Touch)
+      → Starting s.devices log
+      → Setup.is_control a ≡ true
+      → v < 32
+      → 6 ≤ writes log
+      → out Name.io_bank log ≡ true
+      → Put a v kind ordered s log
+  unfolding plain Periphery.write_place Periphery.admits Periphery.forbids Pins.write_bank Own.apply
+  put_control a v kind ordered s log it there small many seen =
+      let (range, even) = both _ (eqb (a % 8) 4) there in
+      let (low, high) = both (leb 0x40028000 a) _ range in
+      let low : 0x40028000 ≤ a = (leb-eq-true_iff _ a).0 low in
+      let high : a < 0x40028180 = (ltb-eq-true_iff a _).0 high in
+      let even : a % 8 ≡ 4 = (eqb-eq-true_iff (a % 8) 4).0 even in
+      let fits : bit_and 0x3003f01f v < 0x100 = masked _ v (omega small) in
+      let pins : Pins.Pins = record s.devices.pins {
+        controls =
+            List.replace s.devices.pins.controls (a % 0x1000 / 4 * 4 / 8) (bit_and 0x3003f01f v);
+      } in
+      (record s.devices { pins = pins },
+        put_there a v kind ordered s Periphery.Place.bank _ (omega low, omega high) (omega small)
+          (at_bank a (omega (low, high))) refl (it.ready Name.io_bank seen) refl
+          (rw (way_is a (omega (low, high)),
+              (ltb-eq-true_iff (a % 0x1000 / 4 * 4 / 8) 48).1 (omega (low, high)),
+              (eqb-eq-true_iff (a % 0x1000 / 4 * 4 % 8) 4).1 (omega even),
+              (ltb-eq-true_iff (bit_and 0x3003f01f v) 0x10000000).1 (omega fits))
+            refl),
+        other_pins s.devices log pins a v (omega low) many it)
+
+  put_pad : (a v : ℕ) (kind : MemoryType) (ordered : Bool) (s : World Devices) (log : List Touch)
+      → Starting s.devices log
+      → Setup.is_pad a ≡ true
+      → v < 0x100
+      → 6 ≤ writes log
+      → out Name.pads log ≡ true
+      → Put a v kind ordered s log
+  unfolding plain Periphery.write_place Periphery.admits Periphery.forbids Pins.write_pads Own.apply
+      List.has
+  put_pad a v kind ordered s log it there small many seen =
+      let (range, even) = both _ (eqb (a % 4) 0) there in
+      let (low, high) = both (leb 0x40038004 a) _ range in
+      let low : 0x40038004 ≤ a = (leb-eq-true_iff _ a).0 low in
+      let high : a < 0x400380c4 = (ltb-eq-true_iff a _).0 high in
+      let even : a % 4 ≡ 0 = (eqb-eq-true_iff (a % 4) 0).0 even in
+      let fits : bit_and 0x1ff v < 0x100 = masked _ v small in
+      let pins : Pins.Pins = record s.devices.pins {
+        pads = List.replace s.devices.pins.pads (a % 0x1000 / 4 * 4 / 4 - 1) (bit_and 0x1ff v);
+      } in
+      (record s.devices { pins = pins },
+        put_there a v kind ordered s Periphery.Place.pads _ (omega low, omega high) (omega small)
+          (at_pads a (omega (low, high))) refl (it.ready Name.pads seen) refl
+          (rw (way_is a (omega (low, high)),
+              (eqb-eq-false_iff (a % 0x1000 / 4 * 4) 0).1 λ never. omega (never, low, high),
+              (ltb-eq-true_iff (a % 0x1000 / 4 * 4 / 4 - 1) 48).1 (omega (low, high)),
+              (eqb-eq-false_iff (bit_and 0x1ff v / 2 ^ 8 % 2) 1).1 λ never. omega (never, fits))
+            refl),
+        other_pins s.devices log pins a v (omega low) many it)
+
+  -- Any of them.
+  puts : (x : Access) (v : ℕ) (s : World Devices) (log : List Touch)
+      → Usual x
+      → Starting s.devices log
+      → may_use log (to_give x.address.val x.size v) ≡ true
+      → (d : Devices) × (writing crystal_hertz x v s ≡ (Reply.answers tt, record s { devices = d }))
+        × Starting d (gave x.address.val 4 v ∷ log)
+  puts x v s log usual it may =
+      let (_, which) = Setup.write_of log x.address.val x.size v may in
+      let (d, is, next) = by_which which in
+      (d,
+        subst (λ x. writing crystal_hertz x v s ≡ (Reply.answers tt, record s { devices = d }))
+          (written_out x usual) is,
+        next)
+    where
+      a : ℕ
+      a = x.address.val
+
+      this : (b u : ℕ)
+          → a ≡ b
+          → v ≡ u
+          → Put b u x.kind x.ordered s log
+          → Put a v x.kind x.ordered s log
+      this b u there what it =
+          subst (λ n. Put n v x.kind x.ordered s log) (sym there)
+            (subst (λ n. Put b n x.kind x.ordered s log) (sym what) it)
+
+      by_which : Setup.Write_of log a v → Put a v x.kind x.ordered s log
+      by_which (Setup.first n there what) = this _ _ there what (put_first _ _ s log it n)
+      by_which (Setup.second n there what) = this _ _ there what (put_second _ _ s log it n)
+      by_which (Setup.third n there what) = this _ _ there what (put_third _ _ s log it n)
+      by_which (Setup.fourth n there what) = this _ _ there what (put_fourth _ _ s log it n)
+      by_which (Setup.fifth n there what) = this _ _ there what (put_fifth _ _ s log it n)
+      by_which (Setup.sixth n there what) = this _ _ there what (put_sixth _ _ s log it n)
+      by_which (Setup.of_control there small many seen) =
+          put_control a v _ _ s log it there small many seen
+      by_which (Setup.of_pad there small many seen) = put_pad a v _ _ s log it there small many seen
+
+  -- ## Reads
+
+  abbrev Takes : Access → World Devices → Type 0
+  Takes x s =
+      (value : ℕ) × (value < 256 ^ 4)
+      × (reading crystal_hertz x s ≡ (Reply.answers value, s))
+      × ((name : Name)
+          → (eqb x.address.val done && List.has value (Resets.number name)) ≡ true
+          → Ready name s.devices)
+
+  in_word : (v : ℕ) → v % 256 ^ 4 < 256 ^ 4
+  in_word v = omega
+
+  bit_kept : (v : ℕ) (name : Name)
+      → List.has (v / 1 % 256 ^ 4) (Resets.number name) ≡ true
+      → List.has v (Resets.number name) ≡ true
+  unfolding List.has
+  bit_kept v name on =
+      let n : ℕ = Resets.number name in
+      sym (test_bit_def v n)
+      ∙ (both (ltb n 32) _ (
+          sym (test_bit-mod-two-pow 32 v n)
+          ∙ ap (λ m. test_bit m n) omega
+          ∙ test_bit_def (v / 1 % 256 ^ 4) n
+          ∙ on)).1
+
+  take_plain : (a : ℕ) (kind : MemoryType) (ordered : Bool) (s : World Devices)
+      → Setup.Read_of a
+      → Takes (plain a kind ordered) s
+  unfolding plain Periphery.bus Periphery.read Periphery.place Periphery.read_place Periphery.admits
+      Bus.bus Bus.place Resets.read Crystal.read Timing.read Block.at Bits.of Periphery.forbids
+  take_plain a kind ordered s (Setup.of_status is) =
+      subst (λ n. Takes (plain n kind ordered) s) (sym is)
+        (_, in_word _, refl, λ _ never. absurd (true≢false (sym never)))
+  take_plain a kind ordered s (Setup.of_selected is) =
+      subst (λ n. Takes (plain n kind ordered) s) (sym is)
+        (_, in_word _, refl, λ _ never. absurd (true≢false (sym never)))
+  take_plain a kind ordered s (Setup.of_done is) =
+      subst (λ n. Takes (plain n kind ordered) s) (sym is)
+        (_, in_word _, refl, bit_kept s.devices.resets.ready)
+
+  pub manner : Manner crystal_hertz Setup.registers platform may_use Starting
+  unfolding Whole.chip
+  manner = record {
+    lasts = λ kept it. record {
+      unlocked = kept.unlocked it.unlocked;
+      no_copies = kept.no_copies it.no_copies;
+      timed = kept.timed it.timed;
+      asleep = λ few. kept.crystal_on ∙ it.asleep few;
+      delayed = λ one. kept.startup ∙ it.delayed one;
+      idle = λ few. kept.idle (it.idle few);
+      cycles = λ four. kept.cycles ∙ it.cycles four;
+      ready = λ name seen. kept.ready name (it.ready name seen);
+    };
+    no_copies = λ it. it.no_copies;
+    takes = λ x s log it one may.
+        let (_, right) = both (Setup.has x.address.val x.size) _ one in
+        let (four, which) = Setup.read_of log x.address.val x.size may in
+        let (value, low, is, shows) =
+          subst (λ x. Takes x s) (written_out x (usual x right four))
+            (take_plain x.address.val x.kind x.ordered s which) in
+        (value, s.devices, is,
+          λ w width. (subst (λ n. value < 256 ^ n) (sym (width ∙ four)) low, refl),
+          record {
+            unlocked = it.unlocked;
+            no_copies = it.no_copies;
+            timed = it.timed;
+            asleep = it.asleep;
+            delayed = it.delayed;
+            idle = it.idle;
+            cycles = it.cycles;
+            ready = λ name seen.
+                either (eqb x.address.val done && List.has value (Resets.number name)) _ seen
+                  (shows name) (it.ready name);
+          });
+    gives = λ x v s log it one may.
+        let (_, right) = both (Setup.has x.address.val x.size) _ one in
+        let (four, _) = Setup.write_of log x.address.val x.size v may in
+        let (d, is, next) = puts x v s log (usual x right four) it may in
+        (d, s.sio, is, subst (λ n. Starting d (gave x.address.val n v ∷ log)) (sym four) next);
+  }

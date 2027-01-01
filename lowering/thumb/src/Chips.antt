@@ -13,7 +13,7 @@ from RattleLanguage.Types use Concrete
 from RattleLanguage.Value use Callee, Value
 from RattleMachine.Thread use Caller, Computation
 use ThumbLowering.Aboard
-from ThumbLowering.Aboard use At, Gives_only, Host, Place, Untroubled
+from ThumbLowering.Aboard use At, Host, Place, Untroubled, Uses_only
 from ThumbLowering.Correct use Started, Under_way, calling, safe
 from ThumbLowering.Devices use seen, seen_join
 from ThumbLowering.Ground use Ground, Here, core_of
@@ -24,7 +24,7 @@ from ThumbLowering.Reaches use End, aborted, faulted, returned
 from ThumbLowering.States use Ended, Frame, Returned, Running, done, stopped, wrong
 from ThumbLowering.Threads use Finishes, Moves
 from ThumbLowering.Walking use Goes, Once, goes_grow, stays, steps_on
-from ThumbLowering.World use Goes_on, Places, Touch, World, covers, gave, only_grows, took
+from ThumbLowering.World use Goes_on, Places, Touch, World, covers, only_grows
 from native.Bool use eqb, eqb-eq-true_iff
 from std.Bool use Bool, false, true, true≢false, ◌||◌
 from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
@@ -108,14 +108,13 @@ mod _ {i : Implementation} {places : Places} {over : ℕ → Bool} where
 
 -- ## A program on a chip
 
--- Compiled code may write anything to the registers that it may use.
-abbrev pub anything_goes : (address size value : ℕ) → Bool
-anything_goes _ _ _ = true
+-- Compiled code may do anything with the registers that it may use.
+abbrev pub anything_goes : Aboard.May_use
+anything_goes _ _ = true
 
-all_of_them : (log : List Touch) → Gives_only anything_goes log
+all_of_them : (log : List Touch) → Uses_only anything_goes log
 all_of_them [] = tt
-all_of_them (took _ _ _ ∷ log) = all_of_them log
-all_of_them (gave _ _ _ ∷ log) = (refl, all_of_them log)
+all_of_them (_ ∷ log) = (refl, all_of_them log)
 
 -- The same program with other answers of its devices.
 abbrev pub with_answers : (g : Running) (answers : Answers) → Good g.chip answers → Running

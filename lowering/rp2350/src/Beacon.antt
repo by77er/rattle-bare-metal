@@ -1,0 +1,157 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- An example: a program that changes the level of GPIO 25 every half second, as an image for the chip.
+use ArmM.World.Store
+from ArmM.World.Store use Tree
+use BarePlatform.Calls
+from Prim.Native.Nat use zero, ℕ
+from RattleDenotation.Program use Program, no_foreign_code
+use RattleLanguage.Syntax
+from RattleLanguage.Syntax use Body, Function, Operand, Rvalue, Statement, Ty, wrapping, ◌⨾◌
+from RattleLanguage.Types use Concrete
+from ThumbLowering.Examples use context, no_generics, plainly
+from ThumbLowering.Instances use Instance
+use ThumbLowering.Linking
+from ThumbLowering.Linking use Part
+from ThumbOnRp2350.Booting use Compiled, Flashed, Image
+use ThumbOnRp2350.Building
+use ThumbOnRp2350.Registers
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use refl
+
+abbrev int : Ty
+int = Ty.int RattleLanguage.Syntax.i32
+
+abbrev led : ℕ
+led = 0x2000000
+
+abbrev constant : ℕ → Operand
+constant = Operand.constant int
+
+abbrev at : (register : ℕ) → Operand
+at = Operand.constant (Ty.int RattleLanguage.Syntax.u32)
+
+abbrev set : (register : ℕ) → Operand → Statement
+set register value = Statement.assign 4 (
+    Rvalue.intrinsic (RattleLanguage.Syntax.system_call "write_register_32") [ at register, value ])
+
+abbrev look : (to : ℕ) → Statement
+look to = Statement.assign to (
+    Rvalue.intrinsic (RattleLanguage.Syntax.system_call "read_register_32")
+      [ at Registers.timer_low ])
+
+abbrev compute : (to : ℕ) → RattleLanguage.Syntax.BinaryOp → Operand → Operand → Statement
+compute to op a b = Statement.assign to (Rvalue.binary op int a b)
+
+-- fn main() {
+--   set(GPIO_OE, 1 << 25);
+--   let mut next = time();
+--   let mut level = 0;
+--   loop {
+--     level ^= 1 << 25;
+--     set(GPIO_OUT, level);
+--     next += 500_000;
+--     while time() - next < 0 {}
+--   }
+-- }
+abbrev pub beacon : Function
+beacon = record {
+  generics = no_generics;
+  parameters = [];
+  result = int;
+  variables = [ int, int, int, Ty.bool, int ];
+  body =
+      set Registers.gpio_oe (constant led)
+      ⨾ look 0
+      ⨾ Statement.assign 1 (Rvalue.operand (constant 0))
+      ⨾ Statement.loop (
+          compute 1 RattleLanguage.Syntax.bit_xor (Operand.copy 1) (constant led)
+          ⨾ set Registers.gpio_out (Operand.copy 1)
+          ⨾ compute 0 (RattleLanguage.Syntax.add wrapping) (Operand.copy 0) (constant 500000)
+          ⨾ Statement.block (
+              Statement.loop (
+                look 2
+                ⨾ compute 2 (RattleLanguage.Syntax.sub wrapping) (Operand.copy 2) (Operand.copy 0)
+                ⨾ compute 3 RattleLanguage.Syntax.ge (Operand.copy 2) (constant 0)
+                ⨾ Statement.cond (Operand.copy 3) (Statement.exit 1 ⨾ Body.skip) Body.skip
+                ⨾ Body.skip)
+              ⨾ Body.skip)
+          ⨾ Body.skip)
+      ⨾ Body.skip;
+}
+
+abbrev pub program : Program
+program = record {
+  declarations = context.declarations;
+  functions = elim [ zero ↦ some beacon | _ ↦ none ];
+  statics = [];
+  system_calls = Calls.register_calls Registers.platform;
+  foreign = no_foreign_code;
+}
+
+abbrev found : Option Instance
+found = Linking.linked program.declarations program.functions [ plainly 0 ] (plainly 0)
+
+abbrev made : Option (List Part)
+made = Linking.parts program.declarations program.functions [ plainly 0 ]
+
+abbrev or : {A : Type 0} → Option A → A → A
+or (some a) _ = a
+or none a = a
+
+abbrev no_instance : Instance
+no_instance = record { function = beacon; environment = []; homes = []; extent = 0 }
+
+abbrev pub compiled : Compiled
+compiled = record {
+  program = program;
+  little = refl;
+  callees = [ plainly 0 ];
+  them = or made [];
+  compiled = refl;
+  main = plainly 0;
+  first = or found no_instance;
+  main_is = refl;
+  result = Concrete.scalar int;
+  result_is = refl;
+  planned = refl;
+}
+
+-- Its frames are in the last 4 KB of the first eight banks, and GPIO 25 is the program's own.
+abbrev pub image : Image compiled
+image =
+    Building.image_of compiled (record { start = 0x2007f000; end = 0x20080000 })
+      [ record { number = 25; serves = 5 } ]
+
+-- The flash with the image in it, and nothing else.
+unfoldable pub flash : Tree
+flash = Building.flash_of compiled image
+
+-- It is what the proof asks for.
+pub flashed : (sram : Tree) → Flashed compiled image flash sram
+unfolding flash Building.flash_of Building.words_of Building.halves_of Building.packed Store.load
+    Store.get Store.set
+flashed sram = record {
+  front = record {
+    stack = omega;
+    first = refl;
+    lies = refl;
+    fits = refl;
+    long_enough = omega;
+    before = omega;
+    in_flash = omega;
+    room = refl;
+    small = (omega, omega, omega);
+    pins = refl;
+  };
+  apart = omega;
+  lies = refl;
+  fits = refl;
+  even = (refl, refl);
+  in_flash = omega;
+  stack_in_ram = (omega, omega);
+  room = refl;
+}
+
+pub words : List ℕ
+words = Building.words_of compiled image
