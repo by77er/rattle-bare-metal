@@ -20,7 +20,7 @@ Other work happens in the same repository at the same time, mostly in `arm-model
 | | State |
 |---|---|
 | Functions, calls, blocks, loops, conditions, aborts | proved and tested on QEMU |
-| `switch`, on an integer | proved; in the generator of `tests/qemu.py`, but no run has included it yet |
+| `switch`, on an integer | proved and tested on QEMU |
 | Integers of up to 64 bits: adding, subtracting, multiplying, bitwise, shifts, minimum, maximum, comparing, `neg`, `not`, `abs`; division up to 32 bits; casts between integers and from `bool` | proved and tested on QEMU |
 | Places: `deref`, `field_of`, `element_of`, `further`, `unaligned` | proved; all but `field_of` tested on QEMU |
 | `extract`, a field of a struct, enum or array that a local holds | proved; not in the generator of `tests/qemu.py`, which has no type definitions yet |
@@ -129,6 +129,12 @@ The tests need clang, lld, `qemu-system-arm` and node (on Ubuntu, the packages `
 tests/qemu.py 40 1      # programs and seed: a few seconds. Run several seeds, a few at a time
 tests/rp2350.py 4 1     # the image on the chip model: under a minute
 ```
+
+`qemu.py` ends by printing which kinds of statement its programs held, so that a claim in the table
+above that something is under test can be read off a run instead of taken on trust. A construct that
+is only proved will not be in that list.
+
+
 
 For work on one library, in `thumb` or `rp2350`:
 

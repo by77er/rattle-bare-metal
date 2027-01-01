@@ -342,8 +342,12 @@ TERMS = INTS + ['bool']
 def named(op, mode): return f'(RattleLanguage.Syntax.{op} {mode})' if op in MODED else f'RattleLanguage.Syntax.{op}'
 
 
+USED = set()  # the kinds of statement the cases hold, so that coverage can be read off a run
+
+
 def statement(s, types):
     kind = s[0]
+    USED.add(kind)
     if kind == 'set': return f'assign {s[1]} (Rvalue.operand {operand(s[2])})'
     if kind == 'op':
         op = named(s[2], 'strict' if s[2] in ('min', 'max') else s[3])
@@ -490,4 +494,6 @@ with tempfile.TemporaryDirectory(delete=not os.environ.get('KEEP')) as d:
     ends = [c['after']['label'] for c in cases]
     print(f'{COUNT} programs, {halfwords * 2} bytes of code, {sum(c["calls"] for c in cases)} calls; {sum(e == 0 for e in ends)} returned, '
           f'{sum(e == 2 for e in ends)} ran out of room and {sum(e not in (0, 2) for e in ends)} aborted: {bad or "none"} different')
+    # What the cases actually held, so that the claim that a construct is under test can be checked.
+    print('of MIR: ' + ', '.join(sorted(USED)))
     sys.exit(bad > 0)

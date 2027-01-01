@@ -93,9 +93,9 @@ Registers that only take writes, such as those that set and clear GPIO bits, can
 
 [`tests/qemu.py`](tests/qemu.py) makes random programs, compiles them with the compiler that the proof is about, and runs the code on QEMU's Cortex-M33 (`mps2-an505`). A program has up to four functions, which call each other and themselves, one of them generic. The test compares where the code ends, its result, every local of the first function and memory with a small interpreter of MIR, written separately, and checks that nothing outside the room for frames was written. Half the programs have 32-bit pointers and half 64-bit ones, and a third have little room, so that some run out of it.
 
-In the last runs, 1920 programs all agreed, and about one in six ran out of room where it should. The last 320 also have array elements and steps through pointers. None has fields of structs or enums yet, nor makes one, which are only proved: the generated programs have no type definitions, so nothing in them has a field. Each always ends, after at most 4000 statements.
+In the last runs, 2400 programs over 60 seeds all agreed — 2034 returned, 348 ran out of room where they should, and 18 ended in an abort, over 5.7 MB of code and 40,490 calls. Each always ends, after at most 4000 statements.
 
-Switches are in the generator, in its own interpreter and in its printer, but no run has included them yet. The compiler does make code for them, which the generated programs show.
+Every run prints which kinds of statement its programs held, so that what is under test can be read off rather than taken on trust. The last runs held sixteen: `abort`, `block`, `call`, `cast`, `exit`, `if`, `load`, `loop`, `op`, `peek`, `poke`, `return`, `set`, `store`, `switch` and `unary`. **Switches are among them.** None of the programs has a field of a struct or an enum, nor makes one, and none asks which variant a value holds: those four are only proved, since the generated programs have no type definitions, so nothing in them has a field.
 
 Register accesses in them go to ordinary memory. So the test sees their addresses, widths and values, and not their order or number.
 
