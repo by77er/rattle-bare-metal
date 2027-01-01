@@ -2,7 +2,7 @@
 -- Numbers in memory, and what a store leaves as it was. Memory gives each address a number below 256.
 from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
 from native.Bool use leb, leb-eq-false_iff, leb-eq-true_iff, ltb, ltb-eq-false_iff, ltb-eq-true_iff
-from native.Nat use pow-suc
+from native.Nat use div-div-eq-div-mul, mul_comm, pow-suc
 from std.Bool use Bool, cond, false, true, ◌&&◌
 from std.Logic use inl, inr, ◌⊎◌
 from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
@@ -93,3 +93,30 @@ shifted f g c o n v a is =
 pub read_small : (f : ℕ → ℕ) (a n : ℕ) → ((k : ℕ) → f k < 256) → read_number f a n < 256 ^ n
 read_small f a zero small = omega
 read_small f a (suc n) small = omega (small a, read_small f (a + 1) n small, pow-suc 256 n)
+
+-- One byte of a number that was read.
+pub byte_of_read : (f : ℕ → ℕ) (a n i : ℕ) → ((k : ℕ) → f k < 256) → i < n
+    → read_number f a n / 256 ^ i % 256 ≡ f (a + i)
+byte_of_read f a zero i small never = absurd (omega never)
+byte_of_read f a (suc n) zero small _ = omega (small a) ∙ ap f (sym (start a))
+byte_of_read f a (suc n) (suc i) small less =
+    ap (λ p. read_number f a (suc n) / p % 256) (pow-suc 256 i ∙ mul_comm (256 ^ i) 256)
+    ∙ ap (λ q. q % 256) (sym (div-div-eq-div-mul (read_number f a (suc n)) 256 (256 ^ i)))
+    ∙ ap (λ q. q / 256 ^ i % 256) omega
+    ∙ byte_of_read f (a + 1) n i small omega
+    ∙ ap f (after a i)
+
+pub inside : (f : ℕ → ℕ) (a n v i : ℕ) → i < n → write_number f a n v (a + i) ≡ v / 256 ^ i % 256
+inside f a n v i less =
+    λ j. cond ((leb-eq-true_iff a (a + i)).1 omega j && (ltb-eq-true_iff (a + i) (a + n)).1 omega j)
+      (v / 256 ^ (same j) % 256) (f (a + i))
+  where
+    same : a + i - a ≡ i
+    same = omega
+
+pub compare : (i n : ℕ) → (i < n) ⊎ (n ≤ i)
+compare i n = by_test (ltb i n) refl
+  where
+    by_test : (b : Bool) → ltb i n ≡ b → (i < n) ⊎ (n ≤ i)
+    by_test true is = inl ((ltb-eq-true_iff i n).0 is)
+    by_test false is = inr ((ltb-eq-false_iff i n).0 is)

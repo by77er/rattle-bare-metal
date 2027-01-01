@@ -1,0 +1,194 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Integers, `bool`s and pointers as numbers: what their bytes in memory say.
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleIntegers.Integer use ℤ
+from RattleLanguage.Bytes use Bytes, digits, number_bytes
+from RattleLanguage.Layout use layout_of
+from RattleLanguage.Layout.Scalars use Layout, pointer_layout, scalar_layout
+from RattleLanguage.Options use only_if
+from RattleLanguage.Proofs.Options use only_if_found
+from RattleLanguage.Proofs.Value use eq_of_eqb_IntTy, to_bits-lt
+from RattleLanguage.Syntax use IntTy, Ty, int, non_null, raw_pointer
+use RattleLanguage.Syntax
+from RattleLanguage.Target use PointerSize, Target, bits32, bits64, little_endian, word_bytes
+from RattleLanguage.Types use Concrete, scalar
+from RattleLanguage.Value use Byte, Provenance, Value, byte, eqb_IntTy, fits, no_provenance, ptr, to_bits, width
+use RattleLanguage.Value
+from ThumbLowering.Blocks use Shown
+from ThumbLowering.Bytes use byte_of_read, read_number
+from ThumbLowering.Known use both_true
+from native.Bool use leb, ltb, ltb-eq-true_iff
+from native.Nat use add-mul-mod_self_left, div-div-eq-div-mul, div-add-mod, mod-eq_of_lt, mod-lt, mul_assoc, mul_comm, pow-suc
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## Bytes of a number
+
+power_positive : (n : ℕ) → 0 < 256 ^ n
+power_positive zero = omega
+power_positive (suc n) = omega (pow-suc 256 n, power_positive n)
+
+pub wrapped : (n m : ℕ) → m % 256 ^ suc n ≡ m % 256 + 256 * (m / 256 % 256 ^ n)
+wrapped n m =
+    let q : ℕ = 256 ^ n in
+    let d : ℕ = m / 256 / q in
+    let rest : ℕ = m % 256 + 256 * (m / 256 % q) in
+    let apart : m ≡ rest + 256 * q * d = omega (div-add-mod (m / 256) q, mul_assoc 256 q d) in
+    ap (λ p. m % p) (pow-suc 256 n ∙ mul_comm q 256)
+    ∙ ap (λ k. k % (256 * q)) apart
+    ∙ add-mul-mod_self_left rest (256 * q) d
+    ∙ mod-eq_of_lt (omega (mod-lt (m / 256) (power_positive n)))
+
+pub number_read : (g : ℕ → ℕ) (a n m : ℕ)
+    → ((i : ℕ) → i < n → g (a + i) ≡ m / 256 ^ i % 256)
+    → read_number g a n ≡ m % 256 ^ n
+number_read g a zero m each = omega
+number_read g a (suc n) m each =
+    let first : g a ≡ m % 256 = ap g {x = a} {y = a + 0} omega ∙ each 0 omega ∙ omega in
+    let others = number_read g (a + 1) n (m / 256) λ i less.
+      ap g {x = a + 1 + i} {y = a + suc i} omega ∙ each (suc i) omega
+      ∙ ap (λ p. m / p % 256) (pow-suc 256 i ∙ mul_comm (256 ^ i) 256)
+      ∙ ap (λ k. k % 256) (sym (div-div-eq-div-mul m 256 (256 ^ i))) in
+    (λ j. first j + 256 * others j) ∙ sym (wrapped n m)
+
+pub digit_kept : (i n m : ℕ) → i < n → m % 256 ^ n / 256 ^ i % 256 ≡ m / 256 ^ i % 256
+digit_kept i zero m never = absurd (omega never)
+digit_kept zero (suc n) m _ = ap (λ k. k / 256 ^ 0 % 256) (wrapped n m) ∙ omega
+digit_kept (suc i) (suc n) m less =
+    above (m % 256 ^ suc n)
+    ∙ ap (λ k. k / 256 / 256 ^ i % 256) (wrapped n m)
+    ∙ ap (λ k. k / 256 ^ i % 256) omega
+    ∙ digit_kept i n (m / 256) omega
+    ∙ sym (above m)
+  where
+    above : (k : ℕ) → k / 256 ^ suc i % 256 ≡ k / 256 / 256 ^ i % 256
+    above k =
+        ap (λ p. k / p % 256) (pow-suc 256 i ∙ mul_comm (256 ^ i) 256)
+        ∙ ap (λ k. k % 256) (sym (div-div-eq-div-mul k 256 (256 ^ i)))
+
+pub digits_are : (i n : ℕ) (p : Provenance) → digits n p i ≡ byte (n / 256 ^ i % 256) p
+digits_are zero n p = ap (λ k. byte (k % 256) p) omega
+digits_are (suc i) n p =
+    digits_are i (n / 256) p
+    ∙ ap (λ k. byte (k % 256) p) (div-div-eq-div-mul n 256 (256 ^ i) ∙ ap (λ k. n / k) (sym (pow-suc 256 i ∙ mul_comm (256 ^ i) 256)))
+
+abbrev number_of : Byte → ℕ
+number_of b = elim b [ byte n _ ↦ n | _ ↦ 0 ]
+
+pub read_shown : (g : ℕ → ℕ) (a size m : ℕ) (p : Provenance)
+    → Shown g a size (digits m p)
+    → read_number g a size ≡ m % 256 ^ size
+read_shown g a size m p shown = number_read g a size m λ i less. shown i _ p less (digits_are i m p)
+
+pub shown_read : (g : ℕ → ℕ) (a size m : ℕ) (p : Provenance)
+    → ((k : ℕ) → g k < 256)
+    → read_number g a size ≡ m % 256 ^ size
+    → Shown g a size (digits m p)
+shown_read g a size m p small is i n q less same =
+    sym (byte_of_read g a size i small less)
+    ∙ ap (λ k. k / 256 ^ i % 256) is
+    ∙ digit_kept i size m less
+    ∙ ap number_of (sym (digits_are i m p) ∙ same)
+
+-- ## Values that are numbers
+
+-- The size of a type whose values compiled code computes with.
+abbrev pub numeric : Target → Concrete → Option ℕ
+numeric target (scalar Ty.bool) = some 1
+numeric target (scalar (int ty)) = only_if (leb (width ty) 64) (width ty / 8)
+numeric target (scalar raw_pointer) = some (word_bytes target)
+numeric target (scalar non_null) = some (word_bytes target)
+numeric target _ = none
+
+mod _ (target : Target) where
+  abbrev pub value_size : Value → ℕ
+  value_size (Value.bool _) = 1
+  value_size (Value.int ty _) = width ty / 8
+  value_size (ptr _) = word_bytes target
+  value_size _ = 0
+
+  abbrev pub value_number : Value → ℕ
+  value_number (Value.bool b) = cond b 1 0
+  value_number (Value.int ty n) = to_bits ty n
+  value_number (ptr p) = p.address
+  value_number _ = 0
+
+  -- A number whose lowest bytes are the value's.
+  abbrev pub Means : Value → ℕ → Type 0
+  Means v k = k % 256 ^ value_size v ≡ value_number v
+
+  pub record IsNumber (size : ℕ) (v : Value) (encoded : Bytes) : Type 0 where
+    pub from : Provenance
+    pub sized : value_size v ≡ size
+    pub few : value_number v < 256 ^ size
+    pub is : encoded ≡ digits (value_number v) from
+
+  whole_bytes : (ty : IntTy) → 2 ^ width ty ≡ 256 ^ (width ty / 8)
+  whole_bytes = elim [ RattleLanguage.Syntax.u8 ↦ refl | _ ↦ refl ]
+
+  mod _ (little : target.endianness ≡ little_endian) where
+    bit_small : (b : Bool) → cond b 1 0 < 256 ^ 1
+    bit_small true = omega
+    bit_small false = omega
+
+    in_digits : (size n : ℕ) (p : Provenance) → number_bytes target.endianness size n p ≡ digits n p
+    in_digits size n p = ap (λ o. number_bytes o size n p) little
+
+    abbrev Encodes : ℕ → Layout → Type 0
+    Encodes size layout =
+        (layout.size ≡ size)
+        × ((nans : ℕ) (v : Value) (encoded : Bytes) → layout.encode nans v ≡ some encoded → IsNumber size v encoded)
+
+    of_pointer : (lowest : ℕ) (layout : Layout) (size : ℕ)
+        → some (word_bytes target) ≡ some size
+        → some (pointer_layout target lowest) ≡ some layout
+        → Encodes size layout
+    of_pointer lowest layout size sized laid =
+        let size_is = some-injective _ size sized in
+        subst (Encodes size) (some-injective _ _ laid) (size_is, λ nans. elim [
+          | ptr p ↦ λ encoded is.
+              let (fits_it, same) = only_if_found (leb lowest p.address && ltb p.address (256 ^ word_bytes target)) _ is in
+              record {
+                from = p.provenance;
+                sized = size_is;
+                few = subst (λ k. p.address < 256 ^ k) size_is
+                  ((ltb-eq-true_iff _ _).0 (both_true (leb lowest p.address) _ fits_it).1);
+                is = sym same ∙ in_digits (word_bytes target) p.address p.provenance;
+              }
+          | _ ↦ λ encoded never. absurd (none-ne-some _ never)
+        ])
+
+    of_scalar : (ty : Ty) (layout : Layout) (size : ℕ)
+        → numeric target (scalar ty) ≡ some size
+        → scalar_layout target ty ≡ some layout
+        → Encodes size layout
+    of_scalar Ty.bool layout size sized laid = subst (Encodes size) (some-injective _ _ laid)
+      (some-injective 1 size sized, λ nans. elim [
+        | Value.bool b ↦ λ encoded is. record {
+          from = no_provenance;
+          sized = some-injective 1 size sized;
+          few = subst (λ n. cond b 1 0 < 256 ^ n) (some-injective 1 size sized) (bit_small b);
+          is = sym (some-injective _ _ is) ∙ in_digits 1 (cond b 1 0) no_provenance;
+        }
+        | _ ↦ λ encoded never. absurd (none-ne-some _ never)
+      ])
+    of_scalar (int ty) layout size sized laid =
+        let (_, size_is) = only_if_found (leb (width ty) 64) (width ty / 8) sized in
+        subst (Encodes size) (some-injective _ _ laid) (size_is, λ nans. elim [
+          | Value.int own n ↦ λ encoded is.
+              let (fits_it, same) = only_if_found (eqb_IntTy own ty && fits ty n) _ is in
+              let own_is = eq_of_eqb_IntTy own ty (both_true (eqb_IntTy own ty) (fits ty n) fits_it).0 in
+              record {
+                from = no_provenance;
+                sized = ap (λ t. width t / 8) own_is ∙ size_is;
+                few = subst (λ t. to_bits t n < 256 ^ size) (sym own_is)
+                  (subst (λ p. to_bits ty n < p) (whole_bytes ty ∙ ap (λ k. 256 ^ k) size_is) (to_bits-lt ty n));
+                is = sym same ∙ in_digits (width ty / 8) (to_bits ty n) no_provenance
+                  ∙ ap (λ t. digits (to_bits t n) no_provenance) (sym own_is);
+              }
+          | _ ↦ λ encoded never. absurd (none-ne-some _ never)
+        ])
+    of_scalar raw_pointer layout size sized laid = of_pointer 0 layout size sized laid
+    of_scalar non_null layout size sized laid = of_pointer 1 layout size sized laid
+    of_scalar _ layout size sized laid = absurd (none-ne-some _ sized)

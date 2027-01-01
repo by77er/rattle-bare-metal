@@ -15,3 +15,9 @@ pub mod Registers
 pub mod Computing
 pub mod Evaluating
 pub mod Commands
+pub mod Copies
+pub mod Blocks
+pub mod Reaches
+pub mod Homes
+pub mod Matching
+pub mod Numbers

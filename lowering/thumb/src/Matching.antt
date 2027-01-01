@@ -1,0 +1,141 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- When the chip's memory shows what MIR has: every local with a value at its home in the frame, and
+-- every block of memory at its own addresses.
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleDenotation.Context use Context
+from RattleDenotation.Expressions use Locals, update
+from RattleLanguage.Syntax use Local, Ty
+from RattleLanguage.Value use Value
+from RattleMemory.Memory use Memory
+from ThumbLowering.Blocks use Holds, untouched
+from ThumbLowering.Bytes use compare
+from ThumbLowering.Copies use Keeps, Steady
+from ThumbLowering.Homes use HasValue, Home, Planned, end_of_home, has_still, lay_out, placed
+from ThumbLowering.Reaching use covered, covering
+use ThumbLowering.Terms
+from ThumbLowering.Terms use Term
+from ThumbLowering.World use Places, covers
+from native.Bool use eqb, eqb-eq-false_iff, eqb-eq-true_iff
+from native.List use get_elem?
+from std.Bool use Bool, cond, false, true
+from std.List use List, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- A body's own surroundings. The home of its result comes before those of its locals.
+pub record Setting : Type 0 where
+  pub context : Context
+  pub types : List Ty
+  pub result : Ty
+  pub homes : List Home
+  pub extent : ℕ
+  pub planned : lay_out context 0 (result ∷ types) ≡ some (homes, extent)
+  pub base : ℕ
+  pub places : Places
+  pub room : covers places.ram base extent ≡ true
+  pub low : places.ram.end ≤ 2 ^ 32
+
+mod _ (s : Setting) where
+  abbrev pub Taken : ℕ → Type 0
+  Taken at = (s.base ≤ at) × (at < s.base + s.extent)
+
+  -- `zero` is the result, and local `x` is `suc x`.
+  abbrev pub IsHome : ℕ → Home → Type 0
+  IsHome x home = get_elem? s.homes x ≡ some home
+
+  pub record Matches (bytes : ℕ → ℕ) (locals : Locals) (blocks : Memory) : Type 0 where
+    pub small : (k : ℕ) → bytes k < 256
+    pub shown : (x : Local) (home : Home) (v : Value)
+        → IsHome (suc x) home
+        → locals x ≡ some v
+        → HasValue bytes (s.base + home.offset) home.layout v
+    pub holds : Holds s.places.ram Taken blocks bytes
+
+  pub plan : Planned s.context 0 (s.result ∷ s.types) (s.homes, s.extent)
+  plan = placed s.context 0 (s.result ∷ s.types) (s.homes, s.extent) s.planned
+
+  -- The bytes of a home are where the compiled code may use them.
+  pub within : (x : ℕ) (home : Home) → IsHome x home
+      → covers s.places.ram (s.base + home.offset) home.layout.size ≡ true
+  within x home is =
+      let (low, high) = covered s.places.ram s.base s.extent s.room in
+      let it = plan.each x home is in
+      covering s.places.ram (s.base + home.offset) home.layout.size omega (omega (it.high, high))
+
+  pub home_apart : (x y : ℕ) (one other : Home) → ¬ (x ≡ y) → IsHome x one → IsHome y other
+      → (end_of_home one ≤ other.offset) ⊎ (end_of_home other ≤ one.offset)
+  home_apart x y one other differ one_is other_is = elim (compare x y) [
+    | inl less ↦ inl (plan.in_order x y one other less one_is other_is)
+    | inr more ↦ inr (plan.in_order y x other one (omega (more, differ)) other_is one_is)
+  ]
+
+  mod _ {bytes : ℕ → ℕ} {locals : Locals} {blocks : Memory} (matches : Matches bytes locals blocks)
+      (changed : ℕ → ℕ) (small : (k : ℕ) → changed k < 256) (x : ℕ) (home : Home) (is : IsHome x home)
+      (kept : Keeps s.base s.places (s.base + home.offset) home.layout.size bytes changed) where
+    others : (y : Local) (other : Home) (v : Value)
+        → ¬ (suc y ≡ x)
+        → IsHome (suc y) other
+        → locals y ≡ some v
+        → HasValue changed (s.base + other.offset) other.layout v
+    others y other v differ other_is has =
+        has_still {bytes = bytes} {changed = changed}
+          (λ i less. kept (s.base + other.offset + i) (elim (home_apart (suc y) x other home differ other_is is) [
+            | inl before ↦ inl (omega (before, less))
+            | inr past ↦ inr (omega past)
+          ]))
+          (matches.shown y other v other_is has)
+
+    still_holds : Holds s.places.ram Taken blocks changed
+    still_holds = untouched s.places.ram Taken {blocks = blocks} {bytes = bytes} changed matches.holds
+      λ o free. kept o (by_order o free (compare o (s.base + home.offset)) (compare o (s.base + home.offset + home.layout.size)))
+      where
+        by_order : (o : ℕ) → ¬ (Taken o)
+            → (o < s.base + home.offset) ⊎ (s.base + home.offset ≤ o)
+            → (o < s.base + home.offset + home.layout.size) ⊎ (s.base + home.offset + home.layout.size ≤ o)
+            → (o < s.base + home.offset) ⊎ (s.base + home.offset + home.layout.size ≤ o)
+        by_order o free (inl before) _ = inl before
+        by_order o free _ (inr past) = inr past
+        by_order o free (inr low) (inl high) = absurd (free (omega low, omega (high, (plan.each x home is).high)))
+
+    -- The result's own home has no local in it.
+    pub gave_result : x ≡ zero → Matches changed locals blocks
+    gave_result zero_is = record {
+      small = small;
+      shown = λ y other v other_is has. others y other v (λ same. omega (same, zero_is)) other_is has;
+      holds = still_holds;
+    }
+
+    pub assigned : (target : Local) (v : Value)
+        → x ≡ suc target
+        → HasValue changed (s.base + home.offset) home.layout v
+        → Matches changed (update locals target v) blocks
+    assigned target v target_is has = record {
+      small = small;
+      shown = λ y other w other_is given. by_local y other w other_is (eqb y target) refl given;
+      holds = still_holds;
+    }
+      where
+        by_local : (y : Local) (other : Home) (w : Value) → IsHome (suc y) other
+            → (b : Bool) → eqb y target ≡ b
+            → cond b (some v) (locals y) ≡ some w
+            → HasValue changed (s.base + other.offset) other.layout w
+        by_local y other w other_is true same given =
+            let here : home ≡ other = some-injective home other
+              (sym is ∙ ap (get_elem? s.homes) (target_is ∙ ap suc (sym ((eqb-eq-true_iff y target).0 same))) ∙ other_is) in
+            subst (λ u. HasValue changed (s.base + other.offset) other.layout u) (some-injective v w given)
+              (subst (λ (h : Home). HasValue changed (s.base + h.offset) h.layout v) here has)
+        by_local y other w other_is false differ given =
+            others y other w (λ same. (eqb-eq-false_iff y target).0 differ (omega (same, target_is))) other_is given
+
+  -- A home's address, in compiled code.
+  abbrev pub at_home : Home → ℕ → Term
+  at_home home i = Terms.frame (home.offset + i)
+
+  pub home_steady : (x : ℕ) (home : Home) (b length : ℕ) (bytes : ℕ → ℕ) → IsHome x home
+      → Steady s.base s.places (at_home home) (s.base + home.offset) home.layout.size b length bytes
+  home_steady x home b length bytes is = record {
+    inside = λ _. within x home is;
+    few = λ i. omega;
+    is = λ changed i _ less. (omega ((covered s.places.ram _ _ (within x home is)).1, s.low), tt);
+  }

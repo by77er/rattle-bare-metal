@@ -1,0 +1,111 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Where a body's locals live in the frame, and what it means that memory shows a value.
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌≤◌
+from RattleDenotation.Context use Context, concrete
+from RattleLanguage.Bytes use Bytes
+from RattleLanguage.Layout use layout_of
+from RattleLanguage.Layout.Scalars use Layout
+from RattleLanguage.Options use bind
+from RattleLanguage.Proofs.Options use bind_found
+from RattleLanguage.Syntax use Ty
+from RattleLanguage.Types use Concrete
+from RattleLanguage.Value use Value
+from ThumbLowering.Blocks use Shown
+from native.List use get_elem?
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, ◌∙◌, ◌≡◌
+
+-- A place for a value in the frame, so many bytes from its start.
+pub record Home : Type 0 where
+  pub offset : ℕ
+  pub type : Concrete
+  pub layout : Layout
+
+abbrev pub end_of_home : Home → ℕ
+end_of_home h = h.offset + h.layout.size
+
+-- The next multiple of 4.
+abbrev pub rounded : ℕ → ℕ
+rounded n = (n + 3) / 4 * 4
+
+-- The homes and where they end. There are none if a type has no layout.
+abbrev pub lay_out : Context → (start : ℕ) → List Ty → Option (List Home × ℕ)
+lay_out context start [] = some ([], start)
+lay_out context start (ty ∷ rest) =
+    bind (concrete context ty) λ own.
+    bind (layout_of context.declarations own) λ layout.
+    bind (lay_out context (rounded (start + layout.size)) rest) λ (homes, end).
+    some (record { offset = start; type = own; layout = layout } ∷ homes, end)
+
+mod _ (context : Context) where
+  pub record Placed (start end : ℕ) (types : List Ty) (x : ℕ) (home : Home) : Type 0 where
+    pub type : Ty
+    pub typed : get_elem? types x ≡ some type
+    pub own : concrete context type ≡ some home.type
+    pub laid : layout_of context.declarations home.type ≡ some home.layout
+    pub low : start ≤ home.offset
+    pub high : end_of_home home ≤ end
+
+  pub record Planned (start : ℕ) (types : List Ty) (plan : List Home × ℕ) : Type 0 where
+    pub goes_up : start ≤ plan.1
+    pub each : (x : ℕ) (home : Home) → get_elem? plan.0 x ≡ some home → Placed start plan.1 types x home
+    pub in_order : (x y : ℕ) (one other : Home)
+        → x < y
+        → get_elem? plan.0 x ≡ some one
+        → get_elem? plan.0 y ≡ some other
+        → end_of_home one ≤ other.offset
+
+  pub placed : (start : ℕ) (types : List Ty) (plan : List Home × ℕ)
+      → lay_out context start types ≡ some plan
+      → Planned start types plan
+  placed start [] plan is = subst (Planned start []) (some-injective _ _ is) (record {
+    goes_up = omega;
+    each = λ x home never. absurd (none-ne-some _ never);
+    in_order = λ x y one other _ never. absurd (none-ne-some _ never);
+  })
+  placed start (ty ∷ rest) plan is =
+      let (own, own_is, more) = bind_found (concrete context ty) _ is in
+      let (layout, laid, more) = bind_found (layout_of context.declarations own) _ more in
+      let ((homes, end), others, same) = bind_found (lay_out context (rounded (start + layout.size)) rest) _ more in
+      let later = placed (rounded (start + layout.size)) rest (homes, end) others in
+      let first : Home = record { offset = start; type = own; layout = layout } in
+      let after : start + layout.size ≤ end = omega (later.goes_up) in
+      subst (Planned start (ty ∷ rest)) (some-injective _ _ same) (record {
+        goes_up = omega after;
+        each = elim [
+          | zero ↦ λ home found. subst (Placed start end (ty ∷ rest) 0) (some-injective _ _ found)
+            (record { type = ty; typed = refl; own = own_is; laid = laid; low = omega; high = after })
+          | suc x ↦ λ home found.
+              let it = later.each x home found in
+              record { type = it.type; typed = it.typed; own = it.own; laid = it.laid; low = omega (it.low); high = it.high }
+        ];
+        in_order = elim [
+          | zero ↦ elim [
+            | zero ↦ λ one other less. absurd (omega less)
+            | suc y ↦ λ one other _ found found'.
+                omega (ap (λ (h : Home). h.offset + h.layout.size) (some-injective first one found),
+                  (later.each y other found').low)
+          ]
+          | suc x ↦ elim [
+            | zero ↦ λ one other less. absurd (omega less)
+            | suc y ↦ λ one other less found found'. later.in_order x y one other omega found found'
+          ]
+        ];
+      })
+
+-- Memory shows a value at an address, when its bytes there are as some encoding of it says.
+pub record HasValue (bytes : ℕ → ℕ) (at : ℕ) (layout : Layout) (value : Value) : Type 0 where
+  pub nans : ℕ
+  pub encoded : Bytes
+  pub is : layout.encode nans value ≡ some encoded
+  pub shown : Shown bytes at layout.size encoded
+
+pub has_still : {bytes changed : ℕ → ℕ} {at : ℕ} {layout : Layout} {value : Value}
+    → ((i : ℕ) → i < layout.size → changed (at + i) ≡ bytes (at + i))
+    → HasValue bytes at layout value
+    → HasValue changed at layout value
+has_still same has = record {
+  nans = has.nans; encoded = has.encoded; is = has.is;
+  shown = λ i n p small is. same i small ∙ has.shown i n p small is;
+}
