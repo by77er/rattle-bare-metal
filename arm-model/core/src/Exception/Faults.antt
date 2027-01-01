@@ -71,6 +71,23 @@ note_bus a address s =
     cond (is_m3_or_m4 a)
       (drop_status false 0x80 (record t { memory_fault = Banked.put t.memory_fault false address })) t
 
+
+-- A bus error from a write that the memory system had buffered arrives after the instruction that made
+-- it, and may arrive several instructions later: BFSR's IMPRECISERR says so, and BFAR is left invalid,
+-- because by the time the error comes back the address it belonged to is no longer being reported
+-- (DDI 0553, B7.3, on the BusFault status register and when BFAR holds a valid address). What makes it
+-- late here is that only the status bit is written now; the exception is made pending and is taken
+-- whenever the priority lets it be, by the machinery that takes any other pending exception.
+--
+-- Only a write to Normal memory may be late. To Device memory accesses are neither repeated nor merged,
+-- so an error comes back at the access and stays precise -- and letting one be late there would have the
+-- model permit an outcome the chip does not have, which is the unsound direction however permissive it
+-- looks.
+abbrev pub record_imprecise : System → System
+record_imprecise s = record s {
+  bus_status = bit_or s.bus_status 0x4;
+  interrupts = record s.interrupts { pending = List.with s.interrupts.pending Priority.bus_fault };
+}
 -- What a fault leaves in the registers.
 unfoldable pub record_fault : Arch → (secure : Bool) → Fault → System → System
 record_fault a secure f s = elim f [

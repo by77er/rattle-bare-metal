@@ -31,7 +31,7 @@ Left out:
 - Continuing a load or store of several registers that an interrupt cut short. The model never cuts one short itself.
 - A reset that software asks for, through AIRCR. It stops the model.
 - Caches and tightly coupled memories of Cortex-M7, and all of ACTLR but one bit.
-- Imprecise bus faults: every fault of an access is reported at that access.
+- Imprecise bus faults, except from a write. A refused write to Normal memory may now be reported late: `BFSR.IMPRECISERR` is set, `BFAR` is left invalid, and BusFault is made pending so that it is taken whenever the priority allows, which may be several instructions on. Whether a given write is buffered is not something the architecture settles, so the model allows either and a proof has to hold both ways. A refused write to Device memory stays precise, since accesses there are neither repeated nor merged. A refused **read** is still always precise, which is right: the data is needed to go on. What is still missing is an error from anything other than an access of the running instruction -- a write-back by a cache, say -- which needs the device that would raise it.
 - Reordering of memory accesses. `ArmM.World.Board` serves them one at a time, in each processor's program order, which is stronger than Arm promises, and barriers do nothing there. A weaker memory is being built beside it (`SCOPE.md`).
 - Time.
 

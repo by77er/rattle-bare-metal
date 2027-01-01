@@ -232,6 +232,16 @@ read_one aligned o address size = do
       | none ↦ do watched o address size none false false; bus_error o address; v ← call (Request.any 0xffffffff); pure (v % 256 ^ size)
     ]
 
+
+-- A bus error from a write may arrive late, if the memory system could have buffered the write. Which
+-- it is, for a given write, is not something the architecture settles, so the model allows either and a
+-- proof has to hold both ways. To Device memory it is always precise: see `Faults.record_imprecise`.
+unfoldable pub bus_error_on_write : Origin → Word → MemoryType → Sem Unit
+bus_error_on_write o address kind = do
+  late ← elim kind [ MemoryType.device ↦ pure 0 | MemoryType.normal _ ↦ call (Request.any 1) ]
+  cond (eqb late 1)
+    (change λ c. record c { system = Faults.record_imprecise c.system })
+    (bus_error o address)
 unfoldable pub write_one : (aligned : Bool) → Origin → Word → (size value : ℕ) → Sem Unit
 write_one aligned o address size v = do
   a ← check true aligned o address size
@@ -240,7 +250,7 @@ write_one aligned o address size v = do
     watched o address size (some v) true true) do
     ok ← call (Request.write a v)
     watched o address size (some v) true ok
-    when (not ok) (bus_error o address)
+    when (not ok) (bus_error_on_write o address a.kind)
 
 abbrev pub is_aligned : Word → ℕ → Bool
 is_aligned address size = eqb (address.val % size) 0

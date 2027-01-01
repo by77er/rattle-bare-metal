@@ -10,7 +10,7 @@ use ArmM.Exception.Priority
 use ArmM.Laws.Logic
 from ArmM.Laws.Logic use Safe
 use ArmM.Laws.Watching
-from ArmM.Machine.Request use Access, Request
+from ArmM.Machine.Request use Access, MemoryType, Request
 use ArmM.Machine.Memory
 from ArmM.Machine.Memory use Origin, Verdict
 from ArmM.Machine.Prog use Fault, MemoryFault
@@ -19,6 +19,7 @@ use ArmM.Machine.Protection
 use ArmM.Machine.Prog
 use ArmM.State.Banked
 from ArmM.State.Core use Core
+from native.Bool use eqb
 from std.Bool use Bool, cond, false, true, not, ◌&&◌
 from std.Option use Option, none, some
 from std.Path use refl, ◌≡◌
@@ -88,6 +89,24 @@ error-outside i s o at =
     by true true false = Logic.Safe.ended
     by false ignores wants = Logic.Safe.ended
 
+-- The same for a refused write, which may instead be reported late. Being late asks for one number, to
+-- settle whether it is, and then either records a status bit and carries on or does what a precise
+-- error does. None of that goes out as an access, so none of it can go out as a Secure one.
+pub error-outside_on_write : (i : Implementation) (s : Core) (o : Origin) (at : Word)
+    (kind : MemoryType)
+    → Safe Outside (λ _. Unit) (Memory.bus_error_on_write o at kind i s)
+unfolding Memory.bus_error_on_write Prog.bind
+error-outside_on_write i s o at kind = go kind
+  where
+    by : (b : Bool) → Safe Outside (λ _. Unit)
+        (cond b (change λ c. record c { system = Faults.record_imprecise c.system })
+          (Memory.bus_error o at) i s)
+    by true = Logic.Safe.result tt
+    by false = error-outside i s o at
+    go : (k : MemoryType) → Safe Outside (λ _. Unit) (Memory.bus_error_on_write o at k i s)
+    go MemoryType.device = error-outside i s o at
+    go (MemoryType.normal shared) = Logic.Safe.asked tt λ luck. by (eqb luck 1)
+
 -- So a load or store, one aligned access at a time, only asks for Non-secure ones. System registers
 -- are in the processor and involve no request.
 pub read-outside :
@@ -139,7 +158,7 @@ write-outside i s aligned o at size v e free =
     ask a = do
       ok ← call (Request.write a v)
       Memory.watched o at size (some v) true ok
-      when (not ok) (Memory.bus_error o at)
+      when (not ok) (Memory.bus_error_on_write o at a.kind)
     go : (r : Access × Core) → r.0.to_secure ≡ false → (b : Bool) → b ≡ false
         → Safe Outside (λ _. Unit) (cond b (do
             Memory.system_write o at.val size v
@@ -147,5 +166,5 @@ write-outside i s aligned o at size v e free =
     go r h true q = absurd (cc only q)
     go r h false q = Logic.Safe.asked h (elim [
       | true ↦ Logic.after Outside (sees _ _ _ r.1) λ _ _. Logic.Safe.result tt
-      | false ↦ Logic.after Outside (sees _ _ _ r.1) λ x _. error-outside i x.1 o at
+      | false ↦ Logic.after Outside (sees _ _ _ r.1) λ x _. error-outside_on_write i x.1 o at r.0.kind
     ])
