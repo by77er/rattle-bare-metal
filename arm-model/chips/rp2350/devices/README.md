@@ -11,6 +11,8 @@ With them come proofs: about a small program in machine code that boots, prints 
 | [`hello`](hello) | `RP2350Hello` | The proof about the first |
 | [`tests`](tests) | `DeviceTests` | The same chip as JavaScript, to run an image against a listener |
 
+What is left to model, and how to go on, is in [the handoff](HANDOFF.md).
+
 **No real RP2350 has been compared with this.** The rules were read against the *RP2350 Datasheet*, build of 19 November 2026. [What is covered, by section, and what is assumed](docs/COVERAGE.md) is listed. Where the datasheet leaves something open, the model either lets anything happen or stops.
 
 ## How it works

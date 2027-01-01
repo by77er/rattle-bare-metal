@@ -1,0 +1,197 @@
+# Handoff: the devices of the RP2350
+
+For a session that starts cold, with only this repository. Written on 1 January 2027.
+
+## The goal
+
+Model **every device of the RP2350 except its RISC-V cores**, with nothing left out, each as a module of its own beside the processor model. What its owner asked for, and how the work is judged:
+
+- Proved, with well-defined semantics. The most provable form comes first, and speed later.
+- Each peripheral is a clean state machine of its own, apart from its registers.
+- Say plainly what is proved, what is tested and what is assumed.
+- Where the datasheet is silent, let every outcome happen, or stop the model. Never guess. List either in [`docs/COVERAGE.md`](docs/COVERAGE.md), and mark what rests on memory.
+- Analogue and physical effects, such as noise, glitches and brownouts, are events that may come at any moment.
+- Close the "Stops at" column of `docs/COVERAGE.md` for the devices that are there already.
+- Updates stay short, at real milestones.
+
+## What is done
+
+All of it is on `main`, and everything passes: 988 declarations in `src`, 459 in `hello`, 26 in `tests`, 330 in `peripherals`, and 325 in `lowering/rp2350`, which builds on this. What each theorem says is in [`README.md`](README.md).
+
+| Device | State machine | Registers | Proved | Version |
+|---|---|---|---|---|
+| Resets, crystal, PLLs, clocks, ticks, timers, pins, UARTs | in one piece, `src/*.antt` | the same file | through the program in `hello` | 0.1.0 |
+| PIO | `src/Machines/Pio` | `src/Registers/Pio.antt` | dividers, a serial sender's timing, blocks beside each other | 0.2.0 |
+| DMA | `src/Machines/Dma` | `src/Registers/Dma.antt` | copies, no overrun, channels beside each other | unreleased |
+| PWM | `src/Machines/Pwm` | `src/Registers/Pwm.antt` | waveforms, when levels change | unreleased |
+| SPI (Arm PL022) | `arm-model/peripherals/src/Pl022` | `src/Registers/Spi.antt` | every word that a master sends arrives | unreleased |
+| I2C (DesignWare) | `arm-model/peripherals/src/DwI2c` | `src/Registers/I2c.antt` | all that a master signals is heard | unreleased |
+| ADC | `src/Machines/Adc.antt` | `src/Registers/Adc.antt` | one sample in exactly 96 cycles | unreleased |
+
+"Unreleased" is on purpose: they stand beside breaking changes of `arm-model` that have no version yet. Release them together, and add the lines to [`tags.sh`](../../../../tags.sh) then. The owner pushes the tags.
+
+## What is in progress
+
+The branch **`rp2350-devices/watchdog`** has one commit on top of `main`: `src/Machines/Watchdog.antt`. The watchdog counts and fires there, with three theorems (`not_before`, `on_time`, `never`), all accepted. It has no registers yet and isn't connected. The always-on timer is only designed. Both designs are at the end of this file.
+
+**The one thing to do next:** take that branch, write `src/Registers/Watchdog.antt`, connect it, and do the always-on timer.
+
+## What is left, in order
+
+The order is by what real programs need most. Sections are those of the datasheet.
+
+1. **Watchdog** (12.9) and **always-on timer** (12.10, registers in 6.4).
+2. **Flash and PSRAM** through the XIP cache (4.4) and the QMI (12.14), with the cache's own memory, streaming and maintenance. `RP2350.Bus` in `..` has flash as plain memory so far, and stops in the windows that go round the cache.
+3. **Boot RAM** (4.3), **ACCESSCTRL** (10.6), the **bus fabric's** priorities and counters (2.1), and the **pins of bank 1**: QSPI and USB (9).
+4. **Chip-level resets** (7.3), the **power-on state machine** (7.4), **power-on reset and brownout** (7.6), the **power manager** (6.2, 6.4) with the **regulator** (6.3), **ROSC** (8.3), **LPOSC** (8.4), the **glitch detector** (10.9).
+5. **OTP** (4.5, 13), with its page locks, error correction and critical flags.
+6. **USB** (12.7), **HSTX** (12.11), **TRNG** (12.12), **SHA-256** (12.13), and the **system control registers** SYSCFG, SYSINFO and TBMAN (12.15).
+7. **Gaps in what is there:** the "Stops at" column. Among them are clocks from and to pins, the frequency counter, the guard that revives clk_sys and the switches that stop a clock for one block only (8.1); the count that is left in a tick generator (8.5); infrared for the UART (12.1).
+8. **The older devices in the new shape.** The UART becomes Arm's PL011 in `arm-model/peripherals`, and the rest get a machine and a register side. The `hello` proof has to go on passing. If one resists, leave it whole and say why in its module.
+9. Go through the datasheet's table of contents once more, so that nothing is missing.
+
+Not part of this, since they belong to the processors and the model in [`..`](..): the double-precision coprocessor, the rest of the SIO, the boot ROM, debugging, sleep and time.
+
+### What chip-level resets need from the core
+
+Nothing in `arm-model/core` lets a device reset a processor. `Device` could get `resets : (p : ℕ) → S → Bool`, with a processor at `Running.off` for as long as that holds, and then a choice that starts it from the ROM with anything in the registers that a reset leaves alone. Everything else, such as the SIO, a device can reset itself, because it works on the whole `World Devices`.
+
+A watchdog that can fire breaks what `lowering/rp2350/src/Happenings.antt` says every move keeps (`Kept`: blocks stay out of their resets), and the same in `hello/src/Stays.antt`. Both then need to know that the watchdog is off. Until all that is there, let the model stop where a watchdog that could reset something is switched on. Nothing outside this folder has to change for that.
+
+## The shape of a device
+
+[`arm-model/peripherals/README.md`](../../../peripherals/README.md) explains it at length.
+
+- **The machine** is a `Peripherals.Machine.Machine`: `State`, `Input`, `Output`, `initial`, `step : Input → State → Option State` and `output`. Every cycle of its clock, every order of the program and every open choice is an input. `none` means that nobody says what happens. It imports nothing of the RP2350. Designs that other chips have too go to `arm-model/peripherals`, and the RP2350's own to `src/Machines`.
+- **Open choices** come in as a number, `noise`, whose bits pick among the outcomes.
+- **The registers** are a `RP2350Devices.Face.Face machine Beside`: a read gives a word and a list of inputs, and a write a new `Beside` and a list of inputs. `Beside` holds what only the registers need, such as interrupt masks. `Face.reads` and `Face.writes` run the inputs, so that a theorem about the machine holds on the chip.
+- **Small theorems** about the machine alone, as in the table above.
+
+`src/Machines/Adc.antt` with `src/Registers/Adc.antt` is the smallest whole example. Commit `f7c22b2` shows everything that adding it touched.
+
+## Adding a device, step by step
+
+1. Write the machine and its theorems, then the registers. Name both in `src/Machines.antt` and `src/Registers.antt`.
+2. In `src/Devices.antt`:
+   - a field in `Devices`, its value in `initial`, and, if the reset controller holds it, a line in `restart`
+   - a `Place`, its address in `place` (by 0x4000), the reset it needs in `needs`, and who may use it in `admits` (10.6)
+   - a line in `read_place` and in `write_place`
+   - its cycle in `after_system`, or in `after_reference` for clk_ref
+   - its interrupts in `lines` (3.2), its requests in `offer` (12.6.4.1) and its pins in `signals` (9.4)
+   - in `may_leave`, whether it needs its clock to leave its reset
+3. Pick bits of `pins.noise` that nobody uses. In use are 0 to 63, 64 to 447 (PIO), 448 to 1023 (DMA), 1024 to 1535 (PWM), 1536 to 1664 (SPI), 2048 to 2175 (I2C) and 2304 to 2463 (ADC). **Begin at 2560.**
+4. If it has a reset, give it a name in `src/Resets.antt` and mend `hello`:
+   - put the reset's number at the **end** of `spares` in `hello/src/Facts.antt`, since other proofs go by position
+   - one more `off.1…` in the list for `system_cycle` in `hello/src/Stays.antt`
+   - its first value and the `use` lines in `hello/src/Phase.antt`
+   - `cd hello && python3 open.py`, which writes `hello/src/Open.antt`
+5. Write `tests/src/NAME.antt` with entry points and `tests/NAME.js` with cases from the datasheet's own examples and figures. Add it to `tests/build.sh`. A program in `examples` that uses the device is worth having.
+6. Update `README.md`, `docs/COVERAGE.md` and the repository's `CHANGELOG.md`.
+7. Run all the checks below with `--no-cache`, then pull with a rebase, check again, and push.
+
+## Building AnTT
+
+It needs x86-64 Linux, `rustup`, a C compiler, about 15 minutes and 9 GB of memory. The checkout pins its Rust version.
+
+```sh
+git clone https://github.com/anthropics/rattle ~/rattle
+cd ~/rattle && git checkout 3237c1496bb7566637d2bacf51c67d8c984d4e56
+cd antt && cargo build --release --locked -p antt -p antt-core
+export PATH=$HOME/rattle/antt/target/release:$PATH ANTT_HOME=$HOME/rattle/antt
+```
+
+If `cargo` puts the programs elsewhere, put that folder on the `PATH`. The language is explained in `antt/docs/primer.md` there.
+
+## Checking and testing
+
+```sh
+# At the top of the repository. This also sets up .deps, which every project finds the libraries through.
+./check.sh
+
+# In this folder. Everything that a change here reaches, side by side: some 10 seconds without the cache.
+tools/check-all.sh
+tools/check-all.sh --no-cache     # the verdict that counts, because AnTT trusts its cache
+
+./build.sh                        # check, then compile the chip and the tests to JavaScript in out/
+for t in pio pwm dma spi i2c adc; do node tests/$t.js 5 & done; wait
+examples/build.sh                 # with clang, ld.lld and llvm-objcopy
+git checkout hello/src/Image.antt # which that writes, and another LLVM may write differently
+```
+
+The last number of a test says in how many random orders each case runs. How to run a whole program on the modelled chip is in `README.md`. `hello.bin` takes more than ten minutes, and the others a minute or two.
+
+- `antt check src/FILE.antt` checks one file, and `antt fmt FILE` formats it.
+- `python3 tools/tidy.py src/FILE.antt` takes unused names off the `use` lines. Run it in the project's folder.
+
+For a new theorem, also check that a wrong variant of it, or of the model, is refused.
+
+## The datasheet
+
+*RP2350 Datasheet*, the build of 19 November 2026, 1371 pages: <https://datasheets.raspberrypi.com/rp2350/rp2350-datasheet.pdf>. That address leads on to `pip.raspberrypi.com` and `pip-assets.raspberrypi.com`, which a sandbox may have to allow too. A newer build may have moved sections.
+
+**It is copyrighted. Never commit the file, its text, or words, tables or code copied from it.** Cite sections and write everything in your own words. The same holds for Arm's manuals.
+
+```sh
+pdftotext -layout rp2350-datasheet.pdf /tmp/rp2350-datasheet.txt      # outside the repository
+DATASHEET=/tmp/rp2350-datasheet.txt python3 -I tools/section.py 12.9
+```
+
+Read the figures too, with `pdftoppm`: for timing they often say more than the text.
+
+## Pitfalls
+
+**In the model**
+
+- Don't add a constructor to `Devices.Happening`. All 16 numbers are taken, and `lowering/rp2350` proves something of every constructor. Put cycles into `after_system` or `after_reference`. A cycle that comes at any time can hang on a bit of `noise`.
+- `World` isn't in every signature. `after_reference` sees only `Devices`, and a device that looks at pins needs the SIO's state as well.
+- A fetch by the DMA from an address about which nothing is known stops the whole model. That is how a device that may do anything is shown.
+- Two masters on I2C need their lines let go at once when one loses. When clocks and pins are set up, lines may be anything for a while, so a machine has to get over noise before it is used.
+
+**In AnTT**
+
+- No `unfolding` inside `where`: a function there unfolds what the definition around it does.
+- Inside `elim x [...]` a case can't use `x` itself. Compute what you need before it, or use a helper function with a clause for each case.
+- Types in public declarations can only name public things. Put `where` functions before their use in other definitions' types.
+- Constructor names can't be names of variables in the same module.
+- `0 + n` and `n - 0` don't compute. `omega` proves them, or `zero-add` of `native.Nat`.
+- `rw` under records is fragile. Prove a helper for each value of a Boolean, and carry it over with `subst` or `ap`. Literal records as states let functions compute.
+- Run long equations through small steps of one cycle each, by induction over the list of inputs.
+
+**In the tests**
+
+- `to_js.py` mixes up two constructors with the same short name in one module, and no field may be called `symbol`.
+- A conflict in `hello/src/Open.antt`: run `open.py` again and go on.
+
+**In the repository**
+
+- Others push to `main` too. Pull with a rebase before each push, never force, and run `tools/check-all.sh` after the rebase.
+- This work owns this folder and `arm-model/peripherals`. Look at who uses what you change, above all `lowering/rp2350`.
+- Commit messages are one line in the style of `git log`. A release bumps the version in `README.md` by the rules there.
+
+## Design: the watchdog
+
+Base 0x400d8000, Secure and privileged processors only, no reset in the reset controller. Its tick is the generator `watchdog` in `Ticks`, which already runs.
+
+- `Beside` holds the three bits that pause it for a debugger, all 1 after a reset, the reason for the last reset, and eight scratch words.
+- `CTRL`: trigger (bit 31, clears itself), on (30), pauses (26 to 24), and the time left (23 to 0, read only). `LOAD` is write only. `REASON`: forced (1), timer (0).
+- Which devices a reset reaches is set elsewhere: `RESETS.WDSEL`, `PSM.WDSEL` (0x40018008) and the power manager's `WDSEL` (offset 0x30). Until the core can reset a processor, refuse any write that leaves the watchdog on, or fired, with something selected. `RESETS.WDSEL` is the odd one, because a check in `write_place` for the resets would disturb `hello` and `lowering/rp2350`. So let `Resets.write` refuse a mask that isn't 0 for now.
+- Where a debugger halts a processor isn't visible to a device. While a pause bit is set, let any tick get lost, by a bit of `noise`.
+- A watchdog that fired with nothing selected: nobody says what it does then, so make it unknown (`Option`, as for SPI's `port`).
+
+## Design: the always-on timer
+
+Base 0x40100000, in the power manager, Secure and privileged processors only. Offsets up to 0xac want 0x5afe in the top half of each write. Another write changes nothing and sets `BADPASSWD`. Its interrupt is number 45.
+
+**State:** whether it runs; 64 bits each of time, start and alarm; whether the alarm is on, and has rung; two divisors in units of 2⁻¹⁶ cycles, for the slow clock (32.768 after a reset) and clk_ref (12000.0); which source is in use, and which is asked for; the sync with a pulse each second; the pin's last level; and what is left until the next tick, in the same units.
+
+**Inputs:** a cycle of the slow clock with the level of the chosen pin, a cycle of clk_ref, and orders.
+
+- **Divider:** count down by 2¹⁶ for each cycle, and add the divisor at each tick. Then `left' + 2¹⁶ * cycles = left + ticks * divisor`, which is the theorem that the time never drifts.
+- **Starting** loads the start time and begins with the slow clock. Setting the bit again while it runs should load nothing, since programs set other bits of `TIMER` that way. The datasheet doesn't say so outright.
+- **Clearing** goes through a pending time that the next cycle of either clock takes over.
+- **Another source** takes over at a tick of the old one. Its first tick comes up to two of its own cycles late. A pin takes over at once and may add up to one tick.
+- **The pin** is GPIO 12, 20, 14 or 22, and ticks on falling edges that the slow clock samples.
+- **With a pulse each second,** the count waits at a full second for the pulse, or runs fast to it. Whether it waits just before or just after the step is open. Two places differ on whether the bit that asks for it clears itself, so stop where that matters.
+- **The alarm** rings for sure at the tick that reaches its time. If the time is already past when it is switched on, it may ring at any moment. Theorem: as long as it hasn't rung, its time hasn't come.
+- **Settings** that must not change while in use stop the model when they do: start times and divisors while it runs on them, and the alarm's time while the alarm is on. A divisor below 2 stops it too.
+- **The slow clock** runs even when clk_ref doesn't. So hang its cycle on a new bit of `noise` in the happening `noise m`, which may come at any time. That needs no new constructor.
