@@ -7,3 +7,4 @@ pub mod Logic
 pub mod Watching
 pub mod Security
 pub mod Isolation
+pub mod Weak

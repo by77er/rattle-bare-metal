@@ -1,0 +1,85 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- The weak memory of `ArmM.World.Weak` allows what the board's one memory does: a processor whose view
+-- is at the end of an address's order reads exactly what that memory holds there, and a processor always
+-- reads back its own last write.
+from Prim.Native.Nat use suc, ℕ, ◌-◌, ◌%◌, ◌+◌, ◌<◌, ◌^◌
+use ArmM.World.Store
+from ArmM.World.Store use Tree
+from ArmM.World.Weak use Memory, View, Write
+use ArmM.World.Weak
+from ArmM.Laws.Store use get-set, get-set_other
+from native.Bool use eqb, eqb-eq-false_iff, eqb-eq-true_iff
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- Every write is at a word that the tree has.
+pub data Addressed : List Write → Type 0 where
+  empty : Addressed []
+  more : {w : Write} {rest : List Write} → w.address < 2 ^ Store.depth → Addressed rest
+      → Addressed (w ∷ rest)
+
+-- The newest value of `a`, as its order gives it.
+abbrev newest : Tree → (a : ℕ) → List Write → ℕ
+newest t a l = elim l [ [] ↦ Store.get Store.depth t a | w ∷ _ ↦ w.value ]
+
+-- What the settled memory holds at an address is what the writes to that address alone say: the writes
+-- to other addresses leave it as it was.
+pub get-fold : (t : Tree) (l : List Write) (a : ℕ) → a < 2 ^ Store.depth → Addressed l
+    → Store.get Store.depth (Weak.fold t l) a ≡ newest t a (Weak.order a l)
+unfolding Weak.fold Weak.order
+get-fold t [] a ha all = refl
+get-fold t (w ∷ rest) a ha (more hw others) =
+    go (get-fold t rest a ha others) (eqb w.address a) refl
+  where
+    older : Tree
+    older = Weak.fold t rest
+    Goal : Bool → Type 0
+    Goal b = Store.get Store.depth (Store.set Store.depth older w.address w.value) a
+        ≡ newest t a (cond b (w ∷ Weak.order a rest) (Weak.order a rest))
+    Again : Type 0
+    Again = Store.get Store.depth older a ≡ newest t a (Weak.order a rest)
+    go : Again → (b : Bool) → eqb w.address a ≡ b → Goal b
+    go again true e = ap (λ k. Store.get Store.depth (Store.set Store.depth older k w.value) a) same
+        ∙ get-set Store.depth older a w.value
+      where
+        same : w.address ≡ a
+        same = (eqb-eq-true_iff _ _).0 e
+    go again false e =
+        get-set_other Store.depth older w.address a w.value hw ha ((eqb-eq-false_iff _ _).0 e) ∙ again
+
+-- A processor at the end of an address's order reads what the board's one memory holds there. So a run
+-- of the weak memory in which every view stays at the end is a run of the present one.
+pub after-reached : (m : Memory) (a : ℕ) → a < 2 ^ Store.depth → Addressed m.writes
+    → Weak.after m a (Weak.reached m a) ≡ Store.get Store.depth (Weak.settled m) a
+unfolding Weak.behind Weak.dropped
+after-reached m a ha all = ap (Weak.behind m a) none_left ∙ sym (get-fold m.start m.writes a ha all)
+  where
+    none_left : Weak.reached m a - Weak.reached m a ≡ 0
+    none_left = omega
+
+-- A write puts its value at the end of its address's order, where its own processor's view then is.
+pub behind-written : (m : Memory) (v : View) (p a value : ℕ)
+    → Weak.behind (Weak.written m v p a value).0 a 0 ≡ value
+unfolding Weak.behind Weak.dropped Weak.order
+behind-written m v p a value = ap (λ b. newest m.start a (cond b (w ∷ Weak.order a m.writes) (Weak.order a m.writes))) here
+  where
+    w : Write
+    w = record { address = a; value = value; by = p }
+    here : eqb a a ≡ true
+    here = (eqb-eq-true_iff a a).1 refl
+
+-- However luck falls, a processor reads back the value it wrote last: its view is at the end of that
+-- address's order, so there is nothing newer for it to see.
+pub reads-written : (m : Memory) (v : View) (p a value luck : ℕ)
+    → (Weak.reads (Weak.written m v p a value).0 (Weak.written m v p a value).1 a luck).0 ≡ value
+reads-written m v p a value luck = ap (Weak.behind with_it a) settles ∙ behind-written m v p a value
+  where
+    with_it : Memory
+    with_it = (Weak.written m v p a value).0
+    from : ℕ
+    from = Weak.seen (Weak.written m v p a value).1 a
+    at_end : from ≡ Weak.reached with_it a
+    at_end = get-set Store.depth v a (Weak.reached with_it a)
+    settles : Weak.reached with_it a - (from + luck % suc (Weak.reached with_it a - from)) ≡ 0
+    settles = omega at_end

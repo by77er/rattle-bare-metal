@@ -65,14 +65,18 @@ The boot ROM's code isn't included either, since it is a program and not a part 
 
 These are still missing, and are being added in this order:
 
-1. A memory system that is as weak as Arm allows, beside the present one.
+1. A memory system that is as weak as Arm allows, beside the present one. Begun: see *Memory order* below.
 2. Time: cycles, wait states and bus priority. A run says which steps happen, not when.
 
 Devices outside the processors are [a library of their own](../chips/rp2350/devices).
 
 ## Memory order
 
-Armv8-M allows more reordering than a simple interleaving. `ArmM.World.Board` serves accesses one at a time, each processor's in program order, and any processor may be next. That is stronger than the architecture promises, so a proof about two cores that rests on it also rests on the assumption that the chip behaves so, or on barriers. A weaker memory system comes later.
+Armv8-M allows more reordering than a simple interleaving. `ArmM.World.Board` serves accesses one at a time, each processor's in program order, and any processor may be next. That is stronger than the architecture promises, so a proof about two cores that rests on it also rests on the assumption that the chip behaves so, or on barriers.
+
+A weaker memory is being built beside it. `ArmM.World.Weak` keeps one memory — what the addresses held at the start, and every write since — and gives each processor a view of how far along each address's coherence order it has come. Armv8-M is multi-copy atomic (DDI 0553, B7.2), so one memory and a view apiece is enough, and no processor needs a copy of its own. A read may give any value from the reader's view to the newest, and then the view is there; a write goes to the end of the order, where its own processor's view then is. `ArmM.Laws.Weak` proves that a view at the end of an address's order reads exactly what the present one memory holds there, and that a processor reads back its own last write whatever luck does.
+
+Three things are still missing, and until they are there nothing rests on this module: the rules that barriers, address dependencies and ordered accesses put on the views, so that `Request.barrier` and `Access.ordered` mean something; a board that serves requests against this in place of one tree; and the proof over lists of choices that every run of `ArmM.World.Board` is a run of the weak memory too, of which `after-reached` is the first step. The usual litmus tests should then be tried on it.
 
 ## Why AnTT alone
 

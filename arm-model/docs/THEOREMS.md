@@ -13,6 +13,10 @@ AnTT checks each of these, with no axiom. They are statements about the model, n
 | **Memory**, `ArmM.Laws.Store` | |
 | `read-write` | An aligned read gives back what a write of the same size stored there. |
 | `read-write_other` | A write changes nothing in any other word. |
+| **Memory as weak as Arm allows**, `ArmM.Laws.Weak` | |
+| `get-fold` | What the board's one memory holds at an address is what the writes to that address alone say; the writes elsewhere leave it as it was. |
+| `after-reached` | A processor whose view is at the end of an address's coherence order reads exactly what that one memory holds there. It is the first step towards showing that the weak memory allows every run of the present board, which is not proved yet (`SCOPE.md`). |
+| `behind-written`, `reads-written` | A write goes to the end of its address's order, and the processor that made it reads that value back whatever luck does. |
 | **Programs that make requests**, `ArmM.Laws.Logic` | |
 | `after`, `weaken`, `unless_fault`, `unless_stuck`, `either` | Rules for showing that every request of a program fits a condition, and that its result does. |
 | **Security**, `ArmM.Laws.Security` | |

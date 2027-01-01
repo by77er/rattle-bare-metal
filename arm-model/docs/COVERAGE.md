@@ -31,6 +31,7 @@ Left out:
 - A reset that software asks for, through AIRCR. It stops the model.
 - Caches and tightly coupled memories of Cortex-M7, and all of ACTLR but one bit.
 - Imprecise bus faults: every fault of an access is reported at that access.
+- Reordering of memory accesses. `ArmM.World.Board` serves them one at a time, in each processor's program order, which is stronger than Arm promises, and barriers do nothing there. A weaker memory is being built beside it (`SCOPE.md`).
 - Time.
 
 ## RP2350

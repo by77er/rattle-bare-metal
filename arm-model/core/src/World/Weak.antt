@@ -1,0 +1,98 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Memory as weak as Armv8-M allows, beside the one that `ArmM.World.Board` serves.
+--
+-- `Board` serves every access at once against one memory, so each processor sees another's write as soon
+-- as it is made. The architecture promises much less (DDI 0553, B7.2): without a barrier, an address
+-- dependency or an ordered access, a processor may observe another's writes late, and not in the order
+-- they were made. It does promise that Armv8-M is multi-copy atomic, so a write becomes visible to all
+-- other observers at one moment, and that the writes to one address have an order that every observer
+-- agrees on. One memory, with a view of each processor on how far along each address's order it has
+-- come, is therefore enough, and no processor needs a copy of its own.
+--
+-- Here are the memory, the views, and the reading and writing that move them. `ArmM.Laws.Weak` proves
+-- that a processor whose view is at the end of an address's order reads exactly what `ArmM.World.Store`
+-- holds there. What is still missing is in `docs/SCOPE.md`: the rules that barriers and ordered accesses
+-- put on the views, and a board that serves requests against this in place of one tree.
+from Prim.Native.Nat use suc, zero, ℕ, ◌-◌, ◌%◌, ◌+◌
+use ArmM.Base.List
+use ArmM.World.Store
+from ArmM.World.Store use Tree
+from native.Bool use eqb
+from std.Bool use cond
+from std.List use List, [], ◌∷◌
+
+-- One write that memory has taken in: the whole word that the address holds after it.
+pub record Write : Type 0 where
+  pub address : ℕ  -- the word's number, which is the byte address over four
+  pub value : ℕ
+  pub by : ℕ  -- the processor that made it
+
+-- What the addresses held at the start, and every write since, newest first. The writes to one address,
+-- oldest first, are its coherence order.
+pub record Memory : Type 0 where
+  pub start : Tree
+  pub writes : List Write
+
+-- The coherence order of `a`, newest first.
+unfoldable pub order : (a : ℕ) → List Write → List Write
+order a [] = []
+order a (w ∷ rest) = cond (eqb w.address a) (w ∷ order a rest) (order a rest)
+
+-- How far `a`'s order reaches: how many writes it has taken in.
+abbrev pub reached : Memory → (a : ℕ) → ℕ
+reached m a = List.length (order a m.writes)
+
+unfoldable pub dropped : {A : Type 0} → ℕ → List A → List A
+dropped zero l = l
+dropped (suc n) [] = []
+dropped (suc n) (x ∷ rest) = dropped n rest
+
+-- What `a` held once all but the newest `skipped` of its writes had been made.
+unfoldable pub behind : Memory → (a skipped : ℕ) → ℕ
+behind m a skipped = elim (dropped skipped (order a m.writes)) [
+  | [] ↦ Store.get Store.depth m.start a
+  | w ∷ _ ↦ w.value
+]
+
+-- What `a` held after the first `n` of its writes: at `reached m a` its newest value, at zero what it
+-- held at the start.
+abbrev pub after : Memory → (a n : ℕ) → ℕ
+after m a n = behind m a (reached m a - n)
+
+-- A view says, for each address, how many of its writes a processor has taken in. `Tree.blank` has seen
+-- none of them, which is where a processor starts.
+abbrev pub View : Type 0
+View = Tree
+
+abbrev pub seen : View → (a : ℕ) → ℕ
+seen v a = Store.get Store.depth v a
+
+abbrev pub looked : View → (a n : ℕ) → View
+looked v a n = Store.set Store.depth v a n
+
+-- What processor `p` may read at `a`: any value from its view to the newest, since nothing here orders
+-- the read against the writes it has not seen. `luck` settles which, as the architecture leaves it open.
+-- It has then seen that far, and a view never goes back.
+abbrev pub reads : Memory → View → (a luck : ℕ) → ℕ × View
+reads m v a luck =
+    let from : ℕ = seen v a in
+    let n : ℕ = from + luck % suc (reached m a - from) in
+    (after m a n, looked v a n)
+
+-- A write by `p` goes to the end of the address's order, and `p` has then seen all of it.
+abbrev pub written : Memory → View → (p a value : ℕ) → Memory × View
+written m v p a value =
+    let with_it : Memory = record m {
+      writes = record { address = a; value = value; by = p } ∷ m.writes;
+    } in
+    (with_it, looked v a (reached with_it a))
+
+-- ## The one memory that `ArmM.World.Board` keeps
+
+-- Every write in turn, the oldest first, since the list holds the newest first.
+unfoldable pub fold : Tree → List Write → Tree
+fold t [] = t
+fold t (w ∷ rest) = Store.set Store.depth (fold t rest) w.address w.value
+
+abbrev pub settled : Memory → Tree
+settled m = fold m.start m.writes

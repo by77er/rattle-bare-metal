@@ -4,3 +4,4 @@ pub mod Store
 pub mod Device
 pub mod Banding
 pub mod Board
+pub mod Weak
