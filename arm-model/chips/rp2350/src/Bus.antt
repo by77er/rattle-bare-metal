@@ -1,13 +1,15 @@
 -- SPDX-License-Identifier: Apache-2.0
 -- Which part of the chip answers at an address. The devices at 0x40000000 to 0x5fffffff are left to
 -- a parameter: any `Device` can stand there.
-from Prim.Native.Nat use ℕ, bit_and, ◌%◌, ◌+◌
+from Prim.Native.Nat use ℕ, bit_and, ◌%◌, ◌+◌, ◌/◌
 use ArmM.Base.Bits
 from ArmM.Machine.Request use Access, Purpose
+from ArmM.State.Banked use Banked
 use ArmM.World.Device
 from ArmM.World.Device use Device, Reply, Requester
 use ArmM.World.Store
 from ArmM.World.Store use Tree
+from RP2350.Dcp use Dcp
 use RP2350.Private
 from RP2350.Private use Private
 from RP2350.Rcp use Rcp
@@ -35,6 +37,7 @@ pub record World (P : Type 0) : Type 0 where
   pub sio : Sio
   pub private : Two Private
   pub rcp : Two Rcp
+  pub dcp : Two (Banked Dcp)  -- the instance of each security state
   pub devices : P
 
 -- The parts of the address map.
@@ -129,10 +132,13 @@ module _ {P : Type 0} (devices : Device P) where
   lines p s = Sio.lines p s.sio + bit_and (devices.lines p s.devices) 0x3fffc1ffffff
 
   unfoldable pub bus : Device (World P)
-  unfolding read write
+  unfolding read write Sio.tick
   bus = record {
     read = read; write = write; lines = lines;
-    advance = λ n s. record s { devices = devices.advance n s.devices };
+    -- The SIO's timer moves with two clocks, which are as free here as the devices are.
+    advance = λ n s.
+        cond (ltb (n % 4) 2) (record s { sio = Sio.tick (eqb (n % 4) 0) s.sio })
+          (record s { devices = devices.advance (n / 4) s.devices });
     wants = λ n s. devices.wants n s.devices;
     served = λ n a s. record s { devices = devices.served n a s.devices };
   }

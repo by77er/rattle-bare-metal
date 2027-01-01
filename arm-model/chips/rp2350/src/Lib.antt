@@ -2,8 +2,11 @@
 -- The Arm side of the RP2350: two Cortex-M33 processors, and what their instructions reach.
 pub mod Attribution
 pub mod Registers
+pub mod Interp
+pub mod Tmds
 pub mod Sio
 pub mod Gpioc
+pub mod Dcp
 pub mod Rcp
 pub mod Private
 pub mod Bus

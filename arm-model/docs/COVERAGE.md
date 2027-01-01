@@ -35,16 +35,16 @@ Left out:
 | Settings of the processors | 52 interrupts, 16 priorities, 8 + 8 MPU regions, 8 SAU regions, DSP, single-precision floats | datasheet 3.7.2 |
 | Address map | ROM, the three windows on the flash, SRAM, SIO, private registers. The range 0x40000000 to 0x5fffffff is a parameter. Nothing runs from outside the memories, as the chip doesn't connect fetches there. | datasheet 2.2, 10.2.2 |
 | Fixed attributes | the whole map, with the parts of the ROM that differ between fetches and data | datasheet 10.2.2 |
-| SIO | processor number, GPIO outputs, enables and inputs, FIFOs, doorbells, spinlocks with erratum RP2350-E2, a second set for Non-secure code, interrupts 25 to 28 | datasheet 3.1 |
+| SIO | processor number, GPIO outputs, enables and inputs, FIFOs, doorbells, spinlocks with erratum RP2350-E2, a second set for Non-secure code, interpolators, TMDS encoders, the timer that RISC-V specifies, interrupts 25 to 29 | datasheet 3.1, and the DVI 1.0 specification for TMDS |
 | GPIO coprocessor | every operation that the datasheet lists | datasheet 3.6.1 |
+| Double-precision coprocessor | every operation that the datasheet lists. Values that it leaves open are any value: two tables of first approximations within a bound, the payload of a NaN, and what comes out of instructions in an order that nobody describes. Non-secure use as coprocessor 5 stops the model. | datasheet 3.6.2, and the routines of `pico-sdk` that use it |
 | Redundancy coprocessor | every operation, with the published functions for canaries and random numbers. A failed check raises the NMI of both processors. Its delays are left out. | datasheet 3.6.3 |
 | Private registers: NMI masks, EPPB | yes, for privileged code | datasheet 3.7.5 |
 | Exclusives between the processors | a monitor over the SRAM, in blocks of 16 bytes. Elsewhere an exclusive store writes and still reports failure. | datasheet 2.1.6 |
 
 Left out, and stopping the model:
 
-- The double-precision coprocessor. The datasheet and the SDK show how its instructions are combined, but not exactly what each one does.
-- Interpolators, TMDS encoder and RISC-V timer of the SIO, and any access that isn't described, such as a read from an empty FIFO.
+- Any access to the SIO that isn't described, such as a read from an empty FIFO, or from an interpolator whose mask ends before it begins.
 - The flash cache's maintenance and memory. Writes through the flash windows go nowhere, as after a reset, even if the program opens them. Address translation stands as after a reset, too.
 - The sharing of GPIO pins between the security states, which starts with none for Non-secure code.
 - All other devices, until they are plugged in as a parameter. The access control (`ACCESSCTRL`) is one of them, so ROM, flash and SRAM are open to all, as they are after a reset.
@@ -59,4 +59,5 @@ A reset leaves many registers open. `ArmM.Reset.initial` puts zeros there, which
 
 - the region numbers that TT reports, other than that of the ROM's callable part
 - which values processors leave in registers that the architecture calls UNKNOWN. The model allows any.
+- what the double-precision coprocessor's tables hold, and how it treats instructions out of their order
 - whether both copies of ACTLR's bit 29 exist. The model has one, which only Secure code reaches.

@@ -30,7 +30,7 @@ class Board {
     return t;
   }
   power_on(rom) { this.state = this.call(this.e._power_on, this.tree(rom, 0), this.e._blank, this.e._blank); }
-  start_at(at, flash) { this.state = this.call(this.e._start_at, at, this.e._blank, this.tree(flash, 0x10000000), this.e._blank); }
+  start_at(at, flash) { this.state = this.call(this.e._start_at, at, this.e._blank, this.tree(flash, 0), this.e._blank); }
   move(c) { this.state = this.call(this.e._move, c, this.state); }
   word(a) { return Number(F(F(F(F(this.e._read)(F(F(this.state)._world)._sram))(a))(4))); }
   processors() { return list(F(this.state)._processors); }

@@ -1,8 +1,10 @@
 -- SPDX-License-Identifier: Apache-2.0
 -- The world as the program leaves it: what it has set so far, and what moves by itself.
+use ArmM.State.Banked
 from ArmM.World.Store use Tree
 from Prim.Native.Nat use ℕ
 from RP2350.Bus use World
+use RP2350.Dcp
 use RP2350.Private
 use RP2350.Rcp
 use RP2350.Sio
@@ -101,6 +103,7 @@ build m s d = record {
   sio = record Sio.initial { outputs = s.outputs; enables = s.enables; inputs = d.inputs };
   private = record { first = Private.initial; second = Private.initial };
   rcp = record { first = Rcp.initial; second = Rcp.initial };
+  dcp = record { first = Banked.both (Dcp.initial 0); second = Banked.both (Dcp.initial 0) };
   devices = record {
     resets = record { held = s.held; watched = 0; ready = d.ready };
     clocks = record Clocks.initial {

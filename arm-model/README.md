@@ -8,7 +8,7 @@ It says what a processor does with every instruction, interrupt and fault, as a 
 |---|---|---|
 | [`core`](core) | `ArmM` | What Armv6-M, Armv7-M and Armv8-M share, with settings for what differs, and a machine of several processors, memory and devices |
 | [`cortex`](cortex) | `CortexM` | Settings for Cortex-M0, M0+, M3, M4, M7, M23 and M33 |
-| [`chips/rp2350`](chips/rp2350) | `RP2350` | The chip: two Cortex-M33 processors, address map, fixed security attributes, the single-cycle IO block, two coprocessors |
+| [`chips/rp2350`](chips/rp2350) | `RP2350` | The chip: two Cortex-M33 processors, address map, fixed security attributes, the single-cycle IO block, three coprocessors |
 | [`tests`](tests) | `Tests` | Comparisons with LLVM, Unicorn and QEMU |
 
 Read more:
@@ -54,6 +54,8 @@ It breaks code written for 0.1.0:
 - `Fault.protection` says from which security state the access came.
 - `Exception.Entry` and `Exception.Return` have other parts, though `Entry.take` and `Step.step` keep their types.
 - Where code may run is `Protection.may_run` for a region, and `default_runs` only for the default map.
+
+**Since 0.2.0, and not yet released:** the double-precision coprocessor, and the interpolators, TMDS encoder and platform timer of the SIO. It will be 0.3.0, as it breaks code: the world of `RP2350` has a field `dcp`, `Coprocessors.give` takes the value of what is open, and the chip's bus shares `advance` between its devices and the SIO's timer.
 
 ## Sources
 

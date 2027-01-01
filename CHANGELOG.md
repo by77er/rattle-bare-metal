@@ -2,6 +2,10 @@
 
 Each library has its own version. See [Versioning](README.md#versioning) for what counts as a breaking change. All were checked with AnTT from Rattle's commit `3237c1496`.
 
+## arm-model, since 0.2.0
+
+Not released yet. The double-precision coprocessor and the rest of the single-cycle IO block, [which break some code](arm-model/README.md#version). The proof in `rp2350-devices` follows them.
+
 ## rp2350-devices 0.2.0
 
 Needs `arm-model` 0.2.0 and `peripherals` 0.1.0. The PIO: all three blocks with their nine instructions, and proofs [about its timing](arm-model/chips/rp2350/devices/README.md#the-pio-and-what-is-proved-of-it). Breaking:

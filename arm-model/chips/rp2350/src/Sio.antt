@@ -1,9 +1,8 @@
 -- SPDX-License-Identifier: Apache-2.0
 -- The single-cycle IO block: which processor is asking, the GPIO registers, the two FIFOs and the
 -- doorbells between the processors, and the spinlocks. Secure and Non-secure code each have their
--- own set, except for the GPIO registers.
---
--- The interpolators, the TMDS encoder and the RISC-V timer are left out.
+-- own set, except for the GPIO registers. Each processor also has two interpolators and a TMDS
+-- encoder, which belong to Secure code until it gives them away, and both share a timer.
 from Prim.Native.Nat use ℕ, bit_and, bit_or, bit_xor, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
 use ArmM.Base.List
 use ArmM.State.Banked
@@ -11,8 +10,12 @@ from ArmM.State.Banked use Banked
 from ArmM.Machine.Request use Access
 use ArmM.World.Device
 from ArmM.World.Device use Reply
+use RP2350.Interp
+from RP2350.Interp use Interp
 use RP2350.Registers
 from RP2350.Registers use Way
+use RP2350.Tmds
+from RP2350.Tmds use Tmds
 from native.Bool use eqb, leb, ltb
 from std.Bool use Bool, cond, false, true, not, ◌&&◌, ◌||◌
 from std.List use List, [], ◌∷◌
@@ -29,6 +32,25 @@ pub record Set : Type 0 where
   pub second : Side
   pub locks : ℕ  -- as a mask
 
+-- What each processor has for itself.
+pub record Own : Type 0 where
+  pub interp0 : Interp
+  pub interp1 : Interp
+  pub tmds : Tmds
+  pub given : ℕ  -- the register that gives these three to the Non-secure set
+  pub compare : ℕ  -- 64 bits: when the timer interrupts
+
+abbrev pub fresh : Own
+fresh = record {
+  interp0 = Interp.initial; interp1 = Interp.initial; tmds = Tmds.initial; given = 0;
+  compare = 0xffffffffffffffff;
+}
+
+-- The timer that RISC-V specifies, which the Arm processors can use, too.
+pub record Clock : Type 0 where
+  pub control : ℕ
+  pub time : ℕ  -- 64 bits
+
 pub record Sio : Type 0 where
   pub sets : Banked Set
   -- For 64 pins: GPIO 0 to 47, then USB and QSPI from bit 56.
@@ -37,6 +59,10 @@ pub record Sio : Type 0 where
   pub inputs : ℕ
   -- The pins that Non-secure code may use, as the chip's access control says.
   pub nonsecure_pins : ℕ
+  pub own0 : Own
+  pub own1 : Own
+  pub clock : Clock
+  pub soft : ℕ  -- the software interrupts of the RISC-V processors, which Arm ones never see
 
 abbrev empty_side : Side
 empty_side = record { incoming = []; read_empty = false; wrote_full = false; bells = 0 }
@@ -45,6 +71,7 @@ abbrev pub initial : Sio
 initial = record {
   sets = Banked.both (record { first = empty_side; second = empty_side; locks = 0 });
   outputs = 0; enables = 0; inputs = 0; nonsecure_pins = 0;
+  own0 = fresh; own1 = fresh; clock = record { control = 0xd; time = 0 }; soft = 0;
 }
 
 abbrev pub side : Set → (p : ℕ) → Side
@@ -102,12 +129,98 @@ abbrev pub shown : Sio → (secure high : Bool) → (pins : ℕ) → ℕ
 shown s secure high pins =
     bit_and pins (visible s secure) / cond high 0x100000000 1 % 0x100000000
 
+-- ## The interpolators, the encoder and the timer
+
+abbrev pub own : Sio → (p : ℕ) → Own
+own s p = cond (eqb p 0) s.own0 s.own1
+
+abbrev put_own : (p : ℕ) → Own → Sio → Sio
+put_own p x s = cond (eqb p 0) (record s { own0 = x }) (record s { own1 = x })
+
+-- Whether the code may use what bit `n` gives away. If not, it gets an error of the bus.
+abbrev holds : (n : ℕ) → (secure : Bool) → Own → Bool
+holds n secure x = cond (List.has x.given n) (not secure) secure
+
+-- One step of the timer. Its control says whether it takes the steps of the system's clock or those of
+-- the tick generator.
+unfoldable pub tick : (of_system : Bool) → Sio → Sio
+tick of_system s =
+    let full : Bool = List.has s.clock.control 1 in
+    cond (List.has s.clock.control 0 && cond of_system full (not full))
+      (record s { clock = record s.clock { time = (s.clock.time + 1) % 2 ^ 64 } }) s
+
+-- A half of a register of 64 bits.
+abbrev half_of : (high : Bool) → ℕ → ℕ
+half_of high x = cond high (x / 2 ^ 32) (x % 2 ^ 32)
+
+abbrev put_half : (high : Bool) → (v x : ℕ) → ℕ
+put_half high v x = cond high (x % 2 ^ 32 + v * 2 ^ 32) (x / 2 ^ 32 * 2 ^ 32 + v)
+
+unfoldable read_own : (p : ℕ) → (secure : Bool) → (offset : ℕ) → Sio → Reply ℕ × Sio
+unfolding Interp.read Tmds.read
+read_own p secure o s =
+    let x : Own = own s p in
+    let gives : ℕ → Reply ℕ × Sio = λ v. (Reply.answers v, s) in
+    let high : Bool = eqb (o / 4 % 2) 1 in
+    cond (Device.within 0x080 0x0bc o)
+      (cond (holds 0 secure x)
+        (let r = Interp.read (o - 0x080) x.interp0 in (r.0, put_own p (record x { interp0 = r.1 }) s))
+        (Reply.refuses, s))
+      (cond (Device.within 0x0c0 0x0fc o)
+        (cond (holds 1 secure x)
+          (let r = Interp.read (o - 0x0c0) x.interp1 in (r.0, put_own p (record x { interp1 = r.1 }) s))
+          (Reply.refuses, s))
+      (cond (Device.within 0x1c0 0x1e4 o)
+        (cond (holds 5 secure x)
+          (let r = Tmds.read (o - 0x1c0) x.tmds in (r.0, put_own p (record x { tmds = r.1 }) s))
+          (Reply.refuses, s))
+      -- The rest is only in the Secure set. What the other has there isn't said.
+      (cond (not secure) (Reply.unmodelled, s)
+      (cond (eqb o 0x190) (gives x.given)
+      (cond (eqb o 0x1a0) (gives (s.soft * 0x101))
+      (cond (eqb o 0x1a4) (gives s.clock.control)
+      (cond (Device.within 0x1b0 0x1b4 o) (gives (half_of high s.clock.time))
+      (cond (Device.within 0x1b8 0x1bc o) (gives (half_of high x.compare)) (Reply.unmodelled, s)))))))))
+
+unfoldable write_own : (p : ℕ) → (secure : Bool) → (offset value : ℕ) → Sio → Reply Unit × Sio
+unfolding Interp.write Tmds.write
+write_own p secure o v s =
+    let x : Own = own s p in
+    let takes : Sio → Reply Unit × Sio = λ t. (Device.accepts, t) in
+    let high : Bool = eqb (o / 4 % 2) 1 in
+    cond (Device.within 0x080 0x0bc o)
+      (cond (holds 0 secure x)
+        (let r = Interp.write true (o - 0x080) v x.interp0 in
+          (r.0, put_own p (record x { interp0 = r.1 }) s))
+        (Reply.refuses, s))
+      (cond (Device.within 0x0c0 0x0fc o)
+        (cond (holds 1 secure x)
+          (let r = Interp.write false (o - 0x0c0) v x.interp1 in
+            (r.0, put_own p (record x { interp1 = r.1 }) s))
+          (Reply.refuses, s))
+      (cond (Device.within 0x1c0 0x1e4 o)
+        (cond (holds 5 secure x)
+          (let r = Tmds.write (o - 0x1c0) v x.tmds in (r.0, put_own p (record x { tmds = r.1 }) s))
+          (Reply.refuses, s))
+      (cond (not secure) (Reply.unmodelled, s)
+      (cond (eqb o 0x190) (takes (put_own p (record x { given = bit_and v 0x23 }) s))
+      (cond (eqb o 0x1a0)
+        (takes (record s { soft =
+          bit_or (v % 4) (s.soft - bit_and s.soft (v / 0x100 % 4)) }))
+      (cond (eqb o 0x1a4) (takes (record s { clock = record s.clock { control = v % 16 } }))
+      (cond (Device.within 0x1b0 0x1b4 o)
+        (takes (record s { clock = record s.clock { time = put_half high v s.clock.time } }))
+      (cond (Device.within 0x1b8 0x1bc o)
+        (takes (put_own p (record x { compare = put_half high v x.compare }) s))
+        (Reply.unmodelled, s)))))))))
+
 -- ## The registers
 
 abbrev at : (offset : ℕ) → ℕ → Bool
 at o n = eqb o n
 
 unfoldable pub read_word : (p : ℕ) → (secure : Bool) → (offset : ℕ) → Sio → Reply ℕ × Sio
+unfolding read_own
 read_word p secure o s =
     let set : Set = Banked.at s.sets secure in
     let mine : Side = side set p in
@@ -134,19 +247,24 @@ read_word p secure o s =
           cond (List.has set.locks n) (gives 0)
             (Reply.answers (2 ^ n), keep (record set { locks = List.with set.locks n })))
       (cond (at o 0x180 || at o 0x184) (gives (side set (other p)).bells)
-      (cond (at o 0x188 || at o 0x18c) (gives mine.bells) (Reply.unmodelled, s)))))))))))))
+      (cond (at o 0x188 || at o 0x18c) (gives mine.bells) (read_own p secure o s)))))))))))))
 
 unfoldable pub write_word :
     (p : ℕ) → (secure : Bool) → (offset value : ℕ) → Sio → Reply Unit × Sio
+unfolding write_own
 write_word p secure o v s =
     let set : Set = Banked.at s.sets secure in
     let mine : Side = side set p in
     let theirs : Side = side set (other p) in
     let takes : Sio → Reply Unit × Sio = λ x. (Device.accepts, x) in
     let keep : Set → Reply Unit × Sio = λ x. takes (record s { sets = Banked.put s.sets secure x }) in
+    -- A write from 0x180 up also frees the lock 0x80 below (erratum RP2350-E2).
+    let freed : Sio → Sio = λ t.
+        let u : Set = Banked.at t.sets secure in
+        record t { sets = Banked.put t.sets secure (record u { locks = List.without u.locks ((o - 0x180) / 4) }) } in
     let ring : (whose : ℕ) → Side → Way → Reply Unit × Sio = λ whose x w.
-        keep (put_side whose (record x { bells = Registers.apply w x.bells (v % 256) })
-          (record set { locks = List.without set.locks ((o - 0x180) / 4) })) in
+        let r : Reply Unit × Sio = keep (put_side whose (record x { bells = Registers.apply w x.bells (v % 256) }) set) in
+        (r.0, freed r.1) in
     let half : Bool = eqb (o / 4 % 2) 1 in
     cond (Device.within 0x010 0x02c o)
       (takes (change_half false secure half (way_at (o - 0x010)) v s))
@@ -162,13 +280,13 @@ write_word p secure o v s =
           (keep (put_side p (record mine { wrote_full = true }) set)))
       (cond (Device.within 0x100 0x17c o)
         (keep (record set { locks = List.without set.locks ((o - 0x100) / 4) }))
-      -- A write here also frees the lock 0x80 below (erratum RP2350-E2).
       (cond (at o 0x180) (ring (other p) theirs Way.raise)
       (cond (at o 0x184) (ring (other p) theirs Way.lower)
       (cond (at o 0x188) (ring p mine Way.raise)
       (cond (at o 0x18c) (ring p mine Way.lower)
       -- Registers that can only be read.
-      (cond (leb o 0x008 || at o 0x058 || at o 0x05c) (takes s) (Reply.unmodelled, s))))))))))
+      (cond (leb o 0x008 || at o 0x058 || at o 0x05c) (takes s)
+      (let r = write_own p secure o v s in cond (leb 0x180 o) (r.0, freed r.1) r))))))))))
   where
     -- Four pairs of registers: put, set, clear and flip.
     way_at : ℕ → Way
@@ -180,9 +298,11 @@ write_word p secure o v s =
 
 -- ## Interrupts
 
--- Interrupts 25 to 28: FIFO and doorbells of the Secure set, then of the other.
+-- Interrupts 25 to 28: FIFO and doorbells of the Secure set, then of the other. Interrupt 29: the
+-- timer.
 unfoldable pub lines : (p : ℕ) → Sio → ℕ
 lines p s = of s.sets.secure 0x2000000 0x4000000 + of s.sets.nonsecure 0x8000000 0x10000000
+    + b2n (leb (own s p).compare s.clock.time) 0x20000000
   where
     of : Set → (fifo bell : ℕ) → ℕ
     of set fifo bell =

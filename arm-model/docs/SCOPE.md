@@ -12,7 +12,7 @@ A formal model, in AnTT, of the Arm side of the RP2350: two Cortex-M33 processor
 
 A layer imports only those above it.
 
-The devices of the RP2350 beyond its core, such as its timers, UARTs, PIO and DMA, are not modelled yet. There is a place for them: `ArmM.World.Device` says what a device is, and the chip takes one as a parameter for the addresses from 0x40000000 to 0x5fffffff. A device has a state of its own, answers reads and writes, raises interrupts, changes by itself between two steps of the processors, and can reach memory as another requester, as DMA does. Small devices combine into a large one.
+The devices of the RP2350 beyond its core, such as its timers, UARTs, PIO and DMA, are [a library of their own](../chips/rp2350/devices). `ArmM.World.Device` says what a device is, and the chip takes one as a parameter for the addresses from 0x40000000 to 0x5fffffff. A device has a state of its own, answers reads and writes, raises interrupts, changes by itself between two steps of the processors, and can reach memory as another requester, as DMA does. Small devices combine into a large one.
 
 ### What a setting can do
 
@@ -48,19 +48,26 @@ For the RP2350, in the order of building:
 2. **System:** exception entry, return, tail-chaining, priorities and escalation; faults; NVIC, SysTick and system registers; sleep and events.
 3. **Security and protection:** Secure and Non-secure state, SAU and the chip's fixed attributes, SG, BXNS, BLXNS, TT; the MPU; stack limits.
 4. **Floats:** the single-precision extension FPv5, with lazy stacking.
-5. **Chip:** address map, fixed attribution, the single-cycle IO block, the GPIO and redundancy coprocessors, and two processors with a shared monitor for exclusives.
+5. **Chip:** address map, fixed attribution, the single-cycle IO block, the GPIO, double-precision and redundancy coprocessors, and two processors with a shared monitor for exclusives.
 
 `docs/COVERAGE.md` has the details, with what is left out.
 
 ## What is left out
 
-- The double-precision coprocessor. An instruction for it stops the model.
-- Time: cycles, wait states and bus priority. A run says which steps happen, not when.
-- Debug: halting, breakpoints, watchpoints and trace. The debugger is assumed absent.
-- Power states below ordinary sleep, clocks, and voltage. Glitches and radiation too.
-- The Hazard3 (RISC-V) processors.
-- The boot ROM's code. It is ordinary code that the model could run, but no image of it is included.
+The goal is the whole RP2350 but its Hazard3 (RISC-V) processors. Two things stay out for good:
+
 - Behaviour that Arm calls UNPREDICTABLE. The model stops there and names the reason, so a proof about a program has to rule it out.
+- Voltage, glitches and radiation.
+
+These are still missing, and are being added in this order:
+
+1. The boot ROM's code. It is ordinary code that the model could run, but no image of it is included.
+2. Debug: halting, breakpoints, watchpoints and trace. Until then the debugger is assumed absent. Power states below ordinary sleep come with it.
+3. A memory system that is as weak as Arm allows, beside the present one.
+4. What Arm's manuals for Armv6-M and Armv7-M say differently. They have been read, but about 70 points aren't changed yet.
+5. Time: cycles, wait states and bus priority. A run says which steps happen, not when.
+
+Devices outside the processors are [a library of their own](../chips/rp2350/devices).
 
 ## Memory order
 

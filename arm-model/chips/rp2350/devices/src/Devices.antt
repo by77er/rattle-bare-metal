@@ -453,6 +453,7 @@ module _ (crystal_hertz : ℕ) where
       ticked n g t = tick_if (ready n d && not t.counts_system && Ticks.ticks_now g) t
 
   unfoldable pub after_system : World Devices → World Devices
+  unfolding Sio.tick
   after_system s =
       let d : Devices = s.devices in
       let pins : Pins = Pins.cycle (signals d s.sio) d.pins in
@@ -464,7 +465,7 @@ module _ (crystal_hertz : ℕ) where
           pios = pio_cycle s.sio d;
         };
         -- The pins of USB and of the flash, which come after these, may show anything.
-        sio = record s.sio { inputs = pins.seen % 2 ^ 48 + d.pins.noise / 2 ^ 56 % 2 ^ 8 * 2 ^ 56 };
+        sio = record (Sio.tick true s.sio) { inputs = pins.seen % 2 ^ 48 + d.pins.noise / 2 ^ 56 % 2 ^ 8 * 2 ^ 56 };
       })
 
   unfoldable pub after_baud : (number : ℕ) (starts : Bool) → Sio → Devices → Devices
@@ -481,14 +482,20 @@ module _ (crystal_hertz : ℕ) where
   may_leave n d = not (eqb n 26 || eqb n 27) || Clocks.peripheral_runs crystal_hertz d.clocks
 
   unfoldable pub happens : Happening → World Devices → World Devices
-  unfolding after_reference after_system after_baud
+  unfolding after_reference after_system after_baud Sio.tick
   happens h s =
       let d : Devices = s.devices in
       let to : Devices → World Devices = λ x. record s { devices = x } in
       let clocks : Clocks → World Devices = λ x. to (record d { clocks = x }) in
       elim h [
         | crystal_cycle ↦ clocks (record d.clocks { crystal = Crystal.cycle d.clocks.crystal })
-        | reference_cycle ↦ to (after_reference d)
+        -- The SIO has the timer that RISC-V specifies.
+        | reference_cycle ↦ record s {
+            devices = after_reference d;
+            sio =
+                cond (Ticks.ticks_now d.ticks.risc_v && Clocks.reference_runs crystal_hertz d.clocks)
+                  (Sio.tick false s.sio) s.sio;
+          }
         | system_cycle ↦ after_system s
         | baud u starts ↦ to (after_baud (u % 2) starts s.sio d)
         | released n ↦ cond (may_leave n d) (to (record d { resets = Resets.release n d.resets })) s

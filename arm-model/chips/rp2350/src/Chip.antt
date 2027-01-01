@@ -6,6 +6,8 @@ from ArmM.Base.Bits use Word
 use ArmM.Base.List
 from ArmM.Config.Arch use Arch, Protection, Valid
 from ArmM.Machine.Sem use Implementation
+use ArmM.State.Banked
+from ArmM.State.Banked use Banked
 from ArmM.State.Regs use General
 use ArmM.World.Board
 from ArmM.World.Board use Chip, Coprocessors, Machine
@@ -16,13 +18,15 @@ use CortexM
 use RP2350.Attribution
 use RP2350.Bus
 from RP2350.Bus use World
+use RP2350.Dcp
+from RP2350.Dcp use Dcp
 use RP2350.Gpioc
 use RP2350.Private
 use RP2350.Rcp
 from RP2350.Rcp use Rcp
 use RP2350.Sio
 from native.Bool use eqb
-from std.Bool use cond, false, true, not, ◌&&◌, ◌||◌
+from std.Bool use Bool, cond, false, true, not, ◌&&◌, ◌||◌
 from std.List use List, [], ◌∷◌
 from std.Path use refl
 
@@ -55,17 +59,28 @@ module _ {P : Type 0} (devices : Device P) where
   on_sio : {A : Type 0} → (Sio.Sio → Reply A × Sio.Sio) → World P → Reply A × World P
   on_sio f s = let r = f s.sio in (r.0, record s { sio = r.1 })
 
-  -- 0 is for GPIO, 4 and 5 for double-precision floats and 7 for redundancy. What 4 and 5 do isn't
-  -- covered.
+  -- Number 4 is the instance of the running code's state. Number 5 is the Non-secure one, and only for
+  -- Secure code: what others get from it isn't said.
+  abbrev is_dcp : (secure : Bool) → ℕ → Bool
+  is_dcp secure n = eqb n 4 || (eqb n 5 && secure)
+
+  on_dcp : {A : Type 0} → (p : ℕ) → (secure : Bool) → (Dcp → Reply A × Dcp) → World P → Reply A × World P
+  on_dcp p secure f s =
+      let two : Banked Dcp = Bus.of s.dcp p in
+      let r = f (Banked.at two secure) in
+      (r.0, record s { dcp = Bus.put s.dcp p (Banked.put two secure r.1) })
+
+  -- 0 is for GPIO, 4 and 5 for double-precision floats and 7 for redundancy.
   unfoldable coprocessors : Coprocessors (World P)
-  unfolding on_rcp on_sio
+  unfolding on_rcp on_sio on_dcp
   coprocessors = record {
     operate = λ p secure op crd s.
       cond (eqb op.number 7)
         (cond secure (on_rcp p (Rcp.operate op crd) (cond (Rcp.is_panic op crd) (alert (1 - p) s) s))
           -- A panic of Non-secure code does nothing, and the rest is undefined.
           (cond (Rcp.is_panic op crd) Device.accepts Reply.refuses, s))
-        (Reply.unmodelled, s);
+        (cond (is_dcp secure op.number)
+          (on_dcp p (secure && eqb op.number 4) (Dcp.operate op crd) s) (Reply.unmodelled, s));
     take = λ p secure op values s.
       cond (eqb op.number 0) (on_sio (Gpioc.take secure op values) s)
         (cond (eqb op.number 7)
@@ -74,12 +89,14 @@ module _ {P : Type 0} (devices : Device P) where
               -- Processor 0 sets both.
               (cond (eqb p 0) (on_rcp op.crm (Rcp.set_salt values) s) (Reply.unmodelled, s))
               (on_rcp p (Rcp.take op values) s)))
-          (Reply.unmodelled, s));
-    give = λ p secure op count s.
+          (cond (is_dcp secure op.number)
+            (on_dcp p (secure && eqb op.number 4) (Dcp.take op values) s) (Reply.unmodelled, s)));
+    give = λ p secure op count luck s.
       cond (eqb op.number 0) (on_sio (Gpioc.give secure op count) s)
         (cond (eqb op.number 7)
           (cond secure (on_rcp p (Rcp.give op count) s) (Rcp.give_outside op count, s))
-          (Reply.unmodelled, s));
+          (cond (is_dcp secure op.number)
+            (on_dcp p (secure && eqb op.number 4) (Dcp.give op count luck) s) (Reply.unmodelled, s)));
     abandoned = alert;
   }
 
@@ -102,6 +119,7 @@ module _ {P : Type 0} (devices : Device P) where
     rom = rom; flash = flash; sram = sram; sio = Sio.initial;
     private = record { first = Private.initial; second = Private.initial };
     rcp = record { first = Rcp.initial; second = Rcp.initial };
+    dcp = let fresh = Banked.both (Dcp.initial 0) in record { first = fresh; second = fresh };
     devices = ready;
   }
 

@@ -11,6 +11,8 @@ No real processor was at hand. Three tools stood in: LLVM 18 for encodings, Unic
 | `one.py` | a compiled C program with two threads, supervisor calls and faults, with QEMU | Cortex-M0, M3, M4, M7 and M33, each at four levels of optimization: all results the same |
 | `hardware/simulator.py` | short programs with every register compared, in a form that [a Pico 2 can run too](../tests/hardware/README.md), with QEMU | 2,400 programs: all the same |
 | `agree.py` | the compiled model, which the other tests run, with AnTT's own evaluation of single steps | 800 steps: all the same |
+| `dcp.py` | the SDK's 40 routines for the double-precision coprocessor, with exact arithmetic | 12,000 results, with 1,300 interrupts that use it meanwhile: all right |
+| `sio.py` | the SIO's interpolators, TMDS encoder and timer, with the values that the datasheet prints, and with a second description on random accesses | 4,700 values: all the same |
 | `board.py` | a C program for both processors of the RP2350, in random orders, with the results that it should have | 24 orders: all right |
 
 A test leaves a case out where the model stops, and accepts the simulator's value where the architecture leaves one open.

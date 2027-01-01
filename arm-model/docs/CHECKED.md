@@ -56,10 +56,10 @@ Not checked, because the model doesn't have it or stops there:
 | Fixed security attributes, and no code from devices | 10.2.2 | yes |
 | Exclusives between the processors | 2.1.6 | yes |
 | SIO: GPIO, FIFOs, doorbells, spinlocks, both sets | 3.1.1 to 3.1.6, 3.1.11 | yes, with erratum RP2350-E2 |
-| SIO: interpolators, TMDS, RISC-V timer | 3.1.8 to 3.1.10 | not modelled |
+| SIO: interpolators, TMDS, RISC-V timer | 3.1.8 to 3.1.10 | yes, with erratum RP2350-E1. Every value that the datasheet prints for its examples comes out. |
 | Interrupt numbers, NMI mask, private registers | 3.2, 3.7.5 | yes |
 | GPIO coprocessor | 3.6.1 | yes |
-| Double-precision coprocessor | 3.6.2 | not modelled: the datasheet doesn't say exactly what each instruction does |
+| Double-precision coprocessor | 3.6.2 | every instruction that it lists. What it leaves open was read from the routines in `pico-sdk`, see below. |
 | Redundancy coprocessor, with the canary and random functions | 3.6.3 | yes |
 | Access control of devices (`ACCESSCTRL`) | 10.6 | not modelled |
 | Errata | appendix D | those that touch the parts above |
@@ -69,5 +69,7 @@ Not checked, because the model doesn't have it or stops there:
 - **The number that TT reports for the ROM's callable part** comes from the published boot ROM source, and the other region numbers aren't known.
 - **What an instruction of the redundancy coprocessor leaves behind** when its check fails. The alarm reaches both processors before the next instruction, so the model lets it complete.
 - **The parity of its instructions.** The datasheet's rule says even, but every instruction that it lists is odd. The model follows the instructions.
+- **What the double-precision coprocessor does between its instructions.** The datasheet names each step, and the SDK's routines only work if the steps mean what the model says. Inferred in this way: the scale of each register, that a result is rounded before it is tested for being too small, which flags a comparison gives, and that the coprocessor isn't in use after a reset. Its tables hold first approximations to 1/x and 1/√x. Nobody publishes them, so the model takes any value within 1/256 of the right one. The SDK's routines give exact results for all of these.
+- **What writes of more than 24 bits to an interpolator's adder do**, and its overflow flags while lanes are crossed. The model stops.
 - **Whether a random number is taken before or after the generator moves on.** The model takes it before.
 - **A read from an empty FIFO**, and registers beyond the SIO's list. The model stops.

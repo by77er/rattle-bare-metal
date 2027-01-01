@@ -1,0 +1,536 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Coprocessors 4 and 5, which help with double precision (RP2350 datasheet, 3.6.2). Each holds two
+-- unpacked numbers, X and Y, and every instruction does one step of an operation.
+--
+-- The datasheet lists the instructions in a line each, and promises right results for the sequences
+-- of `hardware/dcp_canned.inc.S` in the Pico SDK. What those sequences do with the values in between
+-- settles the rest: where the point stands in each register, and how exact the two tables are. Where
+-- neither says anything, a program may read any value here:
+--
+-- * the bits of a register in the middle of a sequence, and how the last state word is laid out;
+-- * the approximations from the tables, within the bounds that every sequence needs;
+-- * which NaN comes out;
+-- * any result that is read after something other than the steps which lead to it.
+from Prim.Native.Nat use ℕ, bit_or, bit_xor, log2, min, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+use ArmM.Base.Bits
+from ArmM.Base.Bits use Word
+use ArmM.Float
+from ArmM.Syntax.Instr use CoprocessorOp
+use ArmM.World.Device
+from ArmM.World.Device use Reply
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, cond, false, true, not, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+
+-- ## Numbers
+
+pub record Flags : Type 0 where
+  pub negative : Bool
+  pub zero : Bool
+  pub infinite : Bool
+  pub nan : Bool
+
+-- The value is `mantissa / 2^62 * 2^(exponent - 1023)`. The exponent has 14 bits and may be below zero.
+pub record Number : Type 0 where
+  pub mantissa : ℕ
+  pub exponent : ℕ
+  pub flags : Flags
+
+abbrev pub one : ℕ
+one = 2 ^ 62
+
+abbrev b2n : Bool → ℕ → ℕ
+b2n b w = cond b w 0
+
+abbrev has : ℕ → ℕ → Bool
+has x n = eqb (x / 2 ^ n % 2) 1
+
+-- Of a format with `p` bits of fraction. Denormal numbers count as zero.
+unfoldable pub unpack : (is_double : Bool) → ℕ → Number
+unpack is_double x =
+    let places : ℕ = cond is_double 52 23 in
+    let top : ℕ = cond is_double 2047 255 in
+    let e : ℕ = x / 2 ^ places % (top + 1) in
+    let fraction : ℕ = x % 2 ^ places in
+    let zero : Bool = eqb e 0 in
+    let last : Bool = eqb e top in
+    record {
+      mantissa = cond zero 0 (one + fraction * 2 ^ (62 - places));
+      exponent = cond zero 0 (cond last 2047 (cond is_double e (e + 896)));
+      flags = record {
+        negative = has x (cond is_double 63 31); zero = zero; infinite = last && eqb fraction 0;
+        nan = last && not (eqb fraction 0);
+      };
+    }
+
+abbrev no_flags : Flags
+no_flags = record { negative = false; zero = false; infinite = false; nan = false }
+
+-- ## State
+
+-- What the registers hold, as far as the sequences tell. `what` is the step that made X, and `how` in
+-- what way X was rounded since.
+pub data What : Type 0 where
+  anything operands compared halved sticky sum difference product quotient root : What
+
+pub data How : Type 0 where
+  exact to_double to_single toward_zero to_nearest : How
+
+pub record Dcp : Type 0 where
+  -- As the processor can read them.
+  pub x : ℕ
+  pub y : ℕ
+  pub x_exponent : ℕ
+  pub y_exponent : ℕ
+  pub x_flags : Flags
+  pub y_flags : Flags
+  pub shift : ℕ  -- six bits
+  pub order : ℕ  -- 0, 1, 2: X is as large as Y, larger, smaller
+  pub engaged : Bool
+  pub what : What
+  pub how : How
+  -- What the undocumented bits of a state look like from outside. It is fixed for a chip, and nothing
+  -- is known of it.
+  pub disguise : ℕ
+
+unfoldable pub initial : (disguise : ℕ) → Dcp
+initial d = record {
+  x = 0; y = 0; x_exponent = 0; y_exponent = 0; x_flags = no_flags; y_flags = no_flags; shift = 0;
+  order = 0; engaged = false; what = What.anything; how = How.exact; disguise = d;
+}
+
+-- Whether the datasheet says what the bits of X are.
+abbrev is_plain : What → Bool
+is_plain w = elim w [
+  | What.operands ↦ true | What.compared ↦ true | What.halved ↦ true | What.sticky ↦ true
+  | What.anything ↦ true | _ ↦ false
+]
+
+abbrev behind : Dcp → ℕ
+behind s = s.disguise % 2 ^ 64
+
+-- X as it is, and as it looks.
+abbrev mantissa_of : Dcp → ℕ
+mantissa_of s = cond (is_plain s.what) s.x (bit_xor s.x (behind s))
+
+unfoldable hold : What → How → (mantissa exponent : ℕ) → (negative : Bool) → Dcp → Dcp
+hold w h m e negative s = record s {
+  x = cond (is_plain w) m (bit_xor m (behind s)); x_exponent = e % 2 ^ 14;
+  x_flags = record s.x_flags { negative = negative };
+  what = w; how = h; engaged = true;
+}
+
+abbrev forget : Dcp → Dcp
+forget s = record s { what = What.anything; how = How.exact; engaged = true }
+
+abbrev put_x : Number → Dcp → Dcp
+put_x n s = record s {
+  x = n.mantissa; x_exponent = n.exponent; x_flags = n.flags; what = What.operands; how = How.exact;
+  engaged = true;
+}
+
+abbrev put_y : Number → Dcp → Dcp
+put_y n s = record s {
+  y = n.mantissa; y_exponent = n.exponent; y_flags = n.flags; what = What.operands; how = How.exact;
+  engaged = true;
+}
+
+-- ## The state in words
+
+what_number : What → ℕ
+what_number w = elim w [
+  | What.anything ↦ 0 | What.operands ↦ 1 | What.compared ↦ 2 | What.halved ↦ 3 | What.sticky ↦ 4
+  | What.sum ↦ 5 | What.difference ↦ 6 | What.product ↦ 7 | What.quotient ↦ 8 | What.root ↦ 9
+]
+
+number_what : ℕ → What
+number_what n =
+    cond (eqb n 1) What.operands (cond (eqb n 2) What.compared (cond (eqb n 3) What.halved
+      (cond (eqb n 4) What.sticky (cond (eqb n 5) What.sum (cond (eqb n 6) What.difference
+        (cond (eqb n 7) What.product (cond (eqb n 8) What.quotient
+          (cond (eqb n 9) What.root What.anything))))))))
+
+how_number : How → ℕ
+how_number h = elim h [
+  | How.exact ↦ 0 | How.to_double ↦ 1 | How.to_single ↦ 2 | How.toward_zero ↦ 3 | How.to_nearest ↦ 4
+]
+
+number_how : ℕ → How
+number_how n = cond (eqb n 1) How.to_double (cond (eqb n 2) How.to_single
+    (cond (eqb n 3) How.toward_zero (cond (eqb n 4) How.to_nearest How.exact)))
+
+abbrev flag_bits : Flags → ℕ
+flag_bits f = b2n f.negative 8 + b2n f.zero 4 + b2n f.infinite 2 + b2n f.nan 1
+
+abbrev bits_flags : ℕ → Flags
+bits_flags n = record { negative = has n 3; zero = has n 2; infinite = has n 1; nan = has n 0 }
+
+-- The flags stand in the top four bits of each word, as the SDK's `fma` relies on. Where the rest
+-- stands isn't said, and the disguise covers it. The status is there, and what the model knows
+-- besides.
+unfoldable pub state_words : Dcp → List Word
+unfolding what_number how_number
+state_words s =
+    Bits.word (bit_xor
+        (flag_bits s.x_flags * 2 ^ 28 + s.x_exponent + s.shift * 2 ^ 14 + s.order * 2 ^ 20
+          + b2n s.engaged (2 ^ 22))
+        (s.disguise % 2 ^ 28))
+      ∷ Bits.word (bit_xor
+        (flag_bits s.y_flags * 2 ^ 28 + s.y_exponent + what_number s.what * 2 ^ 14
+          + how_number s.how * 2 ^ 18)
+        (s.disguise / 2 ^ 28 % 2 ^ 28))
+      ∷ []
+
+unfoldable pub put_state : (low high : ℕ) → Dcp → Dcp
+unfolding number_what number_how
+put_state low high s =
+    let a : ℕ = bit_xor low (s.disguise % 2 ^ 28) in
+    let b : ℕ = bit_xor high (s.disguise / 2 ^ 28 % 2 ^ 28) in
+    record s {
+      x_flags = bits_flags (a / 2 ^ 28); x_exponent = a % 2 ^ 14; shift = a / 2 ^ 14 % 64;
+      order = a / 2 ^ 20 % 4; engaged = has a 22;
+      y_flags = bits_flags (b / 2 ^ 28); y_exponent = b % 2 ^ 14; what = number_what (b / 2 ^ 14 % 16);
+      how = number_how (b / 2 ^ 18 % 8);
+    }
+
+-- ## Steps without values
+
+-- Compare the sizes, for the step that adds.
+unfoldable pub compare : Dcp → Dcp
+compare s =
+    let larger : Bool = ltb s.y_exponent s.x_exponent
+      || (eqb s.x_exponent s.y_exponent && ltb s.y s.x) in
+    let as_large : Bool = eqb s.x_exponent s.y_exponent && eqb s.x s.y in
+    let gap : ℕ = s.x_exponent - s.y_exponent + (s.y_exponent - s.x_exponent) in
+    record s {
+      order = cond as_large 0 (cond larger 1 2); shift = min gap 63; what = What.compared; engaged = true;
+    }
+
+-- Shift right, and keep in the last bit whether anything was lost.
+abbrev pub shift_sticky : (m k : ℕ) → ℕ
+shift_sticky m k = bit_or (m / 2 ^ k) (b2n (not (eqb (m % 2 ^ k) 0)) 1)
+
+-- The sum or the difference, as exactly as 64 bits hold it.
+unfoldable pub add : (subtracts : Bool) → Dcp → Dcp
+unfolding hold
+add subtracts s =
+    let y_negative : Bool = eqb (b2n s.y_flags.negative 1 + b2n subtracts 1) 1 in
+    let x_negative : Bool = s.x_flags.negative in
+    let x_leads : Bool = not (eqb s.order 2) in
+    let large : ℕ = cond x_leads s.x s.y in
+    let small : ℕ = shift_sticky (cond x_leads s.y s.x) s.shift in
+    let alike : Bool = eqb (b2n x_negative 1) (b2n y_negative 1) in
+    let m : ℕ = cond alike (large + small) (large - small) in
+    hold (cond subtracts What.difference What.sum) How.exact m
+      (cond x_leads s.x_exponent s.y_exponent)
+      -- What cancels leaves +0.
+      (cond (not alike && eqb m 0 && not s.x_flags.infinite) false (cond x_leads x_negative y_negative)) s
+
+-- Halve the exponent, for a square root. The mantissa takes what remains.
+unfoldable pub halve : Dcp → Dcp
+unfolding hold
+halve s =
+    let is_odd : Bool = eqb (s.x_exponent % 2) 0 in  -- without the 1023
+    hold What.halved How.exact (s.x * cond is_odd 2 1)
+      ((s.x_exponent + 1023 - b2n is_odd 1) / 2) s.x_flags.negative s
+
+-- Bring the first bit to its place, and round to `bits` bits, ties to even.
+unfoldable pub round_to : (bits m : ℕ) → ℕ × ℕ
+round_to bits m =
+    cond (eqb m 0) (0, 62)
+      (let leading : ℕ = log2 m in
+        let cut : ℕ = leading + 1 - bits in
+        let q : ℕ = m / 2 ^ cut in
+        let rest : ℕ = m % 2 ^ cut * 2 in
+        let up : Bool = ltb (2 ^ cut) rest || (eqb rest (2 ^ cut) && not (eqb cut 0) && eqb (q % 2) 1) in
+        let r : ℕ = (q + b2n up 1) * 2 ^ (cut + 62 - leading) in
+        cond (eqb r (2 * one)) (one, leading + 1) (r, leading))
+
+unfoldable pub normalize : (bits : ℕ) → How → Dcp → Dcp
+unfolding hold round_to
+normalize bits h s =
+    let r = round_to bits (mantissa_of s) in
+    hold s.what h r.0 (s.x_exponent + 2 ^ 14 + r.1 - 62) s.x_flags.negative s
+
+-- Whether X is a result that can be rounded.
+abbrev can_round : Dcp → Bool
+can_round s = elim s.how [ How.exact ↦ true | _ ↦ false ] && elim s.what [
+  | What.operands ↦ true | What.sum ↦ true | What.difference ↦ true | What.product ↦ true
+  | What.quotient ↦ true | What.root ↦ true | _ ↦ false
+]
+
+abbrev was : What → What → Bool
+unfolding what_number
+was a b = eqb (what_number a) (what_number b)
+
+-- What rounds to a whole number leaves X alone here, as its bits aren't told. Reading does the work.
+unfoldable pub operate : CoprocessorOp → (crd : ℕ) → Dcp → Reply Unit × Dcp
+unfolding add halve compare normalize was
+operate op crd s =
+    let is : (opc1 crm opc2 : ℕ) → Bool = λ a m b.
+        not op.second && eqb op.opc1 a && eqb op.crm m && eqb op.opc2 b && eqb op.crn 0 && eqb crd 0 in
+    let does : Dcp → Reply Unit × Dcp = λ t. (Device.accepts, t) in
+    let after : Bool → Dcp → Reply Unit × Dcp = λ ok t. does (cond ok t (forget s)) in
+    let whole : How → Reply Unit × Dcp = λ h. after (can_round s && was s.what What.sum) (record s { how = h }) in
+    cond (is 0 0 0) (does (record (initial s.disguise) { what = What.operands }))
+      (cond (is 0 1 0) (after (was s.what What.operands) (compare s))
+      (cond (is 1 1 0) (after (was s.what What.compared) (add false s))
+      (cond (is 1 1 1) (after (was s.what What.compared) (add true s))
+      (cond (is 2 1 0) (after (was s.what What.operands) (halve s))
+      (cond (is 8 2 0) (does (forget s))
+      (cond (is 8 2 1) (after (can_round s) (normalize 24 How.to_single s))
+      (cond (is 8 0 1) (after (can_round s) (normalize 53 How.to_double s))
+      (cond (is 8 0 2) (whole How.toward_zero)
+      (cond (is 8 0 3) (whole How.to_nearest) (Reply.unmodelled, s))))))))))
+
+-- ## Steps that bring values
+
+-- X is the value of these 64 bits over `2^place`, with the exponent that the operation needs.
+unfoldable pub put_result : What → (place : ℕ) → (m : ℕ) → Dcp → Dcp
+unfolding hold
+put_result w place m s =
+    let quotient : Bool = elim w [ What.quotient ↦ true | _ ↦ false ] in
+    let root : Bool = elim w [ What.root ↦ true | _ ↦ false ] in
+    let e : ℕ = cond root s.x_exponent
+      (cond quotient (s.x_exponent + 1023 + 2 ^ 14 - s.y_exponent) (s.x_exponent + s.y_exponent + 2 ^ 14 - 1023)) in
+    hold w How.exact m (e + (62 - place))
+      (cond root s.x_flags.negative
+        (eqb (b2n s.x_flags.negative 1 + b2n s.y_flags.negative 1) 1)) s
+
+-- The number that conversions add, so that the whole part of X ends at a fixed bit.
+abbrev pub offset : ℕ
+offset = 2 ^ 52 + 2 ^ 32
+
+abbrev pub offset_number : Number
+offset_number = record { mantissa = offset * 1024; exponent = 1075; flags = no_flags }
+
+unfoldable pub take : CoprocessorOp → List Word → Dcp → Reply Unit × Dcp
+unfolding put_result put_state was
+take op values s = elim values [
+    | a ∷ b ∷ [] ↦
+      let low : ℕ = a.val in
+      let high : ℕ = b.val in
+      let both : ℕ = low + high * 2 ^ 32 in
+      let same : Bool = eqb low high in
+      let is : (opc1 crm : ℕ) → Bool = λ k m. not op.second && eqb op.opc1 k && eqb op.crm m in
+      let does : Dcp → Reply Unit × Dcp = λ t. (Device.accepts, t) in
+      let after : Bool → Dcp → Reply Unit × Dcp = λ ok t. does (cond ok t (forget s)) in
+      let ready : Bool = was s.what What.operands || was s.what What.sticky in
+      let whole : ℕ → Dcp = λ n. put_y offset_number (put_x
+          (record { mantissa = n * 1024; exponent = 1075; flags = no_flags }) s) in
+      cond (is 0 0) (does (record s { x = both; what = What.anything; engaged = true }))
+        (cond (is 0 1) (does (record s { y = both; engaged = true }))
+        (cond (is 0 2) (does (put_state low high s))
+        (cond (is 1 0) (does (put_x (unpack true both) s))
+        (cond (is 1 1) (does (put_y (unpack true both) s))
+        (cond (is 1 2) (does (put_y (unpack false high) (put_x (unpack false low) s)))
+        (cond (is 2 0)
+          (after ready (record s { x = b2n (not (eqb both 0)) 1; what = What.sticky; engaged = true }))
+        (cond (is 3 0) (after ready (put_result What.product 60 (bit_or both (s.x % 2)) s))
+        (cond (is 4 0) (after (was s.what What.operands) (put_result What.quotient 57 both s))
+        (cond (is 5 0) (after (was s.what What.halved) (put_result What.root 60 both s))
+        -- These four name one value twice in every sequence. Which of two others counts isn't said.
+        (cond (is 6 0) (after same (whole (offset + low)))
+        (cond (is 7 0) (after same (whole (cond (has low 31) (offset + low - 2 ^ 32) (offset + low))))
+        (cond (is 8 0) (does (put_y offset_number (put_x (unpack true both) s)))
+        (cond (is 9 2) (after same (put_y offset_number (put_x (unpack false low) s)))
+        (cond (is 10 0) (after (was s.what What.operands) (put_result What.product 60 both s))
+        (cond (is 11 0) (after (was s.what What.operands) (put_result What.quotient 61 both s))
+        (cond (is 12 0) (after (was s.what What.halved) (put_result What.root 61 both s))
+          (Reply.unmodelled, s)))))))))))))))))
+    | _ ↦ (Reply.unmodelled, s)
+  ]
+
+-- ## Results
+
+pub data Outcome : Type 0 where
+  exactly : ℕ → Outcome
+  is_nan : Outcome
+  open_ : Outcome
+
+-- Zeros, infinities and NaNs, which the flags of the operands decide. `none` of them is `open_`.
+unfoldable pub special : What → (infinity sign : ℕ) → (x y : Flags) → Outcome
+unfolding what_number
+special w infinity sign x y =
+    let either : Bool = eqb (b2n x.negative 1 + b2n y.negative 1) 1 in
+    let signed : Bool → ℕ → Outcome = λ negative v. Outcome.exactly (b2n negative sign + v) in
+    let adds : Bool → Outcome = λ y_negative.
+        cond (x.nan || y.nan) Outcome.is_nan
+          (cond x.infinite
+            (cond (y.infinite && eqb (b2n x.negative 1 + b2n y_negative 1) 1) Outcome.is_nan
+              (signed x.negative infinity))
+            (cond y.infinite (signed y_negative infinity) Outcome.open_)) in
+    elim w [
+      | What.operands ↦
+        cond x.nan Outcome.is_nan (cond x.infinite (signed x.negative infinity)
+          (cond x.zero (signed x.negative 0) Outcome.open_))
+      | What.sum ↦ adds y.negative
+      | What.difference ↦ adds (not y.negative)
+      | What.product ↦
+        cond (x.nan || y.nan || (x.infinite && y.zero) || (x.zero && y.infinite)) Outcome.is_nan
+          (cond (x.infinite || y.infinite) (signed either infinity)
+            (cond (x.zero || y.zero) (signed either 0) Outcome.open_))
+      | What.quotient ↦
+        cond (x.nan || y.nan || (x.infinite && y.infinite) || (x.zero && y.zero)) Outcome.is_nan
+          (cond (x.infinite || y.zero) (signed either infinity)
+            (cond (x.zero || y.infinite) (signed either 0) Outcome.open_))
+      | What.root ↦
+        cond x.nan Outcome.is_nan (cond x.zero (signed x.negative 0)
+          (cond x.negative Outcome.is_nan (cond x.infinite (signed false infinity) Outcome.open_)))
+      | _ ↦ Outcome.open_
+    ]
+
+-- After a product or a quotient, X's sign is that of the result.
+abbrev own_flags : Dcp → Flags
+unfolding what_number
+own_flags s = cond (eqb (what_number s.what) 7 || eqb (what_number s.what) 8)
+    (record s.x_flags {
+      negative = eqb (b2n s.x_flags.negative 1 + b2n s.y_flags.negative 1) 1;
+    })
+    s.x_flags
+
+-- X in a format. Too large is an infinity, and too small a zero.
+unfoldable pub pack : (is_double : Bool) → Dcp → ℕ
+pack is_double s =
+    let places : ℕ = cond is_double 52 23 in
+    let least : ℕ = 2 ^ 13 + cond is_double 0 896 in  -- the exponent is this far from a zero
+    let top : ℕ = cond is_double 2047 255 in
+    let e : ℕ = (s.x_exponent + 2 ^ 13) % 2 ^ 14 in
+    let m : ℕ = mantissa_of s in
+    b2n s.x_flags.negative (2 ^ cond is_double 63 31)
+      + cond (eqb m 0 || leb e least) 0
+        (cond (leb (least + top) e) (top * 2 ^ places)
+          ((e - least) * 2 ^ places + m / 2 ^ (62 - places) % 2 ^ places))
+
+unfoldable pub result : (is_double : Bool) → What → Dcp → Outcome
+unfolding what_number how_number special pack
+result is_double w s =
+    cond (not (eqb (what_number w) (what_number s.what))
+        || not (eqb (how_number s.how) (cond is_double 1 2)))
+      Outcome.open_
+      (let sign : ℕ = 2 ^ cond is_double 63 31 in
+        let infinity : ℕ = cond is_double (2047 * 2 ^ 52) (255 * 2 ^ 23) in
+        elim (special w infinity sign (own_flags s) s.y_flags) [
+          | Outcome.open_ ↦ Outcome.exactly (pack is_double s)
+          | other ↦ other
+        ])
+
+-- A whole number of 32 bits. What lies outside becomes the nearest that fits.
+unfoldable pub whole : (is_signed : Bool) → Dcp → Outcome
+unfolding what_number how_number
+whole is_signed s =
+    let rounded : Bool = eqb (how_number s.how) 3 || eqb (how_number s.how) 4 in
+    let largest : ℕ = cond is_signed 0x7fffffff 0xffffffff in
+    let least : ℕ = cond is_signed 0x80000000 0 in  -- below zero, as a pattern of bits
+    let far : Bool → Outcome = λ negative. Outcome.exactly (cond negative least largest) in
+    let m : ℕ = mantissa_of s in
+    let below : Bool = s.x_flags.negative || ltb s.x_exponent 1075 || ltb m (offset * 1024) in
+    -- The distance from zero, in units of 1/1024.
+    let size : ℕ = cond below (offset * 1024 - m) (m - offset * 1024) in
+    let n : ℕ = cond (eqb (how_number s.how) 3) (size / 1024)
+        (cond (ltb 512 (size % 1024) || (eqb (size % 1024) 512 && eqb (size / 1024 % 2) 1))
+          (size / 1024 + 1) (size / 1024)) in
+    cond (not rounded || not (eqb (what_number s.what) 5) || not (eqb s.y (offset * 1024))) Outcome.open_
+      (cond s.x_flags.nan Outcome.is_nan
+        (cond s.x_flags.infinite (far s.x_flags.negative)
+          (cond (s.x_flags.negative || ltb s.x_exponent 1075) (far true)
+            (cond (ltb 1075 s.x_exponent) (far false)
+              (cond below
+                (cond (leb least n) (far true) (Outcome.exactly ((2 ^ 32 - n) % 2 ^ 32)))
+                (cond (leb largest n) (far false) (Outcome.exactly n)))))))
+
+-- ## The two tables
+
+-- Both values come close to `goal`, within one part in 256. At an operand of hardly more than 1, the
+-- sequences go wrong but for an approximation from well below.
+unfoldable pub near : (operand goal luck : ℕ) → ℕ
+near operand goal luck =
+    let low : ℕ = goal - goal / 256 in
+    let high : ℕ = min (goal + goal / 256) 0x7fffffff in
+    cond (eqb (operand / 2 ^ 36) (2 ^ 26)) 0x7f800000 (low + luck % (high - low + 1))
+
+-- `2^31 / Y` and `2^31 / sqrt X`.
+unfoldable pub reciprocal : (y luck : ℕ) → ℕ
+unfolding near
+reciprocal y luck = near y (2 ^ 93 / y) luck
+
+unfoldable pub reciprocal_root : (x luck : ℕ) → ℕ
+unfolding near
+reciprocal_root x luck = near x (Float.root 64 (2 ^ 124 / x)) luck
+
+-- ## Steps that fetch values
+
+-- A variant with `second` leaves the mark of a sequence under way as it is.
+unfoldable pub give : CoprocessorOp → (count luck : ℕ) → Dcp → Reply (List Word) × Dcp
+unfolding result whole state_words reciprocal reciprocal_root was
+give op count luck s =
+    let single : ℕ → List Word = λ v. Bits.word v ∷ [] in
+    let pair : ℕ → List Word = λ v. Bits.word v ∷ Bits.word (v / 2 ^ 32) ∷ [] in
+    let ends : List Word → Reply (List Word) × Dcp = λ v.
+        (Reply.answers v, cond op.second s (record s { engaged = false })) in
+    let goes_on : List Word → Reply (List Word) × Dcp = λ v.
+        (Reply.answers v, cond op.second s (record s { engaged = true })) in
+    let keeps : List Word → Reply (List Word) × Dcp = λ v. (Reply.answers v, s) in
+    let as_double : What → Reply (List Word) × Dcp = λ w. ends (pair (elim (result true w s) [
+          | Outcome.exactly v ↦ v
+          | Outcome.is_nan ↦ bit_or (2047 * 2 ^ 52 + b2n (eqb (luck % 2 ^ 52) 0) (2 ^ 51)) (luck % 2 ^ 64)
+          | Outcome.open_ ↦ luck % 2 ^ 64
+        ])) in
+    let as_single : What → Reply (List Word) × Dcp = λ w. ends (single (elim (result false w s) [
+          | Outcome.exactly v ↦ v
+          | Outcome.is_nan ↦ bit_or (255 * 2 ^ 23 + b2n (eqb (luck % 2 ^ 23) 0) (2 ^ 22)) (luck % 2 ^ 32)
+          | Outcome.open_ ↦ luck % 2 ^ 32
+        ])) in
+    let as_whole : Bool → Reply (List Word) × Dcp = λ is_signed. ends (single (elim (whole is_signed s) [
+          | Outcome.exactly v ↦ v
+          | _ ↦ luck % 2 ^ 32
+        ])) in
+    -- Only right after the numbers were loaded is it known what the steps in between may read.
+    let loaded : Bool = was s.what What.operands || was s.what What.compared || was s.what What.halved
+      || was s.what What.sticky in
+    let is_one : (crm opc2 : ℕ) → Bool = λ m b.
+        eqb count 1 && eqb op.opc1 0 && eqb op.crn 0 && eqb op.crm m && eqb op.opc2 b in
+    let is_two : (opc1 crm : ℕ) → Bool = λ k m. eqb count 2 && eqb op.opc1 k && eqb op.crm m in
+    let x_high : ℕ = s.x / 2 ^ 32 in
+    let y_high : ℕ = s.y / 2 ^ 32 in
+    let f : Flags = s.x_flags in
+    let unordered : Bool = f.nan || s.y_flags.nan in
+    let y_larger : Bool = eqb s.order 2 in
+    let equal : Bool = not unordered
+      && ((f.zero && s.y_flags.zero)
+        || (eqb s.order 0 && eqb (b2n f.negative 1) (b2n s.y_flags.negative 1))) in
+    let greater : Bool = not unordered && not equal
+      && cond f.negative (s.y_flags.negative && y_larger) (s.y_flags.negative || eqb s.order 1) in
+    cond (is_one 0 0) (ends (single (cond loaded
+        (flag_bits f * 2 ^ 28 + luck % 2 ^ 28) (luck % 2 ^ 32))))  -- the rest is a version
+      -- As the processor's flags: a sequence under way, equal, not less, not comparable.
+      (cond (is_one 0 1) (ends (single (b2n s.engaged (2 ^ 31) + cond (was s.what What.compared)
+        (b2n equal (2 ^ 30) + b2n (equal || greater) (2 ^ 29) + b2n unordered (2 ^ 28) + luck % 2 ^ 28)
+        (luck % 2 ^ 31))))
+      (cond (is_one 2 0) (as_single What.sum)
+      (cond (is_one 2 1) (as_single What.difference)
+      (cond (is_one 2 2) (as_single What.product)
+      (cond (is_one 2 3) (as_single What.quotient)
+      (cond (is_one 2 4) (as_single What.root)
+      (cond (is_one 2 5) (as_single What.operands)
+      (cond (is_one 3 0) (as_whole true)
+      (cond (is_one 3 1) (as_whole false)
+      (cond (is_two 0 8) (keeps (pair s.x))
+      (cond (is_two 0 9) (ends (pair s.y))
+      (cond (is_two 0 10) (keeps (state_words s))
+      (cond (eqb count 2 && eqb op.crm 4) (goes_on (pair (s.x / 2 ^ op.opc1)))
+      (cond (eqb count 2 && eqb op.crm 5) (goes_on (pair (s.y / 2 ^ op.opc1)))
+      (cond (is_two 1 1) (goes_on (Bits.word x_high ∷ Bits.word y_high ∷ []))
+      -- The sequences need one more bit of Y here than in the step above.
+      (cond (is_two 2 1)
+        (goes_on (cond (leb one s.y) (Bits.word (reciprocal s.y luck) ∷ Bits.word (s.y / 2 ^ 31) ∷ [])
+          (pair (luck % 2 ^ 64))))
+      (cond (is_two 4 1)
+        (goes_on (cond (leb one s.x) (Bits.word (reciprocal_root s.x luck) ∷ Bits.word x_high ∷ [])
+          (pair (luck % 2 ^ 64))))
+      (cond (is_two 1 0) (as_double What.sum)
+      (cond (is_two 3 0) (as_double What.difference)
+      (cond (is_two 5 0) (as_double What.product)
+      (cond (is_two 7 0) (as_double What.quotient)
+      (cond (is_two 9 0) (as_double What.root)
+      (cond (is_two 11 0) (as_double What.operands) (Reply.unmodelled, s))))))))))))))))))))))))

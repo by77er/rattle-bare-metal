@@ -1,0 +1,142 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- The TMDS encoders of the SIO, three lanes for each processor (RP2350 datasheet, 3.1.9). Each turns
+-- eight bits of colour into a symbol of ten, by the algorithm of the DVI 1.0 specification, and keeps
+-- count of how many more ones than zeros it has sent.
+from Prim.Native.Nat use suc, zero, ℕ, bit_and, bit_xor, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+use ArmM.World.Device
+from ArmM.World.Device use Reply
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, cond, not, ◌&&◌, ◌||◌
+
+-- The balance of a lane is kept as 64 more than it is, so that it never falls below zero.
+pub record Tmds : Type 0 where
+  pub control : ℕ
+  pub colours : ℕ
+  pub balance0 : ℕ
+  pub balance1 : ℕ
+  pub balance2 : ℕ
+
+abbrev even : ℕ
+even = 64
+
+abbrev pub initial : Tmds
+initial = record { control = 0; colours = 0; balance0 = even; balance1 = even; balance2 = even }
+
+-- ## One symbol
+
+abbrev bit : (x n : ℕ) → ℕ
+bit x n = x / 2 ^ n % 2
+
+-- How many of the lowest eight bits are set.
+unfoldable pub ones : ℕ → ℕ
+ones x = bit x 0 + bit x 1 + bit x 2 + bit x 3 + bit x 4 + bit x 5 + bit x 6 + bit x 7
+
+-- Each bit says whether the next one of the input differs, or with `inverted` whether it is the same.
+unfoldable pub chain : (inverted : Bool) → ℕ → ℕ
+chain inverted x = go 7 1 (x % 2) (x % 2)
+  where
+    flip : ℕ
+    flip = cond inverted 1 0
+    go : (left place last done_ : ℕ) → ℕ
+    go zero place last r = r
+    go (suc n) place last r =
+        let b : ℕ = (last + bit x place + flip) % 2 in go n (suc place) b (r + b * 2 ^ place)
+
+pub record Symbol : Type 0 where
+  pub bits : ℕ
+  pub balance : ℕ
+
+unfoldable pub encode : (balance x : ℕ) → Symbol
+unfolding ones chain
+encode b x =
+    let n : ℕ = ones x in
+    let inverted : Bool = ltb 4 n || (eqb n 4 && eqb (x % 2) 0) in
+    let q : ℕ = chain inverted x in
+    let up : ℕ = ones q in
+    let down : ℕ = 8 - up in
+    let turned : ℕ = bit_xor q 0xff in
+    let ninth : ℕ = cond inverted 0 0x100 in
+    cond (eqb b even || eqb up down)
+      (cond inverted (record { bits = 0x200 + turned; balance = b + down - up })
+        (record { bits = 0x100 + q; balance = b + up - down }))
+      (cond ((ltb even b && ltb down up) || (ltb b even && ltb up down))
+        (record { bits = 0x200 + ninth + turned; balance = b + cond inverted 0 2 + down - up })
+        (record { bits = ninth + q; balance = b + up - down - cond inverted 2 0 }))
+
+-- ## Pixels
+
+-- The colour of lane `k`: 16 bits rotated to bring its first bit to bit 7, and the last ones cleared.
+unfoldable pub colour : (control word lane : ℕ) → ℕ
+colour c d k =
+    let turn : ℕ = c / 2 ^ (4 * k) % 16 in
+    let count : ℕ = c / 2 ^ (12 + 3 * k) % 8 + 1 in
+    let low : ℕ = d % 0x10000 in
+    let x : ℕ = (low / 2 ^ turn + low % 2 ^ turn * 2 ^ (16 - turn)) % 256 in
+    x / 2 ^ (8 - count) * 2 ^ (8 - count)
+
+-- How far reading shifts the colours: 0, 1, 2, 4, 8 or 16 bits.
+abbrev pixel_shift : Tmds → ℕ
+pixel_shift s = let k : ℕ = s.control / 2 ^ 24 % 8 in cond (eqb k 0) 0 (2 ^ (k - 1))
+
+abbrev same_twice : Tmds → Bool
+same_twice s = eqb (bit s.control 27) 1
+
+abbrev balance_of : Tmds → ℕ → ℕ
+balance_of s k = cond (eqb k 0) s.balance0 (cond (eqb k 1) s.balance1 s.balance2)
+
+abbrev put_balance : ℕ → ℕ → Tmds → Tmds
+put_balance k b s = cond (eqb k 0) (record s { balance0 = b })
+    (cond (eqb k 1) (record s { balance1 = b }) (record s { balance2 = b }))
+
+-- One pixel in all three lanes.
+unfoldable pub single : Tmds → ℕ × Tmds
+unfolding encode colour
+single s =
+    let of : ℕ → Symbol = λ k. encode (balance_of s k) (colour s.control s.colours k) in
+    let a : Symbol = of 0 in
+    let b : Symbol = of 1 in
+    let c : Symbol = of 2 in
+    let pair : (bits n : ℕ) → ℕ = λ x n. x / 4 ^ n % 4 in
+    let chunk : ℕ → ℕ = λ n. (pair a.bits n + pair b.bits n * 4 + pair c.bits n * 16) * 64 ^ n in
+    (cond (eqb (bit s.control 23) 1) (chunk 0 + chunk 1 + chunk 2 + chunk 3 + chunk 4)
+      (a.bits + b.bits * 2 ^ 10 + c.bits * 2 ^ 20),
+      record s { balance0 = a.balance; balance1 = b.balance; balance2 = c.balance })
+
+-- Two pixels in one lane.
+unfoldable pub double : (lane : ℕ) → Tmds → ℕ × Tmds
+unfolding encode colour
+double k s =
+    let a : Symbol = encode (balance_of s k) (colour s.control s.colours k) in
+    let next : ℕ = cond (same_twice s) s.colours (s.colours / 2 ^ pixel_shift s) in
+    let b : Symbol = encode a.balance (colour s.control next k) in
+    (a.bits + b.bits * 2 ^ 10, put_balance k b.balance s)
+
+-- Move on by one pixel or two. A shift by 32 is none.
+unfoldable pub shifted : (by_two : Bool) → Tmds → Tmds
+shifted by_two s =
+    let n : ℕ = pixel_shift s * cond (by_two && not (same_twice s)) 2 1 in
+    record s { colours = cond (eqb n 32) s.colours (s.colours / 2 ^ n) }
+
+-- ## Registers
+
+-- `o` is the offset from the first register.
+unfoldable pub read : (o : ℕ) → Tmds → Reply ℕ × Tmds
+unfolding single double shifted
+read o s =
+    let k : ℕ = o / 4 in
+    let pops : Bool = eqb (k % 2) 1 in
+    let two : Bool = leb 4 k in
+    let r : ℕ × Tmds = cond two (double ((k - 4) / 2) s) (single s) in
+    cond (eqb k 0) (Reply.answers s.control, s)
+      -- What the colours read as isn't said, nor what the last two codes of a shift do.
+      (cond (eqb k 1 || ltb 9 k || leb 6 (s.control / 2 ^ 24 % 8)) (Reply.unmodelled, s)
+        (Reply.answers r.0, cond pops (shifted two r.1) r.1))
+
+unfoldable pub write : (o value : ℕ) → Tmds → Reply Unit × Tmds
+write o v s =
+    let t : Tmds = record s { control = bit_and v 0x0f9fffff } in
+    cond (eqb o 0)
+      (Device.accepts, cond (eqb (bit v 28) 1)
+        (record t { balance0 = even; balance1 = even; balance2 = even }) t)
+      (cond (eqb o 4) (Device.accepts, record s { colours = v })
+        (cond (ltb o 0x28) (Device.accepts, s) (Reply.unmodelled, s)))

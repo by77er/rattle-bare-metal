@@ -28,18 +28,19 @@ from std.Option use Option, none, some
 -- ## What a chip supplies
 
 -- The coprocessors of processor `p`, which can work on the state of the devices. If one stalls, the
--- processor waits until an exception takes it away. If one refuses, the instruction is undefined.
+-- processor waits until an exception takes it away. If one refuses, the instruction is undefined. What
+-- one gives may depend on `luck`, where nobody says what comes out.
 pub record Coprocessors (S : Type 0) : Type 0 where
   pub operate : (p : ℕ) → (secure : Bool) → CoprocessorOp → (crd : ℕ) → S → Reply Unit × S
   pub take : (p : ℕ) → (secure : Bool) → CoprocessorOp → List Word → S → Reply Unit × S
-  pub give : (p : ℕ) → (secure : Bool) → CoprocessorOp → (count : ℕ) → S → Reply (List Word) × S
+  pub give : (p : ℕ) → (secure : Bool) → CoprocessorOp → (count luck : ℕ) → S → Reply (List Word) × S
   -- What happens when an exception ends a wait for a coprocessor.
   pub abandoned : (p : ℕ) → S → S
 
 abbrev pub no_coprocessors : {S : Type 0} → Coprocessors S
 no_coprocessors = record {
   operate = λ _ _ _ _ s. (Reply.refuses, s); take = λ _ _ _ _ s. (Reply.refuses, s);
-  give = λ _ _ _ _ s. (Reply.refuses, s); abandoned = λ _ s. s;
+  give = λ _ _ _ _ _ s. (Reply.refuses, s); abandoned = λ _ s. s;
 }
 
 pub record Chip (S : Type 0) : Type 0 where
@@ -218,7 +219,7 @@ module _ {S : Type 0} (chip : Chip S) where
   serve p luck (Request.to_coprocessor secure op values) m =
       from_coprocessor (λ _. true) false m (chip.coprocessors.take p secure op values m.world)
   serve p luck (Request.from_coprocessor secure op count) m =
-      from_coprocessor some none m (chip.coprocessors.give p secure op count m.world)
+      from_coprocessor some none m (chip.coprocessors.give p secure op count luck m.world)
 
   -- ## Interrupts
 

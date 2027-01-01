@@ -1,0 +1,160 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- The interpolators of the SIO, two for each processor (RP2350 datasheet, 3.1.10). Each has two lanes,
+-- which shift and mask an accumulator and add a base. The first can also blend its two bases, and the
+-- second can clamp.
+from Prim.Native.Nat use ℕ, bit_and, bit_or, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+use ArmM.World.Device
+from ArmM.World.Device use Reply
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, cond, not, ◌&&◌, ◌||◌
+
+pub record Interp : Type 0 where
+  pub accum0 : ℕ
+  pub accum1 : ℕ
+  pub base0 : ℕ
+  pub base1 : ℕ
+  pub base2 : ℕ
+  pub control0 : ℕ
+  pub control1 : ℕ
+
+abbrev pub initial : Interp
+initial = record { accum0 = 0; accum1 = 0; base0 = 0; base1 = 0; base2 = 0; control0 = 0; control1 = 0 }
+
+abbrev has : ℕ → ℕ → Bool
+has x n = eqb (x / 2 ^ n % 2) 1
+
+-- The fields of a control register.
+abbrev last_bit : ℕ → ℕ
+last_bit c = c / 2 ^ 10 % 32
+
+abbrev first_bit : ℕ → ℕ
+first_bit c = c / 2 ^ 5 % 32
+
+abbrev is_signed : ℕ → Bool
+is_signed c = has c 15
+
+-- A rotation, as masks can then make it a shift either way.
+abbrev pub rotate : (x k : ℕ) → ℕ
+rotate x k = x / 2 ^ k + x % 2 ^ k * 2 ^ (32 - k)
+
+-- What a lane starts from, which may be the other one's accumulator.
+abbrev source : (control own other : ℕ) → ℕ
+source c own other = cond (has c 16) other own
+
+-- Shift, keep the bits of the mask, and extend the sign from the topmost of them.
+unfoldable pub masked : (control x : ℕ) → ℕ
+masked c x =
+    let top : ℕ = 2 ^ (last_bit c + 1) in
+    let low : ℕ = 2 ^ first_bit c in
+    let m : ℕ = rotate x (c % 32) % top / low * low in
+    cond (is_signed c && leb (top / 2) m) (m + (2 ^ 32 - top)) m
+
+-- Halfway round, so that a comparison of signed numbers is one of plain numbers, and back.
+abbrev turn : (signed : Bool) → ℕ → ℕ
+turn s x = cond s ((x + 2 ^ 31) % 2 ^ 32) x
+
+-- The way from `a` to `b`, `part` 256ths of it, rounded down.
+unfoldable pub blend : (signed : Bool) → (a b part : ℕ) → ℕ
+blend s a b part = turn s ((turn s a * (256 - part) + turn s b * part) / 256)
+
+unfoldable pub clamp : (signed : Bool) → (least greatest x : ℕ) → ℕ
+clamp s least greatest x =
+    cond (ltb (turn s x) (turn s least)) least (cond (ltb (turn s greatest) (turn s x)) greatest x)
+
+-- ## Results
+
+pub record Results : Type 0 where
+  pub raw0 : ℕ  -- shifted and masked
+  pub raw1 : ℕ
+  pub lane0 : ℕ
+  pub lane1 : ℕ
+  pub full : ℕ
+
+unfoldable pub results : Interp → Results
+results s =
+    let x0 : ℕ = source s.control0 s.accum0 s.accum1 in
+    let x1 : ℕ = source s.control1 s.accum1 s.accum0 in
+    let raw0 : ℕ = masked s.control0 x0 in
+    let raw1 : ℕ = masked s.control1 x1 in
+    let blends : Bool = has s.control0 21 in
+    let clamps : Bool = has s.control0 22 in
+    let sum : ℕ → ℕ → ℕ = λ a b. (a + b) % 2 ^ 32 in
+    record {
+      raw0 = raw0; raw1 = raw1;
+      lane0 = cond blends (raw1 % 256)
+        (cond clamps (clamp (is_signed s.control0) s.base0 s.base1 raw0)
+          (sum s.base0 (cond (has s.control0 18) x0 raw0)));
+      lane1 = cond blends (blend (is_signed s.control1) s.base0 s.base1 (raw1 % 256))
+        (sum s.base1 (cond (has s.control1 18) x1 raw1));
+      full = sum s.base2 (cond blends raw0 (sum raw0 raw1));
+    }
+
+-- A mask that ends before it begins does nobody knows what.
+abbrev pub is_sound : Interp → Bool
+is_sound s = leb (first_bit s.control0) (last_bit s.control0) && leb (first_bit s.control1) (last_bit s.control1)
+
+-- Reading with POP puts both results back.
+unfoldable pub advance : Interp → Interp
+advance s = let r : Results = results s in record s {
+  accum0 = cond (has s.control0 17) r.lane1 r.lane0;
+  accum1 = cond (has s.control1 17) r.lane0 r.lane1;
+}
+
+-- Whether bits above the mask are set. The rotation makes low bits count, too (erratum RP2350-E1).
+abbrev spills : (control x : ℕ) → Bool
+spills c x = leb (2 ^ (last_bit c + 1)) (rotate x (c % 32))
+
+-- ## Registers
+
+-- `o` is the offset in its block of 64 bytes.
+unfoldable pub read : (o : ℕ) → Interp → Reply ℕ × Interp
+read o s =
+    let r : Results = results s in
+    let gives : ℕ → Reply ℕ × Interp = λ v. (Reply.answers v, s) in
+    let pops : ℕ → Reply ℕ × Interp = λ v. (Reply.answers v, advance s) in
+    -- Two bits for the processor alone, which make a result an address in flash or SRAM.
+    let shown : (control v : ℕ) → ℕ = λ c v. bit_or v (c / 2 ^ 19 % 4 * 2 ^ 28) in
+    let is : ℕ → Bool = eqb o in
+    let over0 : Bool = spills s.control0 s.accum0 in
+    let over1 : Bool = spills s.control1 s.accum1 in
+    -- It isn't said whether the crossing counts for these flags.
+    let clear_flags : Bool = not (has s.control0 16) && not (has s.control1 16) in
+    cond (is 0x00) (gives s.accum0) (cond (is 0x04) (gives s.accum1)
+      (cond (is 0x08) (gives s.base0) (cond (is 0x0c) (gives s.base1) (cond (is 0x10) (gives s.base2)
+        (cond (is 0x30) (gives s.control1)
+          (cond (not (is_sound s)) (Reply.unmodelled, s)
+            (cond (is 0x14) (pops (shown s.control0 r.lane0))
+            (cond (is 0x18) (pops (shown s.control1 r.lane1))
+            (cond (is 0x1c) (pops r.full)
+            (cond (is 0x20) (gives (shown s.control0 r.lane0))
+            (cond (is 0x24) (gives (shown s.control1 r.lane1))
+            (cond (is 0x28) (gives r.full)
+            (cond (is 0x2c && clear_flags)
+              (gives (s.control0 + cond over0 (2 ^ 23) 0 + cond over1 (2 ^ 24) 0
+                + cond (over0 || over1) (2 ^ 25) 0))
+            (cond (is 0x34) (gives r.raw0) (cond (is 0x38) (gives r.raw1)
+              (Reply.unmodelled, s))))))))))))))))
+
+unfoldable pub write : (is_first : Bool) → (o value : ℕ) → Interp → Reply Unit × Interp
+write is_first o v s =
+    let takes : Interp → Reply Unit × Interp = λ t. (Device.accepts, t) in
+    let is : ℕ → Bool = eqb o in
+    let blends : Bool = has s.control0 21 in
+    let widened : Bool → ℕ → ℕ = λ signed x. cond (signed && leb 0x8000 x) (x + 0xffff0000) x in
+    let adds : ℕ → ℕ = λ x. (x + v) % 2 ^ 32 in
+    cond (is 0x00) (takes (record s { accum0 = v })) (cond (is 0x04) (takes (record s { accum1 = v }))
+      (cond (is 0x08) (takes (record s { base0 = v })) (cond (is 0x0c) (takes (record s { base1 = v }))
+      (cond (is 0x10) (takes (record s { base2 = v }))
+      -- The results can only be read.
+      (cond (leb 0x14 o && leb o 0x28) (takes s)
+      (cond (is 0x2c)
+        (takes (record s { control0 = bit_and v (cond is_first 0x3fffff 0x5fffff) }))
+      (cond (is 0x30) (takes (record s { control1 = bit_and v 0x1fffff }))
+      -- The datasheet gives these 24 bits. What more bits would do isn't said.
+      (cond ((is 0x34 || is 0x38) && leb (2 ^ 24) v) (Reply.unmodelled, s)
+      (cond (is 0x34) (takes (record s { accum0 = adds s.accum0 }))
+      (cond (is 0x38) (takes (record s { accum1 = adds s.accum1 }))
+        (takes (record s {
+          base0 = widened (is_signed (cond blends s.control1 s.control0)) (v % 0x10000);
+          base1 = widened (is_signed s.control1) (v / 0x10000);
+        }))))))))))))
