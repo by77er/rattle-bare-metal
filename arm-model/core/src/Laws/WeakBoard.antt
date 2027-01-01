@@ -10,8 +10,10 @@ from ArmM.Machine.Request use Access
 use ArmM.World.Weak
 use ArmM.World.WeakBoard
 from ArmM.World.Board use Chip
-from std.Bool use Bool
-from std.Path use ap, ◌∙◌, ◌≡◌
+use ArmM.World.Board
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.Option use Option, some
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
 
 module _ {S : Type 0} (chip : Chip S) (answers : ℕ → Bool) where
   -- However luck falls, a processor reads back the bytes it stored last. It is
@@ -34,3 +36,31 @@ module _ {S : Type 0} (chip : Chip S) (answers : ℕ → Bool) where
       put : Weak.Memory × Weak.View
       put = Weak.writes_part m.memory (WeakBoard.view chip answers m p) p x.address.val x.size value
           luck x.ordered
+
+  -- ## Exclusives
+
+  -- An exclusive load answers what a plain load of the same place would: only the mark tells them
+  -- apart, and the mark is the board's, not this memory's.
+  pub reads_exclusive-reads : (m : WeakBoard.Machine chip answers) (p luck : ℕ) (x : Access)
+      → (WeakBoard.reads_exclusive chip answers p luck x m).0
+        ≡ (WeakBoard.reads chip answers p luck x m).0
+  reads_exclusive-reads m p luck x = refl
+
+  -- An exclusive store that the monitor watches, to memory that is shared, and whose mark does not fit
+  -- stores nothing: the memory is as it was. It still takes the processor's own mark, which is the
+  -- board's business and not this memory's.
+  pub writes_exclusive-no_mark : (m : WeakBoard.Machine chip answers) (p luck v : ℕ) (x : Access)
+      → Board.is_shared x && chip.watches x.address.val
+          && not (Board.fits_mark chip x (Board.processor m.board p)) ≡ true
+      → (WeakBoard.writes_exclusive chip answers p luck x v m).1.memory ≡ m.memory
+  writes_exclusive-no_mark m p luck v x no_mark = ap (λ b. (go b).1.memory) no_mark
+    where
+      cleared : WeakBoard.Machine chip answers
+      cleared = record m {
+        board = cond (Board.is_shared x)
+          (Board.update chip p (Board.lose_mark chip.own_store_is_event) m.board) m.board;
+      }
+      go : Bool → Option Bool × WeakBoard.Machine chip answers
+      go b = cond b (some false, cleared)
+        (some (not (Board.is_shared x) || chip.watches x.address.val),
+         WeakBoard.writes chip answers p luck x v cleared)

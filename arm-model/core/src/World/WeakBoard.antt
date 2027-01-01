@@ -11,10 +11,8 @@
 -- `answers` says which addresses this memory holds; the chip's devices answer the rest, exactly as
 -- before, and `beside` puts the ordinary machine back when they do.
 --
--- What is not served here yet, and must not be taken for served: exclusive accesses at an address this
--- memory holds, which want the mark and the monitor as well as a view, and which answer `unknown` for
--- now; and accesses that a device makes itself, which have a `Requester` but no view. `docs/SCOPE.md`
--- says what is left.
+-- What is not served here yet, and must not be taken for served: accesses that a device makes itself,
+-- which have a `Requester` but no view. `docs/SCOPE.md` says what is left.
 from Prim.Native.Nat use ℕ
 from ArmM.Machine.Request use Access, Answer, Request
 from ArmM.Syntax.Instr use Barrier
@@ -22,7 +20,7 @@ use ArmM.Base.List
 use ArmM.World.Board
 from ArmM.World.Board use Chip
 use ArmM.World.Weak
-from std.Bool use Bool, cond, true
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
 from std.List use List
 from std.Option use Option, some
 
@@ -78,6 +76,40 @@ module _ {S : Type 0} (chip : Chip S) (answers : ℕ → Bool) where
         views = List.replace m.views p put.1;
       }
 
+  -- ## Exclusives
+  --
+  -- The mark and the monitor are the board's, and only the value comes from this memory, so these
+  -- follow `Board.serve_read_exclusive` and `Board.serve_write_exclusive` rule for rule. Outside what
+  -- the monitor watches, an exclusive load of shared memory is a plain one and the store stores but
+  -- says that it failed; an exclusive access to memory that is not shared is a plain one throughout.
+
+  abbrev pub reads_exclusive : (p luck : ℕ) → Access → Machine → ℕ × Machine
+  reads_exclusive p luck x m =
+      let got : ℕ × Machine = reads p luck x m in
+      (got.0, record got.1 { board = marked got.1.board })
+    where
+      marked : Board.Machine S → Board.Machine S
+      marked b = cond (Board.is_shared x)
+        (cond (chip.watches x.address.val)
+          (Board.update chip p (λ y. record y { mark = some x }) b)
+          (Board.update chip p (Board.lose_mark false) b))
+        b
+
+  -- The answer is `none` for an error of the bus, which this memory never gives, and otherwise whether
+  -- the store counted.
+  abbrev pub writes_exclusive : (p luck : ℕ) → Access → ℕ → Machine → Option Bool × Machine
+  writes_exclusive p luck x v m =
+      let shared : Bool = Board.is_shared x in
+      let watched : Bool = chip.watches x.address.val in
+      -- Any such store takes the processor's own mark.
+      let cleared : Machine = record m {
+        board = cond shared
+          (Board.update chip p (Board.lose_mark chip.own_store_is_event) m.board) m.board;
+      } in
+      cond (shared && watched && not (Board.fits_mark chip x (Board.processor m.board p)))
+        (some false, cleared)
+        (some (not shared || watched), writes p luck x v cleared)
+
   -- DMB and DSB put everything this processor has observed into its frontier, so that nothing it has
   -- seen can go stale at any address. ISB is about fetching instructions, which this memory says
   -- nothing about, so it does nothing here.
@@ -105,14 +137,18 @@ module _ {S : Type 0} (chip : Chip S) (answers : ℕ → Bool) where
     where
       elsewhere : Machine → Served Bool
       elsewhere n = beside n (Board.serve chip p luck (Request.write x v) n.board)
-  serve p luck (Request.read_exclusive x) m =
-      cond (answers x.address.val) Served.unknown (elsewhere m)
+  serve p luck (Request.read_exclusive x) m = cond (answers x.address.val) (here m) (elsewhere m)
     where
+      here : Machine → Served (Option ℕ)
+      here n = let got : ℕ × Machine = reads_exclusive p luck x n in
+        Served.answer (some got.0) got.1
       elsewhere : Machine → Served (Option ℕ)
       elsewhere n = beside n (Board.serve chip p luck (Request.read_exclusive x) n.board)
-  serve p luck (Request.write_exclusive x v) m =
-      cond (answers x.address.val) Served.unknown (elsewhere m)
+  serve p luck (Request.write_exclusive x v) m = cond (answers x.address.val) (here m) (elsewhere m)
     where
+      here : Machine → Served (Option Bool)
+      here n = let put : Option Bool × Machine = writes_exclusive p luck x v n in
+        Served.answer put.0 put.1
       elsewhere : Machine → Served (Option Bool)
       elsewhere n = beside n (Board.serve chip p luck (Request.write_exclusive x v) n.board)
   serve p luck (Request.barrier which option) m = barrier_weak p which m

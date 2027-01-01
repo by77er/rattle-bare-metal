@@ -31,6 +31,7 @@ AnTT checks each of these, with no axiom. They are statements about the model, n
 | `reads_part-writes_part`, `reads_part-now` | The same two at the size the machine asks in: a processor reads back the bytes it stored, and a processor that looks at the present moment reads the bytes the board's one memory holds. |
 | **The machine with the weak memory**, `ArmM.Laws.WeakBoard` | |
 | `reads-writes` | A processor of `ArmM.World.WeakBoard` reads back the bytes it stored last, through the view its own store left behind, whatever luck does. |
+| `reads_exclusive-reads`, `writes_exclusive-no_mark` | An exclusive load answers what a plain load would, since only the mark tells them apart; and an exclusive store whose mark does not fit stores nothing. |
 | **Programs that make requests**, `ArmM.Laws.Logic` | |
 | `after`, `weaken`, `unless_fault`, `unless_stuck`, `either` | Rules for showing that every request of a program fits a condition, and that its result does. |
 | **Security**, `ArmM.Laws.Security` | |
