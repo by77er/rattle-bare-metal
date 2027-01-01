@@ -1,0 +1,161 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- A layout is the same one at any greater depth. This matters because `layout_of` looks one level
+-- deeper than the field layouts that `shape_of` gives, so a field's layout there has to be brought
+-- together with the layout of its own type.
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌
+from RattleLanguage.Layout use
+    composite_layout, if_small, is_vector, layout_of, layout_within, shape_by
+from RattleLanguage.Layout.Scalars use Layout, maybe_uninit_layout, no_niche, restricted
+from RattleLanguage.Layout.Shapes use Shape, aggregate_layout, array_shape
+from RattleLanguage.Options use bind, only_if, traverse
+from RattleLanguage.Proofs.Options use bind_found
+from RattleLanguage.Types use
+    Concrete, Declarations, a_const, array_of, instance_of, maybe_uninit_of, scalar, simd_of,
+    variants_of, witness_of
+from std.Bool use cond
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none-ne-some, some
+from std.Path use ap, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ (declarations : Declarations) where
+  -- One way of laying a field out gives whatever another gives.
+  abbrev pub Refines : (f g : Concrete → Option Layout) → Type 0
+  Refines f g = (ty : Concrete) (layout : Layout) → f ty ≡ some layout → g ty ≡ some layout
+
+  mod _ (f g : Concrete → Option Layout) (refines : Refines f g) where
+    -- The fields of one variant.
+    each : (types : List Concrete) (layouts : List Layout)
+        → traverse f types ≡ some layouts
+        → traverse g types ≡ some layouts
+    each [] layouts is = is
+    each (ty ∷ rest) layouts is =
+        let (layout, laid, more) = bind_found (f ty) _ is in
+        let (others, laid_rest, same) = bind_found (traverse f rest) _ more in
+        ap (λ o. bind o λ b. bind (traverse g rest) λ os. some (b ∷ os)) (refines ty layout laid)
+        ∙ ap (λ o. bind o λ os. some (layout ∷ os)) (each rest others laid_rest)
+        ∙ same
+
+    -- Every variant.
+    rows : (types : List (List Concrete)) (variants : List (List Layout))
+        → traverse (traverse f) types ≡ some variants
+        → traverse (traverse g) types ≡ some variants
+    rows [] variants is = is
+    rows (row ∷ rest) variants is =
+        let (layouts, laid, more) = bind_found (traverse f row) _ is in
+        let (others, laid_rest, same) = bind_found (traverse (traverse f) rest) _ more in
+        ap (λ o. bind o λ b. bind (traverse (traverse g) rest) λ os. some (b ∷ os))
+          (each row layouts laid)
+        ∙ ap (λ o. bind o λ os. some (layouts ∷ os)) (rows rest others laid_rest)
+        ∙ same
+
+    pub by_shape : (ty : Concrete) (shape : Shape)
+        → shape_by declarations f ty ≡ some shape
+        → shape_by declarations g ty ≡ some shape
+    by_shape (array_of element count) shape is =
+        let (layout, laid, same) = bind_found (f element) _ is in
+        ap (λ o. bind o λ it. some (array_shape it count)) (refines element layout laid) ∙ same
+    by_shape (simd_of lane count) shape is =
+        let (layout, laid, same) = bind_found (bind (only_if (is_vector lane count) lane) f) _ is in
+        let (it, picked, laid_lane) = bind_found (only_if (is_vector lane count) lane) f laid in
+        ap (λ o. bind o λ l. some (record (array_shape l count) { align = count * l.size }))
+          (ap (λ o. bind o g) picked ∙ refines it layout laid_lane)
+        ∙ same
+    by_shape (instance_of id arguments) shape is =
+        let (definition, declared, more) = bind_found (declarations.types id) _ is in
+        let (types, typed, more_still) =
+          bind_found (variants_of declarations (instance_of id arguments)) _ more in
+        let (variants, laid, same) = bind_found (traverse (traverse f) types) _ more_still in
+        ap
+          (λ o. bind o λ d. bind (variants_of declarations (instance_of id arguments)) λ ts.
+            bind (traverse (traverse g) ts) (RattleLanguage.Layout.arrange declarations d.repr ts))
+          declared
+        ∙ ap
+            (λ o. bind o λ ts.
+              bind (traverse (traverse g) ts)
+                (RattleLanguage.Layout.arrange declarations definition.repr ts))
+            typed
+        ∙ ap (λ o. bind o (RattleLanguage.Layout.arrange declarations definition.repr types))
+            (rows types variants laid)
+        ∙ same
+    by_shape (scalar _) shape never = absurd (none-ne-some _ never)
+    by_shape (maybe_uninit_of _) shape never = absurd (none-ne-some _ never)
+    by_shape (a_const _) shape never = absurd (none-ne-some _ never)
+    by_shape (witness_of _ _) shape never = absurd (none-ne-some _ never)
+
+    pub by_composite : (ty : Concrete) (layout : Layout)
+        → composite_layout declarations f ty ≡ some layout
+        → composite_layout declarations g ty ≡ some layout
+    by_composite ty layout is =
+        let (shape, found, same) =
+          bind_found (bind (shape_by declarations f ty) (if_small declarations)) _ is in
+        let (own, has, small) =
+          bind_found (shape_by declarations f ty) (if_small declarations) found in
+        ap
+          (λ o.
+            bind (bind o (if_small declarations))
+              λ it. some (aggregate_layout declarations.target ty it))
+          (by_shape ty own has)
+        ∙ ap (λ o. bind o λ it. some (aggregate_layout declarations.target ty it)) small
+        ∙ same
+
+  -- The layout is the same one level deeper.
+  pub deeper : (depth : ℕ)
+      → Refines (layout_within declarations depth) (layout_within declarations (suc depth))
+  deeper zero ty layout never = absurd (none-ne-some _ never)
+  deeper (suc depth) (scalar ty) layout is = is
+  deeper (suc depth) (maybe_uninit_of ty) layout is =
+      let (inner, laid, same) = bind_found (layout_within declarations depth ty) _ is in
+      ap (λ o. bind o λ it. some (maybe_uninit_layout ty it)) (deeper depth ty inner laid) ∙ same
+  deeper (suc depth) (array_of element count) layout is =
+      by_composite (layout_within declarations depth) (layout_within declarations (suc depth))
+        (deeper depth) (array_of element count) layout is
+  deeper (suc depth) (simd_of lane count) layout is =
+      by_composite (layout_within declarations depth) (layout_within declarations (suc depth))
+        (deeper depth) (simd_of lane count) layout is
+  deeper (suc depth) (a_const n) layout is =
+      by_composite (layout_within declarations depth) (layout_within declarations (suc depth))
+        (deeper depth) (a_const n) layout is
+  deeper (suc depth) (witness_of id arguments) layout is =
+      by_composite (layout_within declarations depth) (layout_within declarations (suc depth))
+        (deeper depth) (witness_of id arguments) layout is
+  deeper (suc depth) (instance_of id arguments) layout is =
+      let (definition, declared, more) = bind_found (declarations.types id) _ is in
+      let (own, own_is, _) =
+        bind_found
+          (bind
+            (composite_layout declarations (layout_within declarations depth)
+              (instance_of id arguments))
+            λ plain. some (restricted declarations.target definition.repr.valid plain))
+          _ more in
+      let (plain, plain_is, _) =
+        bind_found
+          (composite_layout declarations (layout_within declarations depth)
+            (instance_of id arguments))
+          _ own_is in
+      ap built (
+        by_composite (layout_within declarations depth) (layout_within declarations (suc depth))
+          (deeper depth) (instance_of id arguments) plain plain_is
+        ∙ sym plain_is)
+      ∙ is
+    where
+      -- All that the depth changes is the layout of the fields.
+      built : Option Layout → Option Layout
+      built found = bind (declarations.types id) λ definition.
+          bind
+            (bind found λ plain. some (restricted declarations.target definition.repr.valid plain))
+            λ it. some (record it { niche = cond definition.hides_niche no_niche it.niche })
+
+  -- As deep as you like.
+  pub as_deep : (depth extra : ℕ)
+      → Refines (layout_within declarations depth) (layout_within declarations (extra + depth))
+  as_deep depth zero ty layout is =
+      subst (λ n. layout_within declarations n ty ≡ some layout) {x = depth} omega is
+  as_deep depth (suc extra) ty layout is =
+      subst (λ n. layout_within declarations n ty ≡ some layout) {x = suc (extra + depth)} omega
+        (deeper (extra + depth) ty layout (as_deep depth extra ty layout is))
+
+  -- A field's layout, which `shape_of` takes one level less deep, is the layout of its type.
+  pub field_laid_out : (ty : Concrete) (layout : Layout)
+      → layout_within declarations declarations.limits.max_type_depth ty ≡ some layout
+      → layout_of declarations ty ≡ some layout
+  field_laid_out = deeper declarations.limits.max_type_depth

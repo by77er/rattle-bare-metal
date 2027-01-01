@@ -21,6 +21,7 @@ It takes Rattle's MIR straight to Thumb, for targets with 32- or 64-bit pointers
 | `Homes`, `Matching` | Where each local lives, and when the chip's memory shows what MIR has | proved |
 | `Numbers`, `Wides`, `Arithmetic`, `Operators`, `Operands` | Rattle's numbers and operators on them, in one or two words | proved |
 | `Shifts`, `Shifting`, `Dividing`, `Extending`, `Further`, `Converting` | More of them: shifts, division, minimum and maximum, negation and casts | proved |
+| `Layouts` | That a layout is the same one at any greater depth, which brings a field's layout together with the layout of its type | proved |
 | `Reading`, `Putting`, `Addressing`, `Straight`, `Transfers` | Operands, places, assignments, loads and stores | proved |
 | `Devices`, `Touching` | Calls of [`platform`](../platform) that read or write a device register, as one load or store each | proved |
 | `Branching` | Jumps, tests, and runs that are known only for so many steps | proved |

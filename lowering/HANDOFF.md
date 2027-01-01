@@ -31,7 +31,7 @@ Other work happens in the same repository at the same time, mostly in `arm-model
 
 1. **Structs, enums and arrays as values:** `extract`, `variant_of`, `variant_at` and `construct`. A local already has the bytes of its layout in the frame, so `extract` is a copy from `home + offset`, `variant_of` reads the tag and turns it into an index, and `construct` writes each field and then the tag.
    - `Addressing.field_found` gives a field's offset and type.
-   - A field's layout in `shape_of` comes from `layout_within` at one level less than `layout_of`. So first prove that `layout_within` gives the same layout at any greater depth.
+   - A field's layout in `shape_of` comes from `layout_within` at one level less than `layout_of`. **Done:** `thumb/src/Layouts.antt` proves that `layout_within` gives the same layout at any greater depth (`deeper`, `as_deep`), and `field_laid_out` is the step from a field's layout in a shape to `layout_of` of the field's type. Nothing uses it yet.
    - Rattle has most of the rest proved, in `rattle/logic/semantics/language/src/Proofs`: `Layout.shape_is_good` and `GoodShape` (fields lie apart, inside, and clear of the tag), `EveryLayout.arranged`, and `Copying.ignores_nans`.
    - `HasValue` in `Homes` has one number, `nans`, that picks the bits of every NaN. After `construct`, each field has its own. Build the whole's number from the fields' digits. `ignores_nans` says that a layout looks only at its own digits.
    - `construct` must not read a field from the home it writes. Refuse that first, and use a temporary once there are some.

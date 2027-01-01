@@ -35,6 +35,7 @@ pub mod Shifting
 pub mod Operands
 pub mod Reading
 pub mod Putting
+pub mod Layouts
 pub mod Addressing
 pub mod Straight
 pub mod Switching
