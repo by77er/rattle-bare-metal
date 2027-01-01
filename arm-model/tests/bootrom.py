@@ -8,7 +8,12 @@ SOURCES is a folder with checkouts of Raspberry Pi's pico-bootrom-rp2350 (as `pi
 pico-sdk and sweet-b that it names (as `rom-libs/sdk` and `rom-libs/rpi-sweet-b`). The ROM is compiled
 from them for each run, without its USB and RISC-V parts. ROM is a file of 32 KB with the ROM itself, such
 as one read from a chip. SIGNED=1 in the environment adds a secure boot with a signature, which takes
-many minutes and has not been seen to end yet.
+many minutes.
+
+PROGRESS=n makes every run say on stderr, every n moves, where processor 0 is, how fast it goes and how
+much heap it holds, and how long each stage of its setup took. The verdict comes only at the end, so for
+a long run those lines are the only way to tell one that crawls from one that hangs. The signed runs
+report every 250000 moves unless PROGRESS says otherwise.
 """
 import hashlib, json, os, pathlib, struct, subprocess, sys, tempfile
 
@@ -18,6 +23,7 @@ FIELD, ORDER = 2 ** 256 - 2 ** 32 - 977, 0xfffffffffffffffffffffffffffffffebaaed
 START = 0x79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798, 0x483ada7726a3c4655da4fbfc0e1108a8fd17b448a68554199c47d08ffb10d4b8
 SECRET, NONCE = 0x1234567890abcdef << 100 | 5, 0xfedcba987654321 << 120 | 7
 WATCHDOG, MAGIC = 0x400d8000, 0xb007c0d3
+PROGRESS = int(os.environ.get('PROGRESS', 0))  # moves between reports on stderr, 0 for none
 
 
 def words(data): return struct.unpack(f'<{len(data) // 4}I', data)
@@ -79,19 +85,23 @@ def signed(digest):
 def main():
     source, seed = pathlib.Path(sys.argv[1]), int(sys.argv[2]) if len(sys.argv) > 2 else 1
     with tempfile.TemporaryDirectory() as d:
-        usb = None
+        usb = marks = None
         if source.is_dir():
             subprocess.run([sys.executable, '-I', HERE / 'bootrom/build.py', source, f'{d}/rom'], check=True, stdout=subprocess.DEVNULL)
-            names = {l.split()[2]: int(l.split()[0], 16) for l in run('arm-none-eabi-nm', f'{d}/rom/raw.elf').splitlines() if len(l.split()) == 3}
+            rows = [l.split() for l in run('arm-none-eabi-nm', f'{d}/rom/raw.elf').splitlines() if len(l.split()) == 3]
+            names = {r[2]: int(r[0], 16) for r in rows}
+            marks = f'{d}/symbols.json'  # the code symbols, by which run.js names where a processor is
+            pathlib.Path(marks).write_text(json.dumps(sorted({(int(r[0], 16), r[2]) for r in rows if r[1] in 'tTwW'})))
             source, usb = f'{d}/rom/bootrom.bin', names['s_varm_crit_nsboot_start']
         image = compiled(d); jobs = []
 
-        def scenario(name, expected, described, button=False, registers={}, fuses={}, sram=(), share=4, limit=600000):
+        def scenario(name, expected, described, button=False, registers={}, fuses={}, sram=(), share=4, limit=600000, progress=PROGRESS):
             # `share`: processor 1 makes one move in so many.
             flash = bytearray(image); flash[BLOCK:BLOCK + len(described)] = described
             n = len(jobs); pathlib.Path(f'{d}/flash{n}').write_bytes(flash)
             pathlib.Path(f'{d}/job{n}').write_text(json.dumps(dict(seed=seed * 1000 + n, rom=str(source), flash=[[0, f'{d}/flash{n}']], sram=sram, button=button, usb=usb,
-                                                                 registers=registers, fuses=fuses, share=share, limit=limit)))
+                                                                 registers=registers, fuses=fuses, share=share, limit=limit,
+                                                                 name=name, symbols=marks, progress=progress)))
             jobs.append((name, expected, subprocess.Popen(['node', '--stack-size=8000', HERE / 'bootrom/run.js', f'{d}/job{n}'], stdout=subprocess.PIPE, text=True)))
 
         plain, loads = block(image, False), block(image, True)
@@ -109,7 +119,8 @@ def main():
             key = hashlib.sha256(raw(*times(SECRET, START))).digest()
             fuses = {**{0x40 + i: 1 for i in range(8)}, **{0x4b + i: 1 for i in range(3)}, **{0x80 + i: key[2 * i] | key[2 * i + 1] << 8 for i in range(16)}}
             for name, expected, described in ('a secure boot of a signed image', started(43), block(image, True, signed)), ('a secure boot without a signature', None, loads):
-                if expected or usb: scenario(name, expected, described, registers={0x40120148: 1}, fuses=fuses, share=64, limit=40000000)
+                if expected or usb:
+                    scenario(name, expected, described, registers={0x40120148: 1}, fuses=fuses, share=64, limit=40000000, progress=PROGRESS or 250000)
         bad = sum([report(*job) for job in jobs])
     sys.exit(bad > 0)
 
