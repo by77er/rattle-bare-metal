@@ -25,6 +25,7 @@ use ArmM.Step
 use ArmM.World.Board
 from ArmM.World.Board use Chip, Choice, Running
 use ArmM.World.Weak
+from native.Bool use eqb
 from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
 from std.List use List, [], ◌∷◌
 from std.Option use Option, none, some
@@ -32,10 +33,26 @@ from std.Option use Option, none, some
 module _ {S : Type 0} (chip : Chip S) (answers : ℕ → Bool) where
   -- The ordinary machine, and beside it one memory as weak as the architecture allows with a view for
   -- each processor of how much of it that processor has observed.
+  -- A write that a processor has had put into memory before performing it, and the obligation that
+  -- goes with it. The write is already in `memory`, stamped at the moment it was promised, and other
+  -- processors read it like any other; what is recorded here is only the debt. It is discharged when
+  -- that processor performs that store in its own program order, where it was always going to.
+  --
+  -- This is how a read comes to be satisfied late without any read changing: the processor whose write
+  -- is read has run ahead of itself, rather than the processor doing the reading running behind. See
+  -- `docs/PROMISES.md`, which also says why fulfilment alone is not enough -- a run that keeps every
+  -- promise may still have invented a value out of thin air, and excluding that wants certification.
+  pub record Promise : Type 0 where
+    pub by : ℕ        -- which processor owes it
+    pub address : ℕ   -- the word, as `Weak.Memory` counts them
+    pub value : ℕ
+
   pub record Machine : Type 0 where
     pub board : Board.Machine S
     pub memory : Weak.Memory
     pub views : List Weak.View
+    -- What has been promised and not yet performed. A run counts only if this is empty at its end.
+    pub promises : List Promise
 
   -- A processor that has no view of its own has observed nothing.
   abbrev pub view : Machine → ℕ → Weak.View
@@ -250,3 +267,36 @@ module _ {S : Type 0} (chip : Chip S) (answers : ℕ → Bool) where
   unfoldable pub moves : List Choice → Machine → Machine
   moves [] m = m
   moves (x ∷ rest) m = moves rest (move x m)
+
+  -- ## Promising a write
+  --
+  -- The write enters memory now, stamped at the present moment, by `p`, and `p`'s own view advances to
+  -- it, because a processor always sees its own writes. The debt is recorded. `p` has not executed the
+  -- store: when it does, the debt is dropped and no second write is made, which is why discharging is
+  -- not itself a write.
+  --
+  -- A promise is never ordered: a store-release that has not been performed cannot have ordered
+  -- anything, and stamping it as ordered would let another processor's acquire see more than the
+  -- architecture promises. The release's ordering arrives when the store does.
+  abbrev pub promise : (p a v : ℕ) → Machine → Machine
+  promise p a v m =
+      let put : Weak.Memory × Weak.View = Weak.written m.memory (view m p) p a v false in
+      record m {
+        memory = put.0;
+        views = List.replace m.views p put.1;
+        promises = record { by = p; address = a; value = v } ∷ m.promises;
+      }
+
+  -- Whether `p` owes a promise of this write. Discharging drops the first that matches, since a
+  -- processor that promised the same write twice owes it twice.
+  unfoldable pub owes : (p a v : ℕ) → List Promise → Bool
+  owes p a v [] = false
+  owes p a v (q ∷ rest) =
+      (eqb q.by p && eqb q.address a && eqb q.value v) || owes p a v rest
+
+  -- Drops the first promise that matches, since a processor that promised one write twice owes it
+  -- twice and performing the store once pays one of them.
+  unfoldable pub paid : (p a v : ℕ) → List Promise → List Promise
+  paid p a v [] = []
+  paid p a v (q ∷ rest) =
+      cond (eqb q.by p && eqb q.address a && eqb q.value v) rest (q ∷ paid p a v rest)
