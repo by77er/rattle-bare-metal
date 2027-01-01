@@ -1,8 +1,8 @@
 -- SPDX-License-Identifier: Apache-2.0
 -- The always-on timer (12.10): a clock of 64 bits that counts milliseconds off the low-power
 -- oscillator, off clk_ref or off a pin, with one alarm. Its registers (6.4) are not written yet, and
--- nor are the pin as a source and the correction by a pulse each second: orders that ask for either
--- stop the model, so that nothing rests on a guess about them.
+-- nor is the correction by a pulse each second: an order that asks for it stops the model, since two
+-- places of the datasheet tell it differently and nothing here rests on a guess.
 use ArmM.Base.List
 from Peripherals.Machine use Machine
 from Peripherals.Words use only_if
@@ -17,7 +17,7 @@ from std.Path use refl, ◌≡◌
 pub data Source : Type 0 where
   slow : Source  -- the low-power oscillator, some 32 kHz
   reference : Source  -- clk_ref, which the crystal drives
-  pin : Source  -- a thousand pulses a second on a pin, which isn't modelled yet
+  pin : Source  -- pulses on a pin, which the oscillator samples: GPIO 12, 20, 14 or 22
 
 abbrev pub same : Source → Source → Bool
 same a b = elim a [
@@ -71,8 +71,8 @@ initial = record {
   left = slow_period;
 }
 
--- How long a tick of the clock that drives it takes now. The pin gives a tick of its own, so there
--- is nothing to divide, which no sound period can say: a cycle on the pin stops the model instead.
+-- How long a tick of the clock that drives it takes now, in 65536ths of a cycle. A pin pulses once a
+-- tick, so there is nothing to divide and the number here is never asked of it.
 abbrev pub period : Source → Timer → ℕ
 period k s = elim k [ slow ↦ s.slow_divisor | reference ↦ s.reference_divisor | pin ↦ one ]
 
@@ -89,21 +89,43 @@ tick s =
 
 -- ## One cycle of the clock that drives it
 
--- A source that has been asked for takes over with a tick of the old one, and its own first tick
--- comes up to two of its cycles late.
-unfoldable pub taken : (noise : ℕ) → Timer → Timer
-taken noise s =
-    cond (same s.asked s.source) (record s { left = (Pace.next (pace s)).left })
-      (record s { source = s.asked; left = period s.asked s + one * (noise % 3) })
+-- The oscillator samples the pin, and a falling edge of what it sees is a tick.
+abbrev pub falls : (was now : Bool) → Bool
+falls was now = was && not now
 
--- `none` where nobody has said what happens: on the pin, or with the correction by a pulse each
--- second, which two places of the datasheet tell differently.
-unfoldable pub cycle : (noise : ℕ) → Timer → Option Timer
+-- Whether the cycle that comes is a tick: on the pin, a falling edge of it; otherwise what the
+-- divider has counted down to. `s` already shows what the pin has just been sampled at.
+abbrev pub beats : (was : Bool) → Timer → Bool
+beats was s = cond (same s.source Source.pin) (falls was s.level) (Pace.due (pace s))
+
+-- What a cycle takes off the divider, which a pin has none of.
+abbrev pub divided : Timer → Timer
+divided s = cond (same s.source Source.pin) s (record s { left = (Pace.next (pace s)).left })
+
+-- A source that has been asked for takes over with a tick of the old one, and its own first tick
+-- comes up to two of its cycles late. A pin takes over at once, since the oscillator has only to
+-- begin sampling it, and it may come in part way through a pulse, which may cost a tick.
+unfoldable pub taken : (noise : ℕ) (beat : Bool) → Timer → Timer
+taken noise beat s = cond (same s.asked s.source) (divided s) (
+    cond (same s.asked Source.pin) (cond (List.has noise 1) (tick (onto s)) (onto s)) (
+      cond beat (record s { source = s.asked; left = period s.asked s + one * (noise % 3) })
+        (divided s)))
+  where
+    onto : Timer → Timer
+    onto t = record t { source = t.asked }
+
+-- `none` where nobody has said what happens: the correction by a pulse each second, which two places
+-- of the datasheet tell differently.
+unfoldable pub cycle : (noise : ℕ) (level : Bool) → Timer → Option Timer
 unfolding tick taken
-cycle noise s = cond (s.second || same s.source Source.pin || same s.asked Source.pin) none (
-    cond s.clearing (some (record s { time = s.start; clearing = false; left = period s.source s }))
-      (cond (not s.running) (some s)
-        (some (cond (Pace.due (pace s)) (taken noise (tick s)) (taken noise s)))))
+cycle noise level s0 =
+    let was : Bool = s0.level in
+    let s : Timer = record s0 { level = level } in
+    cond s.second none (
+      cond s.clearing
+        (some (record s { time = s.start; clearing = false; left = period s.source s }))
+        (cond (not s.running) (some s)
+          (some (cond (beats was s) (taken noise true (tick s)) (taken noise false s)))))
 
 -- ## Orders
 
@@ -147,13 +169,18 @@ obey noise o s = elim o [
         | reference ↦ record s { reference_divisor = d }
         | pin ↦ s
       ]))
-  -- The pin and the correction by a pulse each second aren't modelled yet.
-  | Order.choose which sync ↦
-      only_if (not sync && not (same which Source.pin)) (some (record s { asked = which }))
+  -- The correction by a pulse each second isn't modelled: two places of the datasheet differ on
+  -- whether the bit that asks for it clears itself, which decides whether the count is pulled
+  -- straight once or at every second, so a program that asks for it stops the model.
+  | Order.choose which sync ↦ only_if (not sync) (some (record s { asked = which }))
 ]
 
 -- ## The machine
 
+-- What the bits of its own `noise` pick among, which whoever wires it up has to hand it: of a cycle,
+-- bit 1 is the millisecond that taking a pin over may cost and the low two bits how late a new
+-- source begins, which never both apply; of an order, bit 0 is whether an alarm armed on a time that
+-- has gone by rings at once.
 pub data Input : Type 0 where
   -- A cycle of whichever clock drives it, with what the chosen pin shows. The oscillator runs even
   -- when clk_ref doesn't, so on the chip this hangs on a bit of noise that may come at any time.
@@ -163,7 +190,7 @@ pub data Input : Type 0 where
 unfoldable pub step : Input → Timer → Option Timer
 unfolding cycle obey
 step i s = elim i [
-  | Input.passes noise level ↦ cycle noise (record s { level = level })
+  | Input.passes noise level ↦ cycle noise level s
   | Input.order noise o ↦ obey noise o s
 ]
 
@@ -176,6 +203,42 @@ machine = record {
   step = step;
   output = λ s. s.rang;
 }
+
+-- ## The pin
+
+-- Set to run on the pin, with no other source asked for, nothing to clear and no correction by a
+-- pulse each second. The rest of the state is as it was.
+abbrev pub on_pin : Timer → Timer
+on_pin s = record s {
+  running = true;
+  clearing = false;
+  second = false;
+  source = Source.pin;
+  asked = Source.pin;
+}
+
+abbrev pub seen : Bool → Timer → Timer
+seen level s = record s { level = level }
+
+-- A cycle of the oscillator that samples the pin, and what it does: the millisecond goes up by one
+-- exactly when the level it sees has fallen, whatever the open choices are.
+pub pin_ticks : (noise : ℕ) (level : Bool) (s : Timer)
+    → cycle noise level (on_pin s)
+      ≡ some (cond (falls s.level level) (tick (seen level (on_pin s))) (seen level (on_pin s)))
+unfolding cycle
+pin_ticks noise level s = refl
+
+-- The two halves of it, to use: a cycle that is not a falling edge leaves everything but the level
+-- alone, and one that is adds a millisecond and nothing else.
+pub pin_waits : (noise : ℕ) (level : Bool) (s : Timer)
+    → falls s.level level ≡ false
+    → cycle noise level (on_pin s) ≡ some (seen level (on_pin s))
+pin_waits noise level s quiet = rw quiet at (pin_ticks noise level s)
+
+pub pin_counts : (noise : ℕ) (level : Bool) (s : Timer)
+    → falls s.level level ≡ true
+    → cycle noise level (on_pin s) ≡ some (tick (seen level (on_pin s)))
+pin_counts noise level s fell = rw fell at (pin_ticks noise level s)
 
 -- ## The alarm
 

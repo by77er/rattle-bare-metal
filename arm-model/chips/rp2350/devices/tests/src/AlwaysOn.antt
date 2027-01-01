@@ -1,0 +1,75 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Entry points for running the always-on timer's machine alone. It has no registers yet (6.4), so
+-- the orders go in as the machine takes them, and `known` falls to 0 once one of them, or a cycle,
+-- has stopped the model.
+from Prim.Native.Nat use ℕ
+use RP2350Devices.Machines.AlwaysOn.Timer
+from RP2350Devices.Machines.AlwaysOn.Timer use Input, Order, Source, Timer
+from native.Bool use eqb
+from std.Bool use Bool, cond
+from std.Option use Option, none, some
+
+pub record State : Type 0 where
+  pub timer : Option Timer
+
+abbrev yes : Bool → ℕ
+yes b = cond b 1 0
+
+-- 0 the oscillator, 1 clk_ref, 2 the pin.
+abbrev source_of : ℕ → Source
+source_of k = cond (eqb k 1) Source.reference (cond (eqb k 2) Source.pin Source.slow)
+
+abbrev number_of : Source → ℕ
+number_of k = elim k [ Source.slow ↦ 0 | Source.reference ↦ 1 | Source.pin ↦ 2 ]
+
+abbrev order_of : (what a b : ℕ) → Order
+order_of what a b = cond (eqb what 0) (Order.run (eqb a 1)) (
+    cond (eqb what 1) Order.clear (
+      cond (eqb what 2) (Order.write_time a) (
+        cond (eqb what 3) (Order.write_alarm a) (
+          cond (eqb what 4) (Order.arm (eqb a 1)) (
+            cond (eqb what 5) Order.forget (
+              cond (eqb what 6) (Order.divide (source_of a) b)
+                (Order.choose (source_of a) (eqb b 1))))))))
+
+-- What to look at: 0 the time, 1 what is left until the next tick, 2 whether the alarm has rung,
+-- 3 whether it runs, 4 the source in use, 5 whether the alarm is on, 6 the source asked for, 7 the
+-- time a start loads, 8 the alarm's time, 9 the pin's last level, 10 and 11 the two divisors, and
+-- anything else whether a clear is waiting.
+abbrev look_at : ℕ → Timer → ℕ
+look_at which x = cond (eqb which 0) x.time (
+    cond (eqb which 1) x.left (
+      cond (eqb which 2) (yes x.rang) (
+        cond (eqb which 3) (yes x.running) (
+          cond (eqb which 4) (number_of x.source) (
+            cond (eqb which 5) (yes x.armed) (
+              cond (eqb which 6) (number_of x.asked) (
+                cond (eqb which 7) x.start (
+                  cond (eqb which 8) x.alarm (
+                    cond (eqb which 9) (yes x.level) (
+                      cond (eqb which 10) x.slow_divisor
+                        (cond (eqb which 11) x.reference_divisor (yes x.clearing))))))))))))
+
+pub record Entry : Type 0 where
+  pub initial : State
+  -- A cycle of the clock that drives it, with what the chosen pin shows.
+  pub passes : (noise level : ℕ) → State → State
+  pub order : (noise what a b : ℕ) → State → State
+  pub known : State → ℕ
+  pub look : (which : ℕ) → State → ℕ
+
+pub entry : Entry
+entry = record {
+  initial = record { timer = some Timer.initial };
+  passes = λ noise level s. record {
+    timer = elim s.timer [ none ↦ none | some x ↦ Timer.step (Input.passes noise (eqb level 1)) x ];
+  };
+  order = λ noise what a b s. record {
+    timer = elim s.timer [
+      | none ↦ none
+      | some x ↦ Timer.step (Input.order noise (order_of what a b)) x
+    ];
+  };
+  known = λ s. elim s.timer [ none ↦ 0 | some _ ↦ 1 ];
+  look = λ which s. elim s.timer [ none ↦ 0 | some x ↦ look_at which x ];
+}

@@ -16,7 +16,7 @@ Model **every device of the RP2350 except its RISC-V cores**, with nothing left 
 
 ## What is done
 
-All of it is on `main`, and everything passes: 1058 declarations in `src`, 461 in `hello`, 29 in `tests`, 330 in `peripherals`, and 325 in `lowering/rp2350`, which builds on this. What each theorem says is in [`README.md`](README.md).
+All of it is on `main`, and everything passes: 1066 declarations in `src`, 461 in `hello`, 37 in `tests`, 330 in `peripherals`, and 325 in `lowering/rp2350`, which builds on this. What each theorem says is in [`README.md`](README.md).
 
 | Device | State machine | Registers | Proved | Version |
 |---|---|---|---|---|
@@ -38,13 +38,14 @@ The watchdog is done and connected: machine, registers, `tests/watchdog.js`, and
 The **always-on timer** has its machine, in `src/Machines/AlwaysOn`, and no registers. It follows the design in ["Design: the always-on timer"](#design-the-always-on-timer) at the end of this file, which is still the brief for the rest of it. What is there:
 
 - `Pace.antt`: cycles of the source clock become ticks of a millisecond, by counting a whole cycle down and a period back up in 65536ths, so that no fraction is lost. `no_drift` and `steady` are the theorems that the count never parts from the clock by a whole period, however long it runs.
-- `Timer.antt`: the state as the design lists it, the millisecond, one cycle of the clock that drives it, the orders, and `not_yet` — an alarm that is on and still ahead has either rung or is ahead yet, however many milliseconds go by.
+- `Timer.antt`: the state as the design lists it, the millisecond, one cycle of whichever clock drives it, the three sources, the orders, and two theorems. `not_yet`: an alarm that is on and still ahead has either rung or is ahead yet, however many milliseconds go by. `pin_ticks`: on a pin, which the oscillator samples, the millisecond goes up by one exactly when the level it sees has fallen, and nothing else changes, whatever the open choices are.
+- `tests/src/AlwaysOn.antt` with [`tests/alwayson.js`](tests/alwayson.js): 14 cases through the machine, cycle by cycle, since there are no registers to go through yet.
 
 What is left there, in order:
 
-1. The **registers** (6.4). The layout isn't in this file: read it off the datasheet before writing `src/Registers/AlwaysOn.antt`. The reset values of the two divisors (`slow_period` and `reference_period` in `Timer.antt`, 32.768 and 12000.0) were taken from the design note, not read, and have to be checked there too.
-2. **The pin as a source** (GPIO 12, 20, 14 or 22, falling edges that the oscillator samples) and **the correction by a pulse each second**. Both stop the model now: `cycle` gives `none` for them and `obey` refuses the orders that ask for them, so nothing rests on a guess. The design says what they do.
-3. Then connect it as ["Adding a device, step by step"](#adding-a-device-step-by-step) says, with a bit of `noise` for the cycle of the oscillator, which runs when clk_ref doesn't, and interrupt 45.
+1. The **registers** (6.4). The layout isn't in this file: read it off the datasheet before writing `src/Registers/AlwaysOn.antt`. The reset values of the two divisors (`slow_period` and `reference_period` in `Timer.antt`, 32.768 and 12000.0) were taken from the design note, not read, and have to be checked there too. So was the rest of the machine, which the design note describes in full; a reading of 12.10 should check it over.
+2. **The correction by a pulse each second**, which stops the model: `obey` refuses `Order.choose` with the sync asked for. Two places of the datasheet differ on whether the bit that asks for it clears itself, and so on whether the count is pulled straight once or at every second, which is a difference in what it counts, not only in what a read of the bit gives. Settle that against the datasheet before modelling it. The design says the rest: the count waits at a full second for the pulse, or runs fast to it, and whether it waits just before or just after the step is open, so that part is a bit of `noise`.
+3. Then connect it as ["Adding a device, step by step"](#adding-a-device-step-by-step) says, with a bit of `noise` for the cycle of the oscillator, which runs when clk_ref doesn't, and interrupt 45. The bits of the machine's own `noise`, which the wiring has to hand it, are listed above `Input` in `Timer.antt`. The pin is GPIO 12, 20, 14 or 22, so `Devices.signals` has to bring the level of the chosen one in.
 
 **The one thing to do next:** the always-on timer's registers, step 1 above.
 
@@ -132,7 +133,7 @@ tools/check-all.sh
 tools/check-all.sh --no-cache     # the verdict that counts, because AnTT trusts its cache
 
 ./build.sh                        # check, then compile the chip and the tests to JavaScript in out/
-for t in pio pwm dma spi i2c adc watchdog; do node tests/$t.js 5 & done; wait
+for t in pio pwm dma spi i2c adc watchdog alwayson; do node tests/$t.js 5 & done; wait
 examples/build.sh                 # with clang, ld.lld and llvm-objcopy
 git checkout hello/src/Image.antt # which that writes, and another LLVM may write differently
 ```

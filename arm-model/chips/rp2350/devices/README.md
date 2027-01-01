@@ -113,14 +113,17 @@ Which blocks a watchdog that fires would reset is set outside it, in `RESETS.WDS
 
 ## The always-on timer, so far
 
-[`Machines/AlwaysOn`](src/Machines/AlwaysOn) has the clock of 64 bits that counts milliseconds off the low-power oscillator or off clk_ref, with one alarm. It has no registers yet, so nothing on the chip reaches it; [the handoff](HANDOFF.md#what-is-in-progress) says what is left.
+[`Machines/AlwaysOn`](src/Machines/AlwaysOn) has the clock of 64 bits that counts milliseconds off the low-power oscillator, off clk_ref or off a pin, with one alarm. It has no registers yet, so nothing on the chip reaches it; [the handoff](HANDOFF.md#what-is-in-progress) says what is left.
 
 **Proved:**
 
 - [`Pace.no_drift`](src/Machines/AlwaysOn/Pace.antt): a tick takes a period counted in 65536ths of a cycle, and every cycle takes a whole one off while every tick puts a period back, so no fraction is ever rounded away. After any number of cycles the ticks and the cycles stand for the same time to the exact 65536th, and by `steady` they never part by a whole period.
 - [`Timer.not_yet`](src/Machines/AlwaysOn/Timer.antt): an alarm that is on and whose time is still ahead has, after any number of milliseconds, either rung or its time still ahead.
+- [`Timer.pin_ticks`](src/Machines/AlwaysOn/Timer.antt): on a pin, which the oscillator samples, the millisecond goes up by one exactly when the level it sees has fallen, and nothing else about the timer changes, whatever the open choices are. `pin_waits` and `pin_counts` are its two halves.
 
-The pin as a source and the correction by a pulse each second stop the model, so that nothing rests on a guess about them.
+The correction by a pulse each second stops the model, so that nothing rests on a guess about it: two places of the datasheet differ on whether the bit that asks for it clears itself, and so on whether the count is pulled straight once or at every second.
+
+**Tested:** [`tests/alwayson.js`](tests/alwayson.js) runs 14 cases through the machine, cycle by cycle.
 
 ## The first program, and what is proved of it
 
@@ -161,6 +164,7 @@ node tests/spi.js 20
 node tests/i2c.js 5
 node tests/adc.js 20
 node tests/watchdog.js 20
+node tests/alwayson.js 20
 BY_CYCLE=1 node tests/run.js out/pio.bin 1 12 0    # after examples/build.sh
 DMA=1 BY_CYCLE=1 node tests/run.js out/dma.bin 1 12 0
 MOVES=60000 DMA=1 BY_CYCLE=1 node tests/run.js out/pwm.bin 1 1 99
