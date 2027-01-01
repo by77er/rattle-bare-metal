@@ -15,15 +15,18 @@
 -- moment it has observed anywhere. A read looks at any moment from its position on, so it may miss what
 -- it has not yet observed.
 --
--- Two things put moments back in order. A barrier puts `most` into `frontier`, so that afterwards no
+-- Three things put moments back in order. A barrier puts `most` into `frontier`, so that afterwards no
 -- access of that processor can see anything older than what it had already observed, at any address at
 -- all. And a store-release carries what its processor had observed, which a load-acquire that reads it
 -- takes into its own `frontier`: that is how one processor hands another everything it had seen, and it
 -- is what makes message passing work.
 --
--- `ArmM.Laws.Weak` proves what this comes to. What is still missing is in `docs/SCOPE.md`: address
--- dependencies, a board that serves requests against this in place of one tree, and the proof over lists
--- of choices that every run of `ArmM.World.Board` is a run of this too.
+-- The third is an address dependency, which orders one access after the read its address came from.
+-- See below, under *Address dependencies*.
+--
+-- `ArmM.Laws.Weak` proves what this comes to. What is still missing is in `docs/SCOPE.md`: a board that
+-- serves requests against this in place of one tree, and the proof over lists of choices that every run
+-- of `ArmM.World.Board` is a run of this too.
 from Prim.Native.Nat use suc, zero, max, ℕ, ◌-◌, ◌%◌, ◌+◌
 use ArmM.World.Store
 from ArmM.World.Store use Tree
@@ -48,6 +51,14 @@ pub record Memory : Type 0 where
   pub start : Tree
   pub writes : List Write
   pub now : ℕ
+
+-- Memory before anything is written. The first write is stamped one, not zero, so that a processor
+-- which has observed nothing has really observed nothing: its position is zero, and what it reads at
+-- moment zero is what the address held at the start. Were the first write stamped zero instead, no
+-- observer could ever look before it, and at that one write the memory would promise more than the
+-- architecture does.
+abbrev pub blank : Tree → Memory
+blank t = record { start = t; writes = []; now = suc zero }
 
 -- The coherence order of `a`, newest first.
 unfoldable pub order : (a : ℕ) → List Write → List Write
@@ -96,24 +107,29 @@ fresh = record { frontier = zero; ahead = Tree.blank; most = zero }
 abbrev pub position : View → (a : ℕ) → ℕ
 position v a = max v.frontier (Store.get Store.depth v.ahead a)
 
--- The moment a read looks at: any from its position to the newest write, since nothing here orders it
--- against what it has not observed. `luck` settles which, as the architecture leaves it open.
+-- The moment an access looks at, given the oldest moment it may: any from there to the newest write,
+-- since nothing else orders it against what it has not observed. `luck` settles which, as the
+-- architecture leaves it open.
+abbrev pub from_moment : Memory → (from luck : ℕ) → ℕ
+from_moment m from luck = from + luck % suc (m.now - from)
+
 abbrev pub looks_at : Memory → View → (a luck : ℕ) → ℕ
-looks_at m v a luck =
-    let from : ℕ = position v a in
-    from + luck % suc (m.now - from)
+looks_at m v a luck = from_moment m (position v a) luck
 
 abbrev pub looked : View → (a s : ℕ) → View
 looked v a s = record v { ahead = Store.set Store.depth v.ahead a s; most = max v.most s }
 
--- `ordered` is `Access.ordered`: a load-acquire also takes in everything the write it reads carries.
-abbrev pub reads : Memory → View → (a luck : ℕ) → (ordered : Bool) → ℕ × View
-reads m v a luck ordered =
-    let s : ℕ = looks_at m v a luck in
+-- A read at a moment already settled: what the address held then, and the view it leaves. `ordered` is
+-- `Access.ordered`: a load-acquire also takes in everything the write it reads carries.
+abbrev pub read_at : Memory → View → (a s : ℕ) → (ordered : Bool) → ℕ × View
+read_at m v a s ordered =
     (held m a s,
      record (looked v a s) {
        frontier = cond ordered (max v.frontier (carried m a s)) v.frontier;
      })
+
+abbrev pub reads : Memory → View → (a luck : ℕ) → (ordered : Bool) → ℕ × View
+reads m v a luck ordered = read_at m v a (looks_at m v a luck) ordered
 
 -- A write takes the next moment, and its own processor has then observed it. A store-release carries
 -- everything that processor had observed, itself included.
@@ -132,6 +148,32 @@ written m v p a value ordered =
 -- observed becomes what it is committed to at every address.
 abbrev pub barrier : View → View
 barrier v = record v { frontier = max v.frontier v.most }
+
+-- ## Address dependencies
+
+-- An address dependency runs from a read to an access whose address was worked out from the value that
+-- read returned, and it orders the two (DDI 0553, B7.2). Whether one exists is a property of the
+-- program, not of memory: it asks whether a value reached an address through the instructions in
+-- between, which only whatever drives this can answer. So memory offers the ordering and is told when
+-- to apply it. `from` is the moment the read the address came from looked at, and zero where there is
+-- no dependency at all.
+--
+-- The ordering reaches that one access and no further. Putting `from` into the view's `frontier` would
+-- make it a barrier, which an address dependency is not: an access after it with no dependency of its
+-- own is as free as it was before. `ArmM.Laws.Weak` proves both halves -- that the dependent access
+-- cannot look early, and that nothing after it is held back.
+
+-- The oldest moment a dependent access may look at: its own position, or the moment the read its
+-- address came from looked at, whichever is later.
+abbrev pub position_after : View → (from a : ℕ) → ℕ
+position_after v from a = max from (position v a)
+
+abbrev pub looks_at_after : Memory → View → (from a luck : ℕ) → ℕ
+looks_at_after m v from a luck = from_moment m (position_after v from a) luck
+
+-- A read whose address came from a read that looked at `from`.
+abbrev pub depends : Memory → View → (from a luck : ℕ) → (ordered : Bool) → ℕ × View
+depends m v from a luck ordered = read_at m v a (looks_at_after m v from a luck) ordered
 
 -- ## The one memory that `ArmM.World.Board` keeps
 

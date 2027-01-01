@@ -22,6 +22,12 @@ AnTT checks each of these, with no axiom. They are statements about the model, n
 | `barrier-position`, `barrier-looks_at` | After a barrier, a read at any address looks at a moment no earlier than everything that processor had observed anywhere before it. |
 | `carried-written`, `acquire-position` | A store-release carries everything its processor had observed, and a load-acquire that reads a write takes what it carries into its own frontier, which holds at every address. |
 | `message_passing` | The MP litmus test, as far as memory alone settles it: a processor that takes a store-release with a load-acquire cannot then miss, at any address, a write the releasing processor made before the release. |
+| `above-order`, `by_stamp-none`, `held-above` | By a moment that every write came in after, memory has taken in none of them, so an address then holds what it held at the start. The other side of `held-now`: a processor that has observed nothing really may see nothing. |
+| `newest_by-written_other`, `held-written_other` | A write at one address leaves the coherence order of every other address as it was. |
+| `depends-not_early` | An access whose address came from a read never looks at a moment before that read did. That is the whole of what an address dependency orders (DDI 0553, B7.2). |
+| `depends-frontier`, `depends-position_other` | And it reaches that one access and no further: a plain dependent read leaves its processor's position at every other address exactly as free as it was, so an address dependency is not a barrier. |
+| `message_passing_by_address` | MP carried by an address dependency instead of a barrier pair: one processor writes a word and then publishes a pointer to it, another reads the pointer and reads through it, every access is plain, and the dependency alone is what makes the second read see the word. |
+| `message_passing-no_order` | The same two writes go wrong for a reader with no barrier and no dependency: its position at the word has not moved, so it may look at moment zero and find what the word held at the start. MP without ordering fails, exactly as the architecture allows it to. |
 | **Programs that make requests**, `ArmM.Laws.Logic` | |
 | `after`, `weaken`, `unless_fault`, `unless_stuck`, `either` | Rules for showing that every request of a program fits a condition, and that its result does. |
 | **Security**, `ArmM.Laws.Security` | |

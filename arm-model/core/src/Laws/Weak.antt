@@ -1,15 +1,16 @@
 -- SPDX-License-Identifier: Apache-2.0
 -- What the weak memory of `ArmM.World.Weak` comes to: it allows what the board's one memory does, a
--- processor reads back its own last write, a view never goes back, a barrier is a barrier, and a
--- store-release taken by a load-acquire hands over everything its processor had observed.
-from Prim.Native.Nat use zero, max, ℕ, ◌<◌, ◌≤◌, ◌^◌
+-- processor reads back its own last write, a view never goes back, a barrier is a barrier, a
+-- store-release taken by a load-acquire hands over everything its processor had observed, and an
+-- address dependency orders the access that depends on it and nothing else.
+from Prim.Native.Nat use suc, zero, max, ℕ, ◌-◌, ◌+◌, ◌<◌, ◌≤◌, ◌^◌
 use ArmM.World.Store
 from ArmM.World.Store use Tree
 from ArmM.World.Weak use Memory, View, Write
 use ArmM.World.Weak
-from ArmM.Laws.Store use get-set, get-set_other
+from ArmM.Laws.Store use get-blank, get-set, get-set_other
 from native.Bool use eqb, eqb-eq-false_iff, eqb-eq-true_iff, leb, leb-eq-false_iff, leb-eq-true_iff
-from native.Nat use le-max_left, le-max_right, max-eq_right
+from native.Nat use add-zero, le-max_left, le-max_right, max-eq_right, zero-max, zero-mod
 from std.Bool use Bool, cond, false, true
 from std.List use List, [], ◌∷◌
 from std.Option use none, some
@@ -25,6 +26,11 @@ pub data Addressed : List Write → Type 0 where
 pub data Below : ℕ → List Write → Type 0 where
   none_yet : {s : ℕ} → Below s []
   and_then : {s : ℕ} {w : Write} {rest : List Write} → w.at ≤ s → Below s rest → Below s (w ∷ rest)
+
+-- Every write came in after the moment `s`, so by `s` memory had taken none of them in.
+pub data Above : ℕ → List Write → Type 0 where
+  nothing_yet : {s : ℕ} → Above s []
+  later : {s : ℕ} {w : Write} {rest : List Write} → s < w.at → Above s rest → Above s (w ∷ rest)
 
 -- The newest value of `a`, as a list of its writes gives it.
 abbrev newest : Tree → (a : ℕ) → List Write → ℕ
@@ -82,6 +88,31 @@ by_stamp-all s (w ∷ rest) (and_then hw others) = go (by_stamp-all s rest other
     go again true e = ap (λ l. w ∷ l) again
     go again false e = absurd (omega ((leb-eq-false_iff w.at s).0 e, hw))
 
+-- Keeping only one address's writes keeps them all later than the same moment.
+pub above-order : (s a : ℕ) (l : List Write) → Above s l → Above s (Weak.order a l)
+unfolding Weak.order
+above-order s a [] above = nothing_yet
+above-order s a (w ∷ rest) (later hw others) =
+    go (above-order s a rest others) (eqb w.address a) refl
+  where
+    Goal : Bool → Type 0
+    Goal b = Above s (cond b (w ∷ Weak.order a rest) (Weak.order a rest))
+    go : Above s (Weak.order a rest) → (b : Bool) → eqb w.address a ≡ b → Goal b
+    go again true e = later hw again
+    go again false e = again
+
+-- By a moment that every write came in after, memory had taken in none of them.
+pub by_stamp-none : (s : ℕ) (l : List Write) → Above s l → Weak.by_stamp s l ≡ []
+unfolding Weak.by_stamp
+by_stamp-none s [] above = refl
+by_stamp-none s (w ∷ rest) (later hw others) = go (by_stamp-none s rest others) (leb w.at s) refl
+  where
+    Goal : Bool → Type 0
+    Goal b = cond b (w ∷ Weak.by_stamp s rest) (Weak.by_stamp s rest) ≡ []
+    go : (Weak.by_stamp s rest ≡ []) → (b : Bool) → leb w.at s ≡ b → Goal b
+    go again true e = absurd (omega ((leb-eq-true_iff w.at s).0 e, hw))
+    go again false e = again
+
 -- A processor that looks at the present moment reads what the board's one memory holds. It is the first
 -- step towards showing that the weak memory allows every run of the present board.
 pub held-now : (m : Memory) (a : ℕ) → a < 2 ^ Store.depth → Addressed m.writes → Below m.now m.writes
@@ -90,6 +121,16 @@ held-now m a ha all below =
     ap (λ l. newest m.start a l)
         (by_stamp-all m.now (Weak.order a m.writes) (below-order m.now a m.writes below))
       ∙ sym (get-fold m.start m.writes a ha all)
+
+-- Before any of memory's writes came in, an address holds what it held at the start. This is the other
+-- side of `held-now`: a processor that has observed nothing really may see nothing, which is what keeps
+-- this memory from promising more than the architecture does.
+pub held-above : (m : Memory) (a s : ℕ) → Above s m.writes
+    → Weak.held m a s ≡ Store.get Store.depth m.start a
+unfolding Store.get Weak.first
+held-above m a s above =
+    ap (λ l. Weak.value_of m.start a (Weak.first l))
+      (by_stamp-none s (Weak.order a m.writes) (above-order s a m.writes above))
 
 -- ## A processor and its own writes
 
@@ -120,6 +161,26 @@ pub held-written : (m : Memory) (v : View) (p a value s : ℕ) (ordered : Bool) 
     → Weak.held (Weak.written m v p a value ordered).0 a s ≡ value
 held-written m v p a value s ordered hs =
     ap (Weak.value_of m.start a) (newest_by-written m v p a value s ordered hs)
+
+-- A write at one address leaves the coherence order of every other address as it was.
+pub newest_by-written_other : (m : Memory) (v : View) (p a value b s : ℕ) (ordered : Bool)
+    → eqb a b ≡ false
+    → Weak.newest_by (Weak.written m v p a value ordered).0 b s ≡ Weak.newest_by m b s
+unfolding Weak.order
+newest_by-written_other m v p a value b s ordered elsewhere =
+    ap (λ c. Weak.first (Weak.by_stamp s (cond c (w ∷ older) older))) elsewhere
+  where
+    w : Write
+    w = record { address = a; value = value; by = p; at = m.now;
+                 carries = cond ordered (max v.most m.now) zero }
+    older : List Write
+    older = Weak.order b m.writes
+
+pub held-written_other : (m : Memory) (v : View) (p a value b s : ℕ) (ordered : Bool)
+    → eqb a b ≡ false
+    → Weak.held (Weak.written m v p a value ordered).0 b s ≡ Weak.held m b s
+held-written_other m v p a value b s ordered elsewhere =
+    ap (Weak.value_of m.start b) (newest_by-written_other m v p a value b s ordered elsewhere)
 
 -- A store-release carries everything its processor had observed, so whoever takes it misses none of it.
 pub carried-written : (m : Memory) (v : View) (p a value s : ℕ) → m.now ≤ s
@@ -199,3 +260,108 @@ message_passing m writer reader p a value b luck saw =
   where
     handed : Memory
     handed = (Weak.written m writer p a value true).0
+
+-- ## Address dependencies
+
+-- A dependent access never looks before the read its address came from: that is the whole of what an
+-- address dependency orders (DDI 0553, B7.2).
+pub depends-not_early : (m : Memory) (v : View) (from a luck : ℕ)
+    → from ≤ Weak.looks_at_after m v from a luck
+depends-not_early m v from a luck = omega (le-max_left from (Weak.position v a))
+
+-- And it reaches that one access and no further. A plain dependent read leaves the frontier where it
+-- was, and leaves its processor's position at every other address exactly where it was: an access after
+-- it with no dependency of its own is left as free as it had been. An address dependency is not a
+-- barrier, and a rule that made it one would forbid runs the architecture allows, which would make
+-- every proof resting on this memory unsound.
+pub depends-frontier : (m : Memory) (v : View) (from a luck : ℕ)
+    → (Weak.depends m v from a luck false).1.frontier ≡ v.frontier
+depends-frontier m v from a luck = refl
+
+pub depends-position_other : (m : Memory) (v : View) (from a b luck : ℕ)
+    → a < 2 ^ Store.depth → b < 2 ^ Store.depth → eqb a b ≡ false
+    → Weak.position (Weak.depends m v from a luck false).1 b ≡ Weak.position v b
+depends-position_other m v from a b luck ha hb elsewhere =
+    ap (max v.frontier)
+      (get-set_other Store.depth v.ahead a b (Weak.looks_at_after m v from a luck) ha hb
+        ((eqb-eq-false_iff a b).0 elsewhere))
+
+-- ## Publishing a pointer
+
+-- The memory after a processor writes a word and then writes a pointer to it, both of them plain writes
+-- with no barrier between them.
+abbrev pub published : Memory → View → (p word value pointer : ℕ) → Memory
+published m v p word value pointer =
+    (Weak.written (Weak.written m v p word value false).0
+       (Weak.written m v p word value false).1 p pointer word false).0
+
+-- Message passing carried by an address dependency instead of a barrier pair. One processor writes the
+-- word, then publishes a pointer to it; another reads the pointer and reads through what it read. Every
+-- access is plain and there is no barrier anywhere: the address dependency alone is what makes the
+-- second read see the word. It is why publishing a pointer needs nothing of the reader but the
+-- dependency it already has.
+pub message_passing_by_address : (m : Memory) (writer reader : View)
+    (p word value pointer luck_p luck_w : ℕ) → eqb pointer word ≡ false
+    → suc m.now ≤ Weak.looks_at (published m writer p word value pointer) reader pointer luck_p
+    → (Weak.depends (published m writer p word value pointer)
+          (Weak.reads (published m writer p word value pointer) reader pointer luck_p false).1
+          (Weak.looks_at (published m writer p word value pointer) reader pointer luck_p)
+          word luck_w false).0
+      ≡ value
+message_passing_by_address m writer reader p word value pointer luck_p luck_w elsewhere saw =
+    held-written_other after mid p pointer word word moment false elsewhere
+      ∙ held-written m writer p word value moment false
+          (omega (saw, depends-not_early both seen first_moment word luck_w))
+  where
+    after : Memory
+    after = (Weak.written m writer p word value false).0
+    mid : View
+    mid = (Weak.written m writer p word value false).1
+    both : Memory
+    both = published m writer p word value pointer
+    first_moment : ℕ
+    first_moment = Weak.looks_at both reader pointer luck_p
+    seen : View
+    seen = (Weak.reads both reader pointer luck_p false).1
+    moment : ℕ
+    moment = Weak.looks_at_after both seen first_moment word luck_w
+
+-- At the oldest moment it may look at, luck zero, an access looks at nothing later.
+looks_at-zero : (m : Memory) → Weak.from_moment m zero zero ≡ zero
+looks_at-zero m = ap (λ k. zero + k) (zero-mod (suc (m.now - zero))) ∙ add-zero zero
+
+-- And the dependency is what does the work. Take the same two writes, and a reader that has observed
+-- nothing and reads the pointer plainly -- seeing the write, since `saw` says its moment is past it --
+-- and then reads the word plainly too, with no dependency between the two reads. Its position at the
+-- word has not moved, because a plain read commits it at the address it read and nowhere else, so with
+-- luck zero it looks at moment zero and finds what the word held at the start. Message passing without
+-- either a barrier or a dependency fails here, exactly as the architecture allows it to. Stamps start
+-- at one -- see `ArmM.World.Weak.blank` -- which is what `zero < m.now` asks for.
+pub message_passing-no_order : (m : Memory) (writer : View) (p word value pointer luck_p : ℕ)
+    → word < 2 ^ Store.depth → pointer < 2 ^ Store.depth → eqb pointer word ≡ false
+    → Above zero m.writes → zero < m.now
+    → suc m.now ≤ Weak.looks_at (published m writer p word value pointer) Weak.fresh pointer luck_p
+    → (Weak.reads (published m writer p word value pointer)
+          (Weak.reads (published m writer p word value pointer) Weak.fresh pointer luck_p false).1
+          word zero false).0
+      ≡ Store.get Store.depth m.start word
+message_passing-no_order m writer p word value pointer luck_p hw hp elsewhere above here saw =
+    ap (Weak.held both word) at_zero ∙ held-above both word zero all_later
+  where
+    both : Memory
+    both = published m writer p word value pointer
+    first_moment : ℕ
+    first_moment = Weak.looks_at both Weak.fresh pointer luck_p
+    seen : View
+    seen = (Weak.reads both Weak.fresh pointer luck_p false).1
+    at_word : Store.get Store.depth seen.ahead word ≡ zero
+    at_word =
+        get-set_other Store.depth Tree.blank pointer word first_moment hp hw
+            ((eqb-eq-false_iff pointer word).0 elsewhere)
+          ∙ get-blank Store.depth word
+    floor : Weak.position seen word ≡ zero
+    floor = zero-max (Store.get Store.depth seen.ahead word) ∙ at_word
+    at_zero : Weak.looks_at both seen word zero ≡ zero
+    at_zero = ap (λ k. Weak.from_moment both k zero) floor ∙ looks_at-zero both
+    all_later : Above zero both.writes
+    all_later = later (omega here) (later here above)
