@@ -88,7 +88,7 @@ pair_instr p d m =
 top_bits : (k j : ℕ) → ℕ → Known
 top_bits k j value = record { mask = (2 ^ j - 1) * 2 ^ k; value = value }
 
-codes_few : (p : Pair) → code p < 16
+pub codes_few : (p : Pair) → code p < 16
 codes_few = elim [
   | and ↦ omega | eor ↦ omega | lsl ↦ omega | lsr ↦ omega | asr ↦ omega | adc ↦ omega | sbc ↦ omega
   | tst ↦ omega | rsb ↦ omega | cmp ↦ omega | orr ↦ omega | mul ↦ omega | bic ↦ omega | mvn ↦ omega
@@ -426,6 +426,13 @@ condition_code = elim [
   | Cond.eq ↦ 0 | Cond.ne ↦ 1 | Cond.cs ↦ 2 | Cond.cc ↦ 3 | Cond.mi ↦ 4 | Cond.pl ↦ 5 | Cond.vs ↦ 6
   | Cond.vc ↦ 7 | Cond.hi ↦ 8 | Cond.ls ↦ 9 | Cond.ge ↦ 10 | Cond.lt ↦ 11 | Cond.gt ↦ 12
   | Cond.le ↦ 13 | Cond.al ↦ 0
+]
+
+pub conditions_few : (c : Cond) → condition_code c < 14
+conditions_few = elim [
+  | Cond.eq ↦ omega | Cond.ne ↦ omega | Cond.cs ↦ omega | Cond.cc ↦ omega | Cond.mi ↦ omega
+  | Cond.pl ↦ omega | Cond.vs ↦ omega | Cond.vc ↦ omega | Cond.hi ↦ omega | Cond.ls ↦ omega
+  | Cond.ge ↦ omega | Cond.lt ↦ omega | Cond.gt ↦ omega | Cond.le ↦ omega | Cond.al ↦ omega
 ]
 
 -- Any condition but `al`.

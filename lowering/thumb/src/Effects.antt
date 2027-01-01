@@ -112,7 +112,7 @@ after_product x =
 abbrev pub taken : Here → Word → Here
 taken x distance = record x { next = Bits.word ((Bits.word (x.pc.val + 4) ⊞ distance).val / 2 * 2) }
 
-get_low : (b : Core) (x : Here) (t : Low) → Regs.get (core_of b x).regs (reg t) ≡ val x t
+pub get_low : (b : Core) (x : Here) (t : Low) → Regs.get (core_of b x).regs (reg t) ≡ val x t
 unfolding Regs.get
 get_low b x = elim [
   | Assembly.t0 ↦ refl | Assembly.t1 ↦ refl | Assembly.t2 ↦ refl | Assembly.t3 ↦ refl

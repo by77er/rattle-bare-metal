@@ -22,6 +22,7 @@ use ArmM.Step
 from ThumbLowering.World use Area, Places, World, covers, goes_on, serve
 from Wasm.Memory use read_number
 from std.Bool use Bool, false, true, not, ◌&&◌
+from std.Logic use ◌⊎◌
 from std.Option use none, some
 from std.Path use refl, ◌≡◌
 
@@ -83,8 +84,7 @@ module _ (i : Implementation) (system : System) (regs : Regs) where
     pub code_fits : places.code.end ≤ 2 ^ 32
     pub ram_fits : places.ram.end ≤ 2 ^ 32
     -- Nothing is both code and memory for data.
-    pub apart : (at : Word) (size : ℕ) → covers places.ram at.val size ≡ true
-        → covers places.code at.val size ≡ false
+    pub apart : (places.code.end ≤ places.ram.start) ⊎ (places.ram.end ≤ places.code.start)
 
 never_both : (a s : Bool) → (a && s && not s) ≡ false
 never_both true true = refl
@@ -105,7 +105,7 @@ module _ {i : Implementation} {b : Core} {places : Places} (ground : Ground i b.
       rw (ground.code_own at inside, never_both i.arch.security b.regs.secure,
           never_neither b.regs.secure, ground.code_open at inside, inside) refl
 
-  abbrev half_at : World → ℕ → ℕ
+  abbrev pub half_at : World → ℕ → ℕ
   half_at w at = read_number w.bytes at 2 % 0x10000
 
   pub narrow_fetched : (x : Here) (w : World)

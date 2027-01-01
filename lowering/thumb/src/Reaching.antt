@@ -17,6 +17,7 @@ from ThumbLowering.Known use both_true
 from Wasm.Memory use read_number, write_number
 from native.Bool use leb, leb-eq-true_iff
 from std.Bool use Bool, false, true, not, ◌&&◌
+from std.Logic use ◌⊎◌
 from std.Option use some
 from std.Path use ap, fun_ext, refl, ◌∙◌, ◌≡◌
 
@@ -69,17 +70,33 @@ byte_by_byte f a v = fun_ext λ o. by_place o (o - a) refl
     by_place o (suc (suc (suc zero))) is = grind
     by_place o (suc (suc (suc (suc d)))) is = grind
 
+-- What is memory for data isn't code.
+pub not_code : {places : Places} (at size : ℕ)
+    → (places.code.end ≤ places.ram.start) ⊎ (places.ram.end ≤ places.code.start)
+    → 0 < size
+    → covers places.ram at size ≡ true
+    → covers places.code at size ≡ false
+not_code {places} at size apart some_size inside =
+    by_test (covers places.code at size) refl (covered places.ram at size inside)
+  where
+    by_test : (t : Bool) → covers places.code at size ≡ t
+        → (places.ram.start ≤ at) × (at + size ≤ places.ram.end)
+        → covers places.code at size ≡ false
+    by_test false is _ = is
+    by_test true is (low, high) = absurd (omega (covered places.code at size is))
+
 mod _ {i : Implementation} {b : Core} {places : Places} (ground : Ground i b.system b.regs places) (x : Here) where
   -- One aligned access, or a byte of an unaligned one.
   pub reads_one : (aligned : Bool) (at : Word) (size : ℕ) (w : World)
+      → 0 < size
       → covers places.ram at.val size ≡ true
       → serve places (Memory.read_one aligned (origin (core_of b x).regs) at size i (core_of b x)) w
         ≡ some ((read_number w.bytes at.val size % 256 ^ size, core_of b x), w)
   unfolding Memory.read_one Memory.check Memory.judge Memory.usual serve Prog.bind Priority.wants_negative
-  reads_one aligned at size w inside =
+  reads_one aligned at size w some_size inside =
       simp (and_true, ground.ram.plain at size inside)
         (rw (ground.ram.own at size inside, ground.ram.allowed false at size inside,
-            ground.ram_normal false at size inside, unlike b.regs.secure, ground.apart at size inside, inside))
+            ground.ram_normal false at size inside, unlike b.regs.secure, not_code {places = places} at.val size ground.apart some_size inside, inside))
 
   pub writes_one : (aligned : Bool) (at : Word) (size v : ℕ) (w : World)
       → covers places.ram at.val size ≡ true
@@ -110,7 +127,7 @@ mod _ {i : Implementation} {b : Core} {places : Places} (ground : Ground i b.sys
         ≡ some ((w.bytes n, core_of b x), w)
   byte_read at size k n w inside small less is =
       let (same, in_it) = moved at size k inside less in
-      reads_one false (Memory.plus at k) 1 w in_it
+      reads_one false (Memory.plus at k) 1 w omega in_it
       ∙ ap (λ n. some ((n, core_of b x), w)) (omega (small (Memory.plus at k).val) ∙ ap w.bytes (same ∙ is))
 
   pub reads : (at : Word) (w : World)
@@ -124,7 +141,7 @@ mod _ {i : Implementation} {b : Core} {places : Places} (ground : Ground i b.sys
       by_aligned : (t : Bool) → Memory.is_aligned at 4 ≡ t
           → serve places (Memory.read (origin (core_of b x).regs) at 4 i (core_of b x)) w
             ≡ some ((read_number w.bytes at.val 4, core_of b x), w)
-      by_aligned true e = rw e (reads_one true at 4 w inside ∙ ap (λ n. some ((n, core_of b x), w)) (whole (w.bytes at.val) (w.bytes (at.val + 1)) (w.bytes (at.val + 1 + 1)) (w.bytes (at.val + 1 + 1 + 1)) (small _) (small _) (small _) (small _)))
+      by_aligned true e = rw e (reads_one true at 4 w omega inside ∙ ap (λ n. some ((n, core_of b x), w)) (whole (w.bytes at.val) (w.bytes (at.val + 1)) (w.bytes (at.val + 1 + 1)) (w.bytes (at.val + 1 + 1 + 1)) (small _) (small _) (small _) (small _)))
       by_aligned false e = rw (e, ground.mainline, ground.unaligned) (
           goes_on places (part 0 at.val omega omega) (
             goes_on places (
