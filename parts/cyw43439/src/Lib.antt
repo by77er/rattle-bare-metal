@@ -1,0 +1,5 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- A chip beside the processor, reached over a bus: Infineon's CYW43439.
+pub mod Machine
+pub mod Words
+pub mod Gspi

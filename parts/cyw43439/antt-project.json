@@ -1,0 +1,9 @@
+{
+  "name": "Cyw43439",
+  "src": "src",
+  "mounts": {
+    "std": "../../.deps/antt-lib",
+    "native": "../../.deps/antt-lib/native"
+  },
+  "native-extensions": ["nat"]
+}

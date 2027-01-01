@@ -10,9 +10,9 @@ Not released yet. The double-precision coprocessor, the rest of the single-cycle
 
 Not released yet. `Pl022`, Arm's synchronous serial port in all its formats, with a proof that every word that a master sends arrives. `DwI2c`, the DesignWare I2C controller, as master and slave, with a proof [that whatever its master signals is heard](arm-model/peripherals/README.md).
 
-## cyw43439, before 0.1.0
+## parts/cyw43439, before 0.1.0
 
-Not released yet. First version: [the gSPI bus to Infineon's CYW43439](cyw43439/README.md), the Wi-Fi and Bluetooth chip beside an RP2350 on a Pico 2 W. The command word, a frame's sections and length, the edges, F0's register window and the power-up handshake, with proofs that a frame is a whole number of words exactly when the response delay is, that the status costs its own 32 bits and no more, and that 0x0000 is the host's alone. Every rule carries the source it rests on, and no proof rests on the driver. Two theorems state the boundary inside the model: no transfer past F0, and none to an address table 6 is silent about, is answered with anything the model knows. [What that leaves out, and why it will stay out](cyw43439/docs/COVERAGE.md#what-cannot-be-proved-about-this-part-and-why).
+Not released yet. First version: [the gSPI bus to Infineon's CYW43439](parts/cyw43439/README.md), the Wi-Fi and Bluetooth chip beside an RP2350 on a Pico 2 W. The command word, a frame's sections and length, the edges, F0's register window and the power-up handshake, with proofs that a frame is a whole number of words exactly when the response delay is, that the status costs its own 32 bits and no more, and that 0x0000 is the host's alone. Every rule carries the source it rests on, and no proof rests on the driver. Two theorems state the boundary inside the model: no transfer past F0, and none to an address table 6 is silent about, is answered with anything the model knows. [What that leaves out, and why it will stay out](parts/cyw43439/docs/COVERAGE.md#what-cannot-be-proved-about-this-part-and-why). `parts` is a new top-level category: a chip beside the processor, reached over a bus. It depends on nothing else here; `src/Machine.antt` and `src/Words.antt` are short, marked duplicates of two modules of `peripherals`, which sits inside the Arm model and so cannot be imported from a part.
 
 ## rp2350-devices, since 0.2.0
 

@@ -9,7 +9,7 @@
 -- The length counts bytes of the data that follows, and its field is eleven bits, so a whole 2048
 -- does not fit in it. Figure 12's note gives zero that meaning, which leaves no way to ask for
 -- nothing: a transfer carries between one and 2048 bytes.
-use Peripherals.Words
+use Cyw43439.Words
 from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌<◌, ◌^◌
 from std.Bool use Bool, false, true
 from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌

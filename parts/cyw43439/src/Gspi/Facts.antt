@@ -10,7 +10,7 @@ from Cyw43439.Gspi.Frame use Kind, Setting
 use Cyw43439.Gspi.Bus as Gspi
 use Cyw43439.Gspi.Command as Command
 use Cyw43439.Gspi.Frame
-use Peripherals.Words
+use Cyw43439.Words
 from Prim.Native.Nat use bit_or, ℕ, ◌*◌, ◌+◌, ◌%◌
 from native.Bool use eqb-eq-false_iff
 from std.Bool use Bool, cond, false, not, true

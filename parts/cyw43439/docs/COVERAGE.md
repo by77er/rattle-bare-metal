@@ -21,7 +21,7 @@ in the model carries one of three marks, and each mark means something different
 | `[open]` | the datasheet allows more than one reading, or contradicts itself | the model allows every reading it permits, so a proof covers all of them |
 
 The rule for `[open]` is [the one the RP2350's devices
-follow](../../arm-model/chips/rp2350/devices/docs/COVERAGE.md#choices-that-the-datasheet-leaves-open),
+follow](../../../arm-model/chips/rp2350/devices/docs/COVERAGE.md#choices-that-the-datasheet-leaves-open),
 and it fits here well: leaving a reading out would make the proofs unsound, so a choice has to cover
 them all, and a stop is for where the outcome itself is nowhere described. What does **not** carry over
 is the idea that a stop and an open choice are the only two cases. This part needs the third,

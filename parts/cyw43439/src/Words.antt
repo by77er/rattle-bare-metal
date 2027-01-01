@@ -1,0 +1,28 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Numbers that stand for words and sets of bits.
+--
+-- **This is a duplicate, and it is meant to go away**, for the reasons `Machine.antt` gives: the same
+-- five operations are in `arm-model/peripherals/src/Words.antt`, which sits inside the Arm model. When
+-- that library is hoisted, delete this file and mount the real one. The names are spelled as it spells
+-- them so that only the `use` lines change. Nothing here is new work; the content is that library's,
+-- which is this repository's own, and only the five operations this project uses were taken.
+from Prim.Native.Nat use bit_and, bit_xor, ℕ, ◌%◌, ◌/◌, ◌^◌
+from native.Bool use eqb
+from std.Bool use Bool, cond
+from std.Option use Option, none
+
+abbrev pub only_if : {A : Type 0} → Bool → Option A → Option A
+only_if b x = cond b x none
+
+abbrev pub clear : (mask bits : ℕ) → ℕ
+clear mask bits = bit_xor mask (bit_and mask bits)
+
+abbrev pub flag : Bool → (weight : ℕ) → ℕ
+flag b w = cond b w 0
+
+-- `width` bits of a word, from bit `low` on.
+abbrev pub field : (word low width : ℕ) → ℕ
+field w l n = w / 2 ^ l % 2 ^ n
+
+abbrev pub bit : (word number : ℕ) → Bool
+bit w n = eqb (field w n 1) 1

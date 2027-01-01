@@ -21,7 +21,7 @@
 -- after, which is evidence that the order differs between them -- and evidence of a host's choice, not
 -- of a rule. Until a document settles it, a frame here has a length and an order of sections, and no
 -- order of bytes. See `docs/COVERAGE.md`.
-use Peripherals.Words
+use Cyw43439.Words
 from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌
 from std.Bool use Bool, cond, false, true
 from std.List use List, [], ◌∷◌

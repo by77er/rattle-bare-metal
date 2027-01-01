@@ -23,9 +23,9 @@
 -- register's width, and a multi-word transfer down a fixed address.
 from Cyw43439.Gspi.Command use Command
 from Cyw43439.Gspi.Frame use Setting
-from Peripherals.Machine use Machine
+from Cyw43439.Machine use Machine
 use Cyw43439.Gspi.Command
-use Peripherals.Words
+use Cyw43439.Words
 from Prim.Native.Nat use bit_and, bit_or, ℕ, ◌*◌, ◌+◌
 from native.Bool use eqb
 from std.Bool use Bool, cond, false, not, true, ◌&&◌

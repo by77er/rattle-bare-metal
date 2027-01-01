@@ -9,17 +9,21 @@ firmware, which no public document describes.
 [`docs/COVERAGE.md`](docs/COVERAGE.md#what-cannot-be-proved-about-this-part-and-why) says plainly how
 far that lets anyone get.
 
-## Why it sits here and not under `arm-model`
+## Why it sits in `parts`
 
-`arm-model` is a model of the Arm architecture, and `arm-model/chips` sits inside it because an RP2350
-is something an Arm core lives in. The CYW43439 has an Arm core of its own — 11.2 says so — but it is
-not one this repository models, and its code is closed. Rooting this under `arm-model` would claim a
-model of that core, and would make the Arm model the parent of something that is not Arm. The part
-joins the RP2350 at the pins, not beneath it, so it is a sibling.
+[`parts`](..) means a chip beside the processor, reached over a bus. This repository already uses two
+neighbouring words for other things, and the three are worth keeping apart:
 
-`arm-model/peripherals` is for designs that several chips share, and says itself that a single maker's
-design belongs with the chip. gSPI is Infineon's own interface, so it belongs here, under
-[`src/Gspi`](src/Gspi).
+- `arm-model/chips` — a chip the processor lives *in*, such as the RP2350.
+- `arm-model/peripherals` — the shape of a block *inside* a chip, such as Arm's PL022.
+- `parts` — a whole separate chip *outside* it. This.
+
+The CYW43439 has an Arm core of its own — 11.2 says so — but it is not one this repository models, and
+its code is closed, so nothing here may sit under `arm-model`. The part joins the RP2350 at the pins,
+not beneath it.
+
+gSPI is Infineon's own interface rather than a design several makers share, so it belongs with the part,
+under [`src/Gspi`](src/Gspi).
 
 ## What is modelled
 
@@ -70,8 +74,10 @@ copy came from a distributor's mirror and a newer revision exists that we have n
 ANTT_HOME=/path/to/rattle/antt ./build.sh check --no-cache
 ```
 
-It needs `arm-model/peripherals` for the shape of a state machine and for its word operations, and
-nothing else of the repository. See [`HANDOFF.md`](HANDOFF.md) for the note on that dependency.
+It depends on nothing else in the repository. [`src/Machine.antt`](src/Machine.antt) and
+[`src/Words.antt`](src/Words.antt) are short duplicates of two modules in `arm-model/peripherals`, and
+are marked in their own headers as meant to be deleted once that shape is hoisted to a library of its
+own. See [`HANDOFF.md`](HANDOFF.md#the-one-structural-thing-to-decide).
 
-No version yet, by [the rules of this repository](../README.md#versioning). Licence: Apache-2.0.
+No version yet, by [the rules of this repository](../../README.md#versioning). Licence: Apache-2.0.
 Nothing here is copied from the CYW43439's datasheet, from `cyw43-driver`, or from the Pico SDK.

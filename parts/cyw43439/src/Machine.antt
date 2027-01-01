@@ -1,0 +1,79 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- The shape of a part on a bus: a state machine, and what follows for all of them.
+--
+-- **This is a duplicate, and it is meant to go away.** `arm-model/peripherals/src/Machine.antt` holds
+-- the same shape, and that is the one this ought to use: it is what the RP2350's own devices are
+-- written against, and it is already proved. It is not imported here because it sits inside the Arm
+-- model, and a chip reached over a bus has no Arm core this repository models, so importing it would
+-- put a `parts/` library under `arm-model/`. It is not moved here either, because `instances/cortex-m`
+-- and `arm-model/chips/rp2350/devices` both depend on `peripherals` 0.1 and hoisting it is a real
+-- refactor.
+--
+-- So: when that shape is hoisted to a library of its own, **delete this file** and mount the real one.
+-- The names below are deliberately spelled as it spells them, so each `use` line changes and nothing
+-- else does. Nothing in this file is new work; the content is that library's, which is this
+-- repository's own.
+--
+-- Whatever a part reacts to is an input: a cycle of a clock, a level on a pin, a transfer a host
+-- begins, and a choice that its datasheet leaves open. So a machine has one next state at most for
+-- each input, and a theorem about all inputs is one about all that it may do. Without a next state,
+-- the datasheet does not say what happens.
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use refl, ◌≡◌
+
+pub record Machine : Type 1 where
+  pub State : Type 0
+  pub Input : Type 0
+  pub Output : Type 0
+  pub initial : State
+  pub step : Input → State → Option State
+  pub output : State → Output
+
+abbrev pub and_then : {A B : Type 0} → Option A → (A → Option B) → Option B
+and_then x f = elim x [ none ↦ none | some a ↦ f a ]
+
+module _ (m : Machine) where
+  unfoldable pub run : List m.Input → m.State → Option m.State
+  run [] s = some s
+  run (i ∷ rest) s = and_then (m.step i s) (run rest)
+
+  abbrev pub Goes : m.State → m.Input → m.State → Type 0
+  Goes s i s' = m.step i s ≡ some s'
+
+  abbrev pub Reaches : m.State → m.State → Type 0
+  Reaches s s' = (l : List m.Input) × (run l s ≡ some s')
+
+  -- What holds at first and survives every step.
+  pub record Invariant (P : m.State → Type 0) : Type 0 where
+    pub first : P m.initial
+    pub kept : (i : m.Input) (s s' : m.State) → P s → Goes s i s' → P s'
+
+none_is : {A : Type 0} {x : A} → none ≡ some x → ⊥
+none_is e = cc only e
+
+some_is : {A : Type 0} {x y : A} → some x ≡ some y → x ≡ y
+some_is e = cc only e
+
+module _ (m : Machine) (P : m.State → Type 0) where
+  pub kept_by_run :
+      ((i : m.Input) (s s' : m.State) → P s → Goes m s i s' → P s')
+      → (l : List m.Input) (s s' : m.State) → P s
+      → run m l s ≡ some s'
+      → P s'
+  unfolding run
+  kept_by_run kept [] s s' p e = rw (← some_is e) p
+  kept_by_run kept (i ∷ rest) s s' p e =
+      go (m.step i s) refl e λ t h e. kept_by_run kept rest t s' (kept i s t p h) e
+    where
+      go : (x : Option m.State)
+          → m.step i s ≡ x
+          → and_then x (run m rest) ≡ some s'
+          → ((t : m.State) → m.step i s ≡ some t → run m rest t ≡ some s' → P s')
+          → P s'
+      go none _ e _ = absurd (none_is e)
+      go (some t) h e then_ = then_ t h e
+
+  -- So a theorem about the machine holds wherever it gets.
+  pub always : Invariant m P → (s : m.State) → Reaches m m.initial s → P s
+  always inv s (l, e) = kept_by_run inv.kept l m.initial s inv.first e

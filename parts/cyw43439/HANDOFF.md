@@ -1,8 +1,8 @@
 # CYW43439: where this stands
 
-Worktree `C:\Users\bit\Claude\rbm-cyw43439`, branch `cyw43439/gspi`. Everything is in `cyw43439/`; no
-other folder of the repository was touched but `README.md` and `CHANGELOG.md`, which every project adds
-a row to.
+Worktree `C:\Users\bit\Claude\rbm-cyw43439`, branch `cyw43439/gspi`. Everything is in `parts/cyw43439/`
+and `parts/README.md`; no other folder of the repository was touched but the top-level `README.md` and
+`CHANGELOG.md`, which every library here has a row in.
 
 ## Read this first: the sources, and a mistake worth not repeating
 
@@ -33,14 +33,15 @@ Three provenance caveats, all of which will otherwise be rediscovered the hard w
 
 ## What is here
 
-Four modules under `src/Gspi`, 78 declarations, all admitted with `--no-cache`, no warnings.
+Four modules under `src/Gspi`, and two short duplicates beside them (below). 93 declarations, all
+admitted with `--no-cache`, no warnings.
 
 - `Command.antt` — the 32-bit command word (figure 12). Pure `[spec]`. Its fields round-trip, two
   commands with the same word are the same command, and every transfer carries 1 to 2048 bytes.
 - `Frame.antt` — what one transfer puts on the bus: `Kind` (write, write/read, read), `Setting` (what
   0x0000, 0x0002 and the response-delay registers hold), `Section`, `sections`, `bits`, and a closed
   form `closed` with `counted` proving the two agree. Also the edge rules from 18.3 and 4.2.1.
-- `Bus.antt` — the interface as a `Peripherals.Machine`: F0's registers as table 6 gives them, the
+- `Bus.antt` — the interface as a `Machine`: F0's registers as table 6 gives them, the
   defaults after a reset, `place` (which address and width names which register), `held`, `put`, the
   three inputs (`starts`, `transfer`, `stirs`) and `answer`.
 - `Facts.antt` — seventeen theorems. `README.md` lists them.
@@ -57,8 +58,8 @@ ANTT_HOME=/path/to/rattle/antt ./build.sh check --no-cache
 ```
 
 Run the repository's root `./check.sh` once first: besides checking the shared libraries it makes the
-`.deps` symlinks that every project resolves its libraries through. `build.sh` here also checks
-`arm-model/peripherals`, which this project mounts.
+`.deps` symlinks that every project resolves its libraries through. This project mounts nothing but
+AnTT's own libraries, so that is all it needs.
 
 Git Bash mangles `$HOME` and `$ANTT_HOME` when they are passed through `wsl.exe ... bash -lc '...'`.
 Put them in a file and source it.
@@ -106,18 +107,27 @@ either fail to compile, that is the model quietly claiming to know something it 
 
 ## The one structural thing to decide
 
-This project mounts `arm-model/peripherals` for `Machine` (the shape of a peripheral's state machine)
-and `Words`. Neither is Arm-specific, and `peripherals` imports nothing from `ArmM` at all — its mount
-of it is vestigial. So a part with no Arm core we model now depends on a folder inside the Arm model,
-which is a milder form of the inversion that kept this out of `arm-model/chips` in the first place.
+`src/Machine.antt` and `src/Words.antt` are **short duplicates** of
+`arm-model/peripherals/src/Machine.antt` and `src/Words.antt`. Both of their headers say so and say to
+delete them. Read this before adding anything to either file.
 
-Nothing was changed about it, because `arm-model/` has an active session. Three ways out, for the owner
-to pick:
+The shape in `peripherals` is the right one and this project wants it: a record of `State`, `Input`,
+`Output`, `initial`, a `step` giving one next state at most, and an `output`, with `always` for proving
+an invariant holds wherever the machine gets. It is genuinely processor-independent — its project file
+mounts `ArmM` and **no module under it references `ArmM` at all**, so the dependency is declared and
+unused. The only reason it is not imported is where it sits: inside the Arm model, and a chip reached
+over a bus has no Arm core this repository models, so importing it would put a `parts/` library under
+`arm-model/`. That is the same wrongness that kept this folder out of `arm-model/chips`.
 
-- move `Machine` and `Words` to a top-level library of their own, which every peripheral model then
-  mounts (cleanest, and a breaking change for `peripherals` and `rp2350-devices`);
-- leave the mount as it is and note it (what is done now);
-- duplicate the two modules here (rejected: they are proved, and two copies would drift).
+So the duplicate is deliberate, and it is the smaller of two wrongs rather than a good thing. What was
+taken: the `Machine` record, `run`, `Goes`, `Reaches`, `Invariant`, `always` and the two lemmas `always`
+needs; and five word operations, `only_if`, `clear`, `flag`, `field` and `bit`. Nothing else, and
+nothing was changed — the names are spelled as `peripherals` spells them, so hoisting it later means
+changing one `use` line per file and deleting two files.
 
-Until then the dependency is read-only and costs nothing in practice: no session is editing
-`peripherals`.
+**Do not let the copies drift.** If a proof here needs something more of the shape, take it from
+`peripherals` unchanged rather than inventing it, so that the two stay swappable.
+
+Hoisting the shape to a top-level library is the right eventual answer and it is the owner's call for a
+quiet moment: `instances/cortex-m` and `arm-model/chips/rp2350/devices` both depend on `peripherals`
+0.1, so it is a breaking change for both.
