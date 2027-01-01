@@ -469,6 +469,6 @@ store_buffering m other p q x y value_x value_y hx hy elsewhere above here =
 -- address (DDI 0553, B7.2), and multi-copy atomicity does not forbid LB -- it forbids the IRIW-shaped
 -- outcomes, which is a different cycle. So on this litmus test the model is **stricter than the
 -- architecture**, which is the unsound direction, the same class of fault as a first write stamped
--- zero. `SCOPE.md` under *Memory order* records what it costs to close and what it does not spoil:
+-- zero. `PROMISES.md` sets out what it costs to close, for a decision; `SCOPE.md` under *Memory order* says what it does not spoil:
 -- no theorem here is wrong, because none of them claims the machine forbids anything, but the
 -- module's claim to be as weak as Arm allows now has a known exception and should be read with it.
