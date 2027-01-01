@@ -33,17 +33,18 @@ from std.Option use Option, none, some
 module _ {S : Type 0} (chip : Chip S) (answers : ℕ → Bool) where
   -- The ordinary machine, and beside it one memory as weak as the architecture allows with a view for
   -- each processor of how much of it that processor has observed.
-  -- A write that a processor has had put into memory before performing it, and the obligation that
-  -- goes with it. The write is already in `memory`, stamped at the moment it was promised, and other
-  -- processors read it like any other; what is recorded here is only the debt. It is discharged when
-  -- that processor performs that store in its own program order, where it was always going to.
+  -- A write that a processor has had put into memory before performing it. The write is already in
+  -- `memory`, stamped at the moment it was promised, and other processors read it like any other; this
+  -- record is only the note that the store has still to be performed. It is taken out of the list when
+  -- that processor performs that store, in its own program order, where it was always going to.
   --
-  -- This is how a read comes to be satisfied late without any read changing: the processor whose write
-  -- is read has run ahead of itself, rather than the processor doing the reading running behind. See
-  -- `docs/PROMISES.md`, which also says why fulfilment alone is not enough -- a run that keeps every
-  -- promise may still have invented a value out of thin air, and excluding that wants certification.
+  -- This is how a read comes to be satisfied late while no read changes: the processor whose write is
+  -- read has run ahead of itself, rather than the processor doing the reading running behind. See
+  -- `docs/PROMISES.md`, which also says why performing every promised store is not enough on its own --
+  -- a run that performs them all may still have invented a value out of thin air, and ruling that out
+  -- wants certification.
   pub record Promise : Type 0 where
-    pub by : ℕ        -- which processor owes it
+    pub by : ℕ        -- which processor promised it
     pub address : ℕ   -- the word, as `Weak.Memory` counts them
     pub value : ℕ
 
@@ -271,9 +272,9 @@ module _ {S : Type 0} (chip : Chip S) (answers : ℕ → Bool) where
   -- ## Promising a write
   --
   -- The write enters memory now, stamped at the present moment, by `p`, and `p`'s own view advances to
-  -- it, because a processor always sees its own writes. The debt is recorded. `p` has not executed the
-  -- store: when it does, the debt is dropped and no second write is made, which is why discharging is
-  -- not itself a write.
+  -- it, because a processor always sees its own writes. The promise is added to the list. `p` has not
+  -- executed the store: when it does, the promise comes out of the list and no second write is made,
+  -- since the write is already there.
   --
   -- A promise is never ordered: a store-release that has not been performed cannot have ordered
   -- anything, and stamping it as ordered would let another processor's acquire see more than the
@@ -287,16 +288,15 @@ module _ {S : Type 0} (chip : Chip S) (answers : ℕ → Bool) where
         promises = record { by = p; address = a; value = v } ∷ m.promises;
       }
 
-  -- Whether `p` owes a promise of this write. Discharging drops the first that matches, since a
-  -- processor that promised the same write twice owes it twice.
-  unfoldable pub owes : (p a v : ℕ) → List Promise → Bool
-  owes p a v [] = false
-  owes p a v (q ∷ rest) =
-      (eqb q.by p && eqb q.address a && eqb q.value v) || owes p a v rest
+  -- Whether `p` has promised this write and not yet performed it.
+  unfoldable pub promised : (p a v : ℕ) → List Promise → Bool
+  promised p a v [] = false
+  promised p a v (q ∷ rest) =
+      (eqb q.by p && eqb q.address a && eqb q.value v) || promised p a v rest
 
-  -- Drops the first promise that matches, since a processor that promised one write twice owes it
-  -- twice and performing the store once pays one of them.
-  unfoldable pub paid : (p a v : ℕ) → List Promise → List Promise
-  paid p a v [] = []
-  paid p a v (q ∷ rest) =
-      cond (eqb q.by p && eqb q.address a && eqb q.value v) rest (q ∷ paid p a v rest)
+  -- The same list with one such promise taken out. Only one: a processor that promised the same write
+  -- twice has two stores to perform, and performing it once accounts for one of them.
+  unfoldable pub without : (p a v : ℕ) → List Promise → List Promise
+  without p a v [] = []
+  without p a v (q ∷ rest) =
+      cond (eqb q.by p && eqb q.address a && eqb q.value v) rest (q ∷ without p a v rest)

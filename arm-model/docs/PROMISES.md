@@ -42,20 +42,20 @@ had from the *other* side. A processor does not need to read late; it needs its 
 early**.
 
 1. A processor may promise a write: the write goes into memory now, stamped at the present moment, as
-   though it had already been performed, and the obligation is recorded in `WeakBoard.Machine`.
+   though it had already been performed, and the promise is recorded in `WeakBoard.Machine`.
 2. Other processors read it like any other write. Nothing about reading changes.
-3. The obligation is discharged when that processor actually performs that store, in its own program
+3. The promise comes out of the list when that processor actually performs that store, in its own program
    order, where it was always going to.
-4. A run counts only if every promise it made was discharged.
+4. A run counts only if every store it promised was performed.
 
 LB follows directly. Each processor promises its store, the other reads it, and each then performs the
 store it promised. `Prog` does not change, reads do not change, and no value is ever guessed.
 
 ### The part the first draft missed: out of thin air
 
-Fulfilment alone is not enough, and this is the real cost rather than step 4. Consider: one processor
+Performing them all is not enough, and this is the real cost rather than step 4. Consider: one processor
 promises `x = 1`; the other reads `x`, sees 1 and writes `y = 1`; the first reads `y`, sees 1, and
-writes `x = 1`, discharging its promise. Every promise was kept, and the value 1 was invented. Arm
+writes `x = 1`, performing what it promised. Every promised store was performed, and the value 1 was invented. Arm
 forbids that, so a model admitting it would permit an outcome the hardware does not have -- by the rule
 stated under *What it buys*, the unsound direction, however permissive it looks.
 
@@ -65,10 +65,10 @@ promises. Here that is expressible, because a run is a list of choices: certific
 of `Choice.run p` moves, from the machine with the promise taken back out, has `p` perform that store.
 It is an existential over lists, so it is a proof obligation rather than anything computed.
 
-So a run-level theorem carries **two** clauses rather than one: every promise fulfilled, and every
+So a run-level theorem carries **two** clauses rather than one: every promised store performed, and every
 promise certified when it was made. That is more than the decision was taken on and is written here
 plainly for that reason. It is not more *machinery* -- the promise list is the same list -- but it is a
-second hypothesis on every theorem about runs, and certification is the harder of the two to discharge
+second hypothesis on every theorem about runs, and certification is the harder of the two to show
 in any particular proof.
 
 ### How much code
