@@ -28,6 +28,7 @@ from ThumbLowering.Converting use
     cast_operate, cast_right, truncated_right, unary_operate, unary_right
 from ThumbLowering.Copies use copy
 from ThumbLowering.Homes use Home, Placed, at_home
+from ThumbLowering.Layouts use field_held
 from ThumbLowering.Matching use
     IsHome, Matches, Setting, assigned, home_apart, home_steady, homes_from, plan
 from ThumbLowering.Numbers use Span, numeric
@@ -68,6 +69,11 @@ plainly :
 plainly none mode _ = refl
 plainly (some v) mode plain = with_mode mode v plain
 
+-- Where an operand's bytes are, when it is a local. A constant has none of its own.
+abbrev pub source_home : List Home → Operand → Option Home
+source_home homes (Operand.copy x) = get_elem? homes (suc x)
+source_home homes (Operand.constant _ _) = none
+
 mod _ (context : Context) (homes : List Home) where
   -- From one operand that is a number, and what computes the result from it.
   abbrev from_one : Home → Operand → ((own : Ty) → Wide → Option Wide) → Option Command
@@ -102,6 +108,13 @@ mod _ (context : Context) (homes : List Home) where
           | some span ↦ some (put_number span (at_home home) (fetch span terms))
           | none ↦ only_if (not (is_from place target)) (copy home.layout.size (at_home home) terms)
         ]
+  -- A field of an aggregate lies at its own offset in the source's home.
+  compute home target (Rvalue.extract o variant index) =
+      bind (source_home homes o) λ source.
+        bind (field_held context.declarations source.type variant index) λ (field, own).
+          bind (only_if (same_type home.type own) tt) λ _.
+            only_if (not (is_read o target))
+              (copy home.layout.size (at_home home) λ i. at_home source (field.offset + i))
   compute home target _ = none
 
   -- There is none for control flow, and for what isn't compiled yet.

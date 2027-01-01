@@ -1,14 +1,16 @@
 -- SPDX-License-Identifier: Apache-2.0
 -- Loads and stores of MIR, as commands.
 from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
-from RattleDenotation.Context use Action, performs, with_layout
+from RattleDenotation.Context use Action, gives, performs, with_layout
 from RattleDenotation.Denotation use
     Flow, choose_nans, finish_with, normally, or_fault, run_action, run_statement
-from RattleDenotation.Expressions use Locals, needed_align, read, store_action, with_place
+from RattleDenotation.Expressions use
+    Locals, evaluate, needed_align, read, store_action, with_place
 from RattleDenotation.Operations use Call, Op, on_memory
 from RattleLanguage.Bytes use Bytes
 from RattleLanguage.Layout use layout_of
 from RattleLanguage.Layout.Scalars use Layout, is_byte
+from RattleLanguage.Layout.Shapes use Field
 use RattleLanguage.MemoryOp
 from RattleLanguage.Options use bind, only_if
 from RattleLanguage.Proofs.Bytes use same_type_iff
@@ -19,19 +21,22 @@ use RattleLanguage.Syntax
 from RattleLanguage.Syntax use Local, Operand, Place, Rvalue, Statement
 from RattleLanguage.Target use Target, little_endian
 from RattleLanguage.Types use Concrete, same_type
-from RattleLanguage.Value use Byte, Pointer, Provenance, Value, byte, has_nan, uninit, unit
+from RattleLanguage.Value use
+    Byte, Pointer, Provenance, Value, Values, aggregate, byte, from_values, has_nan, uninit, unit
 from RattleMemory.Memory use Memory, perform_memory
 from RattleMemory.Result use undefined
 from RattleTrees.Node use choose, fault, op, ret, ω, ◌⊕◌
-from RattleTrees.Proofs.Tree use root-node
+from RattleTrees.Proofs.Tree use pure-bind, root-node
 from RattleTrees.Tree use Tree, node, pure, root, ◌>>=◌
 from ThumbLowering.Addressing use Points, is_from, place_right, place_terms, steady_points
 from ThumbLowering.Blocks use Loads, Reachable, Shown, Stores, loads, never_byte, stores
 from ThumbLowering.Bytes use Apart, byte_of_read, compare, read_number, read_small
 from ThumbLowering.Commands use CanRun, Command, Roomy, after
 from ThumbLowering.Copies use Keeps, Steady, copy, copying
-from ThumbLowering.Homes use Home, at_home, has_still
-from ThumbLowering.Matching use IsHome, Matches, Setting, Taken, home_apart, home_steady, plan
+from ThumbLowering.Homes use Home, HasValue, at_home, has_still
+from ThumbLowering.Matching use
+    IsHome, Matches, Setting, Taken, field_steady, home_apart, home_steady, plan
+from ThumbLowering.Layouts use extracted, field_held
 from ThumbLowering.Numbers use Span, length_of, number_of, numeric
 from ThumbLowering.Putting use PutsValue, away, numeric_size, put, put_right
 from ThumbLowering.Reaches use
@@ -42,6 +47,7 @@ from ThumbLowering.Straight use
     shows_all, straight
 from ThumbLowering.Terms use Term
 from ThumbLowering.Wides use fetch, fetches, put_number, puts
+from native.Bool use eqb, eqb-eq-true_iff
 from native.List use get_elem?
 from native.Nat use mod-eq_of_lt, suc_inj
 from std.Bool use Bool, cond, false, false≢true, not, true
@@ -70,6 +76,14 @@ below_says uninit more n p _ is = absurd (never_byte n p is)
 below_says (byte k r) (byte l q) n p (same, _) is =
     (q, ap (λ m. byte m q) (sym same ∙ ap number_of is))
 below_says (byte k r) uninit n p never is = absurd never
+
+-- What MIR makes of the value it reads for an : the field of that variant, or a fault.
+abbrev extracting : (variant index : ℕ) → Value → Option Action
+extracting variant index = elim [
+  | aggregate _ chosen vals ↦
+      cond (eqb chosen variant) (bind (get_elem? (from_values vals) index) gives) none
+  | _ ↦ none
+]
 
 mod _ (s : Setting) (little : s.context.declarations.target.endianness ≡ little_endian) where
   abbrev target : Target
@@ -363,6 +377,195 @@ mod _ (s : Setting) (little : s.context.declarations.target.endianness ≡ littl
                           (loads_bytes {bytes = bytes} {locals = locals} {blocks = blocks} x home
                             place terms c p.address home_is loading matches points it.reach)
                           it.shown (it.valid matches.small) decoded)
+
+  -- ## A field of an aggregate
+
+  assigns_extract :
+      {bytes : ℕ → ℕ} {locals : Locals} {blocks : Memory} (x : Local) (home : Home) (o : Operand)
+      (variant index : ℕ) (c : Command)
+      → IsHome s (suc x) home
+      → compute s.context s.homes home x (Rvalue.extract o variant index) ≡ some c
+      → Matches s bytes locals blocks
+      → Agrees s little
+          (run_statement s.context s.types (Statement.assign x (Rvalue.extract o variant index))
+            locals)
+          c bytes blocks
+  assigns_extract {bytes} {locals} {blocks} x home (Operand.constant _ _) variant index c home_is
+        never matches =
+      absurd (none-ne-some c never)
+  assigns_extract {bytes} {locals} {blocks} x home (Operand.copy y) variant index c home_is compiled
+        matches =
+      let (source, source_is, more) = bind_found (get_elem? s.homes (suc y)) _ compiled in
+      let ((field, kind), held, narrowed) =
+        bind_found (field_held s.context.declarations source.type variant index) _ more in
+      let (_, same, command) = bind_found (only_if (same_type home.type kind) tt) _ narrowed in
+      let (clear, command_is) = only_if_found (not (is_read (Operand.copy y) x)) _ command in
+      by_found source field kind (locals y)
+        ((same_type_iff home.type kind).0 (only_if_found (same_type home.type kind) tt same).0)
+        source_is held command_is
+        (λ both. false≢true (sym (ap not ((eqb-eq-true_iff y x).1 (sym (suc_inj both)))) ∙ clear))
+        refl
+    where
+      -- MIR is at fault, whatever the code does.
+      faulting :
+          evaluate s.context locals (Rvalue.extract (Operand.copy y) variant index) ≡ none
+          → Agrees s little
+              (run_statement s.context s.types
+                (Statement.assign x (Rvalue.extract (Operand.copy y) variant index))
+                locals)
+              c bytes blocks
+      faulting is = inl (blocks,
+          faults-bind (finish_with s.context s.types locals x)
+            (faults (ap (λ (a : Option Action). root (run_action a)) is ∙ root-node fault)))
+
+      -- MIR hands the field's value to the assignment, and the code has put it in the home.
+      giving : (v : Value)
+          → evaluate s.context locals (Rvalue.extract (Operand.copy y) variant index) ≡ gives v
+          → PutsValue s little (s.base + home.offset) home.layout v bytes c
+          → Agrees s little
+              (run_statement s.context s.types
+                (Statement.assign x (Rvalue.extract (Operand.copy y) variant index))
+                locals)
+              c bytes blocks
+      giving v is puts =
+          subst (λ (t : Tree (Op ⊕ Call) Flow). Agrees s little t c bytes blocks)
+            (sym
+              (ap (λ (a : Option Action). run_action a >>= finish_with s.context s.types locals x) is
+                ∙ pure-bind v _))
+            (finishes s little {bytes = bytes} {locals = locals} {blocks = blocks} x home v c home_is
+              matches puts)
+
+      -- The field's bytes, copied out of the source's home into this one.
+      copies_field : (source : Home) (field : Field) (v : Value)
+          → IsHome s (suc y) source
+          → ¬ (suc x ≡ suc y)
+          → home.layout ≡ field.layout
+          → (0 < field.layout.size → field.offset + field.layout.size ≤ source.layout.size)
+          → HasValue bytes (s.base + source.offset + field.offset) field.layout v
+          → PutsValue s little (s.base + home.offset) home.layout v bytes
+              (copy home.layout.size (at_home home) λ i. at_home source (field.offset + i))
+      copies_field source field v source_is differ alike fits has =
+          let size_is : field.layout.size ≡ home.layout.size =
+            ap (λ (l : Layout). l.size) (sym alike) in
+          let (roomy, can, copied) =
+            copying s.base s.places (at_home home) (λ i. at_home source (field.offset + i))
+              (s.base + home.offset) (s.base + source.offset + field.offset) home.layout.size bytes
+              (home_steady s (suc x) home (s.base + home.offset) home.layout.size bytes home_is)
+              (field_steady s (suc y) source field.offset home.layout.size (s.base + home.offset)
+                home.layout.size bytes source_is
+                λ room. omega (fits (omega (room, size_is)), size_is))
+              (λ room.
+                elim (home_apart s (suc x) (suc y) home source differ home_is source_is) [
+                  | inl before ↦ inl (omega before)
+                  | inr past ↦ inr (omega (past, fits (omega (room, size_is)), size_is))
+                ])
+              matches.small in
+          record {
+            roomy = roomy;
+            can = can;
+            kept = copied.kept;
+            small = copied.small;
+            shows = λ _ _ _. record {
+              nans = has.nans;
+              encoded = has.encoded;
+              is = ap (λ (l : Layout). l.encode has.nans v) alike ∙ has.is;
+              shown = λ i n p less is_byte.
+                  copied.same i less
+                  ∙ has.shown i n p (subst (λ (k : ℕ). i < k) (sym size_is) less) is_byte;
+            };
+          }
+
+      -- Whether the aggregate has a value at that index.
+      by_index : (source : Home) (field : Field) (kind own : Concrete) (chosen : ℕ) (vals : Values)
+          (found : Option Value)
+          → home.type ≡ kind
+          → IsHome s (suc y) source
+          → field_held s.context.declarations source.type variant index ≡ some (field, kind)
+          → copy home.layout.size (at_home home) (λ i. at_home source (field.offset + i)) ≡ c
+          → ¬ (suc x ≡ suc y)
+          → locals y ≡ some (aggregate own chosen vals)
+          → eqb chosen variant ≡ true
+          → get_elem? (from_values vals) index ≡ found
+          → Agrees s little
+              (run_statement s.context s.types
+                (Statement.assign x (Rvalue.extract (Operand.copy y) variant index))
+                locals)
+              c bytes blocks
+      by_index source field kind own chosen vals none type_is source_is held command_is differ given
+            picked empty =
+          faulting (
+            ap (λ (u : Option Value). bind u (extracting variant index)) given
+            ∙ ap (λ (b : Bool). cond b (bind (get_elem? (from_values vals) index) gives) none) picked
+            ∙ ap (λ (u : Option Value). bind u gives) empty)
+      by_index source field kind own chosen vals (some v) type_is source_is held command_is differ
+            given picked at_index =
+          let (laid_field, fits, field_has) =
+            extracted s.context.declarations bytes (s.base + source.offset) source.type own kind
+              source.layout variant index vals field v
+              ((plan s).each (suc y) source source_is).laid held at_index
+              (subst
+                (λ (k : ℕ).
+                  HasValue bytes (s.base + source.offset) source.layout (aggregate own k vals))
+                ((eqb-eq-true_iff chosen variant).0 picked)
+                (matches.shown y source (aggregate own chosen vals) source_is given)) in
+          giving v (
+            ap (λ (u : Option Value). bind u (extracting variant index)) given
+            ∙ ap (λ (b : Bool). cond b (bind (get_elem? (from_values vals) index) gives) none) picked
+            ∙ ap (λ (u : Option Value). bind u gives) at_index)
+            (subst (PutsValue s little (s.base + home.offset) home.layout v bytes) command_is (
+              copies_field source field v source_is differ
+                (some-injective _ _ (
+                  sym ((plan s).each (suc x) home home_is).laid
+                  ∙ ap (layout_of s.context.declarations) type_is
+                  ∙ laid_field))
+                fits field_has))
+
+      -- Whether the aggregate holds the variant that MIR asks for.
+      by_variant : (source : Home) (field : Field) (kind own : Concrete) (chosen : ℕ)
+          (vals : Values) (b : Bool)
+          → home.type ≡ kind
+          → IsHome s (suc y) source
+          → field_held s.context.declarations source.type variant index ≡ some (field, kind)
+          → copy home.layout.size (at_home home) (λ i. at_home source (field.offset + i)) ≡ c
+          → ¬ (suc x ≡ suc y)
+          → locals y ≡ some (aggregate own chosen vals)
+          → eqb chosen variant ≡ b
+          → Agrees s little
+              (run_statement s.context s.types
+                (Statement.assign x (Rvalue.extract (Operand.copy y) variant index))
+                locals)
+              c bytes blocks
+      by_variant source field kind own chosen vals false type_is source_is held command_is differ
+            given other =
+          faulting (
+            ap (λ (u : Option Value). bind u (extracting variant index)) given
+            ∙ ap (λ (b : Bool). cond b (bind (get_elem? (from_values vals) index) gives) none) other)
+      by_variant source field kind own chosen vals true type_is source_is held command_is differ
+            given picked =
+          by_index source field kind own chosen vals (get_elem? (from_values vals) index) type_is
+            source_is held command_is differ given picked refl
+
+      -- Whether the source holds an aggregate at all.
+      by_found : (source : Home) (field : Field) (kind : Concrete) (found : Option Value)
+          → home.type ≡ kind
+          → IsHome s (suc y) source
+          → field_held s.context.declarations source.type variant index ≡ some (field, kind)
+          → copy home.layout.size (at_home home) (λ i. at_home source (field.offset + i)) ≡ c
+          → ¬ (suc x ≡ suc y)
+          → locals y ≡ found
+          → Agrees s little
+              (run_statement s.context s.types
+                (Statement.assign x (Rvalue.extract (Operand.copy y) variant index))
+                locals)
+              c bytes blocks
+      by_found source field kind none type_is source_is held command_is differ given =
+          faulting (ap (λ (u : Option Value). bind u (extracting variant index)) given)
+      by_found source field kind (some (aggregate own chosen vals)) type_is source_is held
+            command_is differ given =
+          by_variant source field kind own chosen vals (eqb chosen variant) type_is source_is held
+            command_is differ given refl
+      by_found source field kind (some _) type_is source_is held command_is differ given =
+          faulting (ap (λ (u : Option Value). bind u (extracting variant index)) given)
 
   -- ## Stores
 
@@ -684,6 +887,9 @@ mod _ (s : Setting) (little : s.context.declarations.target.endianness ≡ littl
       by_rvalue home home_is (Rvalue.load place) computing =
           assigns_load {bytes = bytes} {locals = locals} {blocks = blocks} x home place c home_is
             computing matches
+      by_rvalue home home_is (Rvalue.extract o variant index) computing =
+          assigns_extract {bytes = bytes} {locals = locals} {blocks = blocks} x home o variant index
+            c home_is computing matches
       by_rvalue home home_is _ never = absurd (none-ne-some _ never)
   straight_right {bytes} {locals} {blocks} (Statement.store place o) c compiled matches =
       stores_at {bytes = bytes} {locals = locals} {blocks = blocks} place o c compiled matches

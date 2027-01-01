@@ -15,7 +15,7 @@ Other work happens in the same repository at the same time, mostly in `arm-model
 
 ## Where it stands
 
-`main` checks whole, with no hole and no axiom: 60 modules in `thumb` and 13 in `rp2350`.
+`main` checks whole, with no hole and no axiom: 61 modules in `thumb` and 13 in `rp2350`.
 
 | | State |
 |---|---|
@@ -23,21 +23,23 @@ Other work happens in the same repository at the same time, mostly in `arm-model
 | `switch`, on an integer | proved; in the generator of `tests/qemu.py`, but no run has included it yet |
 | Integers of up to 64 bits: adding, subtracting, multiplying, bitwise, shifts, minimum, maximum, comparing, `neg`, `not`, `abs`; division up to 32 bits; casts between integers and from `bool` | proved and tested on QEMU |
 | Places: `deref`, `field_of`, `element_of`, `further`, `unaligned` | proved; all but `field_of` tested on QEMU |
+| `extract`, a field of a struct, enum or array that a local holds | proved; not in the generator of `tests/qemu.py`, which has no type definitions yet |
 | Device registers, a whole chip with devices that act, startup and an image for the RP2350 | proved, and run on the chip model |
+
+**How `extract` is done.** A local already holds the bytes of its layout, so the field is a copy of `field.layout.size` bytes from `home.offset + field.offset`. `Layouts.field_held` is what the compiler looks the field up with: from `shape_of` it gives the `Field` itself, with its offset and layout, and from `variants_of` the field's type. `Straight.compute` guards the copy with `same_type home.type` of that type, and with `not (is_read o target)` so that the source and the destination are different locals. `Transfers.assigns_extract` reads the source's `HasValue` out of `Matches`, hands it to `Layouts.extracted`, and copies by `Copies.copying`, as `Putting.from_bytes` does for a whole value. `Matching.field_steady` is the new `Steady`, for part of a home. MIR faults on the wrong variant, on a value that is no aggregate and on an index past the fields, so the proof need only say what the code does where MIR does not fault.
 
 **How a `switch` is done.** `Switching.key_test` is a term that is 1 if the number is one of an arm's keys, and `keys_right` proves it. `Compile.arms_code` makes one `tested` piece for each arm, with the rest of the arms as its other side, so the last arm's body is what the tests fall through to. In `Pieces`, the old `test_right` became three things: `test_right`, for any term that decides, by `Tests`; `condition_right`, for a `cond`; and `arm_right`, for one arm of a switch, with `otherwise_right` for the last one. `Correct.arms_right` puts them together, over `Arms`. Only an integer can be switched on, since `as_bits` gives nothing for a `bool` or a pointer: MIR itself faults there, so `statement_code` gives `none`. `Numbers.int_few` is the small lemma that an integer's bits lie within its type's bytes.
 
 ## What comes next, in order
 
-1. **Structs, enums and arrays as values:** `extract`, `variant_of`, `variant_at` and `construct`. A local already has the bytes of its layout in the frame, so `extract` is a copy from `home + offset`, `variant_of` reads the tag and turns it into an index, and `construct` writes each field and then the tag.
-   - `Addressing.field_found` gives a field's offset and type.
-   - **Done, in `thumb/src/Layouts.antt`, and nothing uses it yet.** `deeper` and `as_deep` prove that `layout_within` gives the same layout at any greater depth, and `field_laid_out` is the step from a field's layout in a shape to `layout_of` of the field's type — which was needed because `shape_of` lays the fields out one level less deep than `layout_of`. `field_bytes` pulls one field's bytes out of `encode_fields`, where the fields lie apart. `field_value` puts the two together: from `HasValue` of a whole aggregate at `at`, it gives `HasValue` of field `index` of variant `variant` at `at + field.offset`, with the field's own layout. Its `by_tag` is the part that says the tag is never written over a field.
+1. **Structs, enums and arrays as values:** `variant_of`, `variant_at` and `construct`. `extract` is done. `variant_of` reads the tag and turns it into an index, and `construct` writes each field and then the tag.
+   - `Addressing.field_found` gives a field's offset and type; `Layouts.field_held` gives the `Field` with it.
+   - **`thumb/src/Layouts.antt` holds everything that is known about a field's bytes.** `deeper` and `as_deep` prove that `layout_within` gives the same layout at any greater depth, and `field_laid_out` is the step from a field's layout in a shape to `layout_of` of the field's type — which was needed because `shape_of` lays the fields out one level less deep than `layout_of`. `laid_by_shape` and `field_laid` carry that through a shape, variant by variant, over arrays, vectors and instances alike. `aggregate_is` says that whatever `layout_of` gives a type that has a shape encodes an aggregate exactly as `aggregate_layout` of that shape does, however `restricted` or a hidden niche narrows it afterwards. `field_bytes` pulls one field's bytes out of `encode_fields`, where the fields lie apart. `field_value` puts those together, and `extracted` is the one entry point the compiler's proof uses: from `HasValue` of a whole aggregate at `at` it gives `HasValue` of the field at `at + field.offset` with the field's own layout, the proof that that layout is the layout of the field's type, and that the field's bytes lie within the whole's. Its `by_tag` is the part that says the tag is never written over a field.
    - Rattle has most of the rest proved, in `rattle/logic/semantics/language/src/Proofs`: `Layout.shape_is_good` and `GoodShape` (fields lie apart, inside, and clear of the tag), `EveryLayout.arranged`, and `Copying.ignores_nans`.
    - `HasValue` in `Homes` has one number, `nans`, that picks the bits of every NaN. After `construct`, each field has its own. Build the whole's number from the fields' digits. `ignores_nans` says that a layout looks only at its own digits.
    - `construct` must not read a field from the home it writes. Refuse that first, and use a temporary once there are some.
    - A term for the variant from its tag: add up, for each tag, whether it is equal, times the difference of the indices. Nested to the left, this stays shallow.
    - To test fields, the context in `tests/qemu.py` needs type definitions.
-   - What is left for `extract`: a clause of `Straight.compute` that copies `home.layout.size` bytes from `at_home source` at the field's offset, guarded by `same_type` and by `is_read o target` as the `load` clause is, and a clause of `Transfers.straight_right` that reads the source's `HasValue` out of `Matches`, hands it to `field_value`, and then goes by `Copies.copying` as `Putting.put_right` does for a whole value.
 2. **Temporaries and a counted loop in `Commands`.** Terms have at most 6 registers, and there is no name for a part that is used twice. Two additions open up most of what is left: a few words of each frame for temporaries, and a command `repeat`, which runs a command so many times with its counter in a register that terms don't use (R8 or R10). With them come:
    - rotations, saturating operators and casts, `overflowing_*`, `widening_mul`, funnel shifts
    - counting bits. CLZ, RBIT and REV are ready as terms (`zeros`, `mirrored`, `swapped`), but nothing relates them to Rattle's `count_bits`, `bits_reversed` and `bytes_swapped` yet
@@ -126,6 +128,7 @@ antt fmt src/Further.antt
 - Implicit arguments that `omega` or a path should decide have to be written out, such as `{bytes = bytes}`. Most of the errors "was not determined" are this.
 - `omega` wants numbers, so make the cases of a type or a span first. With `omega only (…)` it reads nothing else, which helps when it finds too much. It treats a product of two unknowns as one unknown.
 - To rewrite deep in a term, write the path: `λ j. f (is j)`.
+- A `_` for the continuation of a `bind` that a `where` block reads is not decided by what the clause is for. Give the continuation a name of its own, as an `abbrev` beside the module, the way `Transfers.extracting` spells out what MIR makes of the value it reads for an `extract`.
 - Keep terms nested to the left. The right side of a binary term takes one register more than it has itself.
 - The right amount of a shift is taken modulo 256, as the processor does, and not modulo 32.
 - A constant as a key or an operand may be larger than its type's bytes. `Switching.one_key` shows what to do.

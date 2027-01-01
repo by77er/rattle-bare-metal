@@ -184,6 +184,27 @@ mod _ (s : Setting) where
               (λ same. (eqb-eq-false_iff y target).0 differ (omega (same, target_is))) other_is
               given
 
+  -- The bytes of part of a home, so many in from its start.
+  pub field_steady : (x : ℕ) (home : Home) (offset size b length : ℕ) (bytes : ℕ → ℕ)
+      → IsHome x home
+      → (0 < size → offset + size ≤ home.layout.size)
+      → Steady s.base s.places
+          (λ i. at_home home (offset + i))
+          (s.base + home.offset + offset) size b length bytes
+  field_steady x home offset size b length bytes is fits = record {
+    inside = λ room.
+        let (low, high) = covered s.stack s.base s.whole s.room in
+        let (start, end) = s.in_ram in
+        let it = plan.each x home is in
+        covering s.places.ram (s.base + home.offset + offset) size (omega (low, start))
+          (omega (it.high, high, end, s.fits, fits room));
+    few = λ i. omega;
+    is = λ changed i _ _ less.
+        (omega
+          ((covered s.places.ram _ _ (within x home is)).1, s.low, fits (omega less), less),
+          tt);
+  }
+
   pub home_steady : (x : ℕ) (home : Home) (b length : ℕ) (bytes : ℕ → ℕ)
       → IsHome x home
       → Steady s.base s.places (at_home home) (s.base + home.offset) home.layout.size b length bytes
