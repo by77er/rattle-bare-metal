@@ -45,6 +45,8 @@ from ThumbLowering.Transfers use straight_right
 from ThumbLowering.Walking use Ready, all_bytes, bytes_joined, goes_both, ready_apart, stays
 from ThumbLowering.Wides use Wide
 from ThumbLowering.World use World
+from ThumbLowering.Arithmetic use Good, flag, more_room
+from ThumbLowering.Switching use key_test
 from std.Bool use Bool, cond, false, true
 from std.List use List, [], ◌++◌, ◌∷◌
 from std.Logic use inl, inr, ◌⊎◌
@@ -390,20 +392,26 @@ mod _ (g : Running) (first : Instance) (top : Frame g first) (home : ℕ) (it : 
                           ∙ is));
                 })))
 
-  pub test_right :
-      (o : Operand) (wide : Wide) (one other : Piece) (on_true on_false : Locals → Flows)
-      → operand_number s.context s.homes o ≡ some (Ty.bool, wide)
+  -- What a term says of the next step: MIR is at fault, or it goes on by the term's value.
+  abbrev pub Tests : Term → (on_true on_false tree : Locals → Flows) → Type 0
+  Tests t on_true on_false tree =
+      (locals : Locals) (m : Stage) (x : Here) (w : World)
+      → Has locals m x w
+      → (root (tree locals) ≡ fault)
+        ⊎ ((c : Bool) × Good fr.base g.places w.bytes 6 t × (value fr.base w.bytes t ≡ flag c)
+          × (tree locals ≡ cond c (on_true locals) (on_false locals)))
+
+  pub test_right : (term : Term) (one other : Piece) (on_true on_false tree : Locals → Flows)
+      → Tests term on_true on_false tree
       → Right one on_true
       → Right other on_false
-      → Right (tested (code Assembly.t0 wide.low) one other) λ locals.
-        or_fault (bind (read s.context locals o) as_bool) >>= λ holds.
-        cond holds (on_true locals) (on_false locals)
-  test_right o wide one other on_true on_false compiled one_right other_right labels k cs locals m x
+      → Right (tested (code Assembly.t0 term) one other) tree
+  test_right term one other on_true on_false tree holds one_right other_right labels k cs locals m x
         w stopping ready same followed =
-      by_value (read s.context locals o) refl
+      by_test (holds locals m x w same)
     where
       test : List Ops.Op
-      test = code Assembly.t0 wide.low
+      test = code Assembly.t0 term
 
       head : ℕ
       head = x.pc.val + (all_bytes test + 8)
@@ -416,9 +424,6 @@ mod _ (g : Running) (first : Instance) (top : Frame g first) (home : ℕ) (it : 
 
       picked : Bool → Flows
       picked holds = cond holds (on_true locals) (on_false locals)
-
-      tree : Flows
-      tree = or_fault (bind (read s.context locals o) as_bool) >>= picked
 
       front : Ready g.places g.image x.pc.val (test ++ test_to middle)
       front = (ready_apart g.places g.image x.pc.val (test ++ test_to middle) _ ready).0
@@ -479,56 +484,107 @@ mod _ (g : Running) (first : Instance) (top : Frame g first) (home : ℕ) (it : 
             (subst (λ n. Ready g.places g.image n (other.ops n labels)) (sym there) parts.2) same
             (subst (λ past. Then labels past k cs) {x = past} (omega there) followed)
 
-      low_bit : (c : Bool) (low high : ℕ) → low + 2 ^ 32 * high ≡ cond c 1 0 → low ≡ cond c 1 0
-      low_bit true low high is = omega is
-      low_bit false low high is = omega is
-
       after_test : (c : Bool) (y : Here)
           → y.pc.val ≡ x.pc.val + all_bytes test
           → cond c (y.pc.val + 8) middle ≡ cond c head middle
       after_test true y there = omega there
       after_test false y there = refl
 
-      tested_as : (c : Bool)
-          → AtHand (target g) fr.base g.places w.bytes Ty.bool wide (bool c)
-          → On 1 (picked c >>= k) cs m x w
-      tested_as c at_hand =
+      by_test : (root (tree locals) ≡ fault)
+            ⊎ ((c : Bool) × Good fr.base g.places w.bytes 6 term
+              × (value fr.base w.bytes term ≡ flag c)
+              × (tree locals ≡ cond c (on_true locals) (on_false locals)))
+          → On 1 (tree locals >>= k) cs m x w
+      by_test (inl never) =
+          ended (wrong {m' = m} (faults_within k (gets_at_once (at_fault never))))
+      by_test (inr (c, good, is, goes_as)) =
           let (ready_test, ready_branch) =
             ready_apart g.places g.image x.pc.val test (test_to middle) front in
           let it =
-            evaluates g.sites w same.loaded fr.base wide.low Assembly.t0 x
-              (omega at_hand.light.low.deep) ready_test at_hand.light.low.reads
-              (framed g it fr x same.upper_is) in
+            evaluates g.sites w same.loaded fr.base term Assembly.t0 x (omega good.deep) ready_test
+              good.reads (framed g it fr x same.upper_is) in
           let jumped =
             tests g.sites c middle it.y w same.loaded
               (subst (λ n. Ready g.places g.image n (test_to middle)) (sym it.there) ready_branch)
-              (it.holds.is ∙ low_bit c _ _ at_hand.is) in
-          later g first top home 1 (it.steps + suc jumped.steps) (goes_both it.goes jumped.goes)
-            omega
-            (branch c jumped.y (jumped.there ∙ after_test c it.y it.there) (record {
-              upper_is = jumped.above ∙ it.holds.above ∙ same.upper_is;
-              loaded = same.loaded;
-              matches = same.matches;
-              seen_is = same.seen_is;
-              answers_are = same.answers_are;
-            }))
+              (it.holds.is ∙ is) in
+          subst (λ t. On 1 (t >>= k) cs m x w) (sym goes_as) (
+            later g first top home 1 (it.steps + suc jumped.steps) (goes_both it.goes jumped.goes)
+              omega
+              (branch c jumped.y (jumped.there ∙ after_test c it.y it.there) (record {
+                upper_is = jumped.above ∙ it.holds.above ∙ same.upper_is;
+                loaded = same.loaded;
+                matches = same.matches;
+                seen_is = same.seen_is;
+                answers_are = same.answers_are;
+              })))
 
-      by_value :
-          (found : Option Value) → read s.context locals o ≡ found → On 1 (tree >>= k) cs m x w
-      by_value none given = ended (
-          wrong {m' = m} (
-            faults_within k (
-              faults-bind picked (
-                gets_at_once (at_fault
-                  (ap (λ o. root (or_fault (bind o as_bool))) given ∙ root-node fault))))))
-      by_value (some v) given =
+  flag_term : (c : Bool) (low high : ℕ) → low + 2 ^ 32 * high ≡ cond c 1 0 → low ≡ flag c
+  flag_term true low high is = omega is
+  flag_term false low high is = omega is
+
+  pub condition_right :
+      (o : Operand) (wide : Wide) (one other : Piece) (on_true on_false : Locals → Flows)
+      → operand_number s.context s.homes o ≡ some (Ty.bool, wide)
+      → Right one on_true
+      → Right other on_false
+      → Right (tested (code Assembly.t0 wide.low) one other) λ locals.
+        or_fault (bind (read s.context locals o) as_bool) >>= λ holds.
+        cond holds (on_true locals) (on_false locals)
+  condition_right o wide one other on_true on_false compiled =
+      test_right wide.low one other on_true on_false _ λ locals m x w same.
+        by_value locals m x w same (read s.context locals o) refl
+    where
+      picked : Locals → Bool → Flows
+      picked locals holds = cond holds (on_true locals) (on_false locals)
+
+      tree : Locals → Flows
+      tree locals = or_fault (bind (read s.context locals o) as_bool) >>= picked locals
+
+      by_value : (locals : Locals) (m : Stage) (x : Here) (w : World)
+          → Has locals m x w
+          → (found : Option Value) → read s.context locals o ≡ found
+          → (root (tree locals) ≡ fault)
+            ⊎ ((c : Bool) × Good fr.base g.places w.bytes 6 wide.low
+              × (value fr.base w.bytes wide.low ≡ flag c)
+              × (tree locals ≡ cond c (on_true locals) (on_false locals)))
+      by_value locals m x w same none given = inl ?
+      by_value locals m x w same (some v) given =
           let at_hand =
             operand_right s g.little {bytes = w.bytes} {locals = locals} o Ty.bool wide v
               (shows_all s g.little (is_read o) same.matches) compiled given in
           let (c, v_is) = at_hand.shape in
-          subst (λ t. On 1 (t >>= k) cs m x w)
-            (sym (
-              ap (λ o. or_fault (bind o as_bool) >>= picked) (given ∙ ap some v_is)
-              ∙ pure-bind c picked))
-            (tested_as c
-              (subst (AtHand (target g) fr.base g.places w.bytes Ty.bool wide) v_is at_hand))
+          inr (c, more_room fr.base g.places w.bytes 6 omega at_hand.light.low,
+            flag_term c _ _ (at_hand.is ∙ ap (value_number (target g)) v_is),
+            ap (λ o. or_fault (bind o as_bool) >>= picked locals) (given ∙ ap some v_is)
+              ∙ pure-bind c (picked locals))
+
+  -- The value that a switch looks at, and its arms.
+  abbrev pub chosen : Operand → (ℕ → Locals → Flows) → Locals → Flows
+  chosen o next locals =
+      or_fault (bind (read s.context locals o) as_bits) >>= λ bits. next bits locals
+
+  pub arm_right :
+      (o : Operand) (ty : Ty) (wide : Wide) (span : Span) (keys : List ℕ) (one other : Piece)
+      (on_true : Locals → Flows) (next : ℕ → Locals → Flows)
+      → operand_number s.context s.homes o ≡ some (ty, wide)
+      → span_of (target g) ty ≡ some span
+      → Right one on_true
+      → Right other (chosen o next)
+      → Right (tested (code Assembly.t0 (key_test span wide keys)) one other) (chosen o λ bits locals.
+        cond (is_some (find (eqb bits) keys)) (on_true locals) (next bits locals))
+  arm_right o ty wide span keys one other on_true next compiled span_is =
+      test_right (key_test span wide keys) one other on_true (chosen o next) _ λ locals m x w same.
+        by_value locals m x w same (read s.context locals o) refl
+    where
+      step : ℕ → Locals → Flows
+      step bits locals = cond (is_some (find (eqb bits) keys)) (on_true locals) (next bits locals)
+
+      by_value : (locals : Locals) (m : Stage) (x : Here) (w : World)
+          → Has locals m x w
+          → (found : Option Value) → read s.context locals o ≡ found
+          → (root (chosen o step locals) ≡ fault)
+            ⊎ ((c : Bool) × Good fr.base g.places w.bytes 6 (key_test span wide keys)
+              × (value fr.base w.bytes (key_test span wide keys) ≡ flag c)
+              × (chosen o step locals ≡ cond c (on_true locals) (chosen o next locals)))
+      by_value locals m x w same none given = inl ?
+      by_value locals m x w same (some v) given = ?

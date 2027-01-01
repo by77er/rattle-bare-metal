@@ -1,0 +1,87 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Whether a number is one of an arm's keys.
+from Prim.Native.Nat use bit_or, ℕ, ◌%◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌
+from RattleLanguage.Options use find, is_some
+from ThumbLowering.Arithmetic use
+    Good, Light, a_number, as_it_is, comparable, equal_good, equal_of, flag, more_room, with_both
+from ThumbLowering.Numbers use Span, eight, four, length_of, one, two
+from ThumbLowering.Reading use constant_wide
+use ThumbLowering.Terms
+from ThumbLowering.Terms use Term, binary, value
+from ThumbLowering.Wides use Wide, number_at
+from ThumbLowering.World use Places
+from native.Bool use eqb, eqb-eq-false_iff, ltb, ltb-eq-false_iff, ltb-eq-true_iff
+from std.Bool use Bool, cond, false, true, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- A key that is too large for the type is never it.
+abbrev one_key : Span → Wide → (key : ℕ) → Term
+one_key span a key =
+    cond (ltb key (256 ^ length_of span)) (equal_of span a (constant_wide key)) (Terms.number 0)
+
+abbrev pub key_test : Span → Wide → (keys : List ℕ) → Term
+key_test span a [] = Terms.number 0
+key_test span a (key ∷ keys) = binary Terms.or (key_test span a keys) (one_key span a key)
+
+at_most : (span : Span) (n : ℕ) → n < 256 ^ length_of span → n < 2 ^ 64
+at_most one n few = omega
+at_most two n few = omega
+at_most four n few = omega
+at_most eight n few = omega
+
+mod _ (base : ℕ) (places : Places) (bytes : ℕ → ℕ) (span : Span) (a : Wide)
+    (light : Light base places bytes a)
+    (a_few : number_at base places bytes a < 256 ^ length_of span) where
+  abbrev n : ℕ
+  n = number_at base places bytes a
+
+  one_right : (key : ℕ)
+      → Good base places bytes 4 (one_key span a key)
+        × (value base bytes (one_key span a key) ≡ flag (eqb n key))
+  one_right key = by_size (ltb key (256 ^ length_of span)) refl
+    where
+      by_size : (t : Bool)
+          → ltb key (256 ^ length_of span) ≡ t
+          → let it : Term = cond t (equal_of span a (constant_wide key)) (Terms.number 0) in
+            Good base places bytes 4 it × (value base bytes it ≡ flag (eqb n key))
+      by_size true small =
+          let few : key < 256 ^ length_of span = (ltb-eq-true_iff _ _).0 small in
+          let key_light : Light base places bytes (constant_wide key) = record {
+            low = a_number base places bytes (key % 2 ^ 32);
+            high = a_number base places bytes (key / 2 ^ 32);
+          } in
+          let same : number_at base places bytes (constant_wide key) ≡ key =
+            omega (at_most span key few) in
+          let (good, is) =
+            equal_good base places bytes a (constant_wide key) span
+              (comparable base places bytes span (as_it_is base places bytes a span light a_few)
+                (as_it_is base places bytes (constant_wide key) span key_light
+                  (subst (λ m. m < 256 ^ length_of span) (sym same) few))) in
+          (good, is ∙ ap (λ m. flag (eqb n m)) same)
+      by_size false big =
+          (more_room base places bytes 4 omega (a_number base places bytes 0),
+            sym (
+              ap flag (
+                (eqb-eq-false_iff n key).1
+                  λ same. omega (a_few, same, (ltb-eq-false_iff _ _).0 big))))
+
+  pub keys_right : (keys : List ℕ)
+      → Good base places bytes 5 (key_test span a keys)
+        × (value base bytes (key_test span a keys) ≡ flag (is_some (find (eqb n) keys)))
+  keys_right [] = (more_room base places bytes 5 omega (a_number base places bytes 0), refl)
+  keys_right (key ∷ keys) =
+      let (later, later_is) = keys_right keys in
+      let (first, first_is) = one_right key in
+      (with_both base places bytes Terms.or 5 later first omega omega omega,
+        (λ j. bit_or (later_is j) (first_is j) % 2 ^ 32)
+          ∙ by_flags (eqb n key) (find (eqb n) keys))
+    where
+      by_flags : (t : Bool) (later : Option ℕ)
+          → bit_or (flag (is_some later)) (flag t) % 2 ^ 32
+            ≡ flag (is_some (cond t (some key) later))
+      by_flags true (some _) = refl
+      by_flags true none = refl
+      by_flags false (some _) = refl
+      by_flags false none = refl
