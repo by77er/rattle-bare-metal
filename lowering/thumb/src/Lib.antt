@@ -27,3 +27,4 @@ pub mod Operators
 pub mod Operands
 pub mod Reading
 pub mod Putting
+pub mod Straight

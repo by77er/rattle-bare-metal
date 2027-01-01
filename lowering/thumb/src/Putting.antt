@@ -1,6 +1,6 @@
 -- SPDX-License-Identifier: Apache-2.0
 -- Writing an operand's value somewhere, and the places of memory that MIR names.
-from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
 from RattleDenotation.Context use Action, Context, as_pointer, concrete
 from RattleDenotation.Expressions use Locals, read, with_place
 from RattleLanguage.Bytes use Bytes
@@ -16,14 +16,15 @@ from RattleLanguage.Types use Concrete, same_type, scalar
 from RattleLanguage.Value use Pointer, Value, ptr
 use RattleLanguage.Value
 from ThumbLowering.Arithmetic use Good, Light
-from ThumbLowering.Blocks use Shown
-from ThumbLowering.Bytes use Apart
+from ThumbLowering.Blocks use Reachable
+from ThumbLowering.Bytes use Apart, compare
 from ThumbLowering.Commands use CanRun, Command, Roomy, after, nothing
 from ThumbLowering.Copies use Keeps, Steady, copy, copying
-from ThumbLowering.Homes use HasValue, Home, at_home
-from ThumbLowering.Matching use IsHome, Setting, home_steady, plan
-from ThumbLowering.Numbers use Span, length_of, numeric, of_scalar, shown_read, value_number
+from ThumbLowering.Homes use HasValue, Home, at_home, has_still
+from ThumbLowering.Matching use IsHome, Setting, Taken, home_steady, plan
+from ThumbLowering.Numbers use Span, length_of, numeric, of_scalar, shown_read, value_number, value_size
 from ThumbLowering.Operands use AtHand, Shape
+from ThumbLowering.Reaching use covering
 from ThumbLowering.Reading use Shows, is_read, operand_number, operand_right, scalar_of
 use ThumbLowering.Terms
 from ThumbLowering.Terms use Readable, Term, binary, depth, value
@@ -94,12 +95,13 @@ mod _ (s : Setting) (little : s.context.declarations.target.endianness ≡ littl
     low_depth = omega (it.low.deep); high_depth = omega (it.high.deep);
   }
 
-  put_wide : {bytes : ℕ → ℕ} (c : Concrete) (layout : Layout) (span : Span) (to : ℕ → Term) (a : ℕ) (w : Wide) (v : Value)
+  pub put_wide : {bytes : ℕ → ℕ} (c : Concrete) (layout : Layout) (span : Span) (to : ℕ → Term) (a : ℕ) (w : Wide) (v : Value)
       → numeric target c ≡ some span
       → layout_of s.context.declarations c ≡ some layout
       → ((k : ℕ) → bytes k < 256)
       → Usable s.base s.places bytes w
-      → number_at s.base s.places bytes w % 256 ^ length_of span ≡ value_number target v % 256 ^ length_of span
+      → (value_size target v ≡ length_of span → value_number target v < 256 ^ length_of span
+        → number_at s.base s.places bytes w % 256 ^ length_of span ≡ value_number target v % 256 ^ length_of span)
       → Steady s.base s.places to a layout.size a layout.size bytes
       → PutsValue a layout v bytes (put_number span to w)
   put_wide {bytes} c layout span to a w v is laid small usable holds steady =
@@ -121,12 +123,12 @@ mod _ (s : Setting) (little : s.context.declarations.target.endianness ≡ littl
             is = encodes_it;
             shown = λ i n p less same.
               shown_read (after s.base (put_number span to w) bytes) a (length_of span) (value_number target v) number.from it.small
-                (it.is ∙ holds) i n p (subst (λ k. i < k) size_is less) (ap (λ (f : Bytes). f i) (sym number.is) ∙ same);
+                (it.is ∙ holds number.sized number.few) i n p (subst (λ k. i < k) size_is less) (ap (λ (f : Bytes). f i) (sym number.is) ∙ same);
           };
       }
 
   -- What `v` needs to be put at `a`: nothing of it is where it goes.
-  pub Elsewhere : (o : Operand) (a size : ℕ) → Type 0
+  abbrev pub Elsewhere : (o : Operand) (a size : ℕ) → Type 0
   Elsewhere o a size = (x : Local) (home : Home) → is_read o x ≡ true → IsHome s (suc x) home → 0 < size
       → Apart a size (s.base + home.offset) home.layout.size
 
@@ -139,7 +141,6 @@ mod _ (s : Setting) (little : s.context.declarations.target.endianness ≡ littl
       → Steady s.base s.places to a layout.size a layout.size bytes
       → Elsewhere o a layout.size
       → PutsValue a layout v bytes command
-  unfolding Elsewhere
   from_bytes {bytes} c layout to a (Operand.copy x) command v laid compiled shows given steady elsewhere =
       let (home, home_is, more) = bind_found (get_elem? s.homes (suc x)) _ compiled in
       let (same, command_is) = only_if_found (same_type home.type c) _ more in
@@ -205,7 +206,7 @@ mod _ (s : Setting) (little : s.context.declarations.target.endianness ≡ littl
           let it = operand_right s little {bytes = bytes} {locals = locals} o ty w v shows number given in
           subst (PutsValue a layout v bytes) (some-injective _ _ command_is)
             (put_wide {bytes = bytes} c layout span to a w v is laid shows.small (usable_light bytes w it.light)
-              (ap (λ n. n % 256 ^ length_of span) it.is) steady)
+              (λ _ _. ap (λ n. n % 256 ^ length_of span) it.is) steady)
 
   -- Terms for the addresses from `n` on, as long as the locals in `used` stay as they are.
   pub record Points (used : Local → Bool) (terms : ℕ → Term) (n : ℕ) (bytes : ℕ → ℕ) (locals : Locals) : Type 0 where
@@ -258,3 +259,38 @@ mod _ (s : Setting) (little : s.context.declarations.target.endianness ≡ littl
                 (omega (now.light.low.few, now.is ∙ ap (value_number target) v_is), (now.light.low.reads, tt));
             }))
   place_right _ c terms never _ = absurd (none-ne-some _ never)
+
+  -- Terms for a place stay right while something is written at `b`, if that is in no home of the locals used.
+  pub steady_points : {bytes : ℕ → ℕ} {locals : Locals} (used : Local → Bool) (terms : ℕ → Term) (n size b length : ℕ)
+      → Points used terms n bytes locals
+      → Shows s little used bytes locals
+      → Reachable s.places.ram (Taken s) n size
+      → ((x : Local) (home : Home) → used x ≡ true → IsHome s (suc x) home → 0 < length
+        → Apart b length (s.base + home.offset) home.layout.size)
+      → Steady s.base s.places terms n size b length bytes
+  steady_points {bytes} {locals} used terms n size b length points shows reach apart = record {
+    inside = λ some.
+      let (low, _, _) = reach 0 some in
+      let (_, high, _) = reach (size - 1) omega in
+      covering s.places.ram n size (omega low) (omega high);
+    few = points.few;
+    is = λ changed i small kept less.
+      let (at_is, reads) = points.is changed i (record {
+        small = small;
+        shown = λ x home v is_used home_is given.
+          has_still {bytes = bytes} {changed = changed}
+            (λ j inside. kept (s.base + home.offset + j)
+              (elsewhere (s.base + home.offset + j) (s.base + home.offset) home.layout.size (apart x home is_used home_is) omega omega))
+            (shows.shown x home v is_used home_is given);
+      }) in
+      let (_, high, _) = reach i less in
+      (at_is ∙ mod-eq_of_lt (omega (high, s.low)), reads);
+  }
+    where
+      elsewhere : (o a n : ℕ) → (0 < length → Apart b length a n) → a ≤ o → o < a + n → (o < b) ⊎ (b + length ≤ o)
+      elsewhere o a n apart low high = by_order (compare o b) (compare 0 length)
+        where
+          by_order : (o < b) ⊎ (b ≤ o) → (0 < length) ⊎ (length ≤ 0) → (o < b) ⊎ (b + length ≤ o)
+          by_order (inl before) _ = inl before
+          by_order (inr past) (inr none_left) = inr omega
+          by_order (inr past) (inl filled) = elim (apart filled) [ inl left ↦ inr omega | inr right ↦ inl omega ]
