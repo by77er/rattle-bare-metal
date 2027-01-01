@@ -1,0 +1,493 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- The port: two queues of eight words, and a master or a slave behind them. A step is a cycle of its
+-- serial clock, SSPCLK.
+--
+-- `noise` picks what the manual leaves open. What it says is left to other places, such as what a write
+-- to a full queue does, has no next state.
+from Peripherals.Machine use Machine
+from Peripherals.Pl022.Frame use
+    Format, Line, bit, clock, clocks, data_line, first, looks, select, takes, takes_last
+use Peripherals.Words
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+
+pub record Settings : Type 0 where
+  pub enabled : Bool
+  pub slave : Bool
+  pub loops : Bool  -- what is sent comes in again
+  pub mute : Bool  -- a slave that never drives the data line
+  pub format : Format
+  pub size : ℕ  -- bits of a word
+  pub prescale : ℕ
+  pub rate : ℕ  -- one less than the second divider
+
+-- Cycles of half a period.
+abbrev pub half : Settings → ℕ
+half c = c.prescale / 2 * (c.rate + 1)
+
+-- A word to be sent, and when it was written.
+pub record Waiting : Type 0 where
+  pub word : ℕ
+  pub since : ℕ
+
+-- A frame of a master, in step `at` of `Frame` for `left` more cycles after this one.
+pub record Sending : Type 0 where
+  pub word : ℕ
+  pub at : ℕ
+  pub left : ℕ
+  pub got : ℕ  -- the bits that came in, as a number
+  pub next : Option ℕ  -- the word that follows without a pause
+
+-- What a slave has of its current word.
+pub record Serving : Type 0 where
+  pub word : Option ℕ  -- none if the queue was empty, or may have been
+  pub taken : ℕ  -- how many bits
+  pub shown : ℕ
+  pub got : ℕ
+
+pub data Work : Type 0 where
+  rests : Work
+  sends : Sending → Work
+  serves : Serving → Work
+
+-- What the other side drives.
+pub record Wires : Type 0 where
+  pub clock : Bool
+  pub select : Bool
+  pub line : Bool
+
+pub record Port : Type 0 where
+  pub settings : Settings
+  pub to_send : List Waiting
+  pub received : List ℕ
+  pub arriving : Option (ℕ × ℕ)  -- a word on its way to the queue, and how long it may still take
+  pub overrun : Bool
+  pub timeout : Bool
+  pub work : Work
+  pub pause : ℕ  -- how long a master still rests at least
+  pub time : ℕ
+  -- For a slave: the wires in the last three cycles, the latest first, and how long the clock and the
+  -- select signal have been still.
+  pub seen : Wires × (Wires × Wires)
+  pub still : ℕ
+
+abbrev quiet : Wires
+quiet = record { clock = false; select = true; line = false }
+
+abbrev pub initial : Port
+initial = record {
+  settings = record {
+    enabled = false;
+    slave = false;
+    loops = false;
+    mute = false;
+    format = Format.spi false false;
+    size = 1;
+    prescale = 0;
+    rate = 0;
+  };
+  to_send = [];
+  received = [];
+  arriving = none;
+  overrun = false;
+  timeout = false;
+  work = Work.rests;
+  pause = 0;
+  time = 0;
+  seen = (quiet, (quiet, quiet));
+  still = 0;
+}
+
+unfoldable pub count : {A : Type 0} → List A → ℕ
+count [] = 0
+count (_ ∷ rest) = count rest + 1
+
+abbrev pub depth : ℕ
+depth = 8
+
+-- ## The queues
+
+-- A word that comes while the queue is full is lost. The timeout may end with a new word.
+abbrev arrive : (noise word : ℕ) → Port → Port
+arrive noise w s =
+    cond (leb depth (count s.received)) (record s { arriving = none; overrun = true })
+      (record s {
+        arriving = none;
+        received = s.received ++ [ w ];
+        timeout = s.timeout && eqb (noise % 2) 1;
+      })
+
+-- Once per cycle: the word on its way comes now or later, but in time. While nothing else happens, and
+-- there are words to be read, the timeout may come.
+unfoldable pub settle : (noise : ℕ) → Port → Port
+settle noise s = elim s.arriving [
+  | none ↦ record s {
+    timeout =
+        s.timeout
+        || eqb (noise % 2) 1
+          && not (eqb (count s.received) 0)
+          && elim s.work [ Work.rests ↦ true | _ ↦ false ];
+  }
+  | some (w, n) ↦
+      cond (eqb n 0 || eqb (noise % 2) 1) (arrive (noise / 2) w s)
+        (record s { arriving = some (w, n - 1) })
+]
+
+-- The next word to be sent. Nobody can miss one that has been there for the time of a whole frame
+-- (12.3.4.4), and one that is newer may be seen or not.
+abbrev next_word : (noise frame : ℕ) → Port → Option (ℕ × List Waiting)
+next_word noise frame s = elim s.to_send [
+  | [] ↦ none
+  | x ∷ rest ↦
+      Words.only_if (leb (x.since + frame) s.time || eqb (noise % 2) 1) (some (x.word, rest))
+]
+
+-- ## A master
+
+abbrev pub frame_time : Settings → ℕ
+frame_time c = (2 * clocks c.format c.size + 2) * half c
+
+-- What the data line shows as a level, where nothing else says it.
+abbrev level : (noise : Bool) → Line → Bool
+level b l = elim l [ Line.shows x ↦ x | _ ↦ b ]
+
+-- Step `t` of a frame begins.
+unfoldable pub enter : (noise : ℕ) (line : Bool) (t : ℕ) → Settings → Sending → Port → Port
+unfolding data_line
+enter noise input t c x s =
+    let still_on : Sending → Port → Port = λ x s.
+      let b : Bool =
+        cond c.loops (level (eqb (noise / 2 % 2) 1) (data_line c.format c.size x.word t)) input in
+      let got : ℕ = cond (takes c.format c.size t) (2 * x.got + cond b 1 0) x.got in
+      record s {
+        work = Work.sends (record x { at = t; left = half c - 1; got = got });
+        arriving = cond (takes_last c.format c.size t) (some (got, half c - 1)) s.arriving;
+      } in
+    let follows : Sending → Port → Port = λ x s.
+      cond (not (eqb t (2 * clocks c.format c.size + 2))) (still_on x s) (elim x.next [
+        | none ↦ still_on x s
+        | some w ↦ record s {
+          work = Work.sends (record { word = w; at = 2; left = half c - 1; got = 0; next = none });
+        }
+      ]) in
+    let here : Bool = elim (looks c.format c.size) [ none ↦ false | some k ↦ eqb t k ] in
+    cond (eqb t (2 * clocks c.format c.size + 3)) (record s { work = Work.rests; pause = half c })
+      (cond (not here) (follows x s) (elim (next_word noise (frame_time c) s) [
+        | none ↦ follows x s
+        | some (w, rest) ↦ follows (record x { next = some w }) (record s { to_send = rest })
+      ]))
+
+-- When a master that rests begins with a word isn't said. Figure 99 has half a period between two
+-- frames, so it doesn't begin any earlier.
+unfoldable pub lead : (noise : ℕ) (line : Bool) → Port → Port
+unfolding enter
+lead noise input s = elim s.work [
+  | Work.sends x ↦
+      cond (eqb x.left 0) (enter noise input (x.at + 1) s.settings x s)
+        (record s { work = Work.sends (record x { left = x.left - 1 }) })
+  | _ ↦
+      cond (ltb 1 s.pause) (record s { pause = s.pause - 1 })
+        (elim s.to_send [
+          | [] ↦ s
+          | x ∷ rest ↦ cond (eqb (noise % 2) 0) s (record s {
+            to_send = rest;
+            work = Work.sends (record {
+              word = x.word;
+              at = first s.settings.format;
+              left = half s.settings - 1;
+              got = 0;
+              next = none;
+            });
+          })
+        ])
+]
+
+-- ## A slave
+
+-- The master's clock may be a twelfth of this one at most (12.3.4.4), so its edges are this far apart.
+abbrev pub apart : ℕ
+apart = 6
+
+abbrev pub same : Bool → Bool → Bool
+same a b = cond a b (not b)
+
+-- What was on the data line around an edge that is seen now, which is sure only if it was still.
+abbrev sample : (noise now : Bool) → Wires × (Wires × Wires) → Bool
+sample noise now (a, (b, c)) =
+    cond (same now a.line && same a.line b.line && same b.line c.line) now noise
+
+abbrev load : (noise : ℕ) → Port → Port
+load noise s = elim (next_word noise (s.settings.size * 2 * apart) s) [
+  | none ↦ record s { work = Work.serves (record { word = none; taken = 0; shown = 0; got = 0 }) }
+  | some (w, rest) ↦ record s {
+    to_send = rest;
+    work = Work.serves (record { word = some w; taken = 0; shown = 0; got = 0 });
+  }
+]
+
+-- A bit comes in, and the last one completes a word.
+abbrev take : (bit : Bool) → Serving → Port → Port
+take b x s =
+    let got : ℕ = 2 * x.got + cond b 1 0 in
+    let all : Bool = eqb (x.taken + 1) s.settings.size in
+    record s {
+      work = Work.serves (record x { taken = x.taken + 1; got = got });
+      arriving = cond all (some (got, apart - 1)) s.arriving;
+    }
+
+-- Motorola's format. `falls` and `rises`: of the select signal, which ends or begins it all. Words may
+-- follow each other without a pause only if data is taken at the second edge.
+unfoldable pub serve_spi :
+    (noise : ℕ) (late selected ends active rests_again bit : Bool) → Port → Option Port
+serve_spi noise late begins ends leading trailing b s = elim s.work [
+  | Work.serves x ↦
+      let whole : Bool = eqb x.taken s.settings.size in
+      let fresh : Bool = eqb x.taken 0 && eqb x.shown 0 in
+      cond ends
+        (Words.only_if (not (leading || trailing) && (whole || late && fresh))
+          (some (record s { work = Work.rests })))
+        (cond leading
+          (cond late
+            (cond (whole || fresh)
+              (elim (load noise s).work [
+                | Work.serves y ↦
+                    some (record (load noise s) { work = Work.serves (record y { shown = 1 }) })
+                | _ ↦ none
+              ])
+              (some (record s { work = Work.serves (record x { shown = x.shown + 1 }) })))
+            (Words.only_if (not whole) (some (take b x s))))
+          (cond trailing
+            (cond late (Words.only_if (ltb x.taken x.shown) (some (take b x s)))
+              (some (record s { work = Work.serves (record x { shown = x.shown + 1 }) })))
+            (some s)))
+  -- With an early edge the first bit shows at once.
+  | _ ↦ cond (not begins) (some s) (
+      Words.only_if (not (leading || trailing)) (
+        some (
+          cond late
+            (record s {
+              work = Work.serves (record { word = none; taken = 0; shown = 0; got = 0 });
+            })
+            (elim (load noise s).work [
+              | Work.serves y ↦ record (load noise s) {
+                work = Work.serves (record y { shown = 1 });
+              }
+              | _ ↦ s
+            ]))))
+]
+
+-- Texas Instruments' format, in which the select signal is high at the falling edge before a word, or
+-- of the last bit of the word before.
+unfoldable pub serve_ti : (noise : ℕ) (selected rising falling bit : Bool) → Port → Option Port
+serve_ti noise selected rising falling b s = elim s.work [
+  | Work.serves x ↦
+      let whole : Bool = eqb (x.taken + 1) s.settings.size in
+      cond rising (some (record s { work = Work.serves (record x { shown = x.shown + 1 }) })) (
+        cond (not falling) (some s) (
+          cond whole
+            (let after : Port = take b x s in
+              some (cond selected (load noise after) (record after { work = Work.rests })))
+            (Words.only_if (not selected && eqb x.shown (x.taken + 1)) (some (take b x s)))))
+  | _ ↦ some (cond (falling && selected) (load noise s) s)
+]
+
+unfoldable pub serve : (noise : ℕ) → Wires → Port → Option Port
+unfolding serve_spi serve_ti
+serve noise w s =
+    let (a, (b, c)) = s.seen in
+    let moved : Bool = not (same w.clock a.clock) || not (same w.select a.select) in
+    let after : Port = record s {
+      seen = (w, (a, b));
+      still = cond moved 0 (cond (ltb s.still apart) (s.still + 1) s.still);
+    } in
+    let input : Bool = sample (eqb (noise / 2 % 2) 1) w.line s.seen in
+    -- The edge was two cycles before the latest that has been seen.
+    let rising : Bool = b.clock && not c.clock in
+    let falling : Bool = c.clock && not b.clock in
+    Words.only_if (not moved || leb (apart - 1) s.still) (elim s.settings.format [
+      | Format.spi high late ↦
+          let leading : Bool = cond high falling rising in
+          let trailing : Bool = cond high rising falling in
+          serve_spi noise late (c.select && not b.select) (b.select && not c.select) leading
+            trailing input after
+      | Format.ti ↦ serve_ti noise c.select rising falling input after
+      | _ ↦ none
+    ])
+
+-- ## Cycles and orders
+
+unfoldable pub cycle : (noise : ℕ) → Wires → Port → Option Port
+unfolding settle lead serve
+cycle noise w s =
+    let now : Port = record (settle noise s) { time = s.time + 1 } in
+    cond (not s.settings.enabled) (some now)
+      (cond s.settings.slave (serve (noise / 4) w now) (some (lead (noise / 4) w.line now)))
+
+-- What a port that is switched on has to have.
+abbrev pub sound : Settings → Bool
+sound c =
+    leb 4 c.size
+    && leb c.size 16
+    && elim c.format [ Format.undefined ↦ false | Format.microwire ↦ not c.slave | _ ↦ true ]
+    && cond c.slave (not c.loops) (leb 2 c.prescale && eqb (c.prescale % 2) 0)
+
+pub data Order : Type 0 where
+  configure : Settings → Order
+  switch : (on : Bool) → Order
+  give : ℕ → Order  -- a word to be sent
+  take_one : Order  -- of those that came
+  forget : (overrun timeout : Bool) → Order
+
+abbrev pub is_idle : Port → Bool
+is_idle s =
+    elim s.work [ Work.rests ↦ true | _ ↦ false ]
+    && elim s.arriving [ none ↦ true | some _ ↦ false ]
+    && (not s.settings.slave || leb apart s.still)
+
+-- The wires between two frames.
+abbrev resting : Format → Wires
+resting f = elim f [
+  | Format.spi high _ ↦ record quiet { clock = high }
+  | Format.ti ↦ record quiet { select = false }
+  | _ ↦ quiet
+]
+
+-- New settings need a port that is off, and it can be switched off while it is idle.
+unfoldable pub obey : (noise : ℕ) → Order → Port → Option Port
+obey noise o s = elim o [
+  | Order.configure c ↦ Words.only_if (not s.settings.enabled && (not c.enabled || sound c)) (
+      some (record s {
+        settings = c;
+        seen = (resting c.format, (resting c.format, resting c.format));
+        still = apart;
+      }))
+  | Order.switch true ↦ Words.only_if (s.settings.enabled || sound s.settings) (
+      some (record s {
+        settings = record s.settings { enabled = true };
+        seen =
+            cond s.settings.enabled s.seen
+              (resting s.settings.format, (resting s.settings.format, resting s.settings.format));
+        still = cond s.settings.enabled s.still apart;
+      }))
+  | Order.switch false ↦
+      Words.only_if (not s.settings.enabled || is_idle s)
+        (some (record s { settings = record s.settings { enabled = false } }))
+  | Order.give w ↦
+      Words.only_if (ltb (count s.to_send) depth)
+        (some (record s { to_send = s.to_send ++ [ record { word = w; since = s.time } ] }))
+  | Order.take_one ↦ elim s.received [
+    | [] ↦ none
+    -- Whether an empty queue ends the timeout isn't said.
+    | _ ∷ rest ↦ some (record s {
+      received = rest;
+      timeout = s.timeout && (not (eqb (count rest) 0) || eqb (noise % 2) 1);
+    })
+  ]
+  | Order.forget a b ↦
+      some (record s { overrun = s.overrun && not a; timeout = s.timeout && not b })
+]
+
+-- ## What it shows
+
+unfoldable pub clock_line : Port → Line
+unfolding clock
+clock_line s =
+    let c : Settings = s.settings in
+    cond c.slave Line.free (
+      Line.shows (elim s.work [
+        | Work.sends x ↦ clock c.format c.size x.at
+        | _ ↦ elim c.format [ Format.spi high _ ↦ high | _ ↦ false ]
+      ]))
+
+abbrev is_some : {A : Type 0} → Option A → Bool
+is_some x = elim x [ none ↦ false | some _ ↦ true ]
+
+unfoldable pub select_line : Port → Line
+unfolding select
+select_line s =
+    let c : Settings = s.settings in
+    cond c.slave Line.free (
+      Line.shows (elim s.work [
+        | Work.sends x ↦ select c.format c.size (is_some x.next) x.at
+        | _ ↦ elim c.format [ Format.ti ↦ false | _ ↦ true ]
+      ]))
+
+-- What a master's line shows while it rests is said in two ways (12.3.1 and 12.3.4.10). When a slave
+-- lets go of the line isn't said for a format that has no wire to end a word.
+unfoldable pub data_out : Port → Line
+unfolding data_line
+data_out s =
+    let c : Settings = s.settings in
+    let (a, (b, d)) = s.seen in
+    let calm : (Wires → Bool) → Bool = λ f. same (f a) (f b) && same (f b) (f d) in
+    cond c.slave
+      (cond (c.mute || not c.enabled) Line.free (elim s.work [
+        | Work.serves x ↦ elim x.word [
+          | none ↦ Line.unsure
+          | some w ↦
+              cond
+                (calm (λ w. w.clock) && calm (λ w. w.select) && leb 1 x.shown && leb x.shown c.size)
+                (Line.shows (bit c.size w (x.shown - 1))) Line.unsure
+        ]
+        | _ ↦ elim c.format [
+          | Format.ti ↦ Line.unsure
+          | _ ↦ cond (calm λ w. w.select) Line.free Line.unsure
+        ]
+      ]))
+      (elim s.work [
+        | Work.sends x ↦ data_line c.format c.size x.word x.at
+        | _ ↦ elim c.format [ Format.ti ↦ Line.free | _ ↦ Line.unsure ]
+      ])
+
+-- Overrun, timeout, four words or more that came, and four or fewer to be sent, as a mask.
+abbrev pub raised : Port → ℕ
+raised s =
+    Words.flag s.overrun 1
+    + Words.flag s.timeout 2
+    + Words.flag (leb 4 (count s.received)) 4
+    + Words.flag (leb (count s.to_send) 4) 8
+
+abbrev pub is_busy : Port → Bool
+is_busy s = not (eqb (count s.to_send) 0) || elim s.work [ Work.rests ↦ false | _ ↦ true ]
+
+-- ## The machine
+
+pub data What : Type 0 where
+  passes : Wires → What  -- a cycle
+  order : Order → What
+
+pub record Input : Type 0 where
+  pub noise : ℕ
+  pub what : What
+
+pub record Output : Type 0 where
+  pub clock_out : Line
+  pub select_out : Line
+  pub line_out : Line
+  pub raises : ℕ
+
+unfoldable pub output : Port → Output
+unfolding clock_line select_line data_out
+output s = record {
+  clock_out = clock_line s;
+  select_out = select_line s;
+  line_out = data_out s;
+  raises = raised s;
+}
+
+unfoldable pub step : Input → Port → Option Port
+unfolding cycle obey
+step i s = elim i.what [ What.passes w ↦ cycle i.noise w s | What.order o ↦ obey i.noise o s ]
+
+abbrev pub machine : Machine
+machine = record {
+  State = Port;
+  Input = Input;
+  Output = Output;
+  initial = initial;
+  step = step;
+  output = output;
+}

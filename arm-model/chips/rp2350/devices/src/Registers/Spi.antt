@@ -1,0 +1,143 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- The registers of an SPI block (12.3.5), which is Arm's PL022.
+from Peripherals.Pl022.Frame use Format
+use Peripherals.Pl022.Port
+from Peripherals.Pl022.Port use Input, Order, Port, Settings, What
+from Peripherals.Words use bit, field, flag
+from Prim.Native.Nat use bit_and, ℕ, ◌%◌, ◌+◌, ◌-◌
+from RP2350.Registers use Way
+use RP2350Devices.Block
+from RP2350Devices.Face use Face
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, cond, not, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+
+pub record Beside : Type 0 where
+  pub control : ℕ  -- CR0 as it was written
+  pub mask : ℕ
+  pub requests : ℕ  -- DMACR
+
+abbrev pub initial : Beside
+initial = record { control = 0; mask = 0; requests = 0 }
+
+-- The port, of which nothing is known once it has done what isn't defined, until its next reset.
+pub record Spi : Type 0 where
+  pub port : Option Port
+  pub beside : Beside
+
+abbrev pub fresh : Spi
+fresh = record { port = some Port.initial; beside = initial }
+
+-- ## Words
+
+abbrev format_of : (control : ℕ) → Format
+format_of w =
+    let n : ℕ = field w 4 2 in
+    cond (eqb n 0) (Format.spi (bit w 6) (bit w 7))
+      (cond (eqb n 1) Format.ti (cond (eqb n 2) Format.microwire Format.undefined))
+
+abbrev with_control : (control : ℕ) → Settings → Settings
+with_control w s = record s { format = format_of w; size = w % 16 + 1; rate = field w 8 8 }
+
+-- CR1.
+abbrev switches : Settings → ℕ
+switches s = flag s.loops 1 + flag s.enabled 2 + flag s.slave 4 + flag s.mute 8
+
+abbrev with_switches : ℕ → Settings → Settings
+with_switches w s = record s { loops = bit w 0; enabled = bit w 1; slave = bit w 2; mute = bit w 3 }
+
+unfoldable pub status : Port → ℕ
+status s =
+    flag (eqb (Port.count s.to_send) 0) 1
+    + flag (ltb (Port.count s.to_send) Port.depth) 2
+    + flag (not (eqb (Port.count s.received) 0)) 4
+    + flag (leb Port.depth (Port.count s.received)) 8
+    + flag (Port.is_busy s) 16
+
+abbrev pub masked : Beside → Port → ℕ
+masked b s = bit_and (Port.raised s) b.mask
+
+abbrev pub asks : Beside → Port → Bool
+asks b s = not (eqb (masked b s) 0)
+
+-- ## For the DMA
+
+-- How much room there is, and how many words came, as far as DMACR lets it ask.
+abbrev pub room : Beside → Port → ℕ
+room b s = cond (s.settings.enabled && bit b.requests 1) (Port.depth - Port.count s.to_send) 0
+
+abbrev pub holds : Beside → Port → ℕ
+holds b s = cond (s.settings.enabled && bit b.requests 0) (Port.count s.received) 0
+
+-- ## Reading and writing
+
+unfoldable pub read : (offset : ℕ) → Beside → Port → Option (ℕ × List Order)
+unfolding status
+read o b s = Block.at o [
+  (0x00, gives b.control),
+  (0x04, gives (switches s.settings)),
+  -- What an empty queue gives isn't defined.
+  (0x08, elim s.received [ [] ↦ none | w ∷ _ ↦ some (w, [ Order.take_one ]) ]),
+  (0x0c, gives (status s)),
+  (0x10, gives s.settings.prescale),
+  (0x14, gives b.mask),
+  (0x18, gives (Port.raised s)),
+  (0x1c, gives (masked b s)),
+  (0x24, gives b.requests),
+  (0xfe0, gives 0x22),
+  (0xfe4, gives 0x10),
+  (0xfe8, gives 0x34),
+  (0xfec, gives 0),
+  (0xff0, gives 0x0d),
+  (0xff4, gives 0xf0),
+  (0xff8, gives 0x05),
+  (0xffc, gives 0xb1),
+]
+  where
+    gives : ℕ → Option (ℕ × List Order)
+    gives v = some (v, [])
+
+-- The port takes new settings only while it is off. A write that leaves them as they are is no order.
+unfoldable pub write : Way → (offset value : ℕ) → Beside → Port → Option (Beside × List Order)
+write w o v b s = Block.at o [
+  (0x00,
+      let new : ℕ = Block.stored w 0xffff b.control v in
+        cond (eqb new b.control) nothing
+          (some (record b { control = new }, [ Order.configure (with_control new s.settings) ]))),
+  (0x04,
+      let old : ℕ = switches s.settings in
+        let new : ℕ = Block.stored w 0xf old v in
+        cond (eqb (bit_and new 0xd) (bit_and old 0xd)) (orders [ Order.switch (bit new 1) ])
+          (orders [ Order.configure (with_switches new s.settings) ])),
+  (0x08, Block.plainly w (orders [ Order.give (v % 0x10000) ])),
+  (0x0c, nothing),
+  (0x10,
+      let new : ℕ = Block.stored w 0xfe s.settings.prescale v in
+        cond (eqb new s.settings.prescale) nothing
+          (orders [ Order.configure (record s.settings { prescale = new }) ])),
+  (0x14, some (record b { mask = Block.stored w 0xf b.mask v }, [])),
+  (0x18, nothing),
+  (0x1c, nothing),
+  (0x20, Block.plainly w (orders [ Order.forget (bit v 0) (bit v 1) ])),
+  (0x24, some (record b { requests = Block.stored w 3 b.requests v }, [])),
+]
+  where
+    orders : List Order → Option (Beside × List Order)
+    orders l = some (b, l)
+
+    nothing : Option (Beside × List Order)
+    nothing = orders []
+
+module _ (noise : ℕ) where
+  unfoldable inputs : List Order → List Input
+  inputs [] = []
+  inputs (o ∷ rest) = record { noise = noise; what = What.order o } ∷ inputs rest
+
+  pub face : Face Port.machine Beside
+  unfolding read write
+  face = record {
+    before = [];
+    read = λ o b s. elim (read o b s) [ none ↦ none | some r ↦ some (r.0, inputs r.1) ];
+    write = λ w o v b s. elim (write w o v b s) [ none ↦ none | some r ↦ some (r.0, inputs r.1) ];
+  }

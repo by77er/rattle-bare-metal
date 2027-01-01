@@ -1,0 +1,89 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- What the wires show while a master sends one word, in steps of half a period of its clock.
+--
+-- All three formats fit one picture (figures 96 to 105). A frame has as many clocks as it has bits, and
+-- nine more before them in Microwire. Bit j of what is sent shows in the steps 2j + 2 and 2j + 3, and
+-- what comes in clock k is taken in step 2k + 3. The next frame may begin with step 2 in place of the
+-- last but one, in formats where the select signal needs no pause.
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, cond, false, not, ◌&&◌, ◌||◌
+from std.Option use Option, none, some
+
+pub data Format : Type 0 where
+  -- Motorola's SPI. `high`: whether the clock rests high. `late`: whether data is taken at the second
+  -- edge of each clock and not at the first.
+  spi : (high late : Bool) → Format
+  ti : Format  -- Texas Instruments' synchronous serial format
+  microwire : Format
+  undefined : Format
+
+-- What a wire shows for its driver.
+pub data Line : Type 0 where
+  shows : Bool → Line
+  free : Line  -- not driven
+  unsure : Line  -- driven to either level, or not driven
+
+-- Bit `j` of a word of `size` bits, from the top.
+abbrev pub bit : (size word j : ℕ) → Bool
+bit n w j = eqb (w / 2 ^ (n - 1 - j) % 2) 1
+
+-- Data comes after 8 bits of control and a pause in Microwire.
+abbrev pub before : Format → ℕ
+before f = elim f [ Format.microwire ↦ 9 | _ ↦ 0 ]
+
+abbrev pub clocks : Format → (size : ℕ) → ℕ
+clocks f n = elim f [ Format.microwire ↦ 9 + n | _ ↦ n ]
+
+-- How many bits are sent.
+abbrev pub length : Format → (size : ℕ) → ℕ
+length f n = elim f [ Format.microwire ↦ 8 | _ ↦ n ]
+
+abbrev pub first : Format → ℕ
+first f = elim f [ Format.ti ↦ 0 | _ ↦ 1 ]
+
+-- The step in which the port looks whether another word follows without a pause, if it ever does.
+abbrev pub looks : Format → (size : ℕ) → Option ℕ
+looks f n = elim f [
+  | Format.spi _ late ↦ cond late (some (2 * n + 2)) none
+  | Format.ti ↦ some (2 * n)
+  | Format.microwire ↦ some (2 * (9 + n) + 2)
+  | Format.undefined ↦ none
+]
+
+abbrev is_even : ℕ → Bool
+is_even t = eqb (t % 2) 0
+
+-- The clock in step `t`.
+unfoldable pub clock : Format → (size t : ℕ) → Bool
+clock f n t =
+    let last : ℕ = 2 * clocks f n in
+    elim f [
+      | Format.spi high late ↦
+          let active : Bool =
+            cond late (is_even t && leb 2 t && leb t last)
+              (not (is_even t) && leb 3 t && leb t (last + 1)) in
+          cond high (not active) active
+      | Format.ti ↦ is_even t && leb t last
+      | _ ↦ not (is_even t) && leb 3 t && leb t (last + 1)
+    ]
+
+-- The select signal, which is active when low but for the second format. That one announces the next
+-- frame, if it `follows`, beside the last bit.
+unfoldable pub select : Format → (size : ℕ) (follows : Bool) (t : ℕ) → Bool
+select f n follows t = elim f [
+  | Format.ti ↦ ltb t 2 || (follows && leb (2 * n) t && ltb t (2 * n + 2))
+  | _ ↦ false
+]
+
+unfoldable pub data_line : Format → (size word t : ℕ) → Line
+data_line f n w t =
+    cond (leb 2 t && ltb t (2 * length f n + 2)) (Line.shows (bit (length f n) w (t / 2 - 1)))
+      (elim f [ Format.ti ↦ cond (eqb t 0) Line.free Line.unsure | _ ↦ Line.unsure ])
+
+-- Whether a bit is taken in step `t`, and whether it is the last.
+abbrev pub takes : Format → (size t : ℕ) → Bool
+takes f n t = not (is_even t) && leb (2 * before f + 3) t && leb t (2 * clocks f n + 1)
+
+abbrev pub takes_last : Format → (size t : ℕ) → Bool
+takes_last f n t = eqb t (2 * clocks f n + 1)

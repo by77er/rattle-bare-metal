@@ -1,8 +1,8 @@
 # Devices of the RP2350
 
-What a program needs to start the chip, tell the time, switch pins and talk over a wire: clocks, resets, GPIO, timers, UARTs, the PIO, the DMA and PWM, as models that the chip in [`..`](..) can run with. Each device is a module of its own, and the chip's model is left as it is.
+What a program needs to start the chip, tell the time, switch pins and talk over a wire: clocks, resets, GPIO, timers, UARTs, SPI, the PIO, the DMA and PWM, as models that the chip in [`..`](..) can run with. Each device is a module of its own, and the chip's model is left as it is.
 
-With them come proofs: about a small program in machine code that boots, prints a line and blinks an LED, about a program of the PIO that sends over a serial line, about copies and paced transfers by the DMA, and about the waveforms of PWM.
+With them come proofs: about a small program in machine code that boots, prints a line and blinks an LED, about a program of the PIO that sends over a serial line, about copies and paced transfers by the DMA, about the waveforms of PWM, and about words sent over SPI.
 
 | Folder | Library | Holds |
 |---|---|---|
@@ -21,7 +21,7 @@ The model has no common time. Each clock makes its cycles by itself, a PLL locks
 
 New devices come in two parts, and the older ones will follow:
 
-1. **The machine**, in [`Machines`](src/Machines): a state machine in [the shape that all of them share](../../../peripherals/README.md). It knows nothing of the chip.
+1. **The machine**, in [`Machines`](src/Machines): a state machine in [the shape that all of them share](../../../peripherals/README.md). It knows nothing of the chip. Designs that other chips have too, such as Arm's PL022 for SPI, are in [a library of their own](../../../peripherals).
 2. **The registers**, in [`Registers`](src/Registers): what each read and write is for the machine, as a list of its inputs, by the shape in [`Face`](src/Face.antt).
 
 So whatever a program does to such a device is a run of its machine, and a theorem about the machine is one about the device on the chip.
@@ -68,6 +68,17 @@ The two theorems are about the controller beside a memory or a device that stand
 
 **Tested:** [`tests/pwm.js`](tests/pwm.js) runs 14 cases through the registers, cycle by cycle, each in many random orders. In [`pwm.s`](examples/pwm.s) a DMA channel fades the LED by writing a level at each wrap, and the pin stayed high for exactly the cycles asked for, in three random orders.
 
+## SPI, and what is proved of it
+
+Both SPI blocks are Arm's [PL022](../../../peripherals/src/Pl022/Port.antt): all of its formats (Motorola's in four modes, Texas Instruments' and Microwire), words of 4 to 16 bits, master and slave, queues, loopback, interrupts and requests to the DMA.
+
+**Proved** of a master in Motorola's four modes, in [`Heard`](../../../peripherals/src/Pl022/Heard.antt), for every speed and size of words, and for every order in which words are written and read:
+
+- `arrives`: a listener that knows the format, and only sees the three wires, never finds the data line unsure when it takes a bit. What it has heard is what was written, in order, but for the words that still wait and at most one that is on the wires.
+- `all_heard`: once nothing waits and the block rests, it has heard everything.
+
+**Tested:** [`tests/spi.js`](tests/spi.js) runs 14 cases through the registers: each format against a partner that was written from the datasheet's text and figures, in both directions, and two blocks against each other as master and slave. In [`spi.s`](examples/spi.s) processor 0 sends a line, which a listener on the pins heard in three random orders.
+
 ## The first program, and what is proved of it
 
 [`hello.s`](examples/hello.s) is 90 instructions long. It switches the crystal on, brings the processor to 150 MHz through the PLL, sets up the timer, UART 0 on GPIO 0 and the LED on GPIO 25, sends `Hello, RP2350`, and then changes the LED every 500000 ticks of the timer.
@@ -103,13 +114,15 @@ node tests/run.js out/hello.bin 1 15 4 0x118=50    # image, seed, characters, ch
 node tests/pio.js
 node tests/dma.js 30                               # how many orders of each
 node tests/pwm.js 20
+node tests/spi.js 20
 BY_CYCLE=1 node tests/run.js out/pio.bin 1 12 0    # after examples/build.sh
 DMA=1 BY_CYCLE=1 node tests/run.js out/dma.bin 1 12 0
 MOVES=60000 DMA=1 BY_CYCLE=1 node tests/run.js out/pwm.bin 1 1 99
+MOVES=40000 SPI=1 BY_CYCLE=1 node tests/run.js out/spi.bin 1 1 99
 ```
 
 `examples/build.sh` assembles the programs again, with LLVM, and writes the words of the first into its proof.
 
 ## Version
 
-0.2.0, for this folder as a whole, by [the rules of this repository](../../../../README.md#versioning). It needs `arm-model` 0.2 and `arm-model/peripherals` 0.1. The DMA and PWM came after it and have no version yet, as they stand beside changes of `arm-model` that have none either. Licence: Apache-2.0. Nothing of the datasheet is copied.
+0.2.0, for this folder as a whole, by [the rules of this repository](../../../../README.md#versioning). It needs `arm-model` 0.2 and `arm-model/peripherals` 0.1. The DMA, PWM and SPI came after it and have no version yet, as they stand beside changes of `arm-model` that have none either. Licence: Apache-2.0. Nothing of the datasheet is copied.

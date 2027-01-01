@@ -12,6 +12,14 @@ What chips share of their peripherals, as an AnTT library that knows no chip: no
 
 So a theorem about one peripheral is proved on its machine alone, and then holds for it on a chip.
 
-Standard designs that several makers use, such as Arm's PL011, will have their machines here. Those of one maker are with the chip, as in [the RP2350's devices](../chips/rp2350/devices).
+## Designs
 
-Version 0.1.0, by [the rules of this repository](../../README.md#versioning). Licence: Apache-2.0.
+| Design | Modelled | Proved |
+|---|---|---|
+| [Arm's PL022](src/Pl022/Port.antt), a synchronous serial port | Motorola's SPI, Texas Instruments' format and Microwire, as master and (but for Microwire) as slave, with its queues and interrupts | [`Heard`](src/Pl022/Heard.antt): an ear on the wires of an SPI master hears every word, in order |
+
+They were read from the chapters of the RP2350's datasheet that quote Arm's manual. [What is assumed](../chips/rp2350/devices/docs/COVERAGE.md#assumptions) is listed there.
+
+More standard designs that several makers use will have their machines here. Those of one maker are with the chip, as in [the RP2350's devices](../chips/rp2350/devices).
+
+Version 0.1.0 and the PL022, which has no version yet, by [the rules of this repository](../../README.md#versioning). Licence: Apache-2.0.

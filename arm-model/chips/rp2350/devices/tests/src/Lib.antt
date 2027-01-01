@@ -3,3 +3,4 @@ pub mod Board
 pub mod Pio
 pub mod Dma
 pub mod Pwm
+pub mod Spi

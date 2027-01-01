@@ -1,0 +1,58 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Entry points for running one SPI block alone, through its registers and its wires.
+from Peripherals.Pl022.Frame use Line
+use Peripherals.Pl022.Port
+from Peripherals.Pl022.Port use Port, What
+use Peripherals.Words
+from Prim.Native.Nat use ℕ, ◌%◌
+use RP2350.Registers as Chip
+use RP2350Devices.Face
+use RP2350Devices.Registers.Spi as Registers
+from RP2350Devices.Registers.Spi use Beside
+from native.Bool use eqb
+from std.Bool use cond
+from std.Option use none, some
+
+pub record State : Type 0 where
+  pub port : Port
+  pub beside : Beside
+
+-- 2 ^ 32 stands for a stop. Of a wire, 0 and 1 are levels, 2 is nothing and 3 may be anything.
+pub record Entry : Type 0 where
+  pub initial : State
+  pub cycle : (noise wires : ℕ) → State → ℕ × State  -- the clock is 1, the select signal 2, data 4
+  pub read : (noise offset : ℕ) → State → ℕ × State
+  pub write : (noise address value : ℕ) → State → ℕ × State
+  pub asks : State → ℕ
+  pub wire : (number : ℕ) → State → ℕ
+
+shown : Line → ℕ
+shown l = elim l [ Line.shows b ↦ Words.flag b 1 | Line.free ↦ 2 | Line.unsure ↦ 3 ]
+
+pub entry : Entry
+entry = record {
+  initial = record { port = Port.initial; beside = Registers.initial };
+  cycle = λ noise w s.
+      elim (Port.step (record {
+        noise = noise;
+        what =
+            What.passes
+              (record { clock = Words.bit w 0; select = Words.bit w 1; line = Words.bit w 2 });
+      }) s.port) [
+        | none ↦ (0x100000000, s)
+        | some p ↦ (0, record s { port = p })
+      ];
+  read = λ noise o s. elim (Face.reads (Registers.face noise) o (s.beside, s.port)) [
+    | none ↦ (0x100000000, s)
+    | some r ↦ (r.0, record { beside = r.1.0; port = r.1.1 })
+  ];
+  write = λ noise a v s.
+      elim (Face.writes (Registers.face noise) (Chip.way_of a) (a % 0x1000) v (s.beside, s.port)) [
+        | none ↦ (0x100000000, s)
+        | some r ↦ (0, record { beside = r.0; port = r.1 })
+      ];
+  asks = λ s. Words.flag (Registers.asks s.beside s.port) 1;
+  wire = λ n s.
+      shown (cond (eqb n 0) (Port.clock_line s.port)
+        (cond (eqb n 1) (Port.select_line s.port) (Port.data_out s.port)));
+}

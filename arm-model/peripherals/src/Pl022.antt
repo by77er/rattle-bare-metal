@@ -1,0 +1,6 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Arm's synchronous serial port, PL022, which talks SPI and two formats like it. Sections are those of
+-- the RP2350 Datasheet, which quotes Arm's manual.
+pub mod Frame
+pub mod Port
+pub mod Heard

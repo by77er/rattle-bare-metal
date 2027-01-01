@@ -18,6 +18,7 @@ use RP2350Devices.Pll
 use RP2350Devices.Registers.Dma as DmaRegisters
 use RP2350Devices.Registers.Pio as PioRegisters
 use RP2350Devices.Registers.Pwm as PwmRegisters
+use RP2350Devices.Registers.Spi as SpiRegisters
 use RP2350Devices.Ticks
 use RP2350Devices.Timer
 use RP2350Devices.Uart
@@ -174,5 +175,7 @@ build m s d = record {
     dma_beside = DmaRegisters.initial;
     pwm = Pwms.initial;
     pwm_gates = PwmRegisters.shut;
+    spi0 = SpiRegisters.fresh;
+    spi1 = SpiRegisters.fresh;
   };
 }

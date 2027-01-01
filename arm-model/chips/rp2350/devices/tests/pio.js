@@ -3,23 +3,8 @@
 // chapter 11 of the datasheet says.
 //   node pio.js
 "use strict";
-const m = require('../out/pio.js'), F = m.F, assert = require('assert');
-const seen = new WeakSet();
-function finish(x) { // Finish what is new in a value, so that no old state stays alive.
-  x = F(x); if (x === null || typeof x !== 'object') return x;
-  const todo = [x];
-  while (todo.length) {
-    const y = todo.pop(); if (seen.has(y)) continue; seen.add(y);
-    for (const k of y.n !== undefined && y.name !== undefined ? Array.from({ length: y.n }, (_, i) => 'a' + i) : Object.keys(y)) {
-      let v = y[k]; if (typeof v !== 'object' || v === null) continue;
-      v = F(v); y[k] = v; if (v !== null && typeof v === 'object' && !seen.has(v)) todo.push(v);
-    }
-  }
-  return x;
-}
-const call = (f, ...a) => { let g = F(f); for (const x of a) g = F(g(x)); return finish(g); };
-const e = F(m.G['DeviceTests.Pio.entry']()), STOP = 2 ** 32;
-const pair = r => { const k = Object.keys(r); return [Number(F(r[k[0]])), F(r[k[1]])]; };
+const assert = require('assert'), model = require('./model.js');
+const { F, finish, call, pair, e, STOP } = model('pio', 'DeviceTests.Pio.entry');
 
 // The encodings of 11.4, with the delay and side-set field as `d`.
 const at = (k, a, b, d = 0) => k << 13 | d << 8 | a << 5 | b;
@@ -157,6 +142,4 @@ const tests = {
     b.settle(0, {}); assert.equal(b.read(0xc), 0);
   },
 };
-let failed = 0;
-for (const [name, t] of Object.entries(tests)) { try { t(); console.log('ok    ' + name); } catch (x) { failed++; console.log('FAILS ' + name + '\n' + (x.message || x) + '\n' + String(x.stack).split('\n').filter(l => /pio.js:\d/.test(l)).slice(0, 2).join('\n')); } }
-process.exit(failed ? 1 : 0);
+model.run(tests, () => undefined, 1);

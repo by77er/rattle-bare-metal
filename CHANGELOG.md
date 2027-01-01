@@ -6,9 +6,13 @@ Each library has its own version. See [Versioning](README.md#versioning) for wha
 
 Not released yet. The double-precision coprocessor, the rest of the single-cycle IO block, bit-banding, and about 70 rules for Cortex-M0 to M7 after reading the older manuals, [which break some code](arm-model/README.md#version). The proofs in `rp2350-devices` and `lowering` follow them. The lowering's `Ground` asks for one more fact, that code doesn't lie in device memory, and a stronger one about the memory for data.
 
+## peripherals, since 0.1.0
+
+Not released yet. `Pl022`, Arm's synchronous serial port in all its formats, with a proof [that every word that a master sends arrives](arm-model/peripherals/README.md).
+
 ## rp2350-devices, since 0.2.0
 
-Not released yet. The DMA with all 16 channels, and proofs [that its copies are right and that it overruns no device](arm-model/chips/rp2350/devices/README.md#the-dma-and-what-is-proved-of-it). PWM with all 12 slices, and proofs [about its waveforms](arm-model/chips/rp2350/devices/README.md#pwm-and-what-is-proved-of-it). Breaking: `Devices` also has their state, `read_place` and `write_place` take the level of security of an access, and `Machines.Pio.Divider` is now `Machines.Divider`, as PWM has the same one.
+Not released yet. The DMA with all 16 channels, and proofs [that its copies are right and that it overruns no device](arm-model/chips/rp2350/devices/README.md#the-dma-and-what-is-proved-of-it). PWM with all 12 slices, and proofs [about its waveforms](arm-model/chips/rp2350/devices/README.md#pwm-and-what-is-proved-of-it). SPI, which needs `peripherals` after 0.1.0. Breaking: `Devices` also has their state, `read_place` and `write_place` take the level of security of an access, and `Machines.Pio.Divider` is now `Machines.Divider`, as PWM has the same one.
 
 ## rp2350-devices 0.2.0
 

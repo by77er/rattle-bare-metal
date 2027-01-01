@@ -3,23 +3,8 @@
 // datasheet says, for several orders of its moves.
 //   node dma.js [SEEDS]
 "use strict";
-const m = require('../out/dma.js'), F = m.F, assert = require('assert');
-const seen = new WeakSet();
-function finish(x) { // Finish what is new in a value, so that no old state stays alive.
-  x = F(x); if (x === null || typeof x !== 'object') return x;
-  const todo = [x];
-  while (todo.length) {
-    const y = todo.pop(); if (seen.has(y)) continue; seen.add(y);
-    for (const k of y.n !== undefined && y.name !== undefined ? Array.from({ length: y.n }, (_, i) => 'a' + i) : Object.keys(y)) {
-      let v = y[k]; if (typeof v !== 'object' || v === null) continue;
-      v = F(v); y[k] = v; if (v !== null && typeof v === 'object' && !seen.has(v)) todo.push(v);
-    }
-  }
-  return x;
-}
-const call = (f, ...a) => { let g = F(f); for (const x of a) g = F(g(x)); return finish(g); };
-const e = F(m.G['DeviceTests.Dma.entry']()), STOP = 2 ** 32, FAULT = STOP + 1;
-const pair = r => { const k = Object.keys(r); return [Number(F(r[k[0]])), F(r[k[1]])]; };
+const assert = require('assert'), model = require('./model.js');
+const { finish, call, pair, e, STOP } = model('dma', 'DeviceTests.Dma.entry'), FAULT = STOP + 1;
 
 // The controller with a memory of bytes, whose moves come in an order that a seed picks.
 const BASE = 0x50000000, CYCLE = 0, ISSUES = 1, ROOM = 2, HOLDS = 3, ENDS = 4, NO_READ = 5, NO_WRITE = 6, GIVES = 7, READ_FAILS = 8, WROTE = 9, WRITE_FAILS = 10;
@@ -151,8 +136,4 @@ const tests = {
   },
   'an address that is no multiple of the size stops the model': b => { b.put(0, 0x1002).put(4, 0x2000).put(8, 1); assert.equal(b.write(12, ctrl()), STOP); },
 };
-let failed = 0;
-for (const [name, test] of Object.entries(tests)) {
-  try { for (let seed = 1; seed <= (+process.argv[2] || 5); seed++) test(new Board(seed)); console.log('ok', name); } catch (x) { failed++; console.log('FAILED', name, '\n ', String(x.stack).split('\n').slice(0, 6).join('\n  ')); }
-}
-process.exit(failed ? 1 : 0);
+model.run(tests, s => new Board(s), +process.argv[2] || 5);

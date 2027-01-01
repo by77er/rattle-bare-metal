@@ -3,23 +3,8 @@
 // 12.5.2 of the datasheet says. What it leaves open is picked at random.
 //   node pwm.js [SEEDS]
 "use strict";
-const m = require('../out/pwm.js'), F = m.F, assert = require('assert');
-const seen = new WeakSet();
-function finish(x) { // Finish what is new in a value, so that no old state stays alive.
-  x = F(x); if (x === null || typeof x !== 'object') return x;
-  const todo = [x];
-  while (todo.length) {
-    const y = todo.pop(); if (seen.has(y)) continue; seen.add(y);
-    for (const k of y.n !== undefined && y.name !== undefined ? Array.from({ length: y.n }, (_, i) => 'a' + i) : Object.keys(y)) {
-      let v = y[k]; if (typeof v !== 'object' || v === null) continue;
-      v = F(v); y[k] = v; if (v !== null && typeof v === 'object' && !seen.has(v)) todo.push(v);
-    }
-  }
-  return x;
-}
-const call = (f, ...a) => { let g = F(f); for (const x of a) g = F(g(x)); return finish(g); };
-const e = F(m.G['DeviceTests.Pwm.entry']()), STOP = 2 ** 32;
-const pair = r => { const k = Object.keys(r); return [Number(F(r[k[0]])), F(r[k[1]])]; };
+const assert = require('assert'), model = require('./model.js');
+const { finish, call, pair, e, STOP } = model('pwm', 'DeviceTests.Pwm.entry');
 const CSR = 0, DIV = 4, CTR = 8, CC = 12, TOP = 16, EN = 0xf0, INTR = 0xf4, INTE0 = 0xf8, INTF1 = 0x108, INTS0 = 0x100, INTS1 = 0x10c;
 const ON = 1, BOTH = 2, INVERT_A = 4, INVERT_B = 8, LEVEL = 16, RISE = 32, FALL = 48, RETARD = 64, ADVANCE = 128, FLIP = 0x1000, SET = 0x2000, CLEAR = 0x3000;
 
@@ -93,8 +78,4 @@ const cases = {
   },
   'another way to count only while the slice is off'(b) { b.set(0, CSR, ON); assert(!b.write(CSR, ON | BOTH)); assert(b.write(CSR, BOTH)); assert.strictEqual(b.read(CSR), BOTH); },
 };
-const seeds = +process.argv[2] || 5; let bad = 0;
-for (const [name, run] of Object.entries(cases)) {
-  try { for (let s = 1; s <= seeds; s++) run(new Board(s)); console.log('ok   ' + name); } catch (x) { bad++; console.log('BAD  ' + name + '\n' + x.stack.split('\n').slice(0, 9).join('\n')); }
-}
-console.log(Object.keys(cases).length - bad + ' of ' + Object.keys(cases).length + ' pass'); process.exit(bad ? 1 : 0);
+model.run(cases, s => new Board(s), +process.argv[2] || 5);

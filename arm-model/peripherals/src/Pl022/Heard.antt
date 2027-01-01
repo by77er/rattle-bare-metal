@@ -1,0 +1,1157 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- What a master sends in Motorola's format arrives. An ear on the three wires, which knows the format and
+-- nothing of the port, hears every word that was given to the port, in order, whatever the speed, the
+-- phase, the polarity and the size, whenever words are written or read, and however the port settles
+-- what its manual leaves open.
+use Peripherals.Machine
+from Peripherals.Pl022.Frame use Format, Line, bit, clock, data_line, first, select
+use Peripherals.Pl022.Port
+from Peripherals.Pl022.Port use Order, Port, Sending, Settings, Waiting, What, Wires, Work
+use Peripherals.Words
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from native.Bits use test_bit, test_bit-mod-two-pow, test_bit_def
+from native.Bool use
+    eqb, eqb-eq-false_iff, eqb-eq-true_iff, leb, leb-eq-false_iff, leb-eq-true_iff, ltb,
+    ltb-eq-true_iff
+from native.Nat use div-div-eq-div-mul, div-eq_of_lt, div-one, mod-lt, one-le-pow, pow-suc
+from native.Numerals use add-one
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+none_is : {A : Type 0} {x : A} → none ≡ some x → ⊥
+none_is e = cc only e
+
+some_is : {A : Type 0} {x y : A} → some x ≡ some y → x ≡ y
+some_is e = cc only e
+
+-- ## Where a master is
+
+pub data Place : Type 0 where
+  resting : Place
+  sending : (word at : ℕ) → Place
+
+abbrev pub place : Work → Place
+place w = elim w [ Work.sends x ↦ sending x.word x.at | _ ↦ resting ]
+
+-- It is on, in this format, and no frame announces the next one.
+pub record Talks (high late : Bool) (n : ℕ) (s : Port) : Type 0 where
+  pub on : s.settings.enabled ≡ true
+  pub master : s.settings.slave ≡ false
+  pub format : s.settings.format ≡ Format.spi high late
+  pub size : s.settings.size ≡ n
+  pub alone : (x : Sending) → s.work ≡ Work.sends x → x.next ≡ none
+
+-- All that a cycle can do to the place and to the words that wait.
+pub data Moves (late : Bool) (n : ℕ) : Place → List Waiting → Place → List Waiting → Type 0 where
+  stays : (p : Place) (l : List Waiting) → Moves late n p l p l
+  starts : (x : Waiting) (l : List Waiting) → Moves late n resting (x ∷ l) (sending x.word 1) l
+  goes : (w t : ℕ) (l : List Waiting)
+      → t ≤ 2 * n + 1
+      → Moves late n (sending w t) l (sending w (t + 1)) l
+  follows : (w : ℕ) (x : Waiting) (l : List Waiting)
+      → late ≡ true
+      → Moves late n (sending w (2 * n + 1)) (x ∷ l) (sending x.word 2) l
+  ends : (w : ℕ) (l : List Waiting) → Moves late n (sending w (2 * n + 2)) l resting l
+
+pub record Cycled (high late : Bool) (n : ℕ) (s t : Port) : Type 0 where
+  pub talks : Talks high late n t
+  pub moves : Moves late n (place s.work) s.to_send (place t.work) t.to_send
+
+-- A master that is on leads.
+picks : (on slave : Bool) (off : Port) (serves : Option Port) (leads : Port) {t : Port}
+    → on ≡ true
+    → slave ≡ false
+    → cond (not on) (some off) (cond slave serves (some leads)) ≡ some t
+    → leads ≡ t
+picks false slave off serves leads o m h = absurd (cc only o)
+picks true true off serves leads o m h = absurd (cc only m)
+picks true false off serves leads o m h = some_is h
+
+-- What the receiving side does leaves all of this alone.
+pub record Kin (s t : Port) : Type 0 where
+  pub settings : t.settings ≡ s.settings
+  pub work : t.work ≡ s.work
+  pub to_send : t.to_send ≡ s.to_send
+
+settled : (noise : ℕ) (s : Port) → Kin s (Port.settle noise s)
+unfolding Port.settle
+settled noise s = go s.arriving
+  where
+    self : Kin s s
+    self = record { settings = refl; work = refl; to_send = refl }
+
+    comes : (full : Bool) (w : ℕ) (b : Bool)
+        → Kin s (
+            cond full
+              (record s { arriving = none; overrun = true })
+              (record s {
+                arriving = none;
+                received = s.received ++ [ w ];
+                timeout = s.timeout && b;
+              }))
+    comes true w b = record { settings = refl; work = refl; to_send = refl }
+    comes false w b = record { settings = refl; work = refl; to_send = refl }
+
+    go : (a : Option (ℕ × ℕ))
+        → Kin s (elim a [
+          | none ↦ record s {
+            timeout =
+                s.timeout
+                || eqb (noise % 2) 1
+                  && not (eqb (Port.count s.received) 0)
+                  && elim s.work [ Work.rests ↦ true | _ ↦ false ];
+          }
+          | some (w, n) ↦
+              cond
+                (eqb n 0 || eqb (noise % 2) 1)
+                (cond
+                  (leb 8 (Port.count s.received))
+                  (record s { arriving = none; overrun = true })
+                  (record s {
+                    arriving = none;
+                    received = s.received ++ [ w ];
+                    timeout = s.timeout && eqb (noise / 2 % 2) 1;
+                  }))
+                (record s { arriving = some (w, n - 1) })
+        ])
+    go none = record { settings = refl; work = refl; to_send = refl }
+    go (some (w, n)) = now_or_later (eqb n 0 || eqb (noise % 2) 1)
+      where
+        now_or_later : (b : Bool)
+            → Kin s (
+                cond b
+                  (cond
+                    (leb 8 (Port.count s.received))
+                    (record s { arriving = none; overrun = true })
+                    (record s {
+                      arriving = none;
+                      received = s.received ++ [ w ];
+                      timeout = s.timeout && eqb (noise / 2 % 2) 1;
+                    }))
+                  (record s { arriving = some (w, n - 1) }))
+        now_or_later true = comes (leb 8 (Port.count s.received)) w (eqb (noise / 2 % 2) 1)
+        now_or_later false = record { settings = refl; work = refl; to_send = refl }
+
+talks_too : {high late : Bool} {n : ℕ} {s : Port} (t : Port)
+    → Kin s t
+    → Talks high late n s
+    → Talks high late n t
+talks_too t e k = record {
+  on = ap (λ c. c.enabled) e.settings ∙ k.on;
+  master = ap (λ c. c.slave) e.settings ∙ k.master;
+  format = ap (λ c. c.format) e.settings ∙ k.format;
+  size = ap (λ c. c.size) e.settings ∙ k.size;
+  alone = λ x f. k.alone x (sym e.work ∙ f);
+}
+
+module _ (high : Bool) (n : ℕ) where
+  same_work : {x y : Sending} → Work.sends x ≡ Work.sends y → x ≡ y
+  same_work e = cc only e
+
+  -- The same word goes on.
+  on_it :
+      (late : Bool) (x : Sending) (s : Port) (left got : ℕ) (next : Option ℕ)
+      (arriving : Option (ℕ × ℕ))
+      → next ≡ none
+      → Talks high late n s
+      → s.work ≡ Work.sends x
+      → x.at ≤ 2 * n + 1
+      → Cycled high late n s (record s {
+        work = Work.sends (record x { at = x.at + 1; left = left; got = got; next = next });
+        arriving = arriving;
+      })
+  on_it late x s left got next arriving f k e h = record {
+    talks = record {
+      on = k.on;
+      master = k.master;
+      format = k.format;
+      size = k.size;
+      alone = λ y g. rw (← same_work g) f;
+    };
+    moves = rw e (goes x.word x.at s.to_send h);
+  }
+
+  -- A word that waits may take its place.
+  abbrev instead : Port → (left : ℕ) (still_on : Port) → Option (ℕ × List Waiting) → Port
+  instead s left still_on q = elim q [
+    | none ↦ still_on
+    | some (w, rest) ↦ record s {
+      to_send = rest;
+      work = Work.sends (record { word = w; at = 2; left = left; got = 0; next = none });
+    }
+  ]
+
+  abbrev found : (frame time : ℕ) → Bool → List Waiting → Option (ℕ × List Waiting)
+  found frame time b l = elim l [
+    | [] ↦ none
+    | y ∷ rest ↦ Words.only_if (leb (y.since + frame) time || b) (some (y.word, rest))
+  ]
+
+  next_one : (x : Sending) (s still_on : Port) (left frame : ℕ) (b : Bool)
+      → Talks high true n s
+      → s.work ≡ Work.sends x
+      → x.at ≡ 2 * n + 1
+      → Cycled high true n s still_on
+      → (l : List Waiting) → s.to_send ≡ l
+      → Cycled high true n s (instead s left still_on (found frame s.time b l))
+  next_one x s still_on left frame b k e at p [] f = p
+  next_one x s still_on left frame b k e at p (y ∷ rest) f = go (leb (y.since + frame) s.time || b)
+    where
+      fresh : {y z : Sending} → Work.sends y ≡ Work.sends z → y.next ≡ none → z.next ≡ none
+      fresh e f = rw (← same_work e) f
+
+      go : (b : Bool)
+          → Cycled high true n s (instead s left still_on (Words.only_if b (some (y.word, rest))))
+      go false = p
+      go true = record {
+        talks = record {
+          on = k.on;
+          master = k.master;
+          format = k.format;
+          size = k.size;
+          alone = λ y f. fresh f refl;
+        };
+        moves = rw (e, f, at) (follows x.word y rest refl);
+      }
+
+  module _ (noise : ℕ) (line : Bool) (x : Sending) (s : Port) (on slave loops mute : Bool)
+      (prescale rate : ℕ) where
+    abbrev here : (late : Bool) → Settings
+    here late = record {
+      enabled = on;
+      slave = slave;
+      loops = loops;
+      mute = mute;
+      format = Format.spi high late;
+      size = n;
+      prescale = prescale;
+      rate = rate;
+    }
+
+    abbrev Right : (late : Bool) → Type 0
+    Right late = Cycled high late n s (Port.enter noise line (x.at + 1) (here late) x s)
+
+    no_y : (k : ℕ) → x.at ≤ k → eqb (x.at + 1) (k + 2) ≡ false
+    no_y k h = (eqb-eq-false_iff (x.at + 1) (k + 2)).1 omega
+
+    over :
+        (late : Bool) → Talks high late n s → s.work ≡ Work.sends x → x.at ≡ 2 * n + 2 → Right late
+    unfolding Port.enter
+    over late k e at = rw ((eqb-eq-true_iff (x.at + 1) (2 * n + 3)).1 (omega at)) record {
+      talks = record {
+        on = k.on;
+        master = k.master;
+        format = k.format;
+        size = k.size;
+        alone = λ y f. absurd (cc only f);
+      };
+      moves = rw (e, at) (ends x.word s.to_send);
+    }
+
+    last :
+        (late : Bool) → Talks high late n s → s.work ≡ Work.sends x → x.at ≡ 2 * n + 1 → Right late
+    unfolding Port.enter
+    last false k e at =
+        rw ((eqb-eq-false_iff (x.at + 1) (2 * n + 3)).1 (omega at),
+            (eqb-eq-true_iff (x.at + 1) (2 * n + 2)).1 (omega at), k.alone x e)
+          (on_it false x s _ _ _ _ refl k e (omega at))
+    last true k e at =
+        rw ((eqb-eq-false_iff (x.at + 1) (2 * n + 3)).1 (omega at),
+            (eqb-eq-true_iff (x.at + 1) (2 * n + 2)).1 (omega at), k.alone x e)
+          (next_one x s _ _ _ _ k e at (on_it true x s _ _ _ _ refl k e (omega at)) s.to_send refl)
+
+    inside : (late : Bool) → Talks high late n s → s.work ≡ Work.sends x → x.at ≤ 2 * n → Right late
+    unfolding Port.enter
+    inside false k e at =
+        rw ((eqb-eq-false_iff (x.at + 1) (2 * n + 3)).1 (omega at),
+            (eqb-eq-false_iff (x.at + 1) (2 * n + 2)).1 (omega at))
+          (on_it false x s _ _ _ _ (k.alone x e) k e (omega at))
+    inside true k e at =
+        rw ((eqb-eq-false_iff (x.at + 1) (2 * n + 3)).1 (omega at),
+            (eqb-eq-false_iff (x.at + 1) (2 * n + 2)).1 (omega at))
+          (on_it true x s _ _ _ _ (k.alone x e) k e (omega at))
+
+    enters :
+        (late : Bool) → Talks high late n s → s.work ≡ Work.sends x → x.at ≤ 2 * n + 2 → Right late
+    enters late k e h = go (leb x.at (2 * n)) (eqb x.at (2 * n + 1)) refl refl
+      where
+        go : (a b : Bool) → leb x.at (2 * n) ≡ a → eqb x.at (2 * n + 1) ≡ b → Right late
+        go true b p q = inside late k e ((leb-eq-true_iff x.at (2 * n)).0 p)
+        go false true p q = last late k e ((eqb-eq-true_iff x.at (2 * n + 1)).0 q)
+        go false false p q = over late k e (
+            omega (h, (leb-eq-false_iff x.at (2 * n)).0 p, (eqb-eq-false_iff x.at (2 * n + 1)).0 q))
+
+  leads : (late : Bool) (noise : ℕ) (line : Bool) (s : Port)
+      → Talks high late n s
+      → ((x : Sending) → s.work ≡ Work.sends x → x.at ≤ 2 * n + 2)
+      → Cycled high late n s (Port.lead noise line s)
+  unfolding Port.lead
+  leads late noise line s k low = go s.work refl
+    where
+      same : s.settings ≡ record {
+        enabled = s.settings.enabled;
+        slave = s.settings.slave;
+        loops = s.settings.loops;
+        mute = s.settings.mute;
+        format = Format.spi high late;
+        size = n;
+        prescale = s.settings.prescale;
+        rate = s.settings.rate;
+      }
+      same = rw (← k.format, ← k.size) refl
+
+      resting_talks :
+          (u : Port) → u.settings ≡ s.settings → place u.work ≡ resting → Talks high late n u
+      resting_talks u e f = record {
+        on = ap (λ c. c.enabled) e ∙ k.on;
+        master = ap (λ c. c.slave) e ∙ k.master;
+        format = ap (λ c. c.format) e ∙ k.format;
+        size = ap (λ c. c.size) e ∙ k.size;
+        alone = λ y g. absurd (cc only (rw g at f));
+      }
+
+      fresh : {y z : Sending} → Work.sends y ≡ Work.sends z → y.next ≡ none → z.next ≡ none
+      fresh e f = rw (← same_work e) f
+
+      rest :
+          place s.work ≡ resting
+          → (first left : ℕ) (b : Bool) → first ≡ 1
+          → (l : List Waiting) → s.to_send ≡ l
+          → Cycled high late n s (
+              cond
+                (ltb 1 s.pause)
+                (record s { pause = s.pause - 1 })
+                (elim l [
+                  | [] ↦ s
+                  | x ∷ rest ↦ cond b s (record s {
+                    to_send = rest;
+                    work =
+                        Work.sends
+                          (record { word = x.word; at = first; left = left; got = 0; next = none });
+                  })
+                ]))
+      rest e first left b one l f = go (ltb 1 s.pause) l f
+        where
+          still : Cycled high late n s s
+          still = record { talks = k; moves = stays (place s.work) s.to_send }
+
+          begins : (b : Bool) (x : Waiting) (rest : List Waiting)
+              → s.to_send ≡ x ∷ rest
+              → Cycled high late n s (
+                  cond b s (record s {
+                    to_send = rest;
+                    work =
+                        Work.sends
+                          (record { word = x.word; at = first; left = left; got = 0; next = none });
+                  }))
+          begins true x rest f = still
+          begins false x rest f = record {
+            talks = record {
+              on = k.on;
+              master = k.master;
+              format = k.format;
+              size = k.size;
+              alone = λ y f. fresh f refl;
+            };
+            moves = rw (e, f, one) (starts x rest);
+          }
+
+          go : (c : Bool) (l : List Waiting)
+              → s.to_send ≡ l
+              → Cycled high late n s (
+                  cond c
+                    (record s { pause = s.pause - 1 })
+                    (elim l [
+                      | [] ↦ s
+                      | x ∷ rest ↦ cond b s (record s {
+                        to_send = rest;
+                        work = Work.sends (record {
+                          word = x.word;
+                          at = first;
+                          left = left;
+                          got = 0;
+                          next = none;
+                        });
+                      })
+                    ]))
+          go true l f = record {
+            talks = resting_talks (record s { pause = s.pause - 1 }) refl e;
+            moves = stays (place s.work) s.to_send;
+          }
+          go false [] f = still
+          go false (x ∷ rest) f = begins b x rest f
+
+      go : (w : Work)
+          → s.work ≡ w
+          → Cycled high late n s (elim w [
+            | Work.sends x ↦
+                cond
+                  (eqb x.left 0)
+                  (Port.enter noise line (x.at + 1) s.settings x s)
+                  (record s { work = Work.sends (record x { left = x.left - 1 }) })
+            | _ ↦
+                cond
+                  (ltb 1 s.pause)
+                  (record s { pause = s.pause - 1 })
+                  (elim s.to_send [
+                    | [] ↦ s
+                    | x ∷ rest ↦ cond (eqb (noise % 2) 0) s (record s {
+                      to_send = rest;
+                      work = Work.sends (record {
+                        word = x.word;
+                        at = first s.settings.format;
+                        left = Port.half s.settings - 1;
+                        got = 0;
+                        next = none;
+                      });
+                    })
+                  ])
+          ])
+      go (Work.sends x) e = enter (eqb x.left 0)
+        where
+          enter : (b : Bool)
+              → Cycled high late n s (
+                  cond b
+                    (Port.enter noise line (x.at + 1) s.settings x s)
+                    (record s { work = Work.sends (record x { left = x.left - 1 }) }))
+          enter true =
+              subst (λ c. Cycled high late n s (Port.enter noise line (x.at + 1) c x s)) (sym same)
+                (enters noise line x s s.settings.enabled s.settings.slave s.settings.loops
+                  s.settings.mute s.settings.prescale s.settings.rate late k e (low x e))
+          enter false = record {
+            talks = record {
+              on = k.on;
+              master = k.master;
+              format = k.format;
+              size = k.size;
+              alone = λ y f. fresh f (k.alone x e);
+            };
+            moves = rw e (stays (sending x.word x.at) s.to_send);
+          }
+      go Work.rests e =
+          rest (rw e refl) (first s.settings.format) _ (eqb (noise % 2) 0) (rw k.format refl)
+            s.to_send refl
+      go (Work.serves x) e =
+          rest (rw e refl) (first s.settings.format) _ (eqb (noise % 2) 0) (rw k.format refl)
+            s.to_send refl
+
+  -- All that a cycle may do.
+  cycled : (late : Bool) (noise : ℕ) (wires : Wires) (s t : Port)
+      → Talks high late n s
+      → ((x : Sending) → s.work ≡ Work.sends x → x.at ≤ 2 * n + 2)
+      → Port.cycle noise wires s ≡ some t
+      → Cycled high late n s t
+  unfolding Port.cycle
+  cycled late noise wires s t k low h =
+      subst (Cycled high late n s) (picks s.settings.enabled s.settings.slave _ _ _ k.on k.master h)
+        (from (
+          leads late (noise / 4) wires.line now (talks_too now kin k)
+            λ x e. low x (sym kin.work ∙ e)))
+    where
+      now : Port
+      now = record (Port.settle noise s) { time = s.time + 1 }
+
+      kin : Kin s now
+      kin =
+          let k = settled noise s in
+          record { settings = k.settings; work = k.work; to_send = k.to_send }
+
+      from : {u : Port} → Cycled high late n now u → Cycled high late n s u
+      from {u = u} c = record {
+        talks = c.talks;
+        moves =
+            subst (λ w. Moves late n (place w) s.to_send (place u.work) u.to_send) kin.work
+              (subst (λ l. Moves late n (place now.work) l (place u.work) u.to_send) kin.to_send
+                c.moves);
+      }
+
+-- ## The ear
+
+-- It knows the format, and takes what the data line shows at every second edge of the clock while the
+-- select signal is low. `garbled`: where that line may show anything.
+pub record Ear : Type 0 where
+  pub clock : Bool  -- as it was last
+  pub taken : ℕ
+  pub got : ℕ
+  pub heard : List ℕ  -- the latest first
+  pub garbled : Bool
+
+abbrev pub begin : (clock : Bool) → Ear
+begin c = record { clock = c; taken = 0; got = 0; heard = []; garbled = false }
+
+abbrev take : (n : ℕ) → Bool → Ear → Ear
+take n b e =
+    let got : ℕ = 2 * e.got + cond b 1 0 in
+    cond (eqb (e.taken + 1) n) (record e { taken = 0; got = 0; heard = got ∷ e.heard })
+      (record e { taken = e.taken + 1; got = got })
+
+-- `from`: the level at which it takes a bit when the clock gets there.
+abbrev listen : (n : ℕ) (from clock : Bool) → Line → Ear → Ear
+listen n from c d e =
+    record (cond (Port.same c e.clock || not (Port.same c from)) e
+      (elim d [ Line.shows b ↦ take n b e | _ ↦ record e { garbled = true } ])) { clock = c }
+
+abbrev pub from : (high late : Bool) → Bool
+from high late = Port.same high late
+
+-- All three wires.
+unfoldable pub hears : (high late : Bool) (n : ℕ) → Port.Output → Ear → Ear
+hears high late n o e = elim o.clock_out [
+  | Line.shows c ↦ elim o.select_out [
+    | Line.shows true ↦ record e { clock = c; taken = 0; got = 0 }
+    | Line.shows false ↦ listen n (from high late) c o.line_out e
+    | _ ↦ record e { garbled = true }
+  ]
+  | _ ↦ record e { garbled = true }
+]
+
+-- ## What a master shows
+
+module _ (high late : Bool) (n : ℕ) where
+  abbrev clock_at : Place → Bool
+  clock_at p = elim p [ resting ↦ high | sending _ t ↦ clock (Format.spi high late) n t ]
+
+  abbrev shown : Place → Ear → Ear
+  shown p e = elim p [
+    | resting ↦ record e { clock = high; taken = 0; got = 0 }
+    | sending w t ↦
+        listen n (from high late) (clock (Format.spi high late) n t)
+          (data_line (Format.spi high late) n w t) e
+  ]
+
+  shows_it : (s : Port) (e : Ear)
+      → Talks high late n s
+      → hears high late n (Port.output s) e ≡ shown (place s.work) e
+  unfolding hears Port.output Port.clock_line Port.select_line Port.data_out select data_line clock
+  shows_it s e k = rw (k.master, k.format, k.size) (go s.work)
+    where
+      go : (w : Work)
+          → hears high late n
+              (record {
+                clock_out =
+                    Line.shows
+                      (elim w [ Work.sends x ↦ clock (Format.spi high late) n x.at | _ ↦ high ]);
+                select_out = Line.shows (elim w [
+                  | Work.sends x ↦
+                      select
+                        (Format.spi high late)
+                        n
+                        (elim x.next [ none ↦ false | some _ ↦ true ])
+                        x.at
+                  | _ ↦ true
+                ]);
+                line_out = elim w [
+                  | Work.sends x ↦ data_line (Format.spi high late) n x.word x.at
+                  | _ ↦ Line.unsure
+                ];
+                raises = Port.raised s;
+              })
+              e
+            ≡ shown (place w) e
+      go Work.rests = refl
+      go (Work.sends x) = refl
+      go (Work.serves x) = refl
+
+-- ## The bits of a word
+
+next_bit : (w n k : ℕ)
+    → k < n
+    → 2 * (w % 2 ^ n / 2 ^ (n - k)) + cond (bit n w k) 1 0 ≡ w % 2 ^ n / 2 ^ (n - (k + 1))
+next_bit w n k h =
+    let m : ℕ = n - 1 - k in
+    let more : n - k ≡ m + 1 = omega h in
+    let less : n - (k + 1) ≡ m = omega h in
+    rw (more, less, same, add-one m, pow-suc 2 m, ← div-div-eq-div-mul (w % 2 ^ n) (2 ^ m) 2)
+      (halves (w % 2 ^ n / 2 ^ m))
+  where
+    same : eqb (w / 2 ^ (n - 1 - k) % 2) 1 ≡ eqb (w % 2 ^ n / 2 ^ (n - 1 - k) % 2) 1
+    same = sym (
+        sym (test_bit_def (w % 2 ^ n) (n - 1 - k))
+        ∙ test_bit-mod-two-pow n w (n - 1 - k)
+        ∙ ap (λ b. b && test_bit w (n - 1 - k)) ((ltb-eq-true_iff (n - 1 - k) n).1 (omega h))
+        ∙ test_bit_def w (n - 1 - k))
+
+    halves : (x : ℕ) → 2 * (x / 2) + cond (eqb (x % 2) 1) 1 0 ≡ x
+    halves x = go (eqb (x % 2) 1) refl
+      where
+        go : (b : Bool) → eqb (x % 2) 1 ≡ b → 2 * (x / 2) + cond b 1 0 ≡ x
+        go true e = omega ((eqb-eq-true_iff (x % 2) 1).0 e)
+        go false e = omega ((eqb-eq-false_iff (x % 2) 1).0 e)
+
+pow-pos : (n : ℕ) → 0 < 2 ^ n
+pow-pos n = one-le-pow n 2 omega
+
+-- ## What the ear knows
+
+-- The words that wait and then those before, the latest first, as far as a frame has room for them.
+unfoldable pub onto : (n : ℕ) → List Waiting → List ℕ → List ℕ
+onto n [] done = done
+onto n (x ∷ rest) done = onto n rest (x.word % 2 ^ n ∷ done)
+
+pub data Fits (n : ℕ) : Place → List Waiting → Ear → (written : List ℕ) → Type 0 where
+  at_rest : {l : List Waiting} {e : Ear} {written : List ℕ}
+      → e.taken ≡ 0
+      → e.got ≡ 0
+      → written ≡ onto n l e.heard
+      → Fits n resting l e written
+  within : {l : List Waiting} {e : Ear} {written : List ℕ} {w t : ℕ}
+      → 1 ≤ t
+      → t ≤ 2 * n
+      → e.taken ≡ (t - 1) / 2
+      → e.got ≡ w % 2 ^ n / 2 ^ (n - (t - 1) / 2)
+      → written ≡ onto n l (w % 2 ^ n ∷ e.heard)
+      → Fits n (sending w t) l e written
+  past : {l : List Waiting} {e : Ear} {written : List ℕ} {w t : ℕ}
+      → 2 * n + 1 ≤ t
+      → t ≤ 2 * n + 2
+      → e.taken ≡ 0
+      → e.got ≡ 0
+      → written ≡ onto n l e.heard
+      → Fits n (sending w t) l e written
+
+pub record Knows (high late : Bool) (n : ℕ) (p : Place) (l : List Waiting) (e : Ear)
+    (written : List ℕ) : Type 0 where
+  pub clock_is : e.clock ≡ clock_at high late n p
+  pub clean : e.garbled ≡ false
+  pub fits : Fits n p l e written
+
+module _ (high late : Bool) (n : ℕ) where
+  abbrev side : Bool
+  side = from high late
+
+  abbrev clock_of : ℕ → Bool
+  clock_of t = clock (Format.spi high late) n t
+
+  even_is : (t : ℕ) → t % 2 ≡ 0 → 2 ≤ t → t ≤ 2 * n → clock_of t ≡ not side
+  unfolding clock
+  even_is t e a b =
+      rw ((eqb-eq-true_iff (t % 2) 0).1 e, (leb-eq-true_iff 2 t).1 a,
+          (leb-eq-true_iff t (2 * n)).1 b)
+        (go high late)
+    where
+      go : (high late : Bool)
+          → cond high (not (cond late true false)) (cond late true false)
+            ≡ not (Port.same high late)
+      go true true = refl
+      go true false = refl
+      go false true = refl
+      go false false = refl
+
+  odd_is : (t : ℕ) → t % 2 ≡ 1 → 3 ≤ t → t ≤ 2 * n + 1 → clock_of t ≡ side
+  unfolding clock
+  odd_is t e a b =
+      rw ((eqb-eq-false_iff (t % 2) 0).1 (omega e), (leb-eq-true_iff 3 t).1 a,
+          (leb-eq-true_iff t (2 * n + 1)).1 b)
+        (go high late)
+    where
+      go : (high late : Bool)
+          → cond high (not (cond late false true)) (cond late false true) ≡ Port.same high late
+      go true true = refl
+      go true false = refl
+      go false true = refl
+      go false false = refl
+
+  rests_at : (t : ℕ)
+      → (eqb (t % 2) 0 && leb 2 t && leb t (2 * n)) ≡ false
+      → (not (eqb (t % 2) 0) && leb 3 t && leb t (2 * n + 1)) ≡ false
+      → clock_of t ≡ high
+  unfolding clock
+  rests_at t a b = rw (a, b) (go high late)
+    where
+      go : (high late : Bool)
+          → cond high (not (cond late false false)) (cond late false false) ≡ high
+      go true true = refl
+      go true false = refl
+      go false true = refl
+      go false false = refl
+
+  none_of : (a b : Bool) → (a && b && false) ≡ false
+  none_of true true = refl
+  none_of true false = refl
+  none_of false b = refl
+
+  end_is : clock_of (2 * n + 2) ≡ high
+  end_is =
+      rests_at (2 * n + 2)
+        (rw ((leb-eq-false_iff (2 * n + 2) (2 * n)).1 omega)
+          (none_of (eqb ((2 * n + 2) % 2) 0) (leb 2 (2 * n + 2))))
+        (rw ((leb-eq-false_iff (2 * n + 2) (2 * n + 1)).1 omega)
+          (none_of (not (eqb ((2 * n + 2) % 2) 0)) (leb 3 (2 * n + 2))))
+
+  first_is : clock_of 1 ≡ high
+  first_is = rests_at 1 refl refl
+
+  -- The clock stays where it was, or goes where no bit is taken.
+  nothing_new : (c : Bool) (d : Line) (e : Ear)
+      → (c ≡ e.clock) ⊎ (c ≡ not side)
+      → listen n side c d e ≡ record e { clock = c }
+  nothing_new c d e h = go (Port.same c e.clock) (Port.same c side) (which h)
+    where
+      alike : (b : Bool) → Port.same b b ≡ true
+      alike true = refl
+      alike false = refl
+
+      other : (b : Bool) → Port.same (not b) b ≡ false
+      other true = refl
+      other false = refl
+
+      which :
+          (c ≡ e.clock) ⊎ (c ≡ not side) → (Port.same c e.clock ≡ true) ⊎ (Port.same c side ≡ false)
+      which (inl h) = inl (rw h (alike e.clock))
+      which (inr h) = inr (rw h (other side))
+
+      go : (a b : Bool)
+          → (a ≡ true) ⊎ (b ≡ false)
+          → record (cond
+              (a || not b)
+              e
+              (elim d [ Line.shows b ↦ take n b e | _ ↦ record e { garbled = true } ])) {
+                clock = c;
+              }
+            ≡ record e { clock = c }
+      go true b h = refl
+      go false false h = refl
+      go false true (inl h) = absurd (cc only h)
+      go false true (inr h) = absurd (cc only h)
+
+  a_bit : (b : Bool) (e : Ear)
+      → e.clock ≡ not side
+      → listen n side side (Line.shows b) e ≡ record (take n b e) { clock = side }
+  a_bit b e h = rw (h, differs side, alike side) refl
+    where
+      differs : (b : Bool) → Port.same b (not b) ≡ false
+      differs true = refl
+      differs false = refl
+
+      alike : (b : Bool) → Port.same b b ≡ true
+      alike true = refl
+      alike false = refl
+
+  -- What the ear does in one step with the place to which the master has gone.
+  learns : (p q : Place) (l m : List Waiting) (e : Ear) (written : List ℕ)
+      → 1 ≤ n
+      → Knows high late n p l e written
+      → Moves late n p l q m
+      → Knows high late n q m (shown high late n q e) written
+  unfolding onto data_line
+  learns resting resting l _ e written h k (stays _ _) = quiet k.fits
+    where
+      quiet :
+          Fits n resting l e written
+          → Knows high late n resting l (record e { clock = high; taken = 0; got = 0 }) written
+      quiet (at_rest a b c) = record {
+        clock_is = refl;
+        clean = k.clean;
+        fits = at_rest refl refl c;
+      }
+  learns (sending w t) _ l _ e written h k (stays _ _) =
+      rw
+        (nothing_new (clock_of t) (data_line (Format.spi high late) n w t) e (inl (sym k.clock_is)))
+        record { clock_is = refl; clean = k.clean; fits = same k.fits }
+    where
+      same :
+          Fits n (sending w t) l e written
+          → Fits n (sending w t) l (record e { clock = clock_of t }) written
+      same (within a b c d f) = within a b c d f
+      same (past a b c d f) = past a b c d f
+  learns resting _ _ m e written h k (starts x _) =
+      rw
+        (nothing_new (clock_of 1) (data_line (Format.spi high late) n x.word 1) e
+          (inl (first_is ∙ sym k.clock_is)))
+        record { clock_is = refl; clean = k.clean; fits = new k.fits }
+    where
+      new :
+          Fits n resting (x ∷ m) e written
+          → Fits n (sending x.word 1) m (record e { clock = clock_of 1 }) written
+      new (at_rest a b c) =
+          let whole : n - (1 - 1) / 2 ≡ n = omega in
+          within {t = 1} omega (omega h) a
+            (b ∙ rw whole (sym (div-eq_of_lt (mod-lt x.word (pow-pos n))))) c
+  learns _ _ l _ e written h k (goes w t _ b) = on k.fits
+    where
+      go_on :
+          listen n side (clock_of (t + 1)) (data_line (Format.spi high late) n w (t + 1)) e
+            ≡ record e { clock = clock_of (t + 1) }
+          → Fits n (sending w (t + 1)) l (record e { clock = clock_of (t + 1) }) written
+          → Knows high late n
+              (sending w (t + 1))
+              l
+              (listen n side (clock_of (t + 1)) (data_line (Format.spi high late) n w (t + 1)) e)
+              written
+      go_on f g = rw f record { clock_is = refl; clean = k.clean; fits = g }
+
+      on :
+          Fits n (sending w t) l e written
+          → Knows high late n
+              (sending w (t + 1))
+              l
+              (listen n side (clock_of (t + 1)) (data_line (Format.spi high late) n w (t + 1)) e)
+              written
+      on (past a c d f g) =
+          let at : t ≡ 2 * n + 1 = omega (a, b) in
+          go_on
+            (nothing_new (clock_of (t + 1)) _ e (
+              either (k.clock_is ∙ odd_is t (omega at) (omega (a, h)) b)
+                (ap (λ t. clock_of (t + 1)) at ∙ ap clock_of two_more ∙ end_is)))
+            (past (omega a) (omega b) d f g)
+        where
+          two_more : 2 * n + 1 + 1 ≡ 2 * n + 2
+          two_more = omega
+
+          either :
+              e.clock ≡ side
+              → clock_of (t + 1) ≡ high
+              → (clock_of (t + 1) ≡ e.clock) ⊎ (clock_of (t + 1) ≡ not side)
+          either f g = rw (f, g) (which high late)
+            where
+              which : (high late : Bool)
+                  → (high ≡ Port.same high late) ⊎ (high ≡ not (Port.same high late))
+              which true true = inl refl
+              which true false = inr refl
+              which false true = inl refl
+              which false false = inr refl
+      on (within a c d f g) = parity (eqb (t % 2) 0) refl
+        where
+          taken : ℕ
+          taken = (t - 1) / 2
+
+          got : ℕ
+          got = 2 * e.got + cond (bit n w taken) 1 0
+
+          shows_bit : (t : ℕ)
+              → 2 ≤ t
+              → t < 2 * n + 2
+              → data_line (Format.spi high late) n w t ≡ Line.shows (bit n w (t / 2 - 1))
+          shows_bit t a b = rw ((leb-eq-true_iff 2 t).1 a, (ltb-eq-true_iff t (2 * n + 2)).1 b) refl
+
+          got_is : taken < n → got ≡ w % 2 ^ n / 2 ^ (n - (taken + 1))
+          got_is h = rw f (next_bit w n taken h)
+
+          took :
+              t % 2 ≡ 0
+              → clock_of (t + 1) ≡ side
+              → (x : Bool) → eqb (e.taken + 1) n ≡ x
+              → Knows high late n
+                  (sending w (t + 1))
+                  l
+                  (record (cond x
+                    (record e { taken = 0; got = 0; heard = got ∷ e.heard })
+                    (record e { taken = e.taken + 1; got = got })) { clock = side })
+                  written
+          took even now true x =
+              let all : taken + 1 ≡ n =
+                ap (λ k. k + 1) (sym d) ∙ (eqb-eq-true_iff (e.taken + 1) n).0 x in
+              let none_left : n - (taken + 1) ≡ 0 = omega all in
+              record {
+                clock_is = sym now;
+                clean = k.clean;
+                fits = past (omega (all, a, even)) (omega c) refl refl (
+                    g
+                    ∙ ap (λ v. onto n l (v ∷ e.heard))
+                        (sym (got_is (omega all) ∙ rw none_left (div-one (w % 2 ^ n)))));
+              }
+          took even now false x =
+              let few = (eqb-eq-false_iff (e.taken + 1) n).0 x in
+              let next : taken + 1 ≡ (t + 1 - 1) / 2 = omega (a, even) in
+              record {
+                clock_is = sym now;
+                clean = k.clean;
+                fits =
+                    within omega (omega (few, d, a, even, c)) (ap (λ k. k + 1) d ∙ next)
+                      (got_is (omega (few, d, a, even, c)) ∙ rw next refl) g;
+              }
+
+          parity : (b : Bool)
+              → eqb (t % 2) 0 ≡ b
+              → Knows high late n
+                  (sending w (t + 1))
+                  l
+                  (listen n side
+                    (clock_of (t + 1))
+                    (data_line (Format.spi high late) n w (t + 1))
+                    e)
+                  written
+          parity false odd =
+              let odd = (eqb-eq-false_iff (t % 2) 0).0 odd in
+              go_on
+                (nothing_new (clock_of (t + 1)) _ e
+                  (inr (even_is (t + 1) (omega odd) (omega a) (omega (odd, c)))))
+                (within omega (omega (odd, c)) (d ∙ omega odd)
+                  (let same : n - (t + 1 - 1) / 2 ≡ n - taken = omega odd in rw same f) g)
+          parity true even =
+              let even = (eqb-eq-true_iff (t % 2) 0).0 even in
+              let odd : (t + 1) % 2 ≡ 1 = omega even in
+              let now = odd_is (t + 1) odd (omega (a, even)) (omega c) in
+              let index : (t + 1) / 2 - 1 ≡ taken = omega (a, even) in
+              subst (λ e. Knows high late n (sending w (t + 1)) l e written)
+                (sym (
+                  ap (λ c. listen n side c (data_line (Format.spi high late) n w (t + 1)) e) now
+                  ∙ ap (λ d. listen n side side d e)
+                      (shows_bit (t + 1) (omega (a, even)) (omega c)
+                        ∙ ap (λ j. Line.shows (bit n w j)) index)
+                  ∙ a_bit (bit n w taken) e (k.clock_is ∙ even_is t even (omega (a, even)) c)))
+                (took even now (eqb (e.taken + 1) n) refl)
+  learns _ _ _ m e written h k (follows w x _ is_late) = on k.fits
+    where
+      on :
+          Fits n (sending w (2 * n + 1)) (x ∷ m) e written
+          → Knows high late n
+              (sending x.word 2)
+              m
+              (listen n side (clock_of 2) (data_line (Format.spi high late) n x.word 2) e)
+              written
+      on (within a b c d f) = absurd (omega b)
+      on (past a b c d f) =
+          let whole : n - (2 - 1) / 2 ≡ n = omega in
+          rw
+            (nothing_new (clock_of 2) (data_line (Format.spi high late) n x.word 2) e
+              (inr (even_is 2 refl omega (omega h))))
+            record {
+              clock_is = refl;
+              clean = k.clean;
+              fits =
+                  within {t = 2} omega (omega h) c
+                    (d ∙ rw whole (sym (div-eq_of_lt (mod-lt x.word (pow-pos n))))) f;
+            }
+  learns _ _ l _ e written h k (ends w _) = quiet k.fits
+    where
+      quiet :
+          Fits n (sending w (2 * n + 2)) l e written
+          → Knows high late n resting l (record e { clock = high; taken = 0; got = 0 }) written
+      quiet (within a b c d f) = absurd (omega b)
+      quiet (past a b c d f) = record {
+        clock_is = refl;
+        clean = k.clean;
+        fits = at_rest refl refl f;
+      }
+
+-- ## All together
+
+-- The port, the ear on its wires, and every word that was written, the latest first.
+pub record Talk : Type 0 where
+  pub port : Port
+  pub ear : Ear
+  pub written : List ℕ
+
+pub data Move : Type 0 where
+  passes : (noise : ℕ) → Wires → Move  -- a cycle, with anything on the wires that come in
+  gives : (word : ℕ) → Move
+  reads : (noise : ℕ) → Move
+  forgets : (overrun timeout : Bool) → Move
+
+module _ (high late : Bool) (n : ℕ) where
+  unfoldable pub step : Move → Talk → Option Talk
+  unfolding hears
+  step m s = elim m [
+    | Move.passes noise w ↦
+        elim (Port.step (record { noise = noise; what = What.passes w }) s.port) [
+          | none ↦ none
+          | some p ↦ some (record s { port = p; ear = hears high late n (Port.output p) s.ear })
+        ]
+    | Move.gives w ↦
+        elim (Port.step (record { noise = 0; what = What.order (Order.give w) }) s.port) [
+          | none ↦ none
+          | some p ↦ some (record s { port = p; written = w % 2 ^ n ∷ s.written })
+        ]
+    | Move.reads noise ↦
+        elim (Port.step (record { noise = noise; what = What.order Order.take_one }) s.port) [
+          | none ↦ none
+          | some p ↦ some (record s { port = p })
+        ]
+    | Move.forgets a b ↦
+        elim (Port.step (record { noise = 0; what = What.order (Order.forget a b) }) s.port) [
+          | none ↦ none
+          | some p ↦ some (record s { port = p })
+        ]
+  ]
+
+  pub record Good (s : Talk) : Type 0 where
+    pub talks : Talks high late n s.port
+    pub knows : Knows high late n (place s.port.work) s.port.to_send s.ear s.written
+
+  low_enough : {p : Place} {l : List Waiting} {e : Ear} {written : List ℕ}
+      → Fits n p l e written
+      → (w t : ℕ) → p ≡ sending w t
+      → t ≤ 2 * n + 2
+  low_enough (at_rest _ _ _) w t f = absurd (cc only f)
+  low_enough (within {t = k} _ a _ _ _) w t f = let e : k ≡ t = cc only f in omega (a, e)
+  low_enough (past {t = k} _ a _ _ _) w t f = let e : k ≡ t = cc only f in omega (a, e)
+
+  onto_end : (l : List Waiting) (x : Waiting) (done : List ℕ)
+      → onto n (l ++ [ x ]) done ≡ x.word % 2 ^ n ∷ onto n l done
+  unfolding onto
+  onto_end [] x done = refl
+  onto_end (y ∷ rest) x done = onto_end rest x (y.word % 2 ^ n ∷ done)
+
+  one_more : {p : Place} {l : List Waiting} {e : Ear} {written : List ℕ} (x : Waiting)
+      → Fits n p l e written
+      → Fits n p (l ++ [ x ]) e (x.word % 2 ^ n ∷ written)
+  one_more {l = l} {e = e} x (at_rest a b c) =
+      at_rest a b (ap (λ r. x.word % 2 ^ n ∷ r) c ∙ sym (onto_end l x e.heard))
+  one_more {l = l} {e = e} x (within {w = w} a b c d f) =
+      within a b c d (ap (λ r. x.word % 2 ^ n ∷ r) f ∙ sym (onto_end l x (w % 2 ^ n ∷ e.heard)))
+  one_more {l = l} {e = e} x (past a b c d f) =
+      past a b c d (ap (λ r. x.word % 2 ^ n ∷ r) f ∙ sym (onto_end l x e.heard))
+
+  kept : 1 ≤ n → (m : Move) (s t : Talk) → Good s → step m s ≡ some t → Good t
+  unfolding step Port.step Port.obey
+  kept h (Move.passes noise w) s t g e = go (Port.cycle noise w s.port) refl e
+    where
+      go : (x : Option Port)
+          → Port.cycle noise w s.port ≡ x
+          → (elim x [
+            | none ↦ none
+            | some p ↦ some (record s { port = p; ear = hears high late n (Port.output p) s.ear })
+          ])
+            ≡ some t
+          → Good t
+      go none f e = absurd (none_is e)
+      go (some p) f e =
+          let c =
+            cycled high n late noise w s.port p g.talks
+              (λ x f. low_enough g.knows.fits x.word x.at (ap place f)) f in
+          rw (← some_is e) record {
+            talks = c.talks;
+            knows =
+                subst (λ e. Knows high late n (place p.work) p.to_send e s.written)
+                  (sym (shows_it high late n p s.ear c.talks))
+                  (learns high late n _ _ _ _ s.ear s.written h g.knows c.moves);
+          }
+  kept h (Move.gives w) s t g e = go (ltb (Port.count s.port.to_send) Port.depth) e
+    where
+      x : Waiting
+      x = record { word = w; since = s.port.time }
+
+      go : (b : Bool)
+          → (elim (Words.only_if b (some (record s.port { to_send = s.port.to_send ++ [ x ] }))) [
+            | none ↦ none
+            | some p ↦ some (record s { port = p; written = w % 2 ^ n ∷ s.written })
+          ])
+            ≡ some t
+          → Good t
+      go false e = absurd (none_is e)
+      go true e = rw (← some_is e) record {
+        talks = record {
+          on = g.talks.on;
+          master = g.talks.master;
+          format = g.talks.format;
+          size = g.talks.size;
+          alone = g.talks.alone;
+        };
+        knows = record {
+          clock_is = g.knows.clock_is;
+          clean = g.knows.clean;
+          fits = one_more x g.knows.fits;
+        };
+      }
+  kept h (Move.reads noise) s t g e = go s.port.received e
+    where
+      go : (l : List ℕ)
+          → (elim (elim l as (λ _. Option Port) [
+            | [] ↦ none
+            | _ ∷ rest ↦ some (record s.port {
+              received = rest;
+              timeout = s.port.timeout && (not (eqb (Port.count rest) 0) || eqb (noise % 2) 1);
+            })
+          ]) [ none ↦ none | some p ↦ some (record s { port = p }) ])
+            ≡ some t
+          → Good t
+      go [] e = absurd (none_is e)
+      go (_ ∷ rest) e = rw (← some_is e) record {
+        talks = record {
+          on = g.talks.on;
+          master = g.talks.master;
+          format = g.talks.format;
+          size = g.talks.size;
+          alone = g.talks.alone;
+        };
+        knows = g.knows;
+      }
+  kept h (Move.forgets a b) s t g e = rw (← some_is e) record {
+    talks = record {
+      on = g.talks.on;
+      master = g.talks.master;
+      format = g.talks.format;
+      size = g.talks.size;
+      alone = g.talks.alone;
+    };
+    knows = g.knows;
+  }
+
+  abbrev pub beside : Talk → Machine.Machine
+  beside s = record {
+    State = Talk;
+    Input = Move;
+    Output = List ℕ;
+    initial = s;
+    step = step;
+    output = λ s. s.ear.heard;
+  }
+
+  -- A master that has just been switched on, and an ear that has heard nothing. Words may wait already.
+  pub record Starts (s : Talk) : Type 0 where
+    pub talks : Talks high late n s.port
+    pub rests : s.port.work ≡ Work.rests
+    pub ear : s.ear ≡ begin high
+    pub written : s.written ≡ onto n s.port.to_send []
+
+  begins : (s : Talk) → Starts s → Good s
+  begins s h = record {
+    talks = h.talks;
+    knows =
+        rw (h.rests, h.ear)
+          record { clock_is = refl; clean = refl; fits = at_rest refl refl h.written };
+  }
+
+  -- What was written is what still waits, at most one word that is on the wires, and what was heard.
+  pub record Arrives (s : Talk) : Type 0 where
+    pub clean : s.ear.garbled ≡ false
+    pub under_way : Option ℕ
+    pub words :
+        s.written ≡ onto n s.port.to_send
+          (elim under_way [ none ↦ s.ear.heard | some w ↦ w ∷ s.ear.heard ])
+    pub at_rest : s.port.work ≡ Work.rests → under_way ≡ none
+
+  pub arrives : (s t : Talk) → 1 ≤ n → Starts s → Machine.Reaches (beside s) s t → Arrives t
+  arrives s t h b (l, e) = of (Machine.kept_by_run (beside s) Good (kept h) l s t (begins s b) e)
+    where
+      of : Good t → Arrives t
+      of g = go g.knows.fits refl
+        where
+          go : {p : Place}
+              → Fits n p t.port.to_send t.ear t.written
+              → place t.port.work ≡ p
+              → Arrives t
+          go (at_rest _ _ c) f = record {
+            clean = g.knows.clean;
+            under_way = none;
+            words = c;
+            at_rest = λ _. refl;
+          }
+          go (past _ _ _ _ c) f = record {
+            clean = g.knows.clean;
+            under_way = none;
+            words = c;
+            at_rest = λ _. refl;
+          }
+          go (within {w = w} _ _ _ _ c) f = record {
+            clean = g.knows.clean;
+            under_way = some (w % 2 ^ n);
+            words = c;
+            at_rest = λ r. absurd (cc only (rw r at f));
+          }
+
+  -- So once nothing waits and the port rests, every word has been heard, in the order of writing.
+  pub all_heard : (s t : Talk)
+      → 1 ≤ n
+      → Starts s
+      → Machine.Reaches (beside s) s t
+      → t.port.to_send ≡ []
+      → t.port.work ≡ Work.rests
+      → t.ear.heard ≡ t.written
+  unfolding onto
+  all_heard s t h b r none_wait rests =
+      let a = arrives s t h b r in sym (rw (a.at_rest rests, none_wait) at a.words)

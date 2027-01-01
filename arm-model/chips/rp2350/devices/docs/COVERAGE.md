@@ -15,6 +15,7 @@
 | PIO | all three blocks: the nine instructions, side-set, delays, queues, autopush and autopull, dividers, flags, interrupts, both synchronised and direct inputs | 11 | whatever the datasheet calls undefined or reserved, a read from an empty queue, and a few orders in the middle of something else (below) |
 | DMA | all 16 channels: sizes, steps, rings, byte swaps, chains, null triggers, modes, requests and pacing timers, aborts, bus errors, interrupts, the sniffer, levels of security and the protection unit | 12.6, D.4 | reserved modes and checksums, addresses that don't fit the size, and what the datasheet doesn't explain (below) |
 | PWM | all 12 slices: both ways to count, dividers, inputs as levels and edges, inverted outputs, shifts of the phase, common start, interrupts and requests to the DMA | 12.5 | a fraction beside a divider of 256, another way to count while a slice is on, and a shift of a slice that is off, of one at full speed towards later counts, or asked for by clearing or flipping bits |
+| SPI | both blocks: Motorola's, Texas Instruments' and the Microwire format, as master and, but for the last, as slave, loopback, queues, interrupts, requests to the DMA | 12.3 | a slave in the Microwire format, new settings while it is on, switching it off in the middle of a word, a read from an empty queue, a write to a full one, a slave that is selected for part of a word or whose master is faster than a twelfth of its clock |
 | Access control | that only privileged Secure code, as after a reset, reaches a device | 10.6.2 | `ACCESSCTRL` itself |
 
 A device that isn't in the table stops the model when a program touches it. Only the DMA makes accesses to memory by itself.
@@ -30,6 +31,7 @@ The model lets any of them happen, whenever it likes:
 - what the modem's other lines do
 - for a PIO state machine: when its divider's first period ends after a new setting or a restart, whether a stalled instruction from the processor tries again in every cycle, whether autopull goes on while it is off, whether a `push` that loses its word clears the count, and what the status shows of a queue that serves as registers
 - for the DMA: which channel does something next, how long after its read a write follows, when a device's request becomes a credit, whether a channel that isn't running gathers credits from a pacing timer, how far an address has gone on when an error of the bus halts its channel, and whether a channel that is being aborted interrupts or takes a trigger (erratum RP2350-E5)
+- for SPI: when a master starts once a word waits, whether it sees a word that is newer than one frame when it looks whether to go on without a pause, when a word that came reaches the queue, when the timeout comes and whether an emptied queue or a new word ends it, and what the data line of a master shows between words
 - for PWM: whether a slice that is off uses a new level at once or only after a wrap, where its divider stands when it begins, which way a counter goes after it has been set, whether a counter above its limit wraps or goes on to its last value, and what an input is that no pin serves
 
 ## Where the DMA stops
@@ -71,6 +73,10 @@ Each is a place where the datasheet says less than the model needs:
 - **clk_sys starts on the setting of chip revision A3** after a reset. Revision A2 starts with another. The example's first write sets both to the same.
 - **The DMA's count of credits starts anew** when a channel turns to another device. The datasheet speaks of a handshake at that point and doesn't say when it happens. Without this, nothing could be promised about a channel's first use.
 - **A UART's requests to the DMA** come one for each character or place, and no more than there are. The datasheet describes the signals of the UART's design, and not how they become credits.
+- **clk_peri is not faster than clk_sys** for SPI, as 12.3.4.4 demands. The model gives it one cycle at most with each of clk_sys, and always one if clk_sys is its source.
+- **SPI's frames have the timing of figures 96 to 105**, where the text says less.
+- **A word that comes to SPI's full queue is lost**, and those in the queue stay. This rests on memory of Arm's manual for the PL022; the datasheet only says that the overrun is told.
+- **An SPI slave changes its output when it sees the clock's edge**, which takes three cycles of clk_peri, and isn't sure of data that changes around that time.
 - **PWM's inputs pass the two stages of synchronisers** that bank 0 has, and its outputs reach the pins in the cycle in which the counter changes.
 - **A bit-reversed checksum** takes each transfer from its lowest bit on.
 - **The receive timeout** of a UART comes once, after 32 bits of silence.
