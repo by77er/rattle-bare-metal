@@ -337,3 +337,24 @@ module _ {S : Type 0} (chip : Chip S) (answers : ℕ → Bool) where
         promises = record { by = p; address = a; value = v } ∷ m.promises;
       }
 
+
+  -- ## What a run of this machine is made of
+  --
+  -- `Board.Choice` is the board's own alphabet and is not extended here. Every other part of the
+  -- repository reads it, so a constructor added there would reach all of them for the sake of a move
+  -- only this machine can make. A step is therefore either one of the board's choices or a promise.
+  pub data Move : Type 0 where
+    -- Any move the board itself makes, served against this memory by `move`.
+    board : Choice → Move
+    -- Processor `p` promises to write `v` to word `a`. The write enters memory at once; `p` has still
+    -- to perform the store, and a run counts only if it does.
+    promise_write : (p a v : ℕ) → Move
+
+  unfoldable pub take : Move → Machine → Machine
+  unfolding move
+  take (Move.board x) m = move x m
+  take (Move.promise_write p a v) m = promise p a v m
+
+  unfoldable pub takes : List Move → Machine → Machine
+  takes [] m = m
+  takes (s ∷ rest) m = takes rest (take s m)

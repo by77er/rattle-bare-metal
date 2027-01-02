@@ -139,3 +139,25 @@ module _ {S : Type 0} (chip : Chip S) (answers : ℕ → Bool) where
       go b = cond b (some false, cleared)
         (some (not (Board.is_shared x) || chip.watches x.address.val),
          WeakBoard.writes chip answers p luck x v cleared)
+
+  -- Promising touches the memory, the promising processor's view and the list, and nothing else. The
+  -- board does not know a promise has been made: the processor has not executed the store, so its
+  -- registers, its exception state and everything else the board holds stay exactly as they were.
+  pub promise-keeps_board : (m : WeakBoard.Machine chip answers) (p a v : ℕ)
+      → (WeakBoard.promise chip answers p a v m).board ≡ m.board
+  promise-keeps_board m p a v = refl
+
+  -- And the other way about: a move that is not a processor's own leaves the list alone, just as it
+  -- leaves the memory and the views alone. Only a processor performing a store can take a promise out.
+  pub move-keeps_promises : (m : WeakBoard.Machine chip answers) (x : Choice)
+      → WeakBoard.by_processor chip answers x ≡ false
+      → (WeakBoard.move chip answers x m).promises ≡ m.promises
+  unfolding WeakBoard.move
+  move-keeps_promises m (Choice.run p luck) its_own = absurd (true≢false its_own)
+  move-keeps_promises m (Choice.tick p secure) its_own = refl
+  move-keeps_promises m (Choice.advance n) its_own = refl
+  move-keeps_promises m (Choice.transfer n) its_own = refl
+  move-keeps_promises m (Choice.inspect n luck) its_own = refl
+  move-keeps_promises m (Choice.restart p luck) its_own = refl
+  move-keeps_promises m (Choice.event p) its_own = refl
+  move-keeps_promises m (Choice.lose p) its_own = refl
