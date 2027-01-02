@@ -13,13 +13,14 @@
 --
 -- What is not served here yet, and must not be taken for served: accesses that a device makes itself,
 -- which have a `Requester` but no view. `docs/SCOPE.md` says what is left.
-from Prim.Native.Nat use ℕ
+from Prim.Native.Nat use ℕ, ◌/◌
 from ArmM.Machine.Prog use Prog, Unknown, ask, done, ends
 from ArmM.Machine.Request use Access, Answer, Request
 from ArmM.Machine.Sem use Implementation
 from ArmM.State.Core use Core
 from ArmM.Syntax.Instr use Barrier
 use ArmM.Base.List
+use ArmM.World.Store
 use ArmM.Exception.Priority
 use ArmM.Step
 use ArmM.World.Board
@@ -55,6 +56,19 @@ module _ {S : Type 0} (chip : Chip S) (answers : ℕ → Bool) where
     -- What has been promised and not yet performed. A run counts only if this is empty at its end.
     pub promises : List Promise
 
+  -- Whether `p` has promised this write and not yet performed it.
+  unfoldable pub promised : (p a v : ℕ) → List Promise → Bool
+  promised p a v [] = false
+  promised p a v (q ∷ rest) =
+      (eqb q.by p && eqb q.address a && eqb q.value v) || promised p a v rest
+
+  -- The same list with one such promise taken out. Only one: a processor that promised the same write
+  -- twice has two stores to perform, and performing it once accounts for one of them.
+  unfoldable pub without : (p a v : ℕ) → List Promise → List Promise
+  without p a v [] = []
+  without p a v (q ∷ rest) =
+      cond (eqb q.by p && eqb q.address a && eqb q.value v) rest (q ∷ without p a v rest)
+
   -- A processor that has no view of its own has observed nothing.
   abbrev pub view : Machine → ℕ → Weak.View
   view m p = List.nth m.views p Weak.fresh
@@ -87,10 +101,27 @@ module _ {S : Type 0} (chip : Chip S) (answers : ℕ → Bool) where
         Weak.reads_part m.memory (view m p) x.address.val x.size luck x.ordered in
       (got.0, record m { views = List.replace m.views p got.1 })
 
-  -- A write takes the next moment, and takes the marks that other processors hold on its block, as a
-  -- write to the chip's memory does. `Access.ordered` is what makes it a store-release.
-  abbrev pub writes : (p luck : ℕ) → Access → ℕ → Machine → Machine
-  writes p luck x v m =
+  -- ## Performing a store, promised or not
+  --
+  -- `lands` is the word this store would put in memory, computed the way `Weak.writes_part` computes
+  -- it: a store of a byte or a halfword leaves the rest of the word alone, and a promise is of the
+  -- whole word, so the two have to be compared at word width.
+  abbrev pub lands : (p luck : ℕ) → Access → ℕ → Machine → ℕ
+  lands p luck x v m =
+      Store.with_part
+        (Weak.held m.memory (x.address.val / 4)
+          (Weak.looks_at m.memory (view m p) (x.address.val / 4) luck))
+        x.address.val x.size v
+
+  -- The two things a store can do, named so that a law may speak of either.
+  abbrev pub taken : (p luck : ℕ) → Access → ℕ → Machine → Machine
+  taken p luck x v m = record m {
+    board = Board.after_store chip p x m.board;
+    promises = without p (x.address.val / 4) (lands p luck x v m) m.promises;
+  }
+
+  abbrev pub stored : (p luck : ℕ) → Access → ℕ → Machine → Machine
+  stored p luck x v m =
       let put : Weak.Memory × Weak.View =
         Weak.writes_part m.memory (view m p) p x.address.val x.size v luck x.ordered in
       record m {
@@ -98,6 +129,24 @@ module _ {S : Type 0} (chip : Chip S) (answers : ℕ → Bool) where
         memory = put.0;
         views = List.replace m.views p put.1;
       }
+
+  -- A write takes the next moment, and takes the marks that other processors hold on its block, as a
+  -- write to the chip's memory does. `Access.ordered` is what makes it a store-release.
+  --
+  -- If `p` promised exactly this word at exactly this address, the store performs that promise: the
+  -- promise comes out of the list and no write is made, because the write went in when it was promised
+  -- and `p`'s view has included it ever since. A store that matches nothing promised is an ordinary
+  -- store, and it leaves the promise where it is -- so a run in which a processor promised one word and
+  -- stored another does not count, which is better than refusing the store.
+  --
+  -- A store-release never takes a promise out, which is to say a release cannot be promised. That is
+  -- not a convenience: a release orders the accesses before it, so a release performed early would
+  -- have nothing to order, and the write that went in at the promise carries no ordering and cannot
+  -- gain any later. Promising one leaves it in the list for good, and the run does not count.
+  abbrev pub writes : (p luck : ℕ) → Access → ℕ → Machine → Machine
+  writes p luck x v m =
+      cond (promised p (x.address.val / 4) (lands p luck x v m) m.promises && not x.ordered)
+        (taken p luck x v m) (stored p luck x v m)
 
   -- ## Exclusives
   --
@@ -288,15 +337,3 @@ module _ {S : Type 0} (chip : Chip S) (answers : ℕ → Bool) where
         promises = record { by = p; address = a; value = v } ∷ m.promises;
       }
 
-  -- Whether `p` has promised this write and not yet performed it.
-  unfoldable pub promised : (p a v : ℕ) → List Promise → Bool
-  promised p a v [] = false
-  promised p a v (q ∷ rest) =
-      (eqb q.by p && eqb q.address a && eqb q.value v) || promised p a v rest
-
-  -- The same list with one such promise taken out. Only one: a processor that promised the same write
-  -- twice has two stores to perform, and performing it once accounts for one of them.
-  unfoldable pub without : (p a v : ℕ) → List Promise → List Promise
-  without p a v [] = []
-  without p a v (q ∷ rest) =
-      cond (eqb q.by p && eqb q.address a && eqb q.value v) rest (q ∷ without p a v rest)

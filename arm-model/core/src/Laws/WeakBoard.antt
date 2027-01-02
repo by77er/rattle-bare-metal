@@ -17,6 +17,14 @@ from std.Option use Option, some
 from std.Path use ap, refl, ◌∙◌, ◌≡◌
 
 module _ {S : Type 0} (chip : Chip S) (answers : ℕ → Bool) where
+  -- `reads-writes` here and `settled-writes` below are both about an *ordinary* store: one that
+  -- performs nothing that was promised. That is
+  -- the extra hypothesis, and it is the price `docs/PROMISES.md` set out, arriving at the first two
+  -- laws to feel it. A store that takes a promise out of the list writes nothing, because the write
+  -- went in when it was promised, so neither statement could hold of it as written. What holds of that
+  -- case is a different law, which wants the invariant tying the promise list to memory and so waits
+  -- for it.
+  --
   -- However luck falls, a processor reads back the bytes it stored last. It is
   -- `ArmM.Laws.Weak.reads_part-writes_part` at the machine, where the view it reads through is the one
   -- its own store left behind. The machine must have a view for the processor: a list too short would
@@ -25,12 +33,17 @@ module _ {S : Type 0} (chip : Chip S) (answers : ℕ → Bool) where
       → p < List.length m.views
       → (WeakBoard.view chip answers m p).frontier ≤ m.memory.now
       → Fits x.address.val x.size
+      → WeakBoard.promised chip answers p (x.address.val / 4)
+          (WeakBoard.lands chip answers p luck x value m) m.promises ≡ false
       → (WeakBoard.reads chip answers p luck_back x
            (WeakBoard.writes chip answers p luck x value m)).0
         ≡ value % 256 ^ x.size
-  reads-writes m p luck luck_back value x has_view hv fits =
-      ap (λ v. (Weak.reads_part put.0 v x.address.val x.size luck_back x.ordered).0)
-          (nth-replace m.views p put.1 Weak.fresh has_view)
+  reads-writes m p luck luck_back value x has_view hv fits ordinary =
+      ap (λ b. (WeakBoard.reads chip answers p luck_back x
+            (cond (b && not x.ordered) (WeakBoard.taken chip answers p luck x value m)
+              (WeakBoard.stored chip answers p luck x value m))).0) ordinary
+        ∙ ap (λ v. (Weak.reads_part put.0 v x.address.val x.size luck_back x.ordered).0)
+            (nth-replace m.views p put.1 Weak.fresh has_view)
         ∙ reads_part-writes_part m.memory (WeakBoard.view chip answers m p) p x.address.val x.size
             value luck luck_back x.ordered x.ordered hv fits
     where
@@ -58,11 +71,16 @@ module _ {S : Type 0} (chip : Chip S) (answers : ℕ → Bool) where
       → Addressed m.memory.writes → Below m.memory.now m.memory.writes
       → Weak.looks_at m.memory (WeakBoard.view chip answers m p) (x.address.val / 4) luck
         ≡ m.memory.now
+      → WeakBoard.promised chip answers p (x.address.val / 4)
+          (WeakBoard.lands chip answers p luck x value m) m.promises ≡ false
       → Weak.settled (WeakBoard.writes chip answers p luck x value m).memory
         ≡ Store.write (Weak.settled m.memory) x.address.val x.size value
-  settled-writes m p luck value x ha all below pinned =
-      settled-writes_part m.memory (WeakBoard.view chip answers m p) p x.address.val x.size value luck
-        x.ordered ha all below pinned
+  settled-writes m p luck value x ha all below pinned ordinary =
+      ap (λ b. Weak.settled (cond (b && not x.ordered)
+            (WeakBoard.taken chip answers p luck x value m)
+            (WeakBoard.stored chip answers p luck x value m)).memory) ordinary
+        ∙ settled-writes_part m.memory (WeakBoard.view chip answers m p) p x.address.val x.size value
+            luck x.ordered ha all below pinned
   -- ## Moves
 
   -- Only a processor's own move reaches this memory. Every other kind of move is the board's alone and
