@@ -3,21 +3,21 @@
 -- keys; this asks the same of each of a shape's tags and adds the answers up, so that the one which
 -- fires names its variant and, where none does, the answer is the untagged variant's index. At most
 -- one can fire, because `shape_of` refuses a shape whose tags repeat (`Layouts.shape_tags_differ`).
-from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
 from RattleLanguage.Layout.Shapes use index_of_tag, is_number, tags_differ
 from RattleLanguage.Options use any
 from ThumbLowering.Arithmetic use Good, Light, a_number, flag, more_room, with_both
 from ThumbLowering.Known use both_true
-from ThumbLowering.Numbers use Span, length_of
+from ThumbLowering.Numbers use Span, eight, four, length_of, one, two
 from ThumbLowering.Switching use one_key, one_right
 use ThumbLowering.Terms
-from ThumbLowering.Terms use Term, binary, value
-from ThumbLowering.Wides use Wide, number_at
+from ThumbLowering.Terms use Term, binary, depth, value
+from ThumbLowering.Wides use Usable, Wide, fetch, number_at, zero_term
 from ThumbLowering.World use Places
 from native.Bool use eqb, eqb-eq-false_iff, eqb-eq-true_iff
 from std.Bool use Bool, cond, false, not, true, true≢false, ◌||◌
 from std.List use List, [], ◌∷◌
-from std.Option use Option, none, some, some-injective
+from std.Option use Option, none, none-ne-some, some, some-injective
 from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
 
 -- What one tag contributes: nothing at all where a variant has no tag of its own, and otherwise
@@ -64,6 +64,33 @@ missed n index (tag ∷ rest) otherwise none_of_them =
     ap (λ (t : Bool). cond t (some index) (index_of_tag n (index + 1) rest otherwise)) here
     ∙ missed n (index + 1) rest otherwise later
 
+
+-- What `index_of_tag` falls back on when no tag matches. A shape with no untagged variant faults
+-- there, so the code may as well answer 0 and the fault is MIR's to raise.
+abbrev pub start_of : Option ℕ → ℕ
+start_of none = 0
+start_of (some k) = k
+
+-- Where a tag does match, the fall-back is never reached, so naming 0 in its place changes nothing.
+pub as_otherwise : (n index : ℕ) (tags : List (Option ℕ)) (otherwise : Option ℕ) (variant : ℕ)
+    → index_of_tag n index tags otherwise ≡ some variant
+    → index_of_tag n index tags (some (start_of otherwise)) ≡ some variant
+as_otherwise n index [] none variant never = absurd (none-ne-some variant never)
+as_otherwise n index [] (some k) variant found = found
+as_otherwise n index (none ∷ rest) otherwise variant found =
+    as_otherwise n (index + 1) rest otherwise variant found
+as_otherwise n index (some m ∷ rest) otherwise variant found =
+    (elim (eqb m n) as
+      (λ (b : Bool).
+        eqb m n ≡ b
+        → cond b (some index) (index_of_tag n (index + 1) rest otherwise) ≡ some variant
+        → cond b (some index) (index_of_tag n (index + 1) rest (some (start_of otherwise)))
+          ≡ some variant)
+      [
+        | true ↦ λ _ it. it
+        | false ↦ λ _ it. as_otherwise n (index + 1) rest otherwise variant it
+      ])
+      refl found
 -- A tag that repeats none of the later ones leaves those still not repeating each other.
 pub later_differ : (tag : Option ℕ) (rest : List (Option ℕ))
     → tags_differ (tag ∷ rest) ≡ true
@@ -71,6 +98,33 @@ pub later_differ : (tag : Option ℕ) (rest : List (Option ℕ))
 later_differ none rest differ = differ
 later_differ (some m) rest differ = (both_true _ _ differ).1
 
+
+
+-- A wide whose high word is only the number zero has nothing in it.
+pub no_high : (base : ℕ) (bytes : ℕ → ℕ) → value base bytes zero_term ≡ 0
+no_high base bytes = omega
+-- A fetch's parts are loads of a term of its own, and a load is as deep as the term it loads from,
+-- so a fetch from a shallow term is light enough for the work below.
+pub fetch_light : (base : ℕ) (places : Places) (bytes : ℕ → ℕ) (span : Span) (from : ℕ → Term)
+    → ((i : ℕ) → depth (from i) ≤ 1)
+    → Usable base places bytes (fetch span from)
+    → Light base places bytes (fetch span from)
+fetch_light base places bytes one from shallow it = record {
+  low = record { reads = it.low_reads; few = it.low_few; deep = shallow 0 };
+  high = record { reads = tt; few = omega; deep = omega };
+}
+fetch_light base places bytes two from shallow it = record {
+  low = record { reads = it.low_reads; few = it.low_few; deep = shallow 0 };
+  high = record { reads = tt; few = omega; deep = omega };
+}
+fetch_light base places bytes four from shallow it = record {
+  low = record { reads = it.low_reads; few = it.low_few; deep = shallow 0 };
+  high = record { reads = tt; few = omega; deep = omega };
+}
+fetch_light base places bytes eight from shallow it = record {
+  low = record { reads = it.low_reads; few = it.low_few; deep = shallow 0 };
+  high = record { reads = it.high_reads; few = it.high_few; deep = shallow 4 };
+}
 mod _ (base : ℕ) (places : Places) (bytes : ℕ → ℕ) (span : Span) (a : Wide)
     (light : Light base places bytes a)
     (a_few : number_at base places bytes a < 256 ^ length_of span) where

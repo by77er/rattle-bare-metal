@@ -15,7 +15,7 @@ from RattleLanguage.Value use
 from ThumbLowering.Blocks use Shown
 from ThumbLowering.Bytes use byte_of_read, read_number
 from ThumbLowering.Known use both_true
-from native.Bool use leb, ltb, ltb-eq-true_iff
+from native.Bool use eqb, eqb-eq-true_iff, leb, ltb, ltb-eq-true_iff
 from native.Nat use
     add-mul-mod_self_left, div-add-mod, div-div-eq-div-mul, mod-eq_of_lt, mod-lt, mul_assoc,
     mul_comm, pow-suc
@@ -139,6 +139,51 @@ int_length RattleLanguage.Syntax.u64 span is = ap length_of (some-injective eigh
 int_length RattleLanguage.Syntax.i64 span is = ap length_of (some-injective eight span is)
 int_length _ span never = absurd (none-ne-some _ never)
 
+-- The span that so many bytes make, where they make one. A tag can be any width, and this is the
+-- part of that the code can read and compare in one go.
+abbrev pub span_of : ℕ → Option Span
+span_of k =
+    cond (eqb k 1) (some one)
+      (cond (eqb k 2) (some two) (cond (eqb k 4) (some four) (cond (eqb k 8) (some eight) none)))
+
+pub span_found : (k : ℕ) (span : Span) → span_of k ≡ some span → length_of span ≡ k
+span_found k span is = by_one (eqb k 1) refl is
+  where
+    by_eight : (t : Bool)
+        → eqb k 8 ≡ t
+        → cond t (some eight) none ≡ some span
+        → length_of span ≡ k
+    by_eight true same found =
+        ap length_of (sym (some-injective eight span found)) ∙ sym ((eqb-eq-true_iff k 8).0 same)
+    by_eight false _ never = absurd (none-ne-some span never)
+
+    by_four : (t : Bool)
+        → eqb k 4 ≡ t
+        → cond t (some four) (cond (eqb k 8) (some eight) none) ≡ some span
+        → length_of span ≡ k
+    by_four true same found =
+        ap length_of (sym (some-injective four span found)) ∙ sym ((eqb-eq-true_iff k 4).0 same)
+    by_four false _ found = by_eight (eqb k 8) refl found
+
+    by_two : (t : Bool)
+        → eqb k 2 ≡ t
+        → cond t (some two) (cond (eqb k 4) (some four) (cond (eqb k 8) (some eight) none))
+          ≡ some span
+        → length_of span ≡ k
+    by_two true same found =
+        ap length_of (sym (some-injective two span found)) ∙ sym ((eqb-eq-true_iff k 2).0 same)
+    by_two false _ found = by_four (eqb k 4) refl found
+
+    by_one : (t : Bool)
+        → eqb k 1 ≡ t
+        → cond t (some one)
+            (cond (eqb k 2) (some two) (cond (eqb k 4) (some four) (cond (eqb k 8) (some eight) none)))
+          ≡ some span
+        → length_of span ≡ k
+    by_one true same found =
+        ap length_of (sym (some-injective one span found)) ∙ sym ((eqb-eq-true_iff k 1).0 same)
+    by_one false _ found = by_two (eqb k 2) refl found
+
 pub pointer_length : (target : Target) → word_bytes target ≡ length_of (pointer_span target)
 pointer_length target =
     elim target.pointer_size
@@ -185,7 +230,7 @@ mod _ (target : Target) where
     bit_small true = omega
     bit_small false = omega
 
-    in_digits : (size n : ℕ) (p : Provenance) → number_bytes target.endianness size n p ≡ digits n p
+    pub in_digits : (size n : ℕ) (p : Provenance) → number_bytes target.endianness size n p ≡ digits n p
     in_digits size n p = ap (λ o. number_bytes o size n p) little
 
     abbrev pub Encodes : ℕ → Layout → Type 0

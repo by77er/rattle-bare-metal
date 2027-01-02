@@ -14,10 +14,11 @@ from RattleLanguage.Layout.Scalars use
     Layout, Niche, if_outside, in_niche, maybe_uninit_layout, niche, no_niche, restricted
 from RattleLanguage.Layout.Shapes use
     Field, Shape, aggregate_layout, array_shape, elements, encode_fields, field_range,
-    tag_of_variant, tags_differ, with_tag
+    is_number, tag_of_variant, tags_differ, variant_of_tag, with_tag
 from RattleLanguage.Options use bind, only_if, pair_up, repeat, traverse
 from RattleLanguage.Proofs.Bytes use overwrite_inside, overwrite_outside
-from RattleLanguage.Proofs.Layout use Apart, Covered, GoodShape, covered_outside, shape_is_good
+from RattleLanguage.Proofs.Layout use
+    Apart, Covered, GoodShape, covered_outside, number_found, shape_is_good
 from RattleLanguage.Proofs.Options use bind_found, only_if_found
 from RattleLanguage.Proofs.Usable.Checks use is_recognized
 from RattleLanguage.Proofs.Usable.Layouts use is_proper_within
@@ -27,11 +28,12 @@ from RattleLanguage.Types use
     simd_of, variants_of, witness_of
 from RattleLanguage.Value use
     Value, Values, aggregate, from_values, next_value, no_provenance, no_values
+from ThumbLowering.Blocks use Shown
 from ThumbLowering.Homes use HasValue
 from ThumbLowering.Known use both_true
 from native.Bool use leb
 from native.List use get_elem?
-from std.Bool use Bool, cond, false, not, true
+from std.Bool use Bool, cond, false, not, true, true≢false
 from std.List use List, [], map, ◌∷◌
 from std.Logic use inl, inr
 from std.Option use Option, none, none-ne-some, some, some-injective
@@ -678,6 +680,72 @@ mod _ (target : Target) where
                     (clear i small ∙ agrees i small ∙ is_byte);
           }
 
+  -- The tag of a value that memory shows is shown itself, at the tag's own offset, and it says
+  -- which variant the value holds. `is_recognized` is where both halves come from: a shape that
+  -- `shape_of` gives has a tag that fits its own bytes and that `variant_of_tag` sends back. Where
+  -- a shape names no untagged variant, every variant it holds has a tag, since `with_tag` writes
+  -- none only for the untagged one.
+  pub tag_shown : (bytes : ℕ → ℕ) (at : ℕ) (ty own : Concrete) (shape : Shape) (variant : ℕ)
+      (values : Values)
+      → GoodShape target shape
+      → HasValue bytes at (aggregate_layout target ty shape) (aggregate own variant values)
+      → shape.untagged ≡ none
+      → (n : ℕ)
+        × (n < 256 ^ shape.tag.size)
+        × (variant_of_tag shape n ≡ some variant)
+        × Shown bytes (at + shape.tag.start) shape.tag.size
+            (number_bytes target.endianness shape.tag.size n no_provenance)
+  tag_shown bytes at ty own shape variant values good has untagged =
+      by_type (same_type own ty) refl
+    where
+      whole : Option Bytes
+      whole = RattleLanguage.Layout.Shapes.encode_variant target ty shape has.nans variant values
+
+      by_tag_of : (fs : List Field) (plain : Bytes) (t : Option ℕ)
+          → get_elem? shape.variants variant ≡ some fs
+          → tag_of_variant shape variant ≡ t
+          → with_tag target ty shape variant plain t ≡ some has.encoded
+          → (n : ℕ)
+            × (n < 256 ^ shape.tag.size)
+            × (variant_of_tag shape n ≡ some variant)
+            × Shown bytes (at + shape.tag.start) shape.tag.size
+                (number_bytes target.endianness shape.tag.size n no_provenance)
+      by_tag_of fs plain none fs_is tag_is tagged =
+          absurd
+            (true≢false
+              (sym (only_if_found (is_number variant shape.untagged) plain tagged).0
+                ∙ ap (is_number variant) untagged))
+      by_tag_of fs plain (some n) fs_is tag_is tagged =
+          let this = good.variant variant fs fs_is in
+          let recognized : is_recognized shape variant fs (some n) ≡ true =
+            ap (is_recognized shape variant fs) (sym tag_is) ∙ this.recognized in
+          let number : Bytes = number_bytes target.endianness shape.tag.size n no_provenance in
+          let written : overwrite shape.tag number plain ≡ has.encoded =
+            some-injective _ _ tagged in
+          (n, grind_qf only recognized,
+            number_found target variant (variant_of_tag shape n) (grind_qf only recognized),
+            λ i m p inside is_byte.
+              ap bytes {x = at + shape.tag.start + i} {y = at + (shape.tag.start + i)} omega
+              ∙ has.shown (shape.tag.start + i) m p (omega only (inside, good.tag_inside))
+                  ((λ j. sym written j (shape.tag.start + i))
+                    ∙ overwrite_inside shape.tag number plain i inside
+                    ∙ is_byte))
+
+      by_type : (t : Bool)
+          → same_type own ty ≡ t
+          → (n : ℕ)
+            × (n < 256 ^ shape.tag.size)
+            × (variant_of_tag shape n ≡ some variant)
+            × Shown bytes (at + shape.tag.start) shape.tag.size
+                (number_bytes target.endianness shape.tag.size n no_provenance)
+      by_type false other =
+          absurd (none-ne-some _ (sym (ap (λ (b : Bool). cond b whole none) other) ∙ has.is))
+      by_type true same =
+          let encodes : whole ≡ some has.encoded =
+            sym (ap (λ (b : Bool). cond b whole none) same) ∙ has.is in
+          let (fs, fs_is, more) = bind_found (get_elem? shape.variants variant) _ encodes in
+          let (plain, _, tagged) = bind_found (encode_fields has.nans fs values) _ more in
+          by_tag_of fs plain (tag_of_variant shape variant) fs_is refl tagged
 -- ## A field of an aggregate that memory shows
 
 mod _ (declarations : Declarations) where

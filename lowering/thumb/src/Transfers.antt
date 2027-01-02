@@ -1,6 +1,6 @@
 -- SPDX-License-Identifier: Apache-2.0
 -- Loads and stores of MIR, as commands.
-from Prim.Native.Nat use max, min, suc, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Prim.Native.Nat use max, min, suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
 from RattleDenotation.Context use Action, concrete, gives, performs, with_layout
 from RattleDenotation.Denotation use
     Flow, choose_nans, finish_with, normally, or_fault, run_action, run_statement
@@ -25,7 +25,8 @@ from RattleLanguage.Syntax use Local, Operand, Place, Rvalue, Statement, Ty, u32
 from RattleLanguage.Target use Target, int_align, little_endian
 from RattleLanguage.Types use Concrete, same_type, variants_of
 from RattleLanguage.Value use
-    Byte, Pointer, Provenance, Value, Values, aggregate, byte, from_values, has_nan, to_values,
+    Byte, Pointer, Provenance, Value, Values, aggregate, byte, from_values, has_nan, no_provenance,
+    to_values,
     uninit, unit
 from RattleMemory.Memory use Memory, perform_memory
 from RattleMemory.Result use undefined
@@ -42,8 +43,10 @@ from ThumbLowering.Matching use
     IsHome, Matches, Setting, Taken, field_steady, home_apart, home_steady, plan
 from ThumbLowering.Filling use Filled, all_laid, fills
 from ThumbLowering.Layouts use
-    aggregate_is, aggregate_size, extracted, field_held, field_laid, good_shape
-from ThumbLowering.Numbers use Span, length_of, number_of, numeric
+    aggregate_is, aggregate_size, extracted, field_held, field_laid, good_shape, shape_tags_differ,
+    tag_shown
+from ThumbLowering.Numbers use
+    Span, in_digits, length_of, number_of, numeric, read_shown, span_found, span_of
 from ThumbLowering.Putting use PutsValue, away, numeric_size, put, put_right, put_wide
 from ThumbLowering.Reaches use
     Reaches, chooses, ends, faulted, faults, faults-bind, misuses, reaches-bind, remembers, returned
@@ -51,8 +54,9 @@ from ThumbLowering.Reading use constant_wide, is_read
 from ThumbLowering.Straight use
     Agrees, assigns_binary, assigns_cast, assigns_operand, assigns_unary, compute, fields_code,
     finishes, shows_all, straight
-from ThumbLowering.Terms use Term
-from ThumbLowering.Wides use fetch, fetches, put_number, puts
+from ThumbLowering.Tagging use as_otherwise, fetch_light, no_high, tag_variant, tags_right
+from ThumbLowering.Terms use Term, value
+from ThumbLowering.Wides use fetch, fetches, number_at, put_number, puts, zero_term
 from native.Bool use eqb, eqb-eq-true_iff, ltb
 from native.List use get_elem?
 from native.Nat use mod-eq_of_lt, suc_inj
@@ -921,6 +925,174 @@ mod _ (s : Setting) (little : s.context.declarations.target.endianness ≡ littl
             span_is command given =
           faulting (ap (λ (u : Option Value). bind u which_variant) given)
 
+
+      -- The term that reads the tag, and what it is worth: the variant that the value holds.
+      by_held : (source : Home) (shape : Shape) (tag span : Span) (own : Concrete) (held : ℕ)
+          (vals : Values)
+          → IsHome s (suc y) source
+          → shape_of s.context.declarations source.type ≡ some shape
+          → shape.untagged ≡ none
+          → span_of shape.tag.size ≡ some tag
+          → numeric target home.type ≡ some span
+          → HasValue bytes (s.base + source.offset) source.layout (aggregate own held vals)
+          → PutsValue s little (s.base + home.offset) home.layout (Value.int u32 (pos held)) bytes
+              (put_number span (at_home home)
+                (record {
+                  low =
+                    tag_variant tag (fetch tag λ i. at_home source (shape.tag.start + i)) 0 0
+                      shape.tags;
+                  high = zero_term;
+                }))
+      by_held source shape tag span own held vals source_is shape_is untagged tag_is span_is has =
+          let laid = ((plan s).each (suc y) source source_is).laid in
+          let good = good_shape s.context.declarations source.type shape shape_is in
+          let sized : length_of tag ≡ shape.tag.size = span_found shape.tag.size tag tag_is in
+          let (big, encodes) =
+            aggregate_is s.context.declarations source.type source.layout shape has.nans own held
+              vals has.encoded laid shape_is has.is in
+          let shaped :
+              HasValue bytes (s.base + source.offset) (aggregate_layout target source.type shape)
+                (aggregate own held vals) = record {
+            nans = has.nans;
+            encoded = has.encoded;
+            is = encodes;
+            shown = λ i m p small is_byte. has.shown i m p (omega only (small, big)) is_byte;
+          } in
+          let (n, few, decodes, shown) =
+            tag_shown target bytes (s.base + source.offset) source.type own shape held vals good
+              shaped untagged in
+          let it =
+            fetches s.base s.places tag (λ i. at_home source (shape.tag.start + i))
+              (s.base + source.offset + shape.tag.start) 0 0 bytes matches.small
+              (field_steady s (suc y) source shape.tag.start (length_of tag) 0 0 bytes source_is
+                λ _. omega only (sized, good.tag_inside, big)) in
+          let reads :
+              read_number bytes (s.base + source.offset + shape.tag.start) (length_of tag) ≡ n =
+            read_shown bytes (s.base + source.offset + shape.tag.start) (length_of tag) n
+                no_provenance
+                (λ i m p inside is_byte.
+                  shown i m p (omega only (inside, sized))
+                    ((λ j. in_digits target little shape.tag.size n no_provenance j i) ∙ is_byte))
+            ∙ ap (λ (k : ℕ). n % 256 ^ k) sized
+            ∙ mod-eq_of_lt few in
+          let number_is :
+              number_at s.base s.places bytes (fetch tag λ i. at_home source (shape.tag.start + i))
+                ≡ n =
+            it.is ∙ reads in
+          let (term_good, variant, found, value_is) =
+            tags_right s.base s.places bytes tag
+              (fetch tag λ i. at_home source (shape.tag.start + i))
+              (fetch_light s.base s.places bytes tag (λ i. at_home source (shape.tag.start + i))
+                (λ i. omega) it.usable)
+              (subst
+                (λ (k : ℕ).
+                  number_at s.base s.places bytes
+                    (fetch tag λ i. at_home source (shape.tag.start + i))
+                    < 256 ^ k)
+                (sym sized) (omega only (number_is, few)))
+              0 0 shape.tags
+              (shape_tags_differ s.context.declarations source.type shape shape_is) in
+          let same : variant ≡ held =
+            some-injective variant held
+              (sym (sym (ap (λ (k : ℕ). index_of_tag k 0 shape.tags (some 0)) number_is) ∙ found)
+                ∙ as_otherwise n 0 shape.tags none held
+                    (sym (ap (λ (u : Option ℕ). index_of_tag n 0 shape.tags u) untagged)
+                      ∙ decodes)) in
+          put_wide s little {bytes = bytes} home.type home.layout span (at_home home)
+            (s.base + home.offset)
+            (record {
+              low =
+                tag_variant tag (fetch tag λ i. at_home source (shape.tag.start + i)) 0 0
+                  shape.tags;
+              high = zero_term;
+            })
+            (Value.int u32 (pos held)) span_is ((plan s).each (suc x) home home_is).laid
+            matches.small
+            (record {
+              low_reads = term_good.reads;
+              high_reads = tt;
+              low_few = term_good.few;
+              high_few = omega;
+              low_depth = omega term_good.deep;
+              high_depth = omega;
+            })
+            (λ _ _.
+              ap (λ (k : ℕ). k % 256 ^ length_of span)
+                (ap (λ (k : ℕ). k + 2 ^ 32 * value s.base bytes zero_term)
+                    (value_is ∙ ap (λ (u : ℕ). u % 2 ^ 32) same)
+                  ∙ ap (λ (k : ℕ). held % 2 ^ 32 + 2 ^ 32 * k) (no_high s.base bytes)
+                  ∙ omega))
+            (home_steady s (suc x) home (s.base + home.offset) home.layout.size bytes home_is)
+
+      -- Whether the source holds an aggregate at all, where its shape has tags.
+      by_value_tagged : (source : Home) (shape : Shape) (tag span : Span) (found : Option Value)
+          → IsHome s (suc y) source
+          → shape_of s.context.declarations source.type ≡ some shape
+          → shape.untagged ≡ none
+          → span_of shape.tag.size ≡ some tag
+          → numeric target home.type ≡ some span
+          → put_number span (at_home home)
+              (record {
+                low =
+                  tag_variant tag (fetch tag λ i. at_home source (shape.tag.start + i)) 0 0
+                    shape.tags;
+                high = zero_term;
+              })
+            ≡ c
+          → locals y ≡ found
+          → Agrees s little
+              (run_statement s.context s.types
+                (Statement.assign x (Rvalue.variant_of (Operand.copy y))) locals)
+              c bytes blocks
+      by_value_tagged source shape tag span none source_is shape_is untagged tag_is span_is command
+            given =
+          faulting (ap (λ (u : Option Value). bind u which_variant) given)
+      by_value_tagged source shape tag span (some (aggregate own held vals)) source_is shape_is
+            untagged tag_is span_is command given =
+          giving (Value.int u32 (pos held))
+            (ap (λ (u : Option Value). bind u which_variant) given)
+            (subst
+              (PutsValue s little (s.base + home.offset) home.layout (Value.int u32 (pos held))
+                bytes)
+              command
+              (by_held source shape tag span own held vals source_is shape_is untagged tag_is
+                span_is (matches.shown y source (aggregate own held vals) source_is given)))
+      by_value_tagged source shape tag span (some _) source_is shape_is untagged tag_is span_is
+            command given =
+          faulting (ap (λ (u : Option Value). bind u which_variant) given)
+
+      -- A shape that names an untagged variant is refused: there the tag bytes are a field's own,
+      -- and what pins them is the niche, which this proof has no hold on.
+      by_untagged : (source : Home) (shape : Shape) (u : Option ℕ)
+          → IsHome s (suc y) source
+          → shape_of s.context.declarations source.type ≡ some shape
+          → shape.untagged ≡ u
+          → elim u [
+              | none ↦
+                  bind (span_of shape.tag.size) λ tag.
+                    bind (numeric target home.type) λ span.
+                      some
+                        (put_number span (at_home home)
+                          (record {
+                            low =
+                              tag_variant tag (fetch tag λ i. at_home source (shape.tag.start + i))
+                                0 0 shape.tags;
+                            high = zero_term;
+                          }))
+              | some _ ↦ none
+            ] ≡ some c
+          → Agrees s little
+              (run_statement s.context s.types
+                (Statement.assign x (Rvalue.variant_of (Operand.copy y))) locals)
+              c bytes blocks
+      by_untagged source shape (some _) source_is shape_is untagged never =
+          absurd (none-ne-some c never)
+      by_untagged source shape none source_is shape_is untagged code =
+          let (tag, tag_is, after_tag) = bind_found (span_of shape.tag.size) _ code in
+          let (span, span_is, command) = bind_found (numeric target home.type) _ after_tag in
+          by_value_tagged source shape tag span (locals y) source_is shape_is untagged tag_is
+            span_is (some-injective _ _ command) refl
+
       -- Whether the shape has any tag to read.
       by_tags : (source : Home) (shape : Shape) (tags : List (Option ℕ))
           → IsHome s (suc y) source
@@ -932,7 +1104,22 @@ mod _ (s : Setting) (little : s.context.declarations.target.endianness ≡ littl
                     bind (only_if (ltb chosen (2 ^ 32)) tt) λ _.
                       bind (numeric s.context.declarations.target home.type)
                         λ span. some (put_number span (at_home home) (constant_wide chosen))
-              | _ ↦ none
+              | _ ↦
+                  elim shape.untagged [
+                    | none ↦
+                        bind (span_of shape.tag.size) λ tag.
+                          bind (numeric target home.type) λ span.
+                            some
+                              (put_number span (at_home home)
+                                (record {
+                                  low =
+                                    tag_variant tag
+                                      (fetch tag λ i. at_home source (shape.tag.start + i)) 0 0
+                                      shape.tags;
+                                  high = zero_term;
+                                }))
+                    | some _ ↦ none
+                  ]
             ] ≡ some c
           → Agrees s little
               (run_statement s.context s.types
@@ -948,7 +1135,7 @@ mod _ (s : Setting) (little : s.context.declarations.target.endianness ≡ littl
             (only_if_found (ltb chosen (2 ^ 32)) tt guard).0 span_is (some-injective _ _ command)
             refl
       by_tags source shape (first ∷ rest) source_is shape_is no_tags code =
-          absurd (none-ne-some c code)
+          by_untagged source shape shape.untagged source_is shape_is refl code
 
   -- ## The variant that memory holds
 
