@@ -1,0 +1,148 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Writing a number's own bytes into memory, however many of them there are. A command stores one,
+-- two or four bytes, and a tag may be any width, so a constant of any width is a run of stores:
+-- words while four bytes are left, then the bytes that remain. This is `Copies` without a source —
+-- every byte is known when the code is made.
+use ArmM.Syntax.Instr
+from ArmM.Syntax.Instr use Size
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from ThumbLowering.Assembly use bytes_of
+from ThumbLowering.Bytes use compare, inside, outside, stays_small, write_number
+from ThumbLowering.Commands use CanRun, Command, Roomy, after, nothing, store, ◌⨾◌
+from ThumbLowering.Copies use Keeps, Steady
+from ThumbLowering.Numbers use digit_kept
+from ThumbLowering.Reaching use covered, covering
+use ThumbLowering.Terms
+from ThumbLowering.Terms use Term
+from ThumbLowering.World use Places, covers
+from native.Nat use div-div-eq-div-mul, pow-add
+from std.Bool use true
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- `to` gives the address so many bytes on; the store at `at` carries the number's bytes from there.
+abbrev pub marks : Size → (count at n : ℕ) (to : ℕ → Term) → Command
+marks size zero at n to = nothing
+marks size (suc k) at n to =
+    store size (to at) (Terms.number (n / 256 ^ at % 256 ^ bytes_of size))
+      ⨾ marks size k (at + bytes_of size) n to
+
+abbrev pub mark : (size n : ℕ) (to : ℕ → Term) → Command
+mark size n to =
+    marks Instr.word (size / 4) 0 n to ⨾ marks Instr.byte (size % 4) (size / 4 * 4) n to
+
+mod _ (base : ℕ) (places : Places) where
+  -- After `at` bytes, those hold the number's own, nothing outside the whole is touched, and every
+  -- byte is still a byte.
+  pub record Marked (a size at n : ℕ) (bytes changed : ℕ → ℕ) : Type 0 where
+    pub same : (i : ℕ) → i < at → changed (a + i) ≡ n / 256 ^ i % 256
+    pub kept : Keeps base places a size bytes changed
+    pub small : (k : ℕ) → changed k < 256
+
+  mod _ (to : ℕ → Term) (a size n : ℕ) (bytes : ℕ → ℕ)
+      (steady : Steady base places to a size a size bytes) where
+    reaches : (at u : ℕ) → at + u ≤ size → 0 < size → covers places.ram (a + at) u ≡ true
+    reaches at u fits some =
+        let (low, high) = covered places.ram a size (steady.inside some) in
+        covering places.ram (a + at) u omega (omega (high, fits))
+
+    sized : (unit : Size) (m : ℕ) → m % 256 ^ bytes_of unit % 2 ^ 32 ≡ m % 256 ^ bytes_of unit
+    sized = elim [ Instr.byte ↦ λ m. omega | Instr.half ↦ λ m. omega | Instr.word ↦ λ m. omega ]
+
+    some_bytes : (unit : Size) → 0 < bytes_of unit
+    some_bytes = elim [ Instr.byte ↦ omega | Instr.half ↦ omega | Instr.word ↦ omega ]
+
+    one : (unit : Size) (at : ℕ) (changed : ℕ → ℕ)
+        → at + bytes_of unit ≤ size
+        → Marked a size at n bytes changed
+        → CanRun base places
+            (store unit (to at) (Terms.number (n / 256 ^ at % 256 ^ bytes_of unit))) changed
+          × Marked a size (at + bytes_of unit) n bytes
+              (after base
+                (store unit (to at) (Terms.number (n / 256 ^ at % 256 ^ bytes_of unit))) changed)
+    one unit at changed fits so_far =
+        let u : ℕ = bytes_of unit in
+        let v : ℕ = n / 256 ^ at % 256 ^ u in
+        let (at_is, at_reads) =
+          steady.is changed at so_far.small so_far.kept (omega (fits, some_bytes unit)) in
+        let done : Marked a size (at + u) n bytes (write_number changed (a + at) u v) = record {
+          same = λ i less. by_order i less (compare i at);
+          kept = λ o out.
+              outside changed (a + at) u v o
+                (elim out [ inl low ↦ inl omega | inr high ↦ inr (omega (high, fits)) ])
+              ∙ so_far.kept o out;
+          small = stays_small changed (a + at) u v so_far.small;
+        } in
+        ((at_reads, tt,
+            ap (λ (p : ℕ). covers places.ram p u) at_is
+              ∙ reaches at u fits (omega (fits, some_bytes unit))),
+          subst (Marked a size (at + u) n bytes)
+            (λ j. write_number changed (sym at_is j) u (sym (sized unit (n / 256 ^ at)) j))
+            done)
+      where
+        by_order : (i : ℕ)
+            → i < at + bytes_of unit
+            → (i < at) ⊎ (at ≤ i)
+            → write_number changed (a + at) (bytes_of unit)
+                (n / 256 ^ at % 256 ^ bytes_of unit) (a + i)
+              ≡ n / 256 ^ i % 256
+        by_order i less (inl before) =
+            outside changed (a + at) _ _ (a + i) (inl omega) ∙ so_far.same i before
+        by_order i less (inr here) =
+            let k : ℕ = i - at in
+            ap (write_number changed (a + at) (bytes_of unit) (n / 256 ^ at % 256 ^ bytes_of unit))
+                {y = a + at + k} omega
+            ∙ inside changed (a + at) (bytes_of unit) (n / 256 ^ at % 256 ^ bytes_of unit) k omega
+            ∙ digit_kept k (bytes_of unit) (n / 256 ^ at) omega
+            ∙ ap (λ (q : ℕ). q % 256)
+                (div-div-eq-div-mul n (256 ^ at) (256 ^ k)
+                  ∙ ap (λ (p : ℕ). n / p) (sym (pow-add 256 at k)))
+            ∙ ap (λ (j : ℕ). n / 256 ^ j % 256) {x = at + k} {y = i} omega
+
+    each : (unit : Size) (count at : ℕ) (changed : ℕ → ℕ)
+        → at + count * bytes_of unit ≤ size
+        → Marked a size at n bytes changed
+        → CanRun base places (marks unit count at n to) changed
+          × Marked a size (at + count * bytes_of unit) n bytes
+              (after base (marks unit count at n to) changed)
+    each unit zero at changed fits so_far =
+        (tt, subst (λ (m : ℕ). Marked a size m n bytes changed) omega so_far)
+    each unit (suc k) at changed fits so_far =
+        let (runs, next) = one unit at changed omega so_far in
+        let (others, done) =
+          each unit k (at + bytes_of unit)
+            (after base
+              (store unit (to at) (Terms.number (n / 256 ^ at % 256 ^ bytes_of unit))) changed)
+            omega next in
+        ((runs, others),
+          subst
+            (λ (m : ℕ). Marked a size m n bytes (after base (marks unit (suc k) at n to) changed))
+            omega done)
+
+    roomy : (unit : Size) (count at : ℕ) → Roomy (marks unit count at n to)
+    roomy unit zero at = tt
+    roomy unit (suc k) at = ((omega (steady.few at), omega), roomy unit k (at + bytes_of unit))
+
+    -- The whole of it: the number's bytes at `a`, and nothing else of memory touched.
+    pub marking :
+        ((k : ℕ) → bytes k < 256)
+        → Roomy (mark size n to)
+          × CanRun base places (mark size n to) bytes
+          × Marked a size size n bytes (after base (mark size n to) bytes)
+    marking small =
+        let (first, words) =
+          each Instr.word (size / 4) 0 bytes omega (record {
+            same = λ i never. absurd (omega never);
+            kept = λ _ _. refl;
+            small = small;
+          }) in
+        let (second, all) =
+          each Instr.byte (size % 4) (size / 4 * 4)
+            (after base (marks Instr.word (size / 4) 0 n to) bytes) omega
+            (subst
+              (λ (m : ℕ).
+                Marked a size m n bytes (after base (marks Instr.word (size / 4) 0 n to) bytes))
+              omega words) in
+        ((roomy Instr.word (size / 4) 0, roomy Instr.byte (size % 4) (size / 4 * 4)),
+          (first, second),
+          subst (λ (m : ℕ). Marked a size m n bytes (after base (mark size n to) bytes)) omega all)

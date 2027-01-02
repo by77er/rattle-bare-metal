@@ -8,7 +8,7 @@ from RattleDenotation.Expressions use
     Locals, evaluate, needed_align, offset_by, read, store_action, with_place
 from RattleDenotation.Operations use Call, Op, on_memory
 from RattleIntegers.Integer use pos
-from RattleLanguage.Bytes use Bytes
+from RattleLanguage.Bytes use Bytes, in_range, number_bytes, overwrite
 from RattleLanguage.Layout use layout_of, shape_of
 from RattleLanguage.Layout.Scalars use Layout, is_byte
 from RattleLanguage.Layout.Shapes use
@@ -16,7 +16,7 @@ from RattleLanguage.Layout.Shapes use
     read_variant, tag_of_variant, variant_of_tag, with_tag
 use RattleLanguage.MemoryOp
 from RattleLanguage.Options use bind, only_if, traverse
-from RattleLanguage.Proofs.Bytes use same_type_iff
+from RattleLanguage.Proofs.Bytes use overwrite_inside, overwrite_outside, same_type_iff
 from RattleLanguage.Proofs.Copying use copies_lose, ignores_nans
 from RattleLanguage.Proofs.Information use ByteBelow
 from RattleLanguage.Proofs.Options use bind_found, only_if_found
@@ -36,9 +36,10 @@ from RattleTrees.Tree use Tree, node, pure, root, ◌>>=◌
 from ThumbLowering.Addressing use Points, is_from, place_right, place_terms, steady_points
 from ThumbLowering.Blocks use Loads, Reachable, Shown, Stores, loads, never_byte, stores
 from ThumbLowering.Bytes use Apart, byte_of_read, compare, read_number, read_small
-from ThumbLowering.Commands use CanRun, Command, Roomy, after
+from ThumbLowering.Commands use CanRun, Command, Roomy, after, ◌⨾◌
 from ThumbLowering.Copies use Keeps, Steady, copy, copying
 from ThumbLowering.Homes use Home, HasValue, at_home, has_still
+from ThumbLowering.Marking use Marked, mark, marking
 from ThumbLowering.Matching use
     IsHome, Matches, Setting, Taken, field_steady, home_apart, home_steady, plan
 from ThumbLowering.Filling use Filled, all_laid, fills
@@ -46,7 +47,7 @@ from ThumbLowering.Layouts use
     aggregate_is, aggregate_size, extracted, field_held, field_laid, good_shape, shape_tags_differ,
     tag_shown
 from ThumbLowering.Numbers use
-    Span, in_digits, length_of, number_of, numeric, read_shown, span_found, span_of
+    Span, digits_are, in_digits, length_of, number_of, numeric, read_shown, span_found, span_of
 from ThumbLowering.Putting use PutsValue, away, numeric_size, put, put_right, put_wide
 from ThumbLowering.Reaches use
     Reaches, chooses, ends, faulted, faults, faults-bind, misuses, reaches-bind, remembers, returned
@@ -746,6 +747,220 @@ mod _ (s : Setting) (little : s.context.declarations.target.endianness ≡ littl
                 code read_all matches.small
                 λ z other w differ other_is has. matches.shown z other w other_is has))
 
+
+      -- What the whole encoding is: the fields, with the tag's own bytes over them.
+      tag_bytes : (own : Concrete) (shape : Shape) (n : ℕ) (fields : List Field)
+          (vals : List Value) (nans : ℕ) (encoded : Bytes)
+          → home.type ≡ own
+          → shape_of s.context.declarations own ≡ some shape
+          → tag_of_variant shape variant ≡ some n
+          → get_elem? shape.variants variant ≡ some fields
+          → home.layout.encode nans (aggregate own variant (to_values vals)) ≡ some encoded
+          → (plain : Bytes)
+            × (encode_fields nans fields (to_values vals) ≡ some plain)
+            × (overwrite shape.tag
+                (number_bytes s.context.declarations.target.endianness shape.tag.size n
+                  no_provenance)
+                plain
+              ≡ encoded)
+      tag_bytes own shape n fields vals nans encoded type_is shape_is has_tag fields_is is =
+          let (_, encodes) =
+            aggregate_is s.context.declarations own home.layout shape nans own variant
+              (to_values vals) encoded
+              (subst (λ (t : Concrete). layout_of s.context.declarations t ≡ some home.layout)
+                type_is ((plan s).each (suc x) home home_is).laid)
+              shape_is is in
+          let variant_is :
+              encode_variant s.context.declarations.target own shape nans variant (to_values vals)
+              ≡ some encoded =
+            sym
+              (ap
+                (λ (b : Bool).
+                  cond b
+                    (encode_variant s.context.declarations.target own shape nans variant
+                      (to_values vals))
+                    none)
+                ((same_type_iff own own).1 refl))
+            ∙ encodes in
+          let (fs, fs_is, more) = bind_found (get_elem? shape.variants variant) _ variant_is in
+          let (plain, plain_is, tagged) =
+            bind_found (encode_fields nans fs (to_values vals)) _ more in
+          (plain,
+            subst (λ (l : List Field). encode_fields nans l (to_values vals) ≡ some plain)
+              (some-injective _ _ (sym fs_is ∙ fields_is)) plain_is,
+            some-injective _ _
+              (sym
+                (ap
+                  (λ (t : Option ℕ).
+                    with_tag s.context.declarations.target own shape variant plain t)
+                  has_tag)
+              ∙ tagged))
+
+      -- A byte of the home: in the tag, or not.
+      tag_place : (own : Concrete) (shape : Shape) (n : ℕ) (fields : List Field)
+          (vals : List Value) (body : Command) (nans : ℕ) (encoded : Bytes)
+          → (plain : Bytes)
+            × (encode_fields nans fields (to_values vals) ≡ some plain)
+            × (overwrite shape.tag
+                (number_bytes s.context.declarations.target.endianness shape.tag.size n
+                  no_provenance)
+                plain
+              ≡ encoded)
+          → Marked s.base s.places (s.base + home.offset + shape.tag.start) shape.tag.size
+              shape.tag.size n (after s.base body bytes)
+              (after s.base (mark shape.tag.size n λ i. at_home home (shape.tag.start + i))
+                (after s.base body bytes))
+          → Filled s little home fields vals bytes body
+          → (i m : ℕ) (p : Provenance)
+          → i < home.layout.size
+          → encoded i ≡ byte m p
+          → (t : Bool)
+          → in_range shape.tag i ≡ t
+          → after s.base (body ⨾ mark shape.tag.size n λ k. at_home home (shape.tag.start + k))
+              bytes (s.base + home.offset + i)
+            ≡ m
+      tag_place own shape n fields vals body nans encoded (plain, plain_is, written) marked filled i
+            m p small is_byte true here =
+          let within : (shape.tag.start ≤ i) × (i < shape.tag.start + shape.tag.size) =
+            grind_qf only here in
+          let number : Bytes =
+            number_bytes s.context.declarations.target.endianness shape.tag.size n no_provenance in
+          ap
+              (after s.base (mark shape.tag.size n λ k. at_home home (shape.tag.start + k))
+                (after s.base body bytes))
+              {y = s.base + home.offset + shape.tag.start + (i - shape.tag.start)}
+              (omega within)
+          ∙ marked.same (i - shape.tag.start) (omega within)
+          ∙ ap number_of
+              (sym (digits_are (i - shape.tag.start) n no_provenance)
+                ∙ sym
+                    (λ j.
+                      in_digits s.context.declarations.target little shape.tag.size n no_provenance j
+                        (i - shape.tag.start))
+                ∙ sym (overwrite_inside shape.tag number plain (i - shape.tag.start) (omega within))
+                ∙ ap (λ (q : ℕ). overwrite shape.tag number plain q) (omega within)
+                ∙ (λ j. written j i)
+                ∙ is_byte)
+      tag_place own shape n fields vals body nans encoded (plain, plain_is, written) marked filled i
+            m p small is_byte false elsewhere =
+          marked.kept (s.base + home.offset + i) (by_side (compare i shape.tag.start))
+          ∙ filled.shows nans plain plain_is i m p small
+              (sym
+                  (overwrite_outside shape.tag
+                    (number_bytes s.context.declarations.target.endianness shape.tag.size n
+                      no_provenance)
+                    plain i elsewhere)
+                ∙ (λ j. written j i)
+                ∙ is_byte)
+        where
+          by_side : (i < shape.tag.start) ⊎ (shape.tag.start ≤ i)
+              → (s.base + home.offset + i < s.base + home.offset + shape.tag.start)
+                ⊎ (s.base + home.offset + shape.tag.start + shape.tag.size
+                    ≤ s.base + home.offset + i)
+          by_side (inl before) = inl omega
+          by_side (inr after_start) =
+              let past : shape.tag.start + shape.tag.size ≤ i =
+                grind_qf only (after_start, elsewhere) in
+              inr (omega past)
+
+      -- The fields, and then the tag written over them. A byte of the home either lies in the tag,
+      -- where `Marked.same` gives it, or outside, where the tag write left what the fields wrote.
+      puts_whole_tagged : (own : Concrete) (shape : Shape) (n : ℕ) (fields : List Field)
+          (vals : List Value) (body : Command)
+          → home.type ≡ own
+          → shape_of s.context.declarations own ≡ some shape
+          → tag_of_variant shape variant ≡ some n
+          → get_elem? shape.variants variant ≡ some fields
+          → home.layout.size ≡ shape.size
+          → Filled s little home fields vals bytes body
+          → PutsValue s little (s.base + home.offset) home.layout
+              (aggregate own variant (to_values vals)) bytes
+              (body ⨾ mark shape.tag.size n λ i. at_home home (shape.tag.start + i))
+      puts_whole_tagged own shape n fields vals body type_is shape_is has_tag fields_is size_same
+            filled =
+          let inside_home : shape.tag.start + shape.tag.size ≤ home.layout.size =
+            omega only
+              ((good_shape s.context.declarations own shape shape_is).tag_inside, size_same) in
+          let (roomy, can, marked) =
+            marking s.base s.places (λ i. at_home home (shape.tag.start + i))
+              (s.base + home.offset + shape.tag.start) shape.tag.size n
+              (after s.base body bytes)
+              (field_steady s (suc x) home shape.tag.start shape.tag.size
+                (s.base + home.offset + shape.tag.start) shape.tag.size (after s.base body bytes)
+                home_is λ _. inside_home)
+              filled.small in
+          record {
+            roomy = (filled.roomy, roomy);
+            can = (filled.can, can);
+            kept = λ o out.
+                marked.kept o
+                    (elim out [
+                      | inl low ↦ inl omega
+                      | inr high ↦ inr (omega (high, inside_home))
+                    ])
+                ∙ filled.kept o out;
+            small = marked.small;
+            shows = λ nans encoded is.
+              record {
+                nans = nans;
+                encoded = encoded;
+                is = is;
+                shown = λ i m p small is_byte.
+                    tag_place own shape n fields vals body nans encoded
+                      (tag_bytes own shape n fields vals nans encoded type_is shape_is has_tag
+                        fields_is is)
+                      marked filled i m p small is_byte (in_range shape.tag i) refl;
+              };
+          }
+
+      -- Whether MIR can read every field's operand, for a variant that has a tag.
+      by_values_tagged : (own : Concrete) (shape : Shape) (n : ℕ) (fields : List Field)
+          (types : List (List Concrete)) (row : List Concrete) (body : Command)
+          (found : Option (List Value))
+          → concrete s.context ty ≡ some own
+          → home.type ≡ own
+          → shape_of s.context.declarations own ≡ some shape
+          → tag_of_variant shape variant ≡ some n
+          → get_elem? shape.variants variant ≡ some fields
+          → variants_of s.context.declarations own ≡ some types
+          → get_elem? types variant ≡ some row
+          → fields_code s.context s.homes home x fields row sources ≡ some body
+          → (body ⨾ mark shape.tag.size n λ i. at_home home (shape.tag.start + i)) ≡ c
+          → traverse (read s.context locals) sources ≡ found
+          → Agrees s little
+              (run_statement s.context s.types
+                (Statement.assign x (Rvalue.construct ty variant sources)) locals)
+              c bytes blocks
+      by_values_tagged own shape n fields types row body none own_is type_is shape_is has_tag
+            fields_is types_is row_is code command empty =
+          faulting (evaluated own none own_is empty)
+      by_values_tagged own shape n fields types row body (some vals) own_is type_is shape_is has_tag
+            fields_is types_is row_is code command read_all =
+          let laid_own : layout_of s.context.declarations own ≡ some home.layout =
+            subst (λ (t : Concrete). layout_of s.context.declarations t ≡ some home.layout) type_is
+              ((plan s).each (suc x) home home_is).laid in
+          let size_same : home.layout.size ≡ shape.size =
+            aggregate_size s.context.declarations own home.layout shape laid_own shape_is in
+          let good =
+            (good_shape s.context.declarations own shape shape_is).variant variant fields
+              fields_is in
+          giving (aggregate own variant (to_values vals))
+            (evaluated own (some vals) own_is read_all)
+            (subst
+              (PutsValue s little (s.base + home.offset) home.layout
+                (aggregate own variant (to_values vals)) bytes)
+              command
+              (puts_whole_tagged own shape n fields vals body type_is shape_is has_tag fields_is
+                size_same
+                (fills s little {bytes = bytes} {locals = locals} x home fields row sources vals body
+                  home_is good.apart
+                  (λ i covered. subst (λ (k : ℕ). i < k) (sym size_same) (good.inside i covered))
+                  (all_laid s little fields row
+                    λ index field own_field found at_row.
+                      field_laid s.context.declarations own shape types variant index fields field
+                        row own_field shape_is types_is fields_is found row_is at_row)
+                  code read_all matches.small
+                  λ z other w differ other_is has. matches.shown z other w other_is has)))
       -- Whether this variant is the one that needs no tag of its own.
       by_tag : (own : Concrete) (shape : Shape) (tag : Option ℕ)
           → concrete s.context ty ≡ some own
@@ -758,7 +973,14 @@ mod _ (s : Setting) (little : s.context.declarations.target.endianness ≡ littl
                     bind (variants_of s.context.declarations own) λ types.
                       bind (get_elem? types variant)
                         λ row. fields_code s.context s.homes home x fields row sources
-              | some _ ↦ none
+              | some n ↦
+                  bind (get_elem? shape.variants variant) λ fields.
+                    bind (variants_of s.context.declarations own) λ types.
+                      bind (get_elem? types variant) λ row.
+                        bind (fields_code s.context s.homes home x fields row sources) λ body.
+                          some
+                            (body
+                              ⨾ mark shape.tag.size n λ i. at_home home (shape.tag.start + i))
             ] ≡ some c
           → Agrees s little
               (run_statement s.context s.types
@@ -772,7 +994,17 @@ mod _ (s : Setting) (little : s.context.declarations.target.endianness ≡ littl
           let (row, row_is, command) = bind_found (get_elem? types variant) _ after_types in
           by_values own shape fields types row (traverse (read s.context locals) sources) own_is
             type_is shape_is no_tag fields_is types_is row_is command refl
-      by_tag own shape (some n) own_is type_is shape_is has_tag code = absurd (none-ne-some c code)
+      by_tag own shape (some n) own_is type_is shape_is has_tag code =
+          let (fields, fields_is, after_fields) =
+            bind_found (get_elem? shape.variants variant) _ code in
+          let (types, types_is, after_types) =
+            bind_found (variants_of s.context.declarations own) _ after_fields in
+          let (row, row_is, after_row) = bind_found (get_elem? types variant) _ after_types in
+          let (body, body_is, command) =
+            bind_found (fields_code s.context s.homes home x fields row sources) _ after_row in
+          by_values_tagged own shape n fields types row body
+            (traverse (read s.context locals) sources) own_is type_is shape_is has_tag fields_is
+            types_is row_is body_is (some-injective _ _ command) refl
 
   -- ## Which variant a value holds
 

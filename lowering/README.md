@@ -16,7 +16,7 @@ It takes Rattle's MIR straight to Thumb, for targets with 32- or 64-bit pointers
 | `Walking` | Many steps, and one piece of code after another | proved |
 | `Terms`, `Computing`, `Evaluating` | Terms over 32-bit words, and code that leaves a term's value in a register | proved |
 | `Commands` | Writes to memory, one after another, and code that makes them and leaves everything else as it was | proved |
-| `Copies`, `Blocks` | Copying values, and Rattle's memory laid over the chip's | proved |
+| `Copies`, `Marking`, `Blocks` | Copying values, writing a number's own bytes, and Rattle's memory laid over the chip's | proved |
 | `Reaches`, `Paths` | One run of a MIR computation, with the registers it touches: to a value, a fault or an abort, a part of it, or for ever | proved |
 | `Homes`, `Matching` | Where each local lives, and when the chip's memory shows what MIR has | proved |
 | `Spares` | The words of a frame that no local owns, where a command may keep a part that a term needs twice | proved |
@@ -64,12 +64,12 @@ So far the compiler takes:
 - loads and stores through pointers, also of fields of structs and enums, of elements of arrays and vectors, and so many steps further on;
 - reads and writes of device registers of 8, 16 and 32 bits, for a target whose system calls are `platform`'s;
 - a field of a struct, an enum or an array that a local holds, by `extract`;
-- making a struct, an array, a vector or an enum's untagged variant out of numbers, by `construct`;
+- making a struct, an array, a vector or any variant of an enum out of numbers, by `construct`, the tag included;
 - which variant a value holds, by `variant_of`, where its type's shape has no tags, or has tags and
   names no untagged variant, and by `variant_at` where the shape has no tag bytes either;
 - conditions, switches on an integer, blocks, loops, returns and aborts.
 
-It gives no code for anything else, such as saturating arithmetic, rotations, counting bits, dividing 64-bit numbers, floats, making a tagged variant of an enum, reading a tag through a pointer or out of a shape that names an untagged variant, and calls through pointers. Those come next.
+It gives no code for anything else, such as saturating arithmetic, rotations, counting bits, dividing 64-bit numbers, floats, reading a tag through a pointer or out of a shape that names an untagged variant, and calls through pointers. Those come next.
 
 Proved means that AnTT checks it, with no axiom. It is about the Arm model, which was compared with simulators and not with a chip. What the theorems ask of the chip is a premise (`Running` in [`States`](thumb/src/States.antt), and `Host` in [`Aboard`](thumb/src/Aboard.antt)). [`rp2350`](rp2350) has its own part below.
 

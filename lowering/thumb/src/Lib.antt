@@ -24,6 +24,7 @@ pub mod Homes
 pub mod Matching
 pub mod Spares
 pub mod Numbers
+pub mod Marking
 pub mod Wides
 pub mod Arithmetic
 pub mod Shifts
