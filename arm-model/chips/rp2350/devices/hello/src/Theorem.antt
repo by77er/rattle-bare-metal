@@ -76,6 +76,7 @@ first = record {
   driven = 0;
   driven_high = 0;
   noise = 0;
+  sampled = false;
   stage = 0;
   seen = 0;
   edges = 0;

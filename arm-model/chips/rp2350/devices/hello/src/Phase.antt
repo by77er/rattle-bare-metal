@@ -13,12 +13,14 @@ use RP2350Devices.Block
 use RP2350Devices.Clocks
 from RP2350Devices.Devices use Devices
 use RP2350Devices.Machines.Adc
+use RP2350Devices.Machines.AlwaysOn.Timer as AlwaysOn
 use RP2350Devices.Machines.Dma.Controller
 use RP2350Devices.Machines.Pio.Blocks
 use RP2350Devices.Machines.Pwm.Block as Pwms
 use RP2350Devices.Machines.Watchdog
 use RP2350Devices.Pll
 use RP2350Devices.Registers.Adc as AdcRegisters
+use RP2350Devices.Registers.AlwaysOn as AlwaysOnRegisters
 use RP2350Devices.Registers.Dma as DmaRegisters
 use RP2350Devices.Registers.I2c as I2cRegisters
 use RP2350Devices.Registers.Pio as PioRegisters
@@ -82,6 +84,10 @@ pub record Moving : Type 0 where
   pub driven : ℕ
   pub driven_high : ℕ
   pub noise : ℕ
+  -- What the always-on timer last sampled on the pin that serves it as a time reference, which a
+  -- cycle of its own changes. Nothing else of that timer moves here, since the program never starts
+  -- it, and so it asks for no interrupt.
+  pub sampled : Bool
   pub stage : ℕ
   pub seen : ℕ
   pub edges : ℕ
@@ -189,6 +195,8 @@ build m s d = record {
     adc_beside = AdcRegisters.initial;
     watchdog = some Watchdog.initial;
     watchdog_beside = WatchdogRegisters.initial;
+    alwayson = some (record AlwaysOn.initial { level = d.sampled });
+    alwayson_beside = AlwaysOnRegisters.initial;
   };
   ports = Ports.all;
 }

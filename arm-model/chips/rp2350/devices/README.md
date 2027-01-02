@@ -122,9 +122,9 @@ Which blocks a watchdog that fires would reset is set outside it, in `RESETS.WDS
 
 **Tested:** [`tests/watchdog.js`](tests/watchdog.js) runs 13 cases through the registers, tick by tick, and [`tests/resets.js`](tests/resets.js) 8 through the reset controller, whose `WDSEL` is the other side of that.
 
-## The always-on timer, so far
+## The always-on timer, and what is proved of it
 
-[`Machines/AlwaysOn`](src/Machines/AlwaysOn) has the clock of 64 bits that counts milliseconds off the low-power oscillator, off clk_ref or off a pin, with one alarm. It has no registers yet, so nothing on the chip reaches it; [the handoff](HANDOFF.md#what-is-in-progress) says what is left.
+[`Machines/AlwaysOn`](src/Machines/AlwaysOn) has the clock of 64 bits that counts milliseconds off the low-power oscillator, off clk_ref or off a pin, with one alarm. [`Registers/AlwaysOn.antt`](src/Registers/AlwaysOn.antt) has the sixteen words of the power manager's block that are the timer's (6.4), so a program on the chip now reaches it.
 
 **Proved:**
 
@@ -135,7 +135,11 @@ Which blocks a watchdog that fires would reset is set outside it, in `RESETS.WDS
 
 **The correction by a pulse each second** (12.10.6) holds the count at a one-second step of its own until the pulse comes, and a pulse that finds the count still short of the step drives it up to there. The pulse is a falling edge of the chosen pin, the same edge that serves a pin as a source. Which side of the step the count waits on is not said, so a bit of the noise picks, and the proofs above hold either way. A pin that drove the timer and corrected it at once is nowhere described, and stops the model.
 
-**Tested:** [`tests/alwayson.js`](tests/alwayson.js) runs 19 cases through the machine, cycle by cycle.
+**The registers are the power manager's** (6.4), from its base 0x40100000, and the timer has sixteen of its words: the pin that serves as a time reference, the two frequencies as a whole number of kilohertz and a fraction in 65536ths, the four words that set the time and the four of the alarm, the two that read the count, and `TIMER` itself. Every one of them takes a write only with the key 0x5afe in its top sixteen bits, so a program writes sixteen bits at a time; one without the key is ignored, as 6.4 says, and the flag that notes it is in a register of the power manager that isn't modelled. Nothing else of that block is, so the rest of it stops the model. The frequency of the oscillator after a reset is 32 kHz and 50332 in 65536ths of one, which is 32.76800537… kHz and not 32.768: the pair is what the registers hold, and no decimal is written anywhere, since a rounded one would hide itself from every proof here.
+
+Three bits of `TIMER` ask for a source and clear themselves, so they read as nothing; three read-only bits say which source is in use, and are read as nothing at all while the timer is stopped, which is what their reset values ask for, while a fourth says that the correction is on. All four sit in the top sixteen bits, inside the key's own field, so no write can reach them: a word that sets one is a word with the wrong key. Whether the bit that asks for the correction by a pulse each second reads back what was written is the one thing that 6.4 and 12.10.6 differ on, so a bit of the noise picks, and under the reading that has it clear itself a program cannot take the correction back again.
+
+**Tested:** [`tests/alwayson.js`](tests/alwayson.js) runs 32 cases, 19 through the machine cycle by cycle and 13 through the registers.
 
 ## The first program, and what is proved of it
 

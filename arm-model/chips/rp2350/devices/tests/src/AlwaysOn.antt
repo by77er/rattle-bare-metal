@@ -1,16 +1,21 @@
 -- SPDX-License-Identifier: Apache-2.0
--- Entry points for running the always-on timer's machine alone. It has no registers yet (6.4), so
--- the orders go in as the machine takes them, and `known` falls to 0 once one of them, or a cycle,
--- has stopped the model.
-from Prim.Native.Nat use ℕ
+-- Entry points for running the always-on timer alone: the orders go into the machine as it takes
+-- them, and its registers (6.4) are there beside it to be read and written. `known` falls to 0 once
+-- an order, a cycle or an access has stopped the model.
+from Prim.Native.Nat use ℕ, ◌%◌
+use RP2350.Registers as Chip
+use RP2350Devices.Face
 use RP2350Devices.Machines.AlwaysOn.Timer
 from RP2350Devices.Machines.AlwaysOn.Timer use Input, Order, Source, Timer
-from native.Bool use eqb
+use RP2350Devices.Registers.AlwaysOn as Registers
+from RP2350Devices.Registers.AlwaysOn use Beside
+from native.Bool use eqb, leb
 from std.Bool use Bool, cond
 from std.Option use Option, none, some
 
 pub record State : Type 0 where
   pub timer : Option Timer
+  pub beside : Beside
 
 abbrev yes : Bool → ℕ
 yes b = cond b 1 0
@@ -52,26 +57,57 @@ look_at which x = cond (eqb which 0) x.time (
                       cond (eqb which 10) x.slow_divisor
                         (cond (eqb which 11) x.reference_divisor (yes x.clearing))))))))))))
 
+-- What a read gives, and what a write answers with, when an access has stopped the model.
+abbrev stop : ℕ
+stop = 0x100000000
+
+-- What to look at beside the machine: 16 the GPIO that serves as a time reference, 17 whether
+-- Non-secure code may write the timer, 18 whether the alarm would wake the chip, 19 which interrupts
+-- are let through and anything else which are forced.
+abbrev beside_at : ℕ → Beside → ℕ
+beside_at which b = cond (eqb which 16) (Registers.chosen b) (
+    cond (eqb which 17) (yes b.nonsecure)
+      (cond (eqb which 18) (yes b.wakes) (cond (eqb which 19) b.gate.enabled b.gate.forced)))
+
 pub record Entry : Type 0 where
   pub initial : State
   -- A cycle of the clock that drives it, with what the chosen pin shows.
   pub passes : (noise level : ℕ) → State → State
   pub order : (noise what a b : ℕ) → State → State
+  pub read : (noise offset : ℕ) → State → ℕ × State
+  pub write : (noise address value : ℕ) → State → ℕ × State
   pub known : State → ℕ
   pub look : (which : ℕ) → State → ℕ
 
 pub entry : Entry
 entry = record {
-  initial = record { timer = some Timer.initial };
-  passes = λ noise level s. record {
+  initial = record { timer = some Timer.initial; beside = Registers.initial };
+  passes = λ noise level s. record s {
     timer = elim s.timer [ none ↦ none | some x ↦ Timer.step (Input.passes noise (eqb level 1)) x ];
   };
-  order = λ noise what a b s. record {
+  order = λ noise what a b s. record s {
     timer = elim s.timer [
       | none ↦ none
       | some x ↦ Timer.step (Input.order noise (order_of what a b)) x
     ];
   };
+  read = λ noise o s. elim s.timer [
+    | none ↦ (stop, s)
+    | some x ↦ elim (Face.reads (Registers.face noise) o (s.beside, x)) [
+      | none ↦ (stop, s)
+      | some r ↦ (r.0, record { timer = some r.1.1; beside = r.1.0 })
+    ]
+  ];
+  write = λ noise a v s. elim s.timer [
+    | none ↦ (stop, s)
+    | some x ↦
+        elim (Face.writes (Registers.face noise) (Chip.way_of a) (a % 0x1000) v (s.beside, x)) [
+          | none ↦ (stop, s)
+          | some r ↦ (0, record { timer = some r.1; beside = r.0 })
+        ]
+  ];
   known = λ s. elim s.timer [ none ↦ 0 | some _ ↦ 1 ];
-  look = λ which s. elim s.timer [ none ↦ 0 | some x ↦ look_at which x ];
+  look = λ which s.
+      cond (leb 16 which) (beside_at which s.beside)
+        (elim s.timer [ none ↦ 0 | some x ↦ look_at which x ]);
 }

@@ -25,6 +25,7 @@ use RP2350Devices.Crystal
 use RP2350Devices.Face
 use RP2350Devices.Machines.Adc
 from RP2350Devices.Machines.Adc use Adc, Sample
+use RP2350Devices.Machines.AlwaysOn.Timer as AlwaysOn
 from RP2350Devices.Machines.Dma.Channel use Channel, Pace
 use RP2350Devices.Machines.Dma.Controller
 from RP2350Devices.Machines.Dma.Controller use Dma, Pulses
@@ -43,6 +44,7 @@ use RP2350Devices.Pins
 from RP2350Devices.Pins use Pins, Signal
 use RP2350Devices.Pll
 use RP2350Devices.Registers.Adc as AdcRegisters
+use RP2350Devices.Registers.AlwaysOn as AlwaysOnRegisters
 use RP2350Devices.Registers.Dma as DmaRegisters
 use RP2350Devices.Registers.I2c as I2cRegisters
 from RP2350Devices.Registers.I2c use I2c
@@ -94,6 +96,9 @@ pub record Devices : Type 0 where
   -- Nothing once it has fired, because nobody says what a watchdog does that resets nothing.
   pub watchdog : Option Watchdog
   pub watchdog_beside : WatchdogRegisters.Beside
+  -- Nothing once a cycle of its has come that the datasheet says nothing of.
+  pub alwayson : Option AlwaysOn.Timer
+  pub alwayson_beside : AlwaysOnRegisters.Beside
 
 abbrev pub initial : Devices
 initial = record {
@@ -119,6 +124,8 @@ initial = record {
   adc_beside = AdcRegisters.initial;
   watchdog = some Watchdog.initial;
   watchdog_beside = WatchdogRegisters.initial;
+  alwayson = some AlwaysOn.initial;
+  alwayson_beside = AlwaysOnRegisters.initial;
 }
 
 -- ## Resets
@@ -289,6 +296,7 @@ pub data Place : Type 0 where
   pwm : Place
   adc i2c0 i2c1 spi0 spi1 : Place
   watchdog : Place
+  powman : Place  -- of which only the always-on timer is modelled
   missing : Place  -- not modelled
 
 unfoldable pub place : (address : ℕ) → Place
@@ -316,8 +324,9 @@ place a =
                                           cond (eqb b 0x10020) Place.spi0 (
                                             cond (eqb b 0x10022) Place.spi1 (
                                               cond (eqb b 0x10028) Place.adc (
-                                                cond (eqb b 0x10036) Place.watchdog
-                                                  Place.missing))))))))))))))))))))))
+                                                cond (eqb b 0x10036) Place.watchdog (
+                                                  cond (eqb b 0x10040) Place.powman
+                                                    Place.missing)))))))))))))))))))))))
 
 -- The reset that a place has to have left before it can be used.
 abbrev needs : Place → Option Name
@@ -355,6 +364,7 @@ admits who x p = x.to_secure && elim p [
   | Place.ticks ↦ strict
   | Place.crystal ↦ strict
   | Place.watchdog ↦ strict
+  | Place.powman ↦ strict
   | Place.pll_sys ↦ strict
   | Place.pll_usb ↦ strict
   | _ ↦ true
@@ -543,6 +553,42 @@ abbrev pub watchdog_armed : Devices → Bool
 watchdog_armed d = elim d.watchdog [
   | none ↦ true
   | some s ↦ s.on || elim s.fired [ none ↦ false | some _ ↦ true ]
+]
+
+-- ## The always-on timer
+
+-- Its own bits of the noise. Bit 2816 brings a cycle of whichever clock drives it, and the
+-- thirty-two from 2832 are what it picks among: the machine takes bits 0 to 2 of them, as `Input` in
+-- `Timer.antt` lists, and its registers bit 8, which is how TIMER's bit 13 reads back, and bit 9 for
+-- the interrupt of a timer that is unknown.
+abbrev alwayson_noise : Devices → ℕ
+alwayson_noise d = d.pins.noise / 2 ^ 2832 % 2 ^ 32
+
+-- The level of the pin that EXT_TIME_REF picks, whatever else that pin is for: what the timer sees is
+-- the pad's own level, in the always-on domain, and not a function of the bank's.
+abbrev alwayson_level : Sio → Devices → Bool
+alwayson_level sio d =
+    Pins.level (signals d sio) d.pins (AlwaysOnRegisters.chosen d.alwayson_beside)
+
+-- One cycle of whichever clock drives it, with what the chosen pin shows, where `comes` says that one
+-- comes at all. Nothing is known of it once a cycle has come that the datasheet says nothing of, which
+-- is a pin that drives the count and corrects it at once. The timer's own field is written either
+-- way, and `comes` stands inside it: a move that puts a `cond` around the whole record would hide from
+-- every proof that it leaves the other devices alone, field by field.
+abbrev alwayson_cycle : (comes : Bool) → Sio → Devices → Devices
+alwayson_cycle comes sio d = record d {
+  alwayson = elim d.alwayson [
+    | none ↦ none
+    | some s ↦ cond comes (AlwaysOn.cycle (alwayson_noise d) (alwayson_level sio d) s) (some s)
+  ];
+}
+
+-- Its interrupt is 45, which is POWMAN's for the timer; 44 is the one for the power subsystems, which
+-- aren't modelled. Nothing is known of the line of a timer that is unknown itself.
+abbrev alwayson_asks : Devices → Bool
+alwayson_asks d = elim d.alwayson [
+  | none ↦ List.has (alwayson_noise d) 9
+  | some s ↦ AlwaysOnRegisters.asks d.alwayson_beside s
 ]
 
 -- ## The DMA
@@ -798,6 +844,12 @@ module _ (crystal_hertz : ℕ) where
             (λ r. record d { watchdog_beside = r.0; watchdog = WatchdogRegisters.settled r.1 })
             (Face.reads (WatchdogRegisters.face (watchdog_selects d)) o (d.watchdog_beside, x))
     ]
+    | Place.powman ↦ elim d.alwayson [
+      | none ↦ none
+      | some x ↦
+          reading (λ r. record d { alwayson_beside = r.0; alwayson = some r.1 })
+            (Face.reads (AlwaysOnRegisters.face (alwayson_noise d)) o (d.alwayson_beside, x))
+    ]
     | Place.pwm ↦
         reading (λ r. record d { pwm_gates = r.0; pwm = r.1 })
           (Face.reads (PwmRegisters.face (pwm_noise d)) o (d.pwm_gates, d.pwm))
@@ -882,6 +934,12 @@ module _ (crystal_hertz : ℕ) where
           writing
             (λ r. record d { watchdog_beside = r.0; watchdog = WatchdogRegisters.settled r.1 })
             (Face.writes (WatchdogRegisters.face (watchdog_selects d)) w o v (d.watchdog_beside, x))
+    ]
+    | Place.powman ↦ elim d.alwayson [
+      | none ↦ none
+      | some x ↦
+          writing (λ r. record d { alwayson_beside = r.0; alwayson = some r.1 })
+            (Face.writes (AlwaysOnRegisters.face (alwayson_noise d)) w o v (d.alwayson_beside, x))
     ]
     | Place.pwm ↦
         writing (λ r. record d { pwm_gates = r.0; pwm = r.1 })
@@ -1087,7 +1145,14 @@ module _ (crystal_hertz : ℕ) where
         | modem u lines ↦ to (
             with_uart d (u % 2)
               (Uart.new_modem (modem_lines (u % 2) lines s.sio d) (uart d (u % 2))))
-        | noise m ↦ to (record d { pins = record d.pins { noise = m } })
+        -- The always-on timer keeps no step with the rest of the chip: the oscillator runs when
+        -- nothing else on it does, and even where clk_ref is its source its cycles come here, since
+        -- hanging them on `reference_cycle` would change what that happening does to the devices,
+        -- which is pinned down outside this folder. So a bit of the new noise says when one comes,
+        -- and it may come at any time.
+        | noise m ↦ to (
+            alwayson_cycle (List.has m 2816) s.sio
+              (record d { pins = record d.pins { noise = m } }))
         | controller n ↦ to (
             cond (ready Name.dma d && Clocks.system_runs crystal_hertz d.clocks)
               (elim d.dma [ none ↦ d | some x ↦ dma_moves (dma_what n d x) d ]) d)
@@ -1117,6 +1182,7 @@ module _ (crystal_hertz : ℕ) where
       + flag (i2c_asks 1 d) (2 ^ 37)
       + flag (Pll.asks d.clocks.pll_sys) (2 ^ 42)
       + flag (Pll.asks d.clocks.pll_usb) (2 ^ 43)
+      + flag (alwayson_asks d) (2 ^ 45)
 
   -- ## The bus, with the devices on it
 

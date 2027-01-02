@@ -6,4 +6,5 @@ pub mod Dma
 pub mod Pwm
 pub mod I2c
 pub mod Spi
+pub mod AlwaysOn
 pub mod Watchdog

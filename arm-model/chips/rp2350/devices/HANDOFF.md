@@ -16,7 +16,7 @@ Model **every device of the RP2350 except its RISC-V cores**, with nothing left 
 
 ## What is done
 
-All of it is on `main`, and everything passes: 1086 declarations in `src`, 461 in `hello`, 43 in `tests`, 330 in `peripherals`, and 325 in `lowering/rp2350`, which builds on this. What each theorem says is in [`README.md`](README.md).
+All of it is on `main`, and everything passes: 1109 declarations in `src`, 462 in `hello`, 45 in `tests`, 330 in `peripherals`, and 325 in `lowering/rp2350`, which builds on this. What each theorem says is in [`README.md`](README.md).
 
 | Device | State machine | Registers | Proved | Version |
 |---|---|---|---|---|
@@ -28,6 +28,7 @@ All of it is on `main`, and everything passes: 1086 declarations in `src`, 461 i
 | I2C (DesignWare) | `arm-model/peripherals/src/DwI2c` | `src/Registers/I2c.antt` | all that a master signals is heard | unreleased |
 | ADC | `src/Machines/Adc.antt` | `src/Registers/Adc.antt` | one sample in exactly 96 cycles | unreleased |
 | Watchdog | `src/Machines/Watchdog.antt` | `src/Registers/Watchdog.antt` | fires on time, never before, and never at all if loaded in time | unreleased |
+| Always-on timer | `src/Machines/AlwaysOn` | `src/Registers/AlwaysOn.antt` | the count never drifts from its clock, an alarm rings at its own millisecond, and the correction passes none of them by | unreleased |
 
 "Unreleased" is on purpose: they stand beside breaking changes of `arm-model` that have no version yet. Release them together, and add the lines to [`tags.sh`](../../../../tags.sh) then. The owner pushes the tags.
 
@@ -35,32 +36,34 @@ All of it is on `main`, and everything passes: 1086 declarations in `src`, 461 i
 
 The watchdog is done and connected: machine, registers, `tests/watchdog.js`, and every check green. It has no reset in the controller, so `hello` only had to name its two new fields of `Devices`. What is still open there: a watchdog that has fired turns unknown and stops the model, and `Resets.write` takes no set of blocks for it to reset. Lifting that is the work described under ["What a firing watchdog still needs"](#what-a-firing-watchdog-still-needs).
 
-The **always-on timer** has its machine, in `src/Machines/AlwaysOn`, and no registers. It follows the design in ["Design: the always-on timer"](#design-the-always-on-timer) at the end of this file, which is still the brief for the rest of it; ["What 6.4 and 12.10 say"](#what-64-and-1210-say) below has what a later reading of the datasheet itself added. What is there:
+The **always-on timer** is done and connected: machine, registers, wiring, `tests/alwayson.js`, and every check green. It was built to the design in ["Design: the always-on timer"](#design-the-always-on-timer) at the end of this file, and ["What 6.4 and 12.10 say"](#what-64-and-1210-say) below has what a later reading of the datasheet added. What is there:
 
 - `Pace.antt`: cycles of the source clock become ticks of a millisecond, by counting a whole cycle down and a period back up in 65536ths, so that no fraction is lost. `no_drift` and `steady` are the theorems that the count never parts from the clock by a whole period, however long it runs.
 - `Timer.antt`: the state as the design lists it, the millisecond, one cycle of whichever clock drives it, the three sources, the correction by a pulse each second, the orders, and the theorems. `not_yet`: an alarm that is on and still ahead has either rung or is ahead yet, however many milliseconds go by. `pin_ticks`: on a pin, which the oscillator samples, the millisecond goes up by one exactly when the level it sees has fallen, and nothing else changes, whatever the open choices are. `counts_each` with `alarm_met` and `pulse_counts`: the correction counts a millisecond at a time and passes none of them by, so an alarm on any of them is met.
-- `tests/src/AlwaysOn.antt` with [`tests/alwayson.js`](tests/alwayson.js): 19 cases through the machine, cycle by cycle, since there are no registers to go through yet.
+- `src/Registers/AlwaysOn.antt`: the timer's sixteen words of the power manager's block, with the key 0x5afe that each of them wants, the four words of a time and the two that read the count, `TIMER` taken apart bit by bit, and the block's four interrupt registers. Held beside the machine: the pin that serves as a time reference, the two bits of `TIMER` that nothing in the model turns on, and the interrupt gate.
+- The wiring in `src/Devices.antt`: `Place.powman` at 0x40100000, where everything but those sixteen words stops the model; interrupt 45; the level of the chosen GPIO through `Pins.level`; and bit 2816 of the noise, which brings a cycle.
+- `tests/src/AlwaysOn.antt` with [`tests/alwayson.js`](tests/alwayson.js): 32 cases, 19 through the machine cycle by cycle and 13 through the registers.
+- In `hello`: `Moving` gained `sampled`, what the timer last saw on its pin, which is all of it that moves while the program leaves it alone, and `Stays.noise` splits on bit 2816.
 
-What is left there, in order:
+Two things to know about it, which the next change here will meet:
 
-1. The **registers** (6.4), in `src/Registers/AlwaysOn.antt`. The layout is in ["What 6.4 and 12.10 say"](#what-64-and-1210-say) below, which is the only part of this that has not been written yet. The one thing the registers have to hold open is the read-back of the bit that asks for the correction, since 6.4 and 12.10.6 disagree on it: see `docs/COVERAGE.md` under "Where the datasheet contradicts itself".
-2. Then connect it as ["Adding a device, step by step"](#adding-a-device-step-by-step) says, with a bit of `noise` for the cycle of the oscillator, which runs when clk_ref doesn't, and interrupt 45. The bits of the machine's own `noise`, which the wiring has to hand it, are listed above `Input` in `Timer.antt`. The pin is GPIO 12, 20, 14 or 22, so `Devices.signals` has to bring the level of the chosen one in.
+- **Its cycles keep no step with the rest of the chip.** Bit 2816 of the noise brings each one, at any time, even where clk_ref is its source. Hanging them on `reference_cycle` instead, which is what clk_ref as a source would ask for, changes what that happening does to the devices, and `lowering/rp2350`'s `Happenings.leaves` pins that down field by field. That is another folder, so it was left alone. Doing it would mean one more case in `leaves` there, and a proof here that a count on clk_ref keeps step with it.
+- **A move that changes the devices has to change them field by field.** The first wiring put a `cond` around the whole record — a cycle comes, or nothing does — and `leaves` could no longer see that the clocks and the reset controller were untouched, because a projection of a `cond` doesn't reduce. The `cond` belongs inside the timer's own field. The same holds for `hello`'s `Stays`, which needs `split` and `unfolding AlwaysOn.cycle` to take the two branches apart.
 
-**The one thing to do next:** the always-on timer's registers, step 1 above.
+**The one thing to do next:** by the order below, flash and PSRAM. But the power manager (item 3) is worth pulling forward while its block is fresh: it now has a place of its own, where everything but the timer is a stop, and it is where `POWMAN.WDSEL` lives, one of the three registers that [a firing watchdog](#what-a-firing-watchdog-still-needs) needs. The firing watchdog itself waits on a change in `lowering/rp2350`, which is another session's folder.
 
 ## What is left, in order
 
 The order is by what real programs need most. Sections are those of the datasheet.
 
-1. The rest of the **always-on timer** (12.10, registers in 6.4): see ["What is in progress"](#what-is-in-progress).
-2. **Flash and PSRAM** through the XIP cache (4.4) and the QMI (12.14), with the cache's own memory, streaming and maintenance. `RP2350.Bus` in `..` has flash as plain memory so far, and stops in the windows that go round the cache.
-3. **Boot RAM** (4.3), **ACCESSCTRL** (10.6), the **bus fabric's** priorities and counters (2.1), and the **pins of bank 1**: QSPI and USB (9).
-4. **Chip-level resets** (7.3), the **power-on state machine** (7.4), **power-on reset and brownout** (7.6), the **power manager** (6.2, 6.4) with the **regulator** (6.3), **ROSC** (8.3), **LPOSC** (8.4), the **glitch detector** (10.9).
-5. **OTP** (4.5, 13), with its page locks, error correction and critical flags.
-6. **USB** (12.7), **HSTX** (12.11), **TRNG** (12.12), **SHA-256** (12.13), and the **system control registers** SYSCFG, SYSINFO and TBMAN (12.15).
-7. **Gaps in what is there:** the "Stops at" column. Among them are clocks from and to pins, the frequency counter, the guard that revives clk_sys and the switches that stop a clock for one block only (8.1); the count that is left in a tick generator (8.5); infrared for the UART (12.1).
-8. **The older devices in the new shape.** The UART becomes Arm's PL011 in `arm-model/peripherals`, and the rest get a machine and a register side. The `hello` proof has to go on passing. If one resists, leave it whole and say why in its module.
-9. Go through the datasheet's table of contents once more, so that nothing is missing.
+1. **Flash and PSRAM** through the XIP cache (4.4) and the QMI (12.14), with the cache's own memory, streaming and maintenance. `RP2350.Bus` in `..` has flash as plain memory so far, and stops in the windows that go round the cache.
+2. **Boot RAM** (4.3), **ACCESSCTRL** (10.6), the **bus fabric's** priorities and counters (2.1), and the **pins of bank 1**: QSPI and USB (9).
+3. **Chip-level resets** (7.3), the **power-on state machine** (7.4), **power-on reset and brownout** (7.6), the rest of the **power manager** (6.2, 6.4), of whose block only the always-on timer's sixteen words are modelled, with the **regulator** (6.3), **ROSC** (8.3), **LPOSC** (8.4), the **glitch detector** (10.9).
+4. **OTP** (4.5, 13), with its page locks, error correction and critical flags.
+5. **USB** (12.7), **HSTX** (12.11), **TRNG** (12.12), **SHA-256** (12.13), and the **system control registers** SYSCFG, SYSINFO and TBMAN (12.15).
+6. **Gaps in what is there:** the "Stops at" column. Among them are clocks from and to pins, the frequency counter, the guard that revives clk_sys and the switches that stop a clock for one block only (8.1); the count that is left in a tick generator (8.5); infrared for the UART (12.1).
+7. **The older devices in the new shape.** The UART becomes Arm's PL011 in `arm-model/peripherals`, and the rest get a machine and a register side. The `hello` proof has to go on passing. If one resists, leave it whole and say why in its module.
+8. Go through the datasheet's table of contents once more, so that nothing is missing.
 
 Not part of this, since they belong to the processors and the model in [`..`](..): the double-precision coprocessor, the rest of the SIO, the boot ROM, debugging, sleep and time.
 
@@ -95,7 +98,7 @@ either stops the model, which is what the "Stops at" column says.
 true as it is. The premise belongs beside `Ready`, in that file, and `Devices.watchdog_armed` is
 public for it:
 
-    -- A watchdog that can reset nothing: no block is selected for it, or it cannot fire.
+    — A watchdog that can reset nothing: no block is selected for it, or it cannot fire.
     abbrev pub Harmless : Devices → Type 0
     Harmless d = (d.resets.watched ≡ 0) ⊎ (Devices.watchdog_armed d ≡ false)
 
@@ -103,11 +106,11 @@ Then today's record keeps every field and every proof of them, under another nam
 becomes the implication:
 
     pub record Held (d e : Devices) : Type 0 where
-      ...  -- exactly the fields `Kept` has now
+      ...  — exactly the fields `Kept` has now
 
-    -- What the devices of a program need to stay as they are. A watchdog that resets a block takes
-    -- it out of `ready`, and with it everything else this record says, so all of it rests on the
-    -- watchdog's being unable to.
+    — What the devices of a program need to stay as they are. A watchdog that resets a block takes
+    — it out of `ready`, and with it everything else this record says, so all of it rests on the
+    — watchdog's being unable to.
     abbrev pub Kept (d e : Devices) : Type 0
     Kept d e = Harmless d → Held d e
 
@@ -179,7 +182,7 @@ question asked of it: what in the model would then reset a block, and what says 
    - its cycle in `after_system`, or in `after_reference` for clk_ref
    - its interrupts in `lines` (3.2), its requests in `offer` (12.6.4.1) and its pins in `signals` (9.4)
    - in `may_leave`, whether it needs its clock to leave its reset
-3. Pick bits of `pins.noise` that nobody uses. In use are 0 to 63, 64 to 447 (PIO), 448 to 1023 (DMA), 1024 to 1535 (PWM), 1536 to 1664 (SPI), 2048 to 2175 (I2C), 2304 to 2463 (ADC) and 2560 to 2815 (the watchdog, of which only 2560 is used). **Begin at 2816.**
+3. Pick bits of `pins.noise` that nobody uses. In use are 0 to 63, 64 to 447 (PIO), 448 to 1023 (DMA), 1024 to 1535 (PWM), 1536 to 1664 (SPI), 2048 to 2175 (I2C), 2304 to 2463 (ADC), 2560 to 2815 (the watchdog, of which only 2560 is used) and 2816 to 2863 (the always-on timer: 2816 brings a cycle, and the thirty-two from 2832 are what it picks among). **Begin at 2864.**
 4. If it has a reset, give it a name in `src/Resets.antt` and mend `hello`:
    - put the reset's number at the **end** of `spares` in `hello/src/Facts.antt`, since other proofs go by position
    - one more `off.1…` in the list for `system_cycle` in `hello/src/Stays.antt`
@@ -201,6 +204,24 @@ export PATH=$HOME/rattle/antt/target/release:$PATH ANTT_HOME=$HOME/rattle/antt
 ```
 
 If `cargo` puts the programs elsewhere, put that folder on the `PATH`. The language is explained in `antt/docs/primer.md` there.
+
+## Pushing from this worktree
+
+This workstream has its own worktree, and `git push` from inside it hangs with no output: the only
+remote is over HTTPS, nothing here holds a credential for it, and the prompt it waits on is one that
+nobody can answer. Git in WSL cannot use the worktree at all, because its `.git` file names the main
+checkout with a Windows path. So commit here with Windows git, which needs no network, and push the
+branch by ref over SSH from the main checkout, which has a real `.git` directory and is the one place
+the key works. Fetch the same way before each push, and rebase rather than force:
+
+```sh
+git -C /mnt/c/Users/bit/Claude/rattle-bare-metal fetch git@github.com:by77er/rattle-bare-metal.git main
+git -C /mnt/c/Users/bit/Claude/rattle-bare-metal push git@github.com:by77er/rattle-bare-metal.git rp2350-devices/watchdog:main
+```
+
+That reads the main checkout's objects and touches neither its working tree nor its branch, which is
+why it is allowed while the folder itself is another session's. `parts/cyw43439/HANDOFF.md` has the
+same note, found the same way.
 
 ## Checking and testing
 
@@ -272,7 +293,13 @@ Read the figures too, with `pdftoppm`: for timing they often say more than the t
 
 Base 0x400d8000, block 0x10036 in `place`, Secure and privileged processors only, no reset in the reset controller, and its tick comes from the generator `watchdog` in `Ticks`. The registers are `src/Registers/Watchdog.antt` and what they do is in [`README.md`](README.md#the-watchdog-and-what-is-proved-of-it); what is open and what stops is in [`docs/COVERAGE.md`](docs/COVERAGE.md). What is still held back, and why, is above under ["What a firing watchdog still needs"](#what-a-firing-watchdog-still-needs).
 
-## Design: the always-on timer
+## The always-on timer, as designed and built
+
+This was the brief, written before 6.4 and 12.10 had been read closely, and it is all built now. Two
+things came out otherwise than it says: the cycle of the slow clock and of clk_ref are one input and
+not two, since whichever clock drives the timer is the one whose cycles it counts; and that cycle
+comes on a bit of the noise whatever the source is, not only on the slow clock's, for the reason
+under ["What is in progress"](#what-is-in-progress).
 
 Base 0x40100000, in the power manager, Secure and privileged processors only. Offsets up to 0xac want 0x5afe in the top half of each write. Another write changes nothing and sets `BADPASSWD`. Its interrupt is number 45.
 
@@ -320,6 +347,39 @@ cleared by writing a one. Bits 8, 9 and 10 ask for the oscillator, for clk_ref a
 thousand pulses a second, and all three clear themselves. Bit 13 asks for the correction by a pulse
 each second, and is the bit that 6.4 and 12.10.6 disagree about. Bits 16 to 19 are read only and say
 which of the four is in use. Everything is 0 after a reset, and the rest of the bits are reserved.
+
+**The key** (6.4). Every register of the power manager up to and including offset 0xac wants 0x5afe in
+bits 31 to 16 of a write; one without it is ignored, and sets a flag in `BADPASSWD` at offset 0x000.
+So sixteen bits are all a program can write at a time, which is why a time is four registers. A read
+of a protected register gives nothing in those top bits, and such a register has no writable field
+there, though it may have read-only ones, which is where `TIMER`'s `USING_*` bits sit. `INTR`, `INTE`
+and `INTF` (0x0e0, 0x0e4, 0x0e8, with `INTS` at 0x0ec, read only) lie past 0xac and take a plain write
+of 32 bits; bit 1 of each is the timer's, and the other three belong to the regulator and the power
+sequencer. `EXT_TIME_REF` has `SOURCE_SEL` in bits 1 and 0 and `DRIVE_LPCK` in bit 4, which would put
+the chosen pin in place of the oscillator on the low-power clock and so drive the power sequencer too.
+
+**`TIMER` bit by bit** (6.4): 0 `NONSEC_WRITE`, 1 `RUN`, 2 `CLEAR` (clears itself), 4 `ALARM_ENAB`,
+5 `PWRUP_ON_ALARM`, 6 `ALARM` (a 1 written clears it), 8 `USE_LPOSC`, 9 `USE_XOSC` and 10
+`USE_GPIO_1KHZ` (all three clear themselves), 13 `USE_GPIO_1HZ`, then read only: 16 `USING_XOSC`, 17
+`USING_LPOSC`, 18 `USING_GPIO_1KHZ`, 19 `USING_GPIO_1HZ`. Mind that the three that ask are in the
+order oscillator, clk_ref, pin, while the four that answer begin with clk_ref. The rest is reserved,
+and everything is 0 after a reset — which is why the model reads the three source bits as nothing
+while the timer is stopped, the oscillator being the chosen source from the start.
+
+**When a frequency may be written** (6.4): the oscillator's two registers only while `RUN` is 0 or
+`USING_XOSC` is 1, and clk_ref's only while `RUN` is 0 or `USING_XOSC` is 0. The two differ: while
+the timer runs on a pin, clk_ref's may be written and the oscillator's may not, although a pin needs
+no divider at all. `Timer.free` is that rule.
+
+**Secure code only** (12.10): the registers that pick an external clock, that pick an external tick,
+and that let the alarm wake the chip. `TIMER.NONSEC_WRITE` would open the timer's own registers to
+Non-secure code, and is 0 after a reset. The model admits only privileged Secure accesses to any
+device, so it holds that bit and nothing turns on it.
+
+**Reading the count** (12.10.3): `READ_TIME_UPPER` and `READ_TIME_LOWER` are read only and 32 bits
+each, and the count may roll between two reads, so the datasheet gives a procedure: read the upper
+word, the lower, then the upper again, and start over if it has changed. The model tears in just that
+way, since each read is of the state as it stands.
 
 **The correction** (12.10.6) pulls the count straight at every second, not once: the count is held at
 a one-second step of its own until the pulse comes, and a pulse that finds it short of the step

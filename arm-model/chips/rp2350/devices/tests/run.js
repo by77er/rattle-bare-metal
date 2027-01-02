@@ -16,7 +16,7 @@ if (patch) { const [a, v] = patch.split('=').map(Number); bytes.writeUInt32LE(v,
 let n = +seed >>> 0 || 1;
 const random = k => { n ^= n << 13; n ^= n >>> 17; n ^= n << 5; return (n >>> 0) % k; };
 // What the devices leave open is in several places of one number.
-const noise = () => [0, 448, 1024, 1536, 1600, 1664, 2048, 2112, 2432].reduce((a, k) => a + (BigInt(random(2 ** 30)) << BigInt(k)), 0n) + (BigInt(analog) << 2304n);
+const noise = () => [0, 448, 1024, 1536, 1600, 1664, 2048, 2112, 2432, 2816, 2832].reduce((a, k) => a + (BigInt(random(2 ** 30)) << BigInt(k)), 0n) + (BigInt(analog) << 2304n);
 // The first input of the converter, which ADC=1 changes now and then.
 let analog = 0;
 let t = e._blank;

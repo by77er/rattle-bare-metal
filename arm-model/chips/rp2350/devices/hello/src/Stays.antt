@@ -6,6 +6,7 @@ from RP2350.Bus use World
 use RP2350Devices.Clocks
 use RP2350Devices.Devices
 from RP2350Devices.Devices use Happening
+use RP2350Devices.Machines.AlwaysOn.Timer as AlwaysOn
 use RP2350Devices.Pins
 from RP2350Devices.Pins use Level
 use RP2350Devices.Ticks
@@ -465,9 +466,23 @@ module _ (m : Memory) (text : List ℕ) (f : Seen) (s : Settings) (sane : Sane f
           split (λ p. with_clocks (record clocks { pll_usb = p })) false false d.usb_locked _ _
             (λ _. kept) λ _. plain false _ (record d { usb_slipped = _ }) refl k.base timed k.line
 
+  -- The always-on timer takes a cycle of its own when a bit of the new noise brings one, and what it
+  -- sees on the pin that serves it as a time reference is all that moves of it while the program
+  -- leaves it alone.
+  abbrev with_noise : (n : ℕ) → Option AlwaysOn.Timer → World Devices.Devices
+  with_noise n t = record (build m s d) {
+    devices = record (build m s d).devices {
+      pins = record (build m s d).devices.pins { noise = n };
+      alwayson = t;
+    };
+  }
+
   noise : (n : ℕ) → Next false false (Devices.happens hertz (Happening.noise n) (build m s d))
-  unfolding Model
-  noise n = plain false _ (record d { noise = n }) refl k.base timed k.line
+  unfolding Model AlwaysOn.cycle
+  noise n =
+      split (with_noise n) false false (List.has n 2816) _ _
+        (λ _. plain false _ (record d { noise = n; sampled = _ }) refl k.base timed k.line)
+        λ _. plain false _ (record d { noise = n; sampled = d.sampled }) refl k.base timed k.line
 
   outside : (driven high : ℕ)
       → Watch.fair (Happening.outside driven high) ≡ true

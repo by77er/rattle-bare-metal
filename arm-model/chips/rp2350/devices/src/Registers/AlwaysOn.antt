@@ -1,0 +1,243 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- The registers of the always-on timer (6.4, and the list in 12.10.9). They are the power manager's:
+-- the timer shares POWMAN's block and has sixteen words of it, from the pin it takes a reference from
+-- to the register that runs it, and the block's four interrupt registers. Nothing else of the power
+-- manager is modelled, so the rest of the block stops the model.
+from Peripherals.Words use bit, field, flag, only_if
+from Prim.Native.Nat use bit_and, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from RP2350.Registers use Way
+use RP2350Devices.Block
+from RP2350Devices.Block use Gate
+from RP2350Devices.Face use Face
+from RP2350Devices.Machines.AlwaysOn.Pace use one
+use RP2350Devices.Machines.AlwaysOn.Timer as AlwaysOn
+from RP2350Devices.Machines.AlwaysOn.Timer use Input, Order, Source, Timer
+from native.Bool use eqb, leb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+
+pub record Beside : Type 0 where
+  pub pin : ℕ  -- EXT_TIME_REF's two bits: which of the four pins serves as a time reference
+  -- TIMER's bit 0, which would let Non-secure code write the timer's registers. Every access that
+  -- the model lets through is Secure, so nothing turns on it here.
+  pub nonsecure : Bool
+  -- TIMER's bit 5: the alarm wakes the chip from a low power mode. The chip has no power modes in
+  -- the model, where it is always awake, so nothing turns on this either.
+  pub wakes : Bool
+  pub gate : Gate  -- INTE and INTF, of which only the timer's own bit is raised here
+
+abbrev pub initial : Beside
+initial = record { pin = 0; nonsecure = false; wakes = false; gate = Block.shut }
+
+-- Which GPIO the two bits of EXT_TIME_REF pick (12.10.7). The four differ between packages, and
+-- these are the ones the datasheet names.
+abbrev pub chosen : Beside → ℕ
+chosen b = cond (eqb b.pin 0) 12 (cond (eqb b.pin 1) 20 (cond (eqb b.pin 2) 14 22))
+
+-- ## Words
+
+-- The time a start loads and the alarm's time are each four words, counted from the top: 0 holds
+-- bits 63 to 48, and 3 bits 15 to 0.
+abbrev part : (value number : ℕ) → ℕ
+part v k = field v (48 - 16 * k) 16
+
+abbrev with_part : (value number half : ℕ) → ℕ
+with_part v k half = let at : ℕ = 2 ^ (48 - 16 * k) in v - part v k * at + half * at
+
+-- TIMER. The three bits that ask for a source read as 0, since they have taken effect by the time
+-- the access is over, and the bit that clears the count reads as 1 until a cycle takes it over. Bits
+-- 16 to 19 are read only and say what is in use; the three that name a source are 0 after a reset,
+-- when the timer doesn't run yet, so they are read as nothing at all while it is stopped. Whether
+-- bit 13 reads back what was written is the one thing 6.4 and 12.10.6 differ on, so `keeps`, which
+-- is the reading that has it clear itself, picks.
+abbrev timer : (keeps : Bool) → Beside → Timer → ℕ
+timer keeps b s =
+    flag b.nonsecure 1
+    + flag s.running 2
+    + flag s.clearing 4
+    + flag s.armed 0x10
+    + flag b.wakes 0x20
+    + flag s.rang 0x40
+    + flag (s.second && not keeps) 0x2000
+    + flag (runs_on Source.reference) 0x10000
+    + flag (runs_on Source.slow) 0x20000
+    + flag (runs_on Source.pin) 0x40000
+    + flag s.second 0x80000
+  where
+    runs_on : Source → Bool
+    runs_on k = s.running && AlwaysOn.same s.source k
+
+-- INTR. Bit 1 is the timer's alarm; the other three belong to the regulator and to the power
+-- sequencer, which are not modelled and never raise theirs.
+abbrev pub raised : Timer → ℕ
+raised s = flag s.rang 2
+
+-- Of POWMAN's two interrupts, 45 is the timer's and 44 is the rest, which each bit of these
+-- registers is named after. So only the timer's own bit is asked for here.
+abbrev pub asks : Beside → Timer → Bool
+asks b s = bit (Block.passed b.gate (raised s)) 1
+
+-- ## Reading
+
+-- A read of the four words that set a time gives what was written, since they hold it; 12.10.3 only
+-- says that the count itself is not to be read from them.
+unfoldable pub read : (noise offset : ℕ) → Beside → Timer → Option (ℕ × List Order)
+read noise o b s = Block.at o [
+  (0x04c, gives b.pin),
+  (0x050, gives (s.slow_divisor / one)),
+  (0x054, gives (s.slow_divisor % one)),
+  (0x058, gives (s.reference_divisor / one)),
+  (0x05c, gives (s.reference_divisor % one)),
+  (0x060, gives (part s.start 0)),
+  (0x064, gives (part s.start 1)),
+  (0x068, gives (part s.start 2)),
+  (0x06c, gives (part s.start 3)),
+  (0x070, gives (s.time / 0x100000000)),
+  (0x074, gives (s.time % 0x100000000)),
+  (0x078, gives (part s.alarm 0)),
+  (0x07c, gives (part s.alarm 1)),
+  (0x080, gives (part s.alarm 2)),
+  (0x084, gives (part s.alarm 3)),
+  (0x088, gives (timer (bit noise 8) b s)),
+  (0x0e0, gives (raised s)),
+  (0x0e4, gives b.gate.enabled),
+  (0x0e8, gives b.gate.forced),
+  (0x0ec, gives (Block.passed b.gate (raised s))),
+]
+  where
+    gives : ℕ → Option (ℕ × List Order)
+    gives v = some (v, [])
+
+-- ## Writing
+
+-- Every register of the power manager up to 0xac takes a write only with the key 0x5afe in its top
+-- sixteen bits; one without it is ignored, and sets a flag in a register of the power manager that
+-- isn't modelled here, so nothing in the model can see that it went wrong. The key is looked for in
+-- what the access itself carries, since a protected register has nothing in those bits to set or
+-- clear. The timer's protected registers are the sixteen words from 0x04c to 0x088 with no gap
+-- between them, and its four interrupt registers lie past 0xac and take a plain write of 32 bits.
+abbrev pub protected : (offset : ℕ) → Bool
+protected o = leb 0x4c o && leb o 0x88 && eqb (o % 4) 0
+
+abbrev pub keyed : (value : ℕ) → Bool
+keyed v = eqb (field v 16 16) 0x5afe
+
+-- The bits that do something for each 1 written to them: the clear, the alarm's flag and the three
+-- that ask for a source. What a write that sets, clears or flips bits does to them isn't said.
+abbrev acts : Way → (value : ℕ) → Bool
+acts w v = eqb (bit_and v 0x744) 0 || elim w [ Way.put ↦ true | Way.raise ↦ true | _ ↦ false ]
+
+-- Bits 8, 9 and 10 ask for the oscillator, for clk_ref and for a pin at a thousand pulses a second.
+-- What a write that asks for more than one of them at once does isn't said.
+abbrev wanted : (value : ℕ) → ℕ
+wanted v = flag (bit v 8) 1 + flag (bit v 9) 1 + flag (bit v 10) 1
+
+abbrev which : (value : ℕ) → Option Source
+which v =
+    cond (bit v 8) (some Source.slow)
+      (cond (bit v 9) (some Source.reference) (cond (bit v 10) (some Source.pin) none))
+
+-- Whether a bit is as it was, so that an order for it goes only where it has changed. Setting RUN
+-- again while it runs loads nothing of itself, but arming an alarm that is armed already is not the
+-- switching on that may let one ring whose time has gone by.
+abbrev alike : (a b : Bool) → Bool
+alike a b = cond a b (not b)
+
+-- What a write of TIMER asks of the machine, in the order it takes effect. A start loads the time
+-- and begins on the oscillator, so a source asked for in the same word has to come after it, and the
+-- alarm's flag is cleared before the alarm is armed, so that one armed on a time gone by can still
+-- ring at once. `keeps` is the reading of bit 13 that has it clear itself: under that reading a
+-- program cannot take the correction back, so a 0 written there leaves it as it was.
+abbrev orders : (keeps : Bool) (new value : ℕ) → Timer → List Order
+orders keeps new v s = started
+  where
+    corrects : List Order
+    corrects = [ Order.correct (bit new 13 || (keeps && s.second)) ]
+
+    asked : List Order
+    asked = elim (which v) [ none ↦ corrects | some k ↦ Order.choose k ∷ corrects ]
+
+    armed : List Order
+    armed = cond (alike (bit new 4) s.armed) asked (Order.arm (bit new 4) ∷ asked)
+
+    forgotten : List Order
+    forgotten = cond (bit v 6) (Order.forget ∷ armed) armed
+
+    cleared : List Order
+    cleared = cond (bit v 2) (Order.clear ∷ forgotten) forgotten
+
+    started : List Order
+    started = cond (alike (bit new 1) s.running) cleared (Order.run (bit new 1) ∷ cleared)
+
+unfoldable pub write :
+    (noise : ℕ) → Way → (offset value : ℕ) → Beside → Timer → Option (Beside × List Order)
+write noise w o v b s = cond (protected o && not (keyed v)) (some (b, [])) (
+    Block.at o [
+      -- Bit 4 would put the chosen pin in place of the oscillator on the low-power clock, which
+      -- drives the power sequencer as well (12.10.5.2). None of that is modelled, so it stops.
+      (0x04c,
+          let new : ℕ = Block.stored w 0x13 b.pin v in
+            only_if (not (bit new 4)) (some (record b { pin = field new 0 2 }, []))),
+      (0x050, divides Source.slow 0x3f (s.slow_divisor / one) λ x. x * one + s.slow_divisor % one),
+      (0x054,
+          divides Source.slow 0xffff (s.slow_divisor % one) λ x. s.slow_divisor / one * one + x),
+      (0x058,
+          divides Source.reference 0xffff (s.reference_divisor / one)
+            λ x. x * one + s.reference_divisor % one),
+      (0x05c,
+          divides Source.reference 0xffff (s.reference_divisor % one)
+            λ x. s.reference_divisor / one * one + x),
+      (0x060, loads 0),
+      (0x064, loads 1),
+      (0x068, loads 2),
+      (0x06c, loads 3),
+      (0x070, some (b, [])),  -- read only
+      (0x074, some (b, [])),  -- read only
+      (0x078, aims 0),
+      (0x07c, aims 1),
+      (0x080, aims 2),
+      (0x084, aims 3),
+      (0x088,
+          let new : ℕ = Block.stored w 0x2777 (timer (bit noise 8) b s) v in
+            only_if (acts w v && leb (wanted v) 1) (
+              some (record b { nonsecure = bit new 0; wakes = bit new 5 },
+                orders (bit noise 8) new v s))),
+      -- The regulator, whose flag bit 0 is, is not modelled, so there is none to clear.
+      (0x0e0, some (b, [])),
+      (0x0e4, gated (record b.gate { enabled = Block.stored w 0xf b.gate.enabled v })),
+      (0x0e8, gated (record b.gate { forced = Block.stored w 0xf b.gate.forced v })),
+      (0x0ec, some (b, [])),  -- read only
+    ])
+  where
+    divides : Source → (mask old : ℕ) → (ℕ → ℕ) → Option (Beside × List Order)
+    divides k mask old put = some (b, [ Order.divide k (put (Block.stored w mask old v)) ])
+
+    loads : ℕ → Option (Beside × List Order)
+    loads k =
+        some
+          (b, [ Order.write_time (with_part s.start k (Block.stored w 0xffff (part s.start k) v)) ])
+
+    aims : ℕ → Option (Beside × List Order)
+    aims k =
+        some (b,
+          [ Order.write_alarm (with_part s.alarm k (Block.stored w 0xffff (part s.alarm k) v)) ])
+
+    gated : Gate → Option (Beside × List Order)
+    gated g = some (record b { gate = g }, [])
+
+-- The bits of `noise` that the machine itself picks among are 0 to 2, as `Input` in `Timer.antt`
+-- lists them, so the registers take theirs from 8 up. Bit 8 is the reading of TIMER's bit 13.
+module _ (noise : ℕ) where
+  unfoldable inputs : List Order → List Input
+  inputs [] = []
+  inputs (o ∷ rest) = Input.order noise o ∷ inputs rest
+
+  pub face : Face AlwaysOn.machine Beside
+  unfolding read write
+  face = record {
+    before = [];
+    read = λ o b s. elim (read noise o b s) [ none ↦ none | some r ↦ some (r.0, inputs r.1) ];
+    write =
+        λ w o v b s. elim (write noise w o v b s) [ none ↦ none | some r ↦ some (r.0, inputs r.1) ];
+  }

@@ -167,6 +167,18 @@ cycle noise level s0 =
               (cond (beats was s) (taken noise true (cond (held noise s) s (tick s)))
                 (taken noise false s))))))
 
+-- Whether the two registers that hold a source's frequency may be written now. 6.4 lets the
+-- oscillator's be written while the timer is stopped or while it runs on clk_ref, and clk_ref's while
+-- it is stopped or while it runs on anything else. So while it runs on a pin the oscillator's may not
+-- be written, though the pin needs no divider, and what happens then is not said. A pin has no
+-- frequency of its own to write.
+abbrev pub free : Source → Timer → Bool
+free which s = not s.running || elim which [
+  | slow ↦ same s.source Source.reference
+  | reference ↦ not (same s.source Source.reference)
+  | pin ↦ true
+]
+
 -- ## Orders
 
 pub data Order : Type 0 where
@@ -204,7 +216,7 @@ obey noise o s = elim o [
         -- Armed on a time that has gone by, it may ring at any moment.
         (record s { armed = true; rang = s.rang || (leb s.alarm s.time && List.has noise 0) }))
   | Order.forget ↦ some (record s { rang = false })
-  | Order.divide which d ↦ only_if (leb (2 * one) d && not (s.running && same which s.source)) (
+  | Order.divide which d ↦ only_if (leb (2 * one) d && free which s) (
       some (elim which [
         | slow ↦ record s { slow_divisor = d }
         | reference ↦ record s { reference_divisor = d }
